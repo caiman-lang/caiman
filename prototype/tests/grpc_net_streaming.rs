@@ -316,13 +316,44 @@ fn t1_manifest_lint_zero_foreign_and_dual_engine_units() {
         );
     }
 
-    // E0706 opaque check on GrpcServer
     let bad_srv = scratch().join("e0706_grpc_server.cm");
     fs::write(
         &bad_srv,
         "import std.grpc_net.streaming;\npub fn main() {\n    print(grpc_server_cfg_default);\n}\n",
     )
     .unwrap();
+
+    // Compressed=1 gRPC frame -> Unimplemented (12), MessageTooLarge -> ResourceExhausted (8)
+    let comp_prog = r#"
+import std.data;
+import std.grpc_ipc.grpc_wire;
+import std.grpc_net.status;
+import std.grpc_net.streaming;
+
+pub fn main() {
+    var comp = bytes_new(6);
+    bytes_put_be(comp, 0, 1, 1);
+    bytes_put_be(comp, 1, 4, 1);
+    bytes_put_be(comp, 5, 1, 65);
+    var obs = bytes_new(0);
+    match grpc_reassemble_next_frame(comp, 1024) {
+        Ok(_) => { exit(1); },
+        Err(e) => {
+            let st = grpc_safe_from_net_err(e, obs);
+            if grpc_status_code(grpc_safe_code(st)) != 12 { exit(2); }
+        },
+    }
+    let st_big = grpc_safe_from_net_err(GrpcNetError::WireError(GrpcError::MessageTooLarge), obs);
+    if grpc_status_code(grpc_safe_code(st_big)) != 8 { exit(3); }
+    print("compressed_unimplemented_ok");
+}
+"#;
+    let comp_path = scratch().join("compressed_unimpl.cm");
+    fs::write(&comp_path, comp_prog).unwrap();
+    let comp_i = run_bin(&[comp_path.to_str().unwrap()], &[], 60);
+    assert!(comp_i.status.success() && text(&comp_i.stdout).contains("compressed_unimplemented_ok"), "{}", report(&comp_i));
+    let comp_c = run_c_prog("t1_comp_unimpl", comp_prog, false, false, &[], 60);
+    assert!(text(&comp_c.stdout).contains("compressed_unimplemented_ok"), "{}", report(&comp_c));
     let bad_srv2 = scratch().join("e0706_grpc_server_field.cm");
     fs::write(
         &bad_srv2,
@@ -670,7 +701,7 @@ fn stop_sentinel(req_ch: Channel[H2StreamReq]) with Suspend {
 "#;
 
     let main_tls = r#"
-pub fn main() with Foreign[Tls], Foreign[ApmClock], Net, Suspend, Spawn, Clock {
+pub fn main() with Foreign[Tls], Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Net, Suspend, Spawn, Clock {
     let ca = arg(0); let sc = arg(1); let sk = arg(2);
     let p_tls = match parse_int(arg(3)) { Ok(p) => p, Err(_) => { exit(1); 0 } };
 
@@ -704,7 +735,7 @@ pub fn main() with Foreign[Tls], Foreign[ApmClock], Net, Suspend, Spawn, Clock {
 "#;
 
     let main_mtls = r#"
-pub fn main() with Foreign[Tls], Foreign[ApmClock], Net, Suspend, Spawn, Clock {
+pub fn main() with Foreign[Tls], Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Net, Suspend, Spawn, Clock {
     let ca = arg(0); let sc = arg(1); let sk = arg(2);
     let cc = arg(3); let ck = arg(4);
     let p_mtls = match parse_int(arg(5)) { Ok(p) => p, Err(_) => { exit(2); 0 } };
@@ -964,7 +995,7 @@ fn watchdog_guard(stop_ch: Channel[Int]) with Suspend, Clock {
     }
 }
 
-pub fn main() with Foreign[Tls], Net, Suspend, Spawn, Clock {
+pub fn main() with Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Net, Suspend, Spawn, Clock {
     let stop_wd: Channel[Int] = channel(1, DropOldest);
     discard spawn watchdog_guard(stop_wd.clone());
     let ca = arg(0); let sc = arg(1); let sk = arg(2);

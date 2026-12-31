@@ -6140,25 +6140,25 @@ fn emit_grpc_loopback_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &Servi
         match (rpc.req_stream, rpc.resp_stream) {
             (false, false) => {
                 blocks.push(format!(
-                    "fn _{svc_fn}_lbu_{rfn}[S: {svc_ty}](lb: borrow GrpcLoopbackTransport, svc: borrow S, ctx: borrow Context, wire_req: borrow Bytes): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n    match grpc_loopback_wire_roundtrip(lb, \"{p}\", wire_req) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(w) => _{svc_fn}_du_{rfn}(svc, ctx, w) }}\n}}\npub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, {resp_ty}] with Suspend, Clock {{\n    let wire_req = _{svc_fn}_enc_{req_pfx}(req)?;\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let res = _{svc_fn}_lbu_{rfn}(lb, svc, st.inbound.ctx, wire_req);\n    let wire_out = grpc_loopback_end(lb, mw, st, res)?;\n    match {resp_pfx}_decode(wire_out) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
+                    "fn _{svc_fn}_lbu_{rfn}[S: {svc_ty}](lb: borrow GrpcLoopbackTransport, svc: borrow S, ctx: borrow Context, wire_req: borrow Bytes): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n    match grpc_loopback_wire_roundtrip(lb, \"{p}\", wire_req) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(w) => _{svc_fn}_du_{rfn}(svc, ctx, w) }}\n}}\npub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, {resp_ty}] with Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let wire_req = _{svc_fn}_enc_{req_pfx}(req)?;\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let res = _{svc_fn}_lbu_{rfn}(lb, svc, st.inbound.ctx, wire_req);\n    let wire_out = grpc_loopback_end(lb, mw, st, res)?;\n    match {resp_pfx}_decode(wire_out) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
                 ));
                 calls.push(format!("    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, {req_pfx}_default())?;"));
             }
             (false, true) => {
                 blocks.push(format!(
-                    "fn _{svc_fn}_lbss_{rfn}[S: {svc_ty}](lb: borrow GrpcLoopbackTransport, svc: borrow S, ctx: borrow Context, wire_req: borrow Bytes, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {{\n    match grpc_loopback_wire_roundtrip(lb, \"{p}\", wire_req) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(w) => _{svc_fn}_dss_{rfn}(svc, ctx, w, tx) }}\n}}\npub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock {{\n    let wire_req = _{svc_fn}_enc_{req_pfx}(req)?;\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let tp = grpc_loopback_open_tx();\n    let sum = _{svc_fn}_lbss_{rfn}(lb, svc, st.inbound.ctx, wire_req, tp.tx);\n    grpc_loopback_end_stream(lb, mw, st, tp, sum)\n}}\n"
+                    "fn _{svc_fn}_lbss_{rfn}[S: {svc_ty}](lb: borrow GrpcLoopbackTransport, svc: borrow S, ctx: borrow Context, wire_req: borrow Bytes, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {{\n    match grpc_loopback_wire_roundtrip(lb, \"{p}\", wire_req) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(w) => _{svc_fn}_dss_{rfn}(svc, ctx, w, tx) }}\n}}\npub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let wire_req = _{svc_fn}_enc_{req_pfx}(req)?;\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let tp = grpc_loopback_open_tx();\n    let sum = _{svc_fn}_lbss_{rfn}(lb, svc, st.inbound.ctx, wire_req, tp.tx);\n    grpc_loopback_end_stream(lb, mw, st, tp, sum)\n}}\n"
                 ));
                 calls.push(format!("    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, {req_pfx}_default())?;"));
             }
             (true, false) => {
                 blocks.push(format!(
-                    "pub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, reqs_vb: borrow Bytes): Result[GrpcNetError, {resp_ty}] with Spawn, Suspend, Clock {{\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let rx = grpc_loopback_open_rx(lb, reqs_vb);\n    let res = _{svc_fn}_dcs_{rfn}(svc, st.inbound.ctx, rx);\n    let wire_out = grpc_loopback_end(lb, mw, st, res)?;\n    match {resp_pfx}_decode(wire_out) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
+                    "pub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, reqs_vb: borrow Bytes): Result[GrpcNetError, {resp_ty}] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let rx = grpc_loopback_open_rx(lb, reqs_vb);\n    let res = _{svc_fn}_dcs_{rfn}(svc, st.inbound.ctx, rx);\n    let wire_out = grpc_loopback_end(lb, mw, st, res)?;\n    match {resp_pfx}_decode(wire_out) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
                 ));
                 calls.push(format!("    let _vb_{rfn} = _{svc_fn}_def_vb_{req_pfx}();\n    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, _vb_{rfn})?;"));
             }
             (true, true) => {
                 blocks.push(format!(
-                    "pub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, reqs_vb: borrow Bytes): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock {{\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let rx = grpc_loopback_open_rx(lb, reqs_vb);\n    let tp = grpc_loopback_open_tx();\n    let sum = svc.{rfn}(st.inbound.ctx, rx, tp.tx);\n    grpc_loopback_end_stream(lb, mw, st, tp, sum)\n}}\n"
+                    "pub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, reqs_vb: borrow Bytes): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let rx = grpc_loopback_open_rx(lb, reqs_vb);\n    let tp = grpc_loopback_open_tx();\n    let sum = svc.{rfn}(st.inbound.ctx, rx, tp.tx);\n    grpc_loopback_end_stream(lb, mw, st, tp, sum)\n}}\n"
                 ));
                 calls.push(format!("    let _vb_{rfn} = _{svc_fn}_def_vb_{req_pfx}();\n    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, _vb_{rfn})?;"));
             }
@@ -6168,7 +6168,7 @@ fn emit_grpc_loopback_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &Servi
     let mut bcalls = Vec::new();
     for (ci, chunk) in calls.chunks(16).enumerate() {
         let mut s = format!(
-            "fn _{svc_fn}_lb_batch_{ci}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context): Result[GrpcNetError, Unit] with Spawn, Suspend, Clock {{\n"
+            "fn _{svc_fn}_lb_batch_{ci}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context): Result[GrpcNetError, Unit] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n"
         );
         for c in chunk {
             let _ = writeln!(s, "{c}");
@@ -6178,7 +6178,7 @@ fn emit_grpc_loopback_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &Servi
         bcalls.push(format!("    _{svc_fn}_lb_batch_{ci}(lb, svc, mw, ctx)?;"));
     }
     let mut clb = format!(
-        "pub fn {svc_fn}_client_loopback[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context): Result[GrpcNetError, Int] with Spawn, Suspend, Clock {{\n"
+        "pub fn {svc_fn}_client_loopback[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context): Result[GrpcNetError, Int] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n"
     );
     for b in bcalls {
         let _ = writeln!(clb, "{b}");

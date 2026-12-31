@@ -334,7 +334,7 @@ fn rpc_batch(pool: GrpcChannelPool, base: Int, count: Int, ok_ch: Channel[Int]) 
     discard send(ok_ch, passed);
 }}
 
-fn main(): Int with Foreign[Tls], Foreign[Dns], Net, Suspend, Spawn, Clock {{
+fn main(): Int with Foreign[Tls], Foreign[Dns], Foreign[Crypto], Foreign[CryptoExt], Net, Suspend, Spawn, Clock {{
     let sctx = match tls_ctx_server_mtls("{srv_crt}", "{srv_key}", "{ca_crt}") {{ Ok(c) => c, Err(_) => {{ return 10; }} }};
     let cctx = match tls_ctx_client_mtls("{ca_crt}", "{cli_crt}", "{cli_key}") {{ Ok(c) => c, Err(_) => {{ return 11; }} }};
     discard tls_ctx_set_alpn_h2(sctx, true);

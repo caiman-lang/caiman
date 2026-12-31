@@ -242,7 +242,7 @@ fn write_echo_harness(pkg_dir: &Path, include_200_seeds: bool) -> PathBuf {
     let main_cm = pkg_dir.join("main.cm");
     let extra = if include_200_seeds {
         r#"
-fn run_200_seeds(): Int with Spawn, Suspend, Clock {
+fn run_200_seeds(): Int with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {
     let svc = MyEcho { tag: 7 };
     var seed = 1;
     while seed <= 200 {
@@ -270,7 +270,7 @@ fn run_200_seeds(): Int with Spawn, Suspend, Clock {
 "#
     } else {
         r#"
-fn run_200_seeds(): Int with Spawn, Suspend, Clock {
+fn run_200_seeds(): Int with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {
     let svc = MyEcho { tag: 10 };
     let mw = grpc_mw_cfg_default();
     let ds = match ctx_timeout(ctx_background(), 2000) { Ok(s) => s, Err(_) => { return 1; } };
@@ -422,7 +422,7 @@ test "generated service routes dispatchers witness and 4-mode loopback" {{
     discard deadline_scope_close(ds);
 }}
 
-fn main(): Int with Spawn, Suspend, Clock {{
+fn main(): Int with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{
     run_200_seeds()
 }}
 "#

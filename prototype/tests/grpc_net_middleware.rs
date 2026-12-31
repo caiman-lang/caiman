@@ -378,7 +378,31 @@ impl GrpcByteHandler for EchoSvc {
     }
 }
 
-pub fn main() with Foreign[ApmClock], Suspend, Clock {
+fn hex_nib(c: Int): Int {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else { -1 }
+}
+
+fn hex_to_bytes(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    let n = bytes_len(b);
+    var out = bytes_with_cap(n / 2);
+    var i = 0;
+    while i + 1 < n {
+        let hi = hex_nib(widen(bytes_get(b, i)));
+        let lo = hex_nib(widen(bytes_get(b, i + 1)));
+        bytes_push_be(out, 1, hi * 16 + lo);
+        i = i + 2;
+    }
+    out
+}
+
+pub fn main() with Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Suspend, Clock {
+    let pub_hex = arg(0);
+    let tok_ok = arg(1);
+    let tok_forged = arg(2);
     // 1. Zero-allocation GCRA pre-arena shed check over 10,000 iterations
     var lim = match gcra_new(16, 8, 10, 0, FullPolicy::Reject) { Ok(l) => l, Err(_) => { exit(1); return {}; } };
     let tkey = bytes_from_str("tenant01");
@@ -404,9 +428,9 @@ pub fn main() with Foreign[ApmClock], Suspend, Clock {
         exit(6);
     }
 
-    // 2. 5-phase middleware with bearer VerifyPolicy + Bulkhead + GCRA
-    let pol = match verify_policy_default("https://idp.example", "api.caiman", 60) { Ok(p) => p, Err(_) => { exit(7); return {}; } };
-    let vk = match verify_key_ed25519(bytes_new(32)) { Ok(k) => k, Err(_) => { exit(8); return {}; } };
+    // 2. 5-phase middleware with real Ed25519 VerifyKey + ReplayRing + Bulkhead + GCRA
+    let pol = match verify_policy_default("https://127.0.0.1", "api.caiman", 60) { Ok(p) => p, Err(_) => { exit(7); return {}; } };
+    let vk = match verify_key_ed25519(hex_to_bytes(pub_hex)) { Ok(k) => k, Err(_) => { exit(8); return {}; } };
     let bh = match bulkhead_new(BulkheadConfig { max_concurrent: 2, queue_capacity: 0, policy: BulkheadQueuePolicy::FailImmediate, retry_after_ms: 10 }) {
         Ok(b) => b, Err(_) => { exit(9); return {}; },
     };
@@ -428,29 +452,92 @@ pub fn main() with Foreign[ApmClock], Suspend, Clock {
         Err(st) => { if grpc_status_code(grpc_safe_code(st)) != 16 { exit(12); } },
     }
 
-    // Valid token claims -> passes 5-phase pipeline
-    let tok = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwiYXVkIjoiYXBpLmNhaW1hbiIsInN1YiI6InUxIiwiZXhwIjo0MDAwMDAwMDAwfQ.sig";
+    // Forged signature with valid JSON claims -> rejected with gRPC Unauthenticated (16)
+    var hv_forged = vb_new(512);
+    discard vb_push(hv_forged, bytes_from_str(":method")); discard vb_push(hv_forged, bytes_from_str("POST"));
+    discard vb_push(hv_forged, bytes_from_str(":path")); discard vb_push(hv_forged, bytes_from_str("/svc.Demo/Ping"));
+    discard vb_push(hv_forged, bytes_from_str(":authority")); discard vb_push(hv_forged, bytes_from_str("127.0.0.1"));
+    discard vb_push(hv_forged, bytes_from_str("content-type")); discard vb_push(hv_forged, bytes_from_str("application/grpc+proto"));
+    discard vb_push(hv_forged, bytes_from_str("authorization")); discard vb_push(hv_forged, bytes_from_str("Bearer " + tok_forged));
+    let ib_forged = match grpc_ctx_from_headers(bg, hv_forged, bytes_new(0), false, 1000000000) { Ok(x) => x, Err(_) => { exit(13); return {}; } };
+    match grpc_mw_run_unary(mw, svc, ib_forged, hv_forged, bytes_from_str("hi"), obs) {
+        Ok(_) => { exit(14); },
+        Err(st) => { if grpc_status_code(grpc_safe_code(st)) != 16 { exit(15); } },
+    }
+
+    // Valid OpenSSL-signed EdDSA JWT -> passes 5-phase pipeline
     var hv_ok = vb_new(512);
     discard vb_push(hv_ok, bytes_from_str(":method")); discard vb_push(hv_ok, bytes_from_str("POST"));
     discard vb_push(hv_ok, bytes_from_str(":path")); discard vb_push(hv_ok, bytes_from_str("/svc.Demo/Ping"));
     discard vb_push(hv_ok, bytes_from_str(":authority")); discard vb_push(hv_ok, bytes_from_str("127.0.0.1"));
     discard vb_push(hv_ok, bytes_from_str("content-type")); discard vb_push(hv_ok, bytes_from_str("application/grpc+proto"));
-    discard vb_push(hv_ok, bytes_from_str("authorization")); discard vb_push(hv_ok, bytes_from_str("Bearer " + tok));
-    let ib_ok = match grpc_ctx_from_headers(bg, hv_ok, bytes_new(0), false, 1000000000) { Ok(x) => x, Err(_) => { exit(13); return {}; } };
+    discard vb_push(hv_ok, bytes_from_str("authorization")); discard vb_push(hv_ok, bytes_from_str("Bearer " + tok_ok));
+    let ib_ok = match grpc_ctx_from_headers(bg, hv_ok, bytes_new(0), false, 1000000000) { Ok(x) => x, Err(_) => { exit(16); return {}; } };
     match grpc_mw_run_unary(mw, svc, ib_ok, hv_ok, bytes_from_str("hi"), obs) {
-        Ok(rep) => { if !bytes_eq_str(rep, "hi:ok") { exit(14); } },
-        Err(_) => { exit(15); },
+        Ok(rep) => { if !bytes_eq_str(rep, "hi:ok") { exit(17); } },
+        Err(_) => { exit(18); },
+    }
+
+    // Replayed jti -> rejected with gRPC Unauthenticated (16)
+    let ib_rep = match grpc_ctx_from_headers(bg, hv_ok, bytes_new(0), false, 1000000000) { Ok(x) => x, Err(_) => { exit(19); return {}; } };
+    match grpc_mw_run_unary(mw, svc, ib_rep, hv_ok, bytes_from_str("hi"), obs) {
+        Ok(_) => { exit(20); },
+        Err(st) => { if grpc_status_code(grpc_safe_code(st)) != 16 { exit(21); } },
     }
     print("mw_5phase_zero_alloc_shed_ok");
 }
 "#;
 
-    let out_o2 = run_c_prog("t2_mw_o2", prog, false, true, &[], 60);
+    let b64url = |data: &[u8]| -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut s = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+            s.push(T[b0 >> 2] as char);
+            s.push(T[((b0 & 3) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                s.push(T[((b1 & 15) << 2) | (b2 >> 6)] as char);
+            }
+            if chunk.len() > 2 {
+                s.push(T[b2 & 63] as char);
+            }
+        }
+        s
+    };
+
+    let ed_dir = scratch().join("ed25519");
+    let _ = fs::create_dir_all(&ed_dir);
+    openssl_in(&ed_dir, &["genpkey", "-algorithm", "Ed25519", "-out", "ed.key"]);
+    openssl_in(&ed_dir, &["pkey", "-in", "ed.key", "-pubout", "-outform", "DER", "-out", "ed.pub.der"]);
+    let der = fs::read(ed_dir.join("ed.pub.der")).expect("read ed.pub.der");
+    assert_eq!(der.len(), 44);
+    let pub_hex: String = der[12..44].iter().map(|b| format!("{b:02x}")).collect();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let hdr_b64 = b64url(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let claims_json = format!(
+        r#"{{"iss":"https://127.0.0.1","aud":"api.caiman","sub":"u1","jti":"jti-mw-01","exp":{exp}}}"#
+    );
+    let signing_input = format!("{hdr_b64}.{}", b64url(claims_json.as_bytes()));
+    fs::write(ed_dir.join("msg.bin"), signing_input.as_bytes()).unwrap();
+    openssl_in(&ed_dir, &["pkeyutl", "-sign", "-inkey", "ed.key", "-rawin", "-in", "msg.bin", "-out", "sig.bin"]);
+    let mut sig = fs::read(ed_dir.join("sig.bin")).expect("read sig.bin");
+    assert_eq!(sig.len(), 64);
+    let tok_ok = format!("{signing_input}.{}", b64url(&sig));
+    sig[0] ^= 0xff;
+    let tok_forged = format!("{signing_input}.{}", b64url(&sig));
+
+    let out_o2 = run_c_prog("t2_mw_o2", prog, false, true, &[&pub_hex, &tok_ok, &tok_forged], 60);
     let se_o2 = text(&out_o2.stderr);
     assert!(text(&out_o2.stdout).contains("mw_5phase_zero_alloc_shed_ok"), "{}", report(&out_o2));
     assert!(parse_stat_u64(&se_o2, "live") <= 16, "unexpected live blocks:\n{se_o2}");
 
-    let out_san = run_c_prog("t2_mw_san", prog, true, true, &[], 60);
+    let out_san = run_c_prog("t2_mw_san", prog, true, true, &[&pub_hex, &tok_ok, &tok_forged], 60);
     assert!(text(&out_san.stdout).contains("mw_5phase_zero_alloc_shed_ok"), "{}", report(&out_san));
 }
 
@@ -679,7 +766,7 @@ fn rpc_once(c: borrow Conn, s: borrow TlsSession, sid: Int, path: Str, payload: 
 "#;
 
     let main_tls = r#"
-pub fn main() with Foreign[Tls], Net, Suspend, Spawn, Clock {
+pub fn main() with Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Net, Suspend, Spawn, Clock {
     let ca = arg(0); let sc = arg(1); let sk = arg(2);
     let p_tls = match parse_int(arg(3)) { Ok(p) => p, Err(_) => { exit(1); 0 } };
 
@@ -763,7 +850,7 @@ pub fn main() with Foreign[Tls], Net, Suspend, Spawn, Clock {
 "#;
 
     let main_mtls = r#"
-pub fn main() with Foreign[Tls], Net, Suspend, Spawn, Clock {
+pub fn main() with Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Net, Suspend, Spawn, Clock {
     let ca = arg(0); let sc = arg(1); let sk = arg(2);
     let cc = arg(3); let ck = arg(4);
     let p_mtls = match parse_int(arg(5)) { Ok(p) => p, Err(_) => { exit(2); 0 } };
