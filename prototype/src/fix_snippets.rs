@@ -1046,4 +1046,379 @@ mod tests {
         assert_eq!(other_position(binding), 0);
         assert_eq!(other_position("let q: unique P = b;"), 1);
     }
+
+    #[test]
+    fn fill_match_and_fill_struct_synthesize_missing_items() {
+        let src = "enum Color { Red, Green, Blue }\nfn pick(c: Color): Int {\n    match c {\n        Color::Red => 1,\n    }\n}\n";
+        let patches = plan_fill_match(src, Some(3)).unwrap();
+        assert_eq!(patches.len(), 1);
+        let out = apply_patches(src, &patches);
+        assert!(out.contains("Color::Green => exit(1),"), "{out}");
+        assert!(out.contains("Color::Blue => exit(1),"), "{out}");
+
+        let s_src = "struct Item { id: Int, name: Str, ok: Bool }\nfn mk(): Item {\n    Item { id: 7 }\n}\n";
+        let s_patches = plan_fill_struct(s_src, Some(3)).unwrap();
+        assert_eq!(s_patches.len(), 1);
+        let s_out = apply_patches(s_src, &s_patches);
+        assert!(s_out.contains("name: \"\""), "{s_out}");
+        assert!(s_out.contains("ok: false"), "{s_out}");
+    }
+}
+
+// ---------- Type-directed `--fill-match` and `--fill-struct` synthesis ----------
+
+fn extract_arm_patterns_in_body(body_src: &str) -> (Vec<String>, bool) {
+    let mut covered = Vec::new();
+    let mut has_wild = false;
+    let Ok(toks) = crate::lexer::lex(body_src) else {
+        return (covered, has_wild);
+    };
+    let mut depth = 0usize;
+    let mut at_arm_start = true;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i].tok {
+            crate::lexer::Tok::LBrace
+            | crate::lexer::Tok::LParen
+            | crate::lexer::Tok::LBracket => {
+                depth += 1;
+                i += 1;
+            }
+            crate::lexer::Tok::RBrace
+            | crate::lexer::Tok::RParen
+            | crate::lexer::Tok::RBracket => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            crate::lexer::Tok::FatArrow if depth == 0 => {
+                at_arm_start = false;
+                i += 1;
+            }
+            crate::lexer::Tok::Comma if depth == 0 => {
+                at_arm_start = true;
+                i += 1;
+            }
+            crate::lexer::Tok::Ident(ref name) if depth == 0 && at_arm_start => {
+                if name == "_" {
+                    has_wild = true;
+                } else if matches!(
+                    toks.get(i + 1).map(|t| &t.tok),
+                    Some(crate::lexer::Tok::ColonColon)
+                ) {
+                    if let Some(crate::lexer::Tok::Ident(vname)) = toks.get(i + 2).map(|t| &t.tok) {
+                        covered.push(vname.clone());
+                        i += 3;
+                        continue;
+                    }
+                } else if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    covered.push(name.clone());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (covered, has_wild)
+}
+
+fn extract_filled_fields_in_body(body_src: &str) -> Vec<String> {
+    let mut filled = Vec::new();
+    let Ok(toks) = crate::lexer::lex(body_src) else {
+        return filled;
+    };
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i].tok {
+            crate::lexer::Tok::LBrace
+            | crate::lexer::Tok::LParen
+            | crate::lexer::Tok::LBracket => depth += 1,
+            crate::lexer::Tok::RBrace
+            | crate::lexer::Tok::RParen
+            | crate::lexer::Tok::RBracket => depth = depth.saturating_sub(1),
+            crate::lexer::Tok::Ident(ref name) if depth == 0 => {
+                if matches!(toks.get(i + 1).map(|t| &t.tok), Some(crate::lexer::Tok::Colon)) {
+                    filled.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    filled
+}
+
+fn indent_of_line_at(src: &str, byte_off: usize) -> String {
+    let prefix = &src[..byte_off.min(src.len())];
+    let line = prefix.rsplit('\n').next().unwrap_or("");
+    line.chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+}
+
+fn strip_ty_name(ty: &str) -> String {
+    let mut s = ty.trim();
+    for kw in ["borrow ", "var ", "unique ", "own "] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            s = rest.trim_start();
+        }
+    }
+    s.split('@')
+        .next()
+        .unwrap_or(s)
+        .split('[')
+        .next()
+        .unwrap_or(s)
+        .trim()
+        .to_string()
+}
+
+pub fn plan_fill_match(
+    src: &str,
+    target_line: Option<usize>,
+) -> Result<Vec<crate::ide_complete::TextEditPatch>, String> {
+    let nodes = crate::ide_ast::index_ast_spans(src);
+    let parsed = crate::ide_ast::parse_for_ide(src, 0);
+    let prog = parsed
+        .prog
+        .ok_or_else(|| "cannot parse program for --fill-match".to_string())?;
+    let mut patches = Vec::new();
+    for node in nodes.iter().filter(|n| n.kind == "match") {
+        if let Some(tl) = target_line {
+            if tl < node.span.line as usize || tl > node.span.end_line as usize {
+                continue;
+            }
+        }
+        let Some(close_byte) = node.body_close_byte else {
+            continue;
+        };
+        let node_slice = src
+            .get(node.span.start_byte as usize..close_byte as usize)
+            .ok_or_else(|| "invalid match byte span".to_string())?;
+        let Some(brace_rel) = node_slice.find('{') else {
+            continue;
+        };
+        let body_start = node.span.start_byte as usize + brace_rel + 1;
+        let body_src = &src[body_start..close_byte as usize];
+        let (covered, has_wild) = extract_arm_patterns_in_body(body_src);
+        if has_wild {
+            continue;
+        }
+        let type_res =
+            crate::ide_complete::infer_type_at(src, None, node.span.line, Some(node.span.col));
+        let scrut = node.name.trim();
+        let scrut_ty = type_res
+            .items
+            .iter()
+            .rfind(|l| l.name == scrut)
+            .map(|l| strip_ty_name(&l.ty))
+            .or_else(|| {
+                // Direct variant prefix in existing arms, e.g. `Color::Red` -> `Color`
+                body_src.split("::").next().and_then(|head| {
+                    let w: String = head
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if w.is_empty() { None } else { Some(w) }
+                })
+            })
+            .unwrap_or_default();
+        if scrut_ty.is_empty() {
+            continue;
+        }
+        let base_indent = indent_of_line_at(src, node.span.start_byte as usize);
+        let arm_indent = format!("{}    ", base_indent);
+        let Some(arms_text) = crate::ide_complete::synthesize_missing_match_arms(
+            &prog,
+            &scrut_ty,
+            &covered,
+            &arm_indent,
+        ) else {
+            continue;
+        };
+        let before_close = &src[body_start..close_byte as usize];
+        let trimmed = before_close.trim_end();
+        let edit_start = body_start + trimmed.len();
+        let comma_prefix = if trimmed.is_empty() || trimmed.ends_with(',') {
+            ""
+        } else {
+            ","
+        };
+        let new_text = format!("{}\n{}\n{}", comma_prefix, arms_text, base_indent);
+        patches.push(crate::ide_complete::TextEditPatch {
+            start_byte: edit_start,
+            end_byte: close_byte as usize,
+            new_text,
+        });
+    }
+    Ok(patches)
+}
+
+pub fn plan_fill_struct(
+    src: &str,
+    target_line: Option<usize>,
+) -> Result<Vec<crate::ide_complete::TextEditPatch>, String> {
+    let nodes = crate::ide_ast::index_ast_spans(src);
+    let parsed = crate::ide_ast::parse_for_ide(src, 0);
+    let prog = parsed
+        .prog
+        .ok_or_else(|| "cannot parse program for --fill-struct".to_string())?;
+    let mut patches = Vec::new();
+    for node in nodes.iter().filter(|n| n.kind == "struct_lit") {
+        if let Some(tl) = target_line {
+            if tl < node.span.line as usize || tl > node.span.end_line as usize {
+                continue;
+            }
+        }
+        let Some(close_byte) = node.body_close_byte else {
+            continue;
+        };
+        let node_slice = src
+            .get(node.span.start_byte as usize..close_byte as usize)
+            .ok_or_else(|| "invalid struct_lit byte span".to_string())?;
+        let Some(brace_rel) = node_slice.find('{') else {
+            continue;
+        };
+        let body_start = node.span.start_byte as usize + brace_rel + 1;
+        let body_src = &src[body_start..close_byte as usize];
+        let filled = extract_filled_fields_in_body(body_src);
+        let Some(fields_text) =
+            crate::ide_complete::synthesize_missing_struct_fields(&prog, &node.name, &filled)
+        else {
+            continue;
+        };
+        let trimmed = body_src.trim_end();
+        let edit_start = body_start + trimmed.len();
+        let new_text = if trimmed.is_empty() {
+            format!(" {} ", fields_text)
+        } else if trimmed.ends_with(',') {
+            format!(" {} ", fields_text)
+        } else {
+            format!(", {} ", fields_text)
+        };
+        patches.push(crate::ide_complete::TextEditPatch {
+            start_byte: edit_start,
+            end_byte: close_byte as usize,
+            new_text,
+        });
+    }
+    Ok(patches)
+}
+
+pub fn apply_patches(src: &str, patches: &[crate::ide_complete::TextEditPatch]) -> String {
+    let mut sorted = patches.to_vec();
+    sorted.sort_by(|a, b| {
+        b.start_byte
+            .cmp(&a.start_byte)
+            .then_with(|| b.end_byte.cmp(&a.end_byte))
+    });
+    let mut out = src.to_string();
+    for p in sorted {
+        let s = p.start_byte.min(out.len());
+        let e = p.end_byte.min(out.len()).max(s);
+        out.replace_range(s..e, &p.new_text);
+    }
+    out
+}
+
+fn split_path_and_line(arg: &str) -> (String, Option<usize>) {
+    if let Some((path, line_s)) = arg.rsplit_once(':') {
+        if let Ok(line) = line_s.parse::<usize>() {
+            return (path.to_string(), Some(line));
+        }
+    }
+    (arg.to_string(), None)
+}
+
+/// Supports:
+///   caiman-proto fix --fill-match <file.cm>[:line] [--write] [--json]
+///   caiman-proto fix --fill-struct <file.cm>[:line] [--write] [--json]
+pub fn fill_cli(args: &[String]) -> std::process::ExitCode {
+    let mut fill_match = false;
+    let mut fill_struct = false;
+    let mut write = false;
+    let mut json = false;
+    let mut line_opt: Option<usize> = None;
+    let mut file: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fill-match" => fill_match = true,
+            "--fill-struct" => fill_struct = true,
+            "--write" => write = true,
+            "--json" => json = true,
+            "--line" => {
+                i += 1;
+                line_opt = args.get(i).and_then(|s| s.parse().ok());
+            }
+            other if !other.starts_with('-') => {
+                let (p, l) = split_path_and_line(other);
+                file = Some(p);
+                if l.is_some() {
+                    line_opt = l;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some(path) = file else {
+        eprintln!("usage: caiman-proto fix --fill-match|--fill-struct <file.cm>[:line] [--write] [--json]");
+        return std::process::ExitCode::from(2);
+    };
+    let src = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", path, e);
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let patches_res = if fill_match {
+        plan_fill_match(&src, line_opt)
+    } else if fill_struct {
+        plan_fill_struct(&src, line_opt)
+    } else {
+        eprintln!("error: specify --fill-match or --fill-struct");
+        return std::process::ExitCode::from(2);
+    };
+    let patches = match patches_res {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return std::process::ExitCode::from(1);
+        }
+    };
+    let updated = apply_patches(&src, &patches);
+    if write && !patches.is_empty() {
+        if let Err(e) = std::fs::write(&path, &updated) {
+            eprintln!("error: cannot write {}: {}", path, e);
+            return std::process::ExitCode::from(2);
+        }
+    }
+    if json {
+        let pj: Vec<String> = patches
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"start_byte\": {}, \"end_byte\": {}, \"new_text\": {}}}",
+                    p.start_byte,
+                    p.end_byte,
+                    crate::ide_complete::jstr(&p.new_text)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"file\": {}, \"patches\": [{}], \"updated\": {}}}",
+            crate::ide_complete::jstr(&path),
+            pj.join(", "),
+            crate::ide_complete::jstr(&updated)
+        );
+    } else {
+        print!("{}", updated);
+    }
+    std::process::ExitCode::SUCCESS
 }
