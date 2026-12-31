@@ -190,25 +190,27 @@ fn foreign_rows_both(loaded: &Loaded) -> (Vec<(String, String, String, String)>,
 /// Order of kinds on one line of one function.
 const KINDS: &[&str] = &["fns", "fn", "site", "peer", "marker", "discard", "reveal", "compare", "auditchan", "ctx-detach", "foreign", "classified-fields", "claim-std"];
 
-struct Row {
-    kind: &'static str,
-    package: String,
-    function: String,
-    line: usize,
+pub struct AuditRow {
+    pub kind: &'static str,
+    pub package: String,
+    pub function: String,
+    pub line: usize,
     /// The fields after the name, in print order. `line` and `count` are numbers in JSON.
-    fields: Vec<(&'static str, String)>,
+    pub fields: Vec<(&'static str, String)>,
     /// The whole raw text after `audit: ` for JSON output (`foreign` rows).
-    raw: Option<String>,
+    pub raw: Option<String>,
     /// The text-mode form after `audit: ` (with backslashes doubled on `package` and `header`, before `escape_controls`).
-    raw_text: Option<String>,
+    pub raw_text: Option<String>,
 }
 
-impl Row {
+type Row = AuditRow;
+
+impl AuditRow {
     fn new(kind: &'static str, package: &str, function: &str, line: usize, fields: Vec<(&'static str, String)>) -> Row {
         Row { kind, package: package.to_string(), function: function.to_string(), line, fields, raw: None, raw_text: None }
     }
 
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         if let Some(r) = self.raw_text.as_deref().or(self.raw.as_deref()) {
             return format!("audit: {}", escape_controls(r));
         }
@@ -232,7 +234,7 @@ impl Row {
     }
 
     /// The JSON object: keys sorted, numbers for `line` and `count`, no paths.
-    fn json(&self) -> String {
+    pub fn json(&self) -> String {
         let mut m: BTreeMap<&str, String> = BTreeMap::new();
         m.insert("kind", json_str(self.kind));
         if !self.package.is_empty() {
@@ -1564,6 +1566,36 @@ fn summary(rows: &[Row], unresolved: usize) -> Vec<(&'static str, usize)> {
     ]
 }
 
+/// Shared read-only audit collection helper (`P-LSP-2` single source of truth for `lsp_audit.rs` & `mcp.rs`).
+pub fn collect_program_audit(
+    loaded: &Loaded,
+    peers: Option<BTreeSet<String>>,
+    include_std_fns: bool,
+) -> (Vec<AuditRow>, usize, bool) {
+    let inferred = infer_audit_effects(&loaded.prog);
+    collect(loaded, &inferred, peers, include_std_fns)
+}
+
+/// Shared summary counters for collected `AuditRow`s.
+pub fn summary_of(rows: &[AuditRow], unresolved: usize) -> Vec<(&'static str, usize)> {
+    summary(rows, unresolved)
+}
+
+/// Shared `caiman-audit-diff/1` JSON diff helper for `mcp.rs`.
+pub fn diff_audit_json(
+    base_json: &str,
+    loaded: &Loaded,
+    peers: Option<BTreeSet<String>>,
+    include_std_fns: bool,
+) -> Result<String, String> {
+    let base = AuditModel::from_json_str(base_json)?;
+    let (rows, _, _) = collect_program_audit(loaded, peers, include_std_fns);
+    let curr = AuditModel::from_rows(&rows);
+    let exposed = manifest_exposed_fns(loaded);
+    let report = diff_models(&base, &curr, &exposed);
+    Ok(format_diff_json(&report))
+}
+
 fn print_listing(rows: &[Row], unresolved: usize, json: bool) {
     let sum = summary(rows, unresolved);
     if json {
@@ -2394,30 +2426,37 @@ fn diff_models(base: &AuditModel, curr: &AuditModel, manifest_exposed: &BTreeSet
     DiffReport { added_or_widened, narrowed }
 }
 
+fn format_diff_json(report: &DiffReport) -> String {
+    let widened = report.widened();
+    let narrowed = report.narrowed_count();
+    let status = report.status();
+    let format_arr = |items: &[DiffItem]| -> String {
+        if items.is_empty() {
+            "[]".to_string()
+        } else {
+            let body: Vec<String> = items.iter().map(|i| format!("  {}", i.json_obj())).collect();
+            format!("[\n{}\n]", body.join(",\n"))
+        }
+    };
+    let a_json = format_arr(&report.added_or_widened);
+    let n_json = format_arr(&report.narrowed);
+    format!(
+        "{{\"added_or_widened\": {}, \"narrowed\": {}, \"schema\": \"caiman-audit-diff/1\", \"status\": {}, \"summary\": {{\"narrowed\": {}, \"status\": {}, \"widened\": {}}}}}",
+        a_json,
+        n_json,
+        json_str(status),
+        narrowed,
+        json_str(status),
+        widened
+    )
+}
+
 fn print_diff(report: &DiffReport, json: bool) {
     let widened = report.widened();
     let narrowed = report.narrowed_count();
     let status = report.status();
     if json {
-        let format_arr = |items: &[DiffItem]| -> String {
-            if items.is_empty() {
-                "[]".to_string()
-            } else {
-                let body: Vec<String> = items.iter().map(|i| format!("  {}", i.json_obj())).collect();
-                format!("[\n{}\n]", body.join(",\n"))
-            }
-        };
-        let a_json = format_arr(&report.added_or_widened);
-        let n_json = format_arr(&report.narrowed);
-        println!(
-            "{{\"added_or_widened\": {}, \"narrowed\": {}, \"schema\": \"caiman-audit-diff/1\", \"status\": {}, \"summary\": {{\"narrowed\": {}, \"status\": {}, \"widened\": {}}}}}",
-            a_json,
-            n_json,
-            json_str(status),
-            narrowed,
-            json_str(status),
-            widened
-        );
+        println!("{}", format_diff_json(report));
     } else {
         let mut lines: Vec<&str> = report.added_or_widened.iter().chain(&report.narrowed).map(|i| i.text.as_str()).collect();
         lines.sort();

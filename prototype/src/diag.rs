@@ -5,12 +5,98 @@
 //! (a name to look up) but never the internal rule id; `--diagnostics=json` carries code, span, rule, reason and fix
 //! in a stable schema (docs/spec/DIAGNOSTICS_JSON.md, schema 1).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static JSON: AtomicBool = AtomicBool::new(false);
 /// Warnings of the front end that `--diagnostics=json` holds until `flush_warnings` prints them (B-541).
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static SOURCE_TEXTS: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Register the source text of `file` on the current thread so `--diagnostics=json` emits exact
+/// column/byte spans and type-directed suggestions.
+pub fn set_source_text(file: &str, src: &str) {
+    SOURCE_TEXTS.with(|m| {
+        m.borrow_mut().insert(file.to_string(), src.to_string());
+    });
+}
+
+/// Clear all registered source texts on the current thread.
+pub fn clear_source_texts() {
+    SOURCE_TEXTS.with(|m| m.borrow_mut().clear());
+}
+
+fn lookup_source_text_with_path(file: &str, entry_file: &str) -> Option<(String, String)> {
+    if let Some(src) = lookup_source_text(file) {
+        let resolved = if Path::new(file).is_file() {
+            file.to_string()
+        } else if !entry_file.is_empty() && Path::new(entry_file).is_file() {
+            entry_file.to_string()
+        } else {
+            file.to_string()
+        };
+        return Some((src, resolved));
+    }
+    if !entry_file.is_empty() && !file.is_empty() {
+        let ep = Path::new(entry_file);
+        let target_norm = file.replace('\\', "/");
+        let entry_norm = entry_file.replace('\\', "/");
+        if entry_norm == target_norm || entry_norm.ends_with(&format!("/{}", target_norm)) {
+            if let Some(src) = lookup_source_text(entry_file) {
+                return Some((src, entry_file.to_string()));
+            }
+        }
+        let mut cur = ep.parent();
+        for _ in 0..6 {
+            let Some(dir) = cur else { break };
+            let cand = dir.join(file);
+            let cand_str = cand.to_string_lossy().to_string();
+            if let Some(src) = lookup_source_text(&cand_str) {
+                return Some((src, cand_str));
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn lookup_source_text(file: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
+    }
+    let hit = SOURCE_TEXTS.with(|m| {
+        let map = m.borrow();
+        if let Some(s) = map.get(file) {
+            return Some(s.clone());
+        }
+        let norm = file.replace('\\', "/");
+        for (k, v) in map.iter() {
+            let kn = k.replace('\\', "/");
+            if kn == norm
+                || kn.ends_with(&format!("/{}", norm))
+                || norm.ends_with(&format!("/{}", kn))
+            {
+                return Some(v.clone());
+            }
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let p = Path::new(file);
+    if p.is_file() {
+        std::fs::read_to_string(p).ok()
+    } else {
+        None
+    }
+}
 
 /// `--diagnostics=json`: print the diagnostics as one JSON document on stderr instead of text.
 pub fn set_json(on: bool) {
@@ -133,21 +219,142 @@ impl Diag {
     }
 
     fn json(&self, file: &str) -> String {
+        let entry_file = file;
         let file = self.file.as_deref().unwrap_or(file);
-        let q =|o: &Option<String>| o.as_ref().map_or("null".to_string(), |v| jstr(v));
+        let q = |o: &Option<String>| o.as_ref().map_or("null".to_string(), |v| jstr(v));
         let line = self.line.map_or("null".to_string(), |l| l.to_string());
+        let (col, end_col, start_byte, end_byte) = match (self.line, lookup_source_text_with_path(file, entry_file)) {
+            (Some(l), Some((src, _))) if l > 0 => {
+                let ls = crate::ide_ast::LineStarts::new(&src);
+                let sp = ls.line_span(&src, l as u32);
+                (sp.col.to_string(), sp.end_col.to_string(), sp.start_byte.to_string(), sp.end_byte.to_string())
+            }
+            _ => ("null".to_string(), "null".to_string(), "null".to_string(), "null".to_string()),
+        };
         format!(
-            "{{\"code\": {}, \"severity\": \"{}\", \"phase\": \"{}\", \"span\": {{\"file\": {}, \"line\": {}, \"end_line\": {}}}, \"rule\": {}, \"reason\": {}, \"fix\": {}}}",
+            "{{\"code\": {}, \"severity\": \"{}\", \"phase\": \"{}\", \"span\": {{\"file\": {}, \"line\": {}, \"end_line\": {}, \"col\": {}, \"end_col\": {}, \"start_byte\": {}, \"end_byte\": {}}}, \"rule\": {}, \"reason\": {}, \"fix\": {}}}",
             q(&self.code),
             self.severity,
             self.phase,
             jstr(file),
             line,
             line,
+            col,
+            end_col,
+            start_byte,
+            end_byte,
             q(&self.rule),
             jstr(&self.reason),
             q(&self.fix)
         )
+    }
+}
+
+fn append_help(raw: &str, addition: &str) -> String {
+    if addition.is_empty() {
+        return raw.to_string();
+    }
+    if let Some((head, help)) = raw.split_once("\nhelp: ") {
+        let help_trim = help.trim();
+        if help_trim.contains(addition) {
+            return raw.to_string();
+        }
+        if help_trim.is_empty() {
+            format!("{}\nhelp: {}", head, addition)
+        } else {
+            format!("{}\nhelp: {}; {}", head, help_trim, addition)
+        }
+    } else {
+        format!("{}\nhelp: {}", raw, addition)
+    }
+}
+
+fn first_backticked(s: &str) -> Option<&str> {
+    let start = s.find('`')? + 1;
+    let end = s[start..].find('`')?;
+    Some(&s[start..start + end])
+}
+
+fn extract_bad_member_name(reason: &str) -> Option<&str> {
+    for pat in [
+        "unknown name `",
+        "has no field `",
+        "no method `",
+        "unknown struct `",
+        "unknown variant `",
+        "field `.",
+        "field `",
+    ] {
+        if let Some(pos) = reason.find(pat) {
+            let rest = &reason[pos + pat.len()..];
+            if let Some(end) = rest.find('`') {
+                let sym = &rest[..end];
+                let clean = sym.rsplit("::").next().unwrap_or(sym).trim_start_matches('.');
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enrich a raw compiler diagnostic with type-directed suggestions from `ide_complete`.
+/// Keeps L0..L3 `help:` wording free of unbackticked Layer 4+ terms from `tools/layers/terms.tsv`.
+pub fn enrich_diagnostic(raw: &str, src: &str, file_path: Option<&str>) -> String {
+    let d = parse(raw, "compile");
+    let Some(code) = d.code.as_deref() else {
+        return raw.to_string();
+    };
+    let line = d.line.unwrap_or(1);
+    match code {
+        "E1407" | "E0506" => {
+            let missing = crate::ide_complete::suggest_missing_variants_for_match(src, file_path, line);
+            if missing.is_empty() {
+                return raw.to_string();
+            }
+            let joined = missing.iter().map(|v| format!("`{}`", v)).collect::<Vec<_>>().join(", ");
+            append_help(raw, &format!("missing choices: {}", joined))
+        }
+        "E0706" => {
+            let Some(ty_name) = first_backticked(&d.reason) else {
+                return raw.to_string();
+            };
+            let acc = crate::ide_complete::suggest_opaque_accessors(src, file_path, ty_name);
+            if acc.is_empty() {
+                return raw.to_string();
+            }
+            let joined = acc.iter().map(|f| format!("`{}`", f)).collect::<Vec<_>>().join(", ");
+            append_help(raw, &format!("use public accessors: {}", joined))
+        }
+        "E1401" | "E1402" => {
+            let Some(bad) = extract_bad_member_name(&d.reason) else {
+                return raw.to_string();
+            };
+            let cands = crate::ide_complete::suggest_similar_members(src, file_path, line, bad, 3);
+            if cands.is_empty() {
+                return raw.to_string();
+            }
+            let joined = cands.iter().map(|c| format!("`{}`", c)).collect::<Vec<_>>().join(", ");
+            append_help(raw, &format!("did you mean {}?", joined))
+        }
+        "E0107" => {
+            if raw.contains("`with ") || raw.contains("with x =") {
+                return raw.to_string();
+            }
+            append_help(raw, "or bind it in a `with` scope (`with r = ... { ... }`)")
+        }
+        _ => raw.to_string(),
+    }
+}
+
+fn maybe_enrich(raw: &str, default_file: &str) -> String {
+    let parsed = parse(raw, "compile");
+    let target = parsed.file.as_deref().unwrap_or(default_file);
+    if let Some((src, resolved)) = lookup_source_text_with_path(target, default_file) {
+        enrich_diagnostic(raw, &src, Some(&resolved))
+    } else {
+        raw.to_string()
     }
 }
 
@@ -177,7 +384,14 @@ pub fn to_json(raw: &[String], file: &str, phase: &'static str) -> String {
 fn to_json_phased(items: &[(&str, &'static str)], file: &str) -> String {
     let items: Vec<String> = items
         .iter()
-        .flat_map(|&(r, phase)| split_multi(&crate::loader::show_lines(r)).into_iter().map(move |d| parse(&d, phase).json(file)))
+        .flat_map(|&(r, phase)| {
+            split_multi(&crate::loader::show_lines(r))
+                .into_iter()
+                .map(move |d| {
+                    let enriched = maybe_enrich(&d, file);
+                    parse(&enriched, phase).json(file)
+                })
+        })
         .collect();
     format!("{{\"schema\": 1, \"diagnostics\": [{}]}}", items.join(", "))
 }
@@ -247,7 +461,8 @@ pub fn emit_phase(raw: &[String], file: &str, phase: &'static str) {
     } else {
         for r in raw {
             for d in split_multi(&crate::loader::show_lines(r)) {
-                eprintln!("{}", parse(&d, phase).human());
+                let enriched = maybe_enrich(&d, file);
+                eprintln!("{}", parse(&enriched, phase).human());
             }
         }
     }
@@ -265,7 +480,8 @@ pub fn human_lines(raw: &str) -> String {
         .map(|d| {
             let trimmed = d.trim_start();
             if trimmed.starts_with("error[") || trimmed.starts_with("warning[") || trimmed.starts_with("error:") || trimmed.starts_with("warning:") {
-                parse(trimmed, "compile").human()
+                let enriched = maybe_enrich(trimmed, "");
+                parse(&enriched, "compile").human()
             } else {
                 d
             }
