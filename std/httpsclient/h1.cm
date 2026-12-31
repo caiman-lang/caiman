@@ -1,0 +1,187 @@
+// std/httpsclient/h1.cm: HTTP/1.1 request/response transport over std/tls memory BIOs and std/http.cm (B-2419).
+import std.data;
+import std.io;
+import std.http;
+import std.tls.tls;
+import hc_types;
+
+fn _hc_left_ms(t0: Int, total_ms: Int): Int with Clock {
+    let left = total_ms - (monotonic_ms() - t0);
+    if left > 86400000 { 86400000 } else { left }
+}
+
+fn _hc_map_tls_io(e: TlsError): HttpsError {
+    match e {
+        TlsError::Timeout => HttpsError::ResponseTimeout,
+        TlsError::Closed => HttpsError::Closed,
+        TlsError::Verify => HttpsError::VerifyFailed,
+        TlsError::Handshake => HttpsError::HandshakeFailed,
+        _ => HttpsError::ProtocolError,
+    }
+}
+
+/// Writes all bytes of `b` through `tls_send` within `total_ms` starting from `t0`.
+pub fn hc_tls_write_all(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    b: borrow Bytes,
+    t0: Int,
+    total_ms: Int
+): Result[HttpsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        let left = _hc_left_ms(t0, total_ms);
+        if left <= 0 { return Err(HttpsError::ResponseTimeout); }
+        match tls_send(c, s, b, sent, n - sent, left) {
+            Ok(w) => {
+                if w <= 0 { return Err(HttpsError::Closed); }
+                sent = sent + w;
+            },
+            Err(e) => { return Err(_hc_map_tls_io(e)); },
+        }
+    }
+    Ok(sent)
+}
+
+fn _hc_h1_safe_target(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n <= 0 { return false; }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c <= 32 || c == 127 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _hc_h1_build_req(
+    method: borrow Str,
+    authority: borrow Str,
+    path: borrow Str,
+    extra: borrow Bytes,
+    body: borrow Bytes
+): Result[HttpsError, Bytes] {
+    if !hc_valid_method(method) { return Err(HttpsError::ProtocolError); }
+    let mb = bytes_from_str(method);
+    let ab = bytes_from_str(authority);
+    let pb = bytes_from_str(path);
+    if !_hc_h1_safe_target(ab) || !_hc_h1_safe_target(pb) {
+        return Err(HttpsError::InvalidUrl);
+    }
+    let np = vb_len(extra);
+    if np % 2 != 0 { return Err(HttpsError::ProtocolError); }
+    var w = bytes_with_cap(256 + bytes_len(body));
+    io_w_bytes(w, mb);
+    io_w_text(w, " ");
+    io_w_bytes(w, pb);
+    io_w_text(w, " HTTP/1.1\r\nHost: ");
+    io_w_bytes(w, ab);
+    io_w_text(w, "\r\nConnection: keep-alive\r\nAccept-Encoding: identity\r\n");
+    var i = 0;
+    while i + 1 < np {
+        let k = vb_get(extra, i);
+        let v = vb_get(extra, i + 1);
+        if hc_forbidden_req_hdr(k) || !hc_valid_hdr_val(v) { return Err(HttpsError::ProtocolError); }
+        if !http_w_header(w, k, v) { return Err(HttpsError::ProtocolError); }
+        i = i + 2;
+    }
+    if bytes_len(body) > 0 || bytes_eq_str(mb, "POST") || bytes_eq_str(mb, "PUT") || bytes_eq_str(mb, "PATCH") {
+        discard http_w_content_length(w, bytes_len(body));
+    }
+    http_w_head_end(w);
+    if bytes_len(body) > 0 { io_w_bytes(w, body); }
+    Ok(w)
+}
+
+fn _hc_h1_collect_headers(st: borrow Bytes): Bytes {
+    let cnt = http_header_count(st);
+    var out = vb_new(256);
+    var nm = bytes_with_cap(64);
+    var vl = bytes_with_cap(128);
+    var i = 0;
+    while i < cnt {
+        bytes_clear(nm);
+        bytes_clear(vl);
+        if http_header_at_into(st, i, nm, vl) {
+            discard vb_push(out, tx_to_lower(nm));
+            discard vb_push(out, vl);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn _hc_h1_read_step(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    st: var Bytes,
+    rbuf: var Bytes,
+    t0: Int,
+    total_ms: Int
+): Result[HttpsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let left = _hc_left_ms(t0, total_ms);
+    if left <= 0 { return Err(HttpsError::ResponseTimeout); }
+    match tls_recv(c, s, rbuf, left) {
+        Ok(n) => Ok(n),
+        Err(TlsError::Closed) => {
+            http_end(st);
+            Ok(0)
+        },
+        Err(TlsError::Timeout) => Err(HttpsError::ResponseTimeout),
+        Err(_) => Err(HttpsError::ProtocolError),
+    }
+}
+
+/// Runs one HTTP/1.1 request/response exchange over verified `(c, s)` using parser state `st`.
+pub fn hc_h1_exchange(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    st: var Bytes,
+    cmd: borrow _HcWorkerCmd
+): Result[HttpsError, _HcRawResp] with Foreign[Tls], Net, Suspend, Clock {
+    if cmd.response_ms <= 0 { return Err(HttpsError::ResponseTimeout); }
+    let t0 = monotonic_ms();
+    let wire = _hc_h1_build_req(cmd.method, cmd.authority, cmd.path, cmd.extra_headers, cmd.body)?;
+    discard hc_tls_write_all(c, s, wire, t0, cmd.response_ms)?;
+    http_reset(st);
+    http_set_head_request(st, cmd.method == "HEAD");
+    var rbuf = bytes_new(16384);
+    var body = bytes_with_cap(256);
+    var have = 0;
+    var pos = 0;
+    var ended = false;
+    var interim = 0;
+    while true {
+        let ev = http_next(st);
+        if ev == 0 {
+            if pos < have {
+                pos = pos + http_feed(st, rbuf, pos, have - pos);
+            } else if ended {
+                return Err(HttpsError::Closed);
+            } else {
+                let n = _hc_h1_read_step(c, s, st, rbuf, t0, cmd.response_ms)?;
+                if n == 0 { ended = true; } else { have = n; pos = http_feed(st, rbuf, 0, n); }
+            }
+        } else if ev == 4 {
+            discard http_body_into(st, body);
+        } else if ev == 5 {
+            let status = http_status(st);
+            if status < 200 && status != 101 {
+                interim = interim + 1;
+                if interim > 4 { return Err(HttpsError::ProtocolError); }
+                http_reset(st);
+                http_set_head_request(st, cmd.method == "HEAD");
+            } else {
+                let hdrs = _hc_h1_collect_headers(st);
+                let ka = status >= 200 && http_keep_alive(st) && !ended && pos == have && http_buffered(st) == 0;
+                return Ok(_HcRawResp { status: status, headers: hdrs, body: body, keep_alive: ka, proto: HttpsProto::Http11 });
+            }
+        } else if ev < 0 {
+            let ec = http_err(st);
+            return if ec == 9 { Err(HttpsError::TooManyBytes) } else if ec == 14 { Err(HttpsError::Closed) } else { Err(HttpsError::ProtocolError) };
+        }
+    }
+    Err(HttpsError::ProtocolError)
+}

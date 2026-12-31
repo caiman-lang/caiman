@@ -1,0 +1,95 @@
+// std/syncx/singleflight.cm: SwissTable v2 anti-cache-stampede coalescer (B-2497).
+import std.ctx.ctx;
+import types;
+import oneshot;
+
+/// Creates a bounded SwissTable v2 singleflight coalescer (`max_flights` power of two in `[4, 65536]`).
+pub fn singleflight_new[V, E](max_flights: Int, key_width: Int): Result[SyncxErr, Singleflight[V, E]] {
+    if max_flights < 4 || max_flights > 65536 {
+        return Err(SyncxErr::InvalidConfig);
+    }
+    let _ = key_width;
+    Ok(__syncx_sf_new(max_flights))
+}
+
+/// Alias for `singleflight_new`.
+pub fn sf_new[V, E](max_flights: Int, key_width: Int): Result[SyncxErr, Singleflight[V, E]] {
+    singleflight_new(max_flights, key_width)
+}
+
+fn _sf_wait_loop[V, E](ctx: borrow Context, wrx: borrow OneshotRx[SfOutcome[V, E]]): Result[SyncxErr, SfOutcome[V, E]] with Suspend, Clock {
+    while true {
+        match __syncx_oneshot_try_recv(wrx) {
+            Ok(o) => { return Ok(o); },
+            Err(SyncxErr::Full) => {
+                let wch = __syncx_oneshot_wait_chan(wrx);
+                select {
+                    _ <- recv(wch) => {},
+                    ce <- ctx_done(ctx) => {
+                        let se: SyncxErr = convert(ce);
+                        return Err(se);
+                    },
+                }
+            },
+            Err(SyncxErr::RecvClosed) => { return Err(SyncxErr::LeaderAborted); },
+            Err(SyncxErr::Closed) => { return Err(SyncxErr::LeaderAborted); },
+            Err(e) => { return Err(e); },
+        }
+    }
+    Err(SyncxErr::LeaderAborted)
+}
+
+fn _sf_wait_shared[V, E](ctx: borrow Context, own wrx: OneshotRx[SfOutcome[V, E]]): Result[SyncxErr, SfOutcome[V, E]] with Suspend, Clock {
+    let res = _sf_wait_loop(ctx, wrx);
+    __syncx_oneshot_close_rx(wrx);
+    res
+}
+
+/// Joins or leads an in-flight computation keyed by 64-bit `Int`; impatient waiters withdraw via `ctx` without aborting the leader.
+pub fn sf_enter_int[V, E](ctx: borrow Context, sf: borrow Singleflight[V, E], key: Int): Result[SyncxErr, SfOutcome[V, E]] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let (wtx, wrx) = __syncx_oneshot_new();
+    match __syncx_sf_enter_int(sf, key, wtx) {
+        Ok(leader) => {
+            __syncx_oneshot_close_rx(wrx);
+            Ok(SfOutcome::Lead(leader))
+        },
+        Err(SyncxErr::AlreadyResolved) => _sf_wait_shared(ctx, wrx),
+        Err(e) => {
+            __syncx_oneshot_close_rx(wrx);
+            Err(e)
+        },
+    }
+}
+
+/// Joins or leads an in-flight computation keyed by `Bytes` slice; impatient waiters withdraw via `ctx` without aborting the leader.
+pub fn sf_enter_slice[V, E](ctx: borrow Context, sf: borrow Singleflight[V, E], key: borrow Bytes): Result[SyncxErr, SfOutcome[V, E]] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let (wtx, wrx) = __syncx_oneshot_new();
+    match __syncx_sf_enter_bytes(sf, key, wtx) {
+        Ok(leader) => {
+            __syncx_oneshot_close_rx(wrx);
+            Ok(SfOutcome::Lead(leader))
+        },
+        Err(SyncxErr::AlreadyResolved) => _sf_wait_shared(ctx, wrx),
+        Err(e) => {
+            __syncx_oneshot_close_rx(wrx);
+            Err(e)
+        },
+    }
+}
+
+/// Completes the leader flight and broadcasts `res` to all attached waiters.
+pub fn sf_complete[V, E](own leader: SfLeader[V, E], res: Result[E, V]) {
+    discard __syncx_sf_finish(leader, res);
+}
+
+/// Marks any active flight for `key` forgotten and removes it from the index so new callers start a fresh epoch.
+pub fn sf_forget_int[V, E](sf: borrow Singleflight[V, E], key: Int): Bool {
+    __syncx_sf_forget_int(sf, key)
+}
+
+/// Marks any active flight for `key` slice forgotten and removes it from the index.
+pub fn sf_forget_slice[V, E](sf: borrow Singleflight[V, E], key: borrow Bytes): Bool {
+    __syncx_sf_forget_bytes(sf, key)
+}

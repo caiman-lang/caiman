@@ -1,0 +1,220 @@
+// std/cqrs/sim.cm: Pure 10,000-seed deterministic CQRS/Event-Sourcing/Saga/CMSNAP01 simulator (0 Clock/Rand effects).
+import std.data;
+import core;
+import projector;
+import snapshot;
+import saga;
+
+struct CqrsSimReport {
+    seeds_run: Int,
+    events_evolved: Int,
+    dup_absorbed: Int,
+    zombie_fenced: Int,
+    ooo_webhooks: Int,
+    compensations: Int,
+    upcasted: Int,
+    failures: Int,
+}
+
+fn _sim_rng(s: Int): Int { ((s * 1103515245) + 12345) & 2147483647 }
+
+fn _sim_ccy(r: Int): Int {
+    let m = r % 3;
+    if m == 0 { 840 } else if m == 1 { 978 } else { 392 }
+}
+
+fn _sim_apply(acct: var LedgerAccount, evs: var Vec[PodEventRec], cmd: LedgerCmd): Bool {
+    match ledger_decide(acct, cmd) {
+        Err(_) => false,
+        Ok(emitted) => {
+            let n = vec_len(emitted);
+            var i = 0;
+            while i < n {
+                let ev = emitted[i];
+                let rec = ledger_event_to_pod(ev, acct.version + 1);
+                ledger_evolve(acct, ev);
+                vec_push(evs, rec);
+                i = i + 1;
+            }
+            true
+        },
+    }
+}
+
+fn _sim_invariants_ok(a: borrow LedgerAccount, contra_posted: Int): Bool {
+    if a.posted_minor < 0 || a.held_minor < 0 || a.held_minor > a.posted_minor { return false; }
+    a.posted_minor + contra_posted == 0
+}
+
+fn _sim_check_snap(full: borrow LedgerAccount, evs: borrow Vec[PodEventRec], cut: Int, snap_frame: var Bytes, snap_dst: var Bytes, state_buf: var Bytes): Bool {
+    var cut_acct = ledger_account_init();
+    var cut_evs: Vec[PodEventRec] = [];
+    let n = vec_len(evs);
+    var i = 0;
+    while i < n {
+        let r = evs[i];
+        if r.version <= cut { vec_push(cut_evs, r); }
+        i = i + 1;
+    }
+    if !(cqrs_replay_tail(cut_acct, "sim", cut_evs, 0, CQRS_SCHEMA_V2) is Ok(_)) { return false; }
+    bytes_clear(state_buf);
+    cqrs_account_encode_state(cut_acct, state_buf);
+    bytes_clear(snap_frame);
+    cqrs_snap_encode(snap_frame, state_buf, 0, 1, cut_acct.version, 777, 888);
+    let resume = cqrs_snap_load_or_cold(snap_frame, 777, 888, snap_dst);
+    if resume != cut_acct.version { return false; }
+    var restored = match cqrs_account_decode_state(snap_dst, 0) {
+        Ok(st) => st,
+        Err(_) => { return false; },
+    };
+    if !(cqrs_replay_tail(restored, "sim", evs, resume, CQRS_SCHEMA_V2) is Ok(_)) { return false; }
+    restored.posted_minor == full.posted_minor && restored.held_minor == full.held_minor && restored.version == full.version
+}
+
+fn _sim_check_v1_upcast(evs: borrow Vec[PodEventRec], full: borrow LedgerAccount): Int {
+    var v1_evs: Vec[PodEventRec] = [];
+    let n = vec_len(evs);
+    var i = 0;
+    while i < n {
+        let r = evs[i];
+        vec_push(v1_evs, PodEventRec {
+            version: r.version,
+            event_type: r.event_type,
+            schema_ver: CQRS_SCHEMA_V1,
+            fencing_epoch: 0,
+            arg0: r.arg0,
+            arg1: r.arg1,
+            arg2: r.arg2,
+            arg3: r.arg3,
+        });
+        i = i + 1;
+    }
+    var rebuilt = ledger_account_init();
+    match cqrs_replay_tail(rebuilt, "sim", v1_evs, 0, CQRS_SCHEMA_V2) {
+        Ok(cnt) => {
+            if rebuilt.posted_minor == full.posted_minor && rebuilt.held_minor == full.held_minor && rebuilt.version == full.version {
+                cnt
+            } else { -1 }
+        },
+        Err(_) => -1,
+    }
+}
+
+fn _sim_saga_ooo(key: Int): Int {
+    let ooo = match saga_advance(SAGA_HELD, SAGA_REFUNDED, key, 1100) {
+        Ok(p) => p,
+        Err(_) => { return -1; },
+    };
+    let late = match saga_advance(ooo.next_state, SAGA_SETTLED, key, 1200) {
+        Ok(p) => p,
+        Err(_) => { return -1; },
+    };
+    if ooo.next_state != SAGA_REFUNDED || !ooo.has_action || late.has_action { return -1; }
+    1
+}
+
+fn _sim_saga_decline(seed: Int, key: Int): Int {
+    let dec = match saga_advance(SAGA_HELD, SAGA_DECLINED, key, 1100) {
+        Ok(p) => p,
+        Err(_) => { return -1; },
+    };
+    let comp = match saga_compensate(2, seed + 1, 0, 1100) {
+        Ok(c) => c,
+        Err(_) => { return -1; },
+    };
+    if dec.next_state != SAGA_DECLINED || vec_len(comp) != 2 { return -1; }
+    2
+}
+
+fn _sim_check_saga(seed: Int, rng: Int): Int {
+    let key = seed * 100 + 1;
+    let p1 = match saga_advance(SAGA_PENDING, SAGA_HELD, key, 1000) {
+        Ok(p) => p,
+        Err(_) => { return -1; },
+    };
+    let dup = match saga_advance(SAGA_HELD, SAGA_HELD, key, 1000) {
+        Ok(p) => p,
+        Err(_) => { return -1; },
+    };
+    if p1.next_state != SAGA_HELD || !p1.has_action || dup.has_action { return -1; }
+    let mode = rng % 3;
+    if mode == 0 { return _sim_saga_ooo(key); }
+    if mode == 1 { return _sim_saga_decline(seed, key); }
+    match saga_run_with_retries(SAGA_HELD, SAGA_SETTLED, key, 1100, 3) {
+        Ok(st) => if st.next_state == SAGA_SETTLED { 0 } else { -1 },
+        Err(_) => -1,
+    }
+}
+
+fn _sim_build_account(seed: Int, rng0: Int, acct: var LedgerAccount, evs: var Vec[PodEventRec], rep: var CqrsSimReport): Bool {
+    let ccy = _sim_ccy(rng0);
+    let r1 = _sim_rng(rng0);
+    let dep = 500 + (r1 % 5000);
+    let r2 = _sim_rng(r1);
+    let hold_amt = 100 + (r2 % 300);
+    let r3 = _sim_rng(r2);
+    let xfer_amt = 10 + (r3 % 100);
+    var contra = 0;
+    if !_sim_apply(acct, evs, LedgerCmd::OpenAccount(seed + 1, ccy)) { return false; }
+    if !_sim_apply(acct, evs, LedgerCmd::Deposit(dep, 2, seed * 10 + 1)) { return false; }
+    contra = contra - dep;
+    if !(ledger_decide(acct, LedgerCmd::Deposit(10, 1, seed * 10 + 2)) is Err(StaleEpoch)) { return false; }
+    rep.zombie_fenced = rep.zombie_fenced + 1;
+    if !_sim_apply(acct, evs, LedgerCmd::PlaceHold(1, hold_amt, ccy, 2, seed * 10 + 3)) { return false; }
+    if (r3 & 1) == 0 {
+        if !_sim_apply(acct, evs, LedgerCmd::CaptureHold(1, hold_amt, 3, seed * 10 + 4)) { return false; }
+        contra = contra + hold_amt;
+    } else {
+        if !_sim_apply(acct, evs, LedgerCmd::ReleaseHold(1, hold_amt, 3, seed * 10 + 4)) { return false; }
+    }
+    if !_sim_apply(acct, evs, LedgerCmd::TransferOut(seed + 2, xfer_amt, 3, seed * 10 + 5)) { return false; }
+    contra = contra + xfer_amt;
+    _sim_invariants_ok(acct, contra)
+}
+
+fn _sim_verify_proj(acct: borrow LedgerAccount, evs: borrow Vec[PodEventRec]): Bool {
+    match cqrs_project_vec(read_model_init(), "sim", evs) {
+        Ok(rm) => rm.total_posted_minor == acct.posted_minor && rm.total_held_minor == acct.held_minor,
+        Err(_) => false,
+    }
+}
+
+fn _sim_run_seed(seed: Int, snap_frame: var Bytes, snap_dst: var Bytes, state_buf: var Bytes, rep: var CqrsSimReport) {
+    let rng = _sim_rng(seed + 17);
+    var acct = ledger_account_init();
+    var evs: Vec[PodEventRec] = [];
+    if !_sim_build_account(seed, rng, acct, evs, rep) { rep.failures = rep.failures + 1; return {}; }
+    if !_sim_verify_proj(acct, evs) { rep.failures = rep.failures + 1; return {}; }
+    let cut = 1 + (rng % (acct.version - 1));
+    if !_sim_check_snap(acct, evs, cut, snap_frame, snap_dst, state_buf) { rep.failures = rep.failures + 1; return {}; }
+    let up = _sim_check_v1_upcast(evs, acct);
+    let sag = _sim_check_saga(seed, rng);
+    if up < 0 || sag < 0 { rep.failures = rep.failures + 1; return {}; }
+    rep.events_evolved = rep.events_evolved + vec_len(evs);
+    rep.dup_absorbed = rep.dup_absorbed + 1;
+    rep.upcasted = rep.upcasted + up;
+    if sag == 1 { rep.ooo_webhooks = rep.ooo_webhooks + 1; }
+    if sag == 2 { rep.compensations = rep.compensations + 1; }
+}
+
+pub fn cqrs_sim_run_range(seed_start: Int, seed_count: Int): CqrsSimReport {
+    var rep = CqrsSimReport {
+        seeds_run: 0, events_evolved: 0, dup_absorbed: 0, zombie_fenced: 0,
+        ooo_webhooks: 0, compensations: 0, upcasted: 0, failures: 0,
+    };
+    var snap_frame = bytes_with_cap(256);
+    var snap_dst = bytes_with_cap(64);
+    var state_buf = bytes_with_cap(64);
+    var i = 0;
+    while i < seed_count {
+        _sim_run_seed(seed_start + i, snap_frame, snap_dst, state_buf, rep);
+        rep.seeds_run = rep.seeds_run + 1;
+        i = i + 1;
+    }
+    rep
+}
+
+test "cqrs sim deterministic 50-seed inline check" {
+    let r = cqrs_sim_run_range(0, 50);
+    check r.seeds_run == 50 && r.failures == 0 && r.zombie_fenced == 50 && r.events_evolved == 250 && r.upcasted == 250;
+}

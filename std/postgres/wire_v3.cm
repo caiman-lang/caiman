@@ -1,0 +1,596 @@
+// std/postgres/wire_v3.cm: Pure-Caiman PostgreSQL Frontend-Backend v3 wire codec (dual-engine).
+// No std.crypto or std.tls imports here so all codec, SQL guard, and fuzz units run on both engines.
+import std.data;
+import std.io;
+
+static PG_PROTO_V3: Int = 196608;
+static PG_SSL_REQ_CODE: Int = 80877103;
+static PG_CANCEL_REQ_CODE: Int = 80877102;
+static PG_MAX_FRAME_BYTES: Int = 16777216;
+static PG_MAX_COLS: Int = 1024;
+static PG_DEFAULT_MAX_ROWS: Int = 1000;
+
+enum PgError { Connect, Auth, Timeout, Protocol, Constraint(Int), Serialization, Fenced, TooManyRows, Limit, Closed, Other(Int) }
+impl Error for PgError { code: "pg", retryable: false, personal: false }
+
+struct PgFrameHead { tag: Int, body_off: Int, body_len: Int, next_pos: Int }
+struct PgAuthInfo { kind: Int, data_off: Int, data_len: Int }
+struct PgErrFields { sev_off: Int, sev_len: Int, code_off: Int, code_len: Int, msg_off: Int, msg_len: Int }
+struct PgRowSpan { off: Int, len: Int, is_null: Bool }
+unique type PgRows { ncols: Int, nrows: Int, affected: Int, col_names: Bytes, data: Bytes, row_offs: Bytes }
+
+pub fn pg_error_is_retryable(e: PgError): Bool {
+    match e { PgError::Timeout => true, PgError::Serialization => true, _ => false }
+}
+
+pub fn pg_sqlstate_code(s: borrow Bytes): Int {
+    if bytes_len(s) != 5 { return 0; }
+    var all_digits = true; var dec = 0; var b36 = 0; var i = 0;
+    while i < 5 {
+        let ch = widen(bytes_get(s, i));
+        if ch >= 48 && ch <= 57 { let d = ch - 48; dec = dec * 10 + d; b36 = b36 * 36 + d; }
+        else if ch >= 65 && ch <= 90 { all_digits = false; b36 = b36 * 36 + (ch - 55); }
+        else if ch >= 97 && ch <= 122 { all_digits = false; b36 = b36 * 36 + (ch - 87); }
+        else { return 0; }
+        i = i + 1;
+    }
+    if all_digits { dec } else { 100000 + b36 }
+}
+
+pub fn pg_error_from_sqlstate(s: borrow Bytes): PgError {
+    if bytes_len(s) != 5 { return PgError::Protocol; }
+    let c0 = widen(bytes_get(s, 0)); let c1 = widen(bytes_get(s, 1));
+    let code = pg_sqlstate_code(s);
+    if c0 == 50 && c1 == 51 { return PgError::Constraint(code); }
+    if c0 == 50 && c1 == 56 { return PgError::Auth; }
+    if code == 40001 { return PgError::Serialization; }
+    if code == 57014 { return PgError::Timeout; }
+    PgError::Other(code)
+}
+
+fn _pg_has_nul(b: borrow Bytes): Bool {
+    let n = bytes_len(b); var i = 0;
+    while i < n { if widen(bytes_get(b, i)) == 0 { return true; } i = i + 1; }
+    false
+}
+
+fn _pg_push_cstr(out: var Bytes, s: borrow Str): Result[PgError, Int] {
+    let b = bytes_from_str(s);
+    if _pg_has_nul(b) { return Err(PgError::Protocol); }
+    bytes_push_copy(out, b, 0, bytes_len(b));
+    bytes_push_be(out, 1, 0);
+    Ok(bytes_len(b) + 1)
+}
+
+fn _pg_msg_begin(out: var Bytes, tag: Int): Int {
+    bytes_push_be(out, 1, tag);
+    let pos = bytes_len(out);
+    bytes_push_be(out, 4, 0);
+    pos
+}
+
+fn _pg_msg_end(out: var Bytes, len_pos: Int): Result[PgError, Int] {
+    let flen = bytes_len(out) - len_pos;
+    if flen < 4 || flen > PG_MAX_FRAME_BYTES { return Err(PgError::Limit); }
+    bytes_put_be(out, len_pos, 4, flen);
+    Ok(flen + 1)
+}
+
+pub fn pg_enc_startup(out: var Bytes, user: borrow Str, database: borrow Str): Result[PgError, Int] {
+    if len(user) == 0 { return Err(PgError::Protocol); }
+    let start = bytes_len(out);
+    bytes_push_be(out, 4, 0); bytes_push_be(out, 4, PG_PROTO_V3);
+    discard _pg_push_cstr(out, "user")?; discard _pg_push_cstr(out, user)?;
+    if len(database) > 0 { discard _pg_push_cstr(out, "database")?; discard _pg_push_cstr(out, database)?; }
+    discard _pg_push_cstr(out, "client_encoding")?; discard _pg_push_cstr(out, "UTF8")?;
+    bytes_push_be(out, 1, 0);
+    let total = bytes_len(out) - start;
+    if total > PG_MAX_FRAME_BYTES { return Err(PgError::Limit); }
+    bytes_put_be(out, start, 4, total);
+    Ok(total)
+}
+
+pub fn pg_enc_ssl_request(out: var Bytes): Int { bytes_push_be(out, 4, 8); bytes_push_be(out, 4, PG_SSL_REQ_CODE); 8 }
+
+pub fn pg_enc_cancel_request(out: var Bytes, pid: Int, secret: Int): Int {
+    bytes_push_be(out, 4, 16); bytes_push_be(out, 4, PG_CANCEL_REQ_CODE);
+    bytes_push_be(out, 4, pid); bytes_push_be(out, 4, secret); 16
+}
+
+pub fn pg_enc_password(out: var Bytes, payload: borrow Bytes): Result[PgError, Int] {
+    let p = _pg_msg_begin(out, 112); bytes_push_copy(out, payload, 0, bytes_len(payload)); _pg_msg_end(out, p)
+}
+
+pub fn pg_enc_sasl_initial(out: var Bytes, mech: borrow Str, client_first: borrow Bytes): Result[PgError, Int] {
+    let p = _pg_msg_begin(out, 112); discard _pg_push_cstr(out, mech)?;
+    bytes_push_be(out, 4, bytes_len(client_first));
+    bytes_push_copy(out, client_first, 0, bytes_len(client_first));
+    _pg_msg_end(out, p)
+}
+
+pub fn pg_enc_sasl_response(out: var Bytes, client_final: borrow Bytes): Result[PgError, Int] { pg_enc_password(out, client_final) }
+
+pub fn pg_enc_query(out: var Bytes, sql: borrow Str): Result[PgError, Int] {
+    let p = _pg_msg_begin(out, 81); discard _pg_push_cstr(out, sql)?; _pg_msg_end(out, p)
+}
+
+pub fn pg_enc_parse(out: var Bytes, stmt: borrow Str, sql: borrow Str, param_count: Int): Result[PgError, Int] {
+    if param_count < 0 || param_count > PG_MAX_COLS { return Err(PgError::Limit); }
+    let p = _pg_msg_begin(out, 80);
+    discard _pg_push_cstr(out, stmt)?; discard _pg_push_cstr(out, sql)?;
+    bytes_push_be(out, 2, param_count);
+    var i = 0; while i < param_count { bytes_push_be(out, 4, 0); i = i + 1; }
+    _pg_msg_end(out, p)
+}
+
+pub fn pg_params_new(): Bytes { bytes_new(2) }
+pub fn pg_params_count(p: borrow Bytes): Int { if bytes_len(p) < 2 { -1 } else { bytes_get_be(p, 0, 2) } }
+
+fn _pg_params_push_hdr(p: var Bytes, fmt: Int, plen: Int): Result[PgError, Int] {
+    let n = pg_params_count(p);
+    if n < 0 || n >= PG_MAX_COLS { return Err(PgError::Limit); }
+    if plen > PG_MAX_FRAME_BYTES - 1024 { return Err(PgError::Limit); }
+    bytes_put_be(p, 0, 2, n + 1);
+    bytes_push_be(p, 1, fmt);
+    bytes_push_be(p, 4, if plen < 0 { 4294967295 } else { plen });
+    Ok(n + 1)
+}
+
+pub fn pg_params_push_null(p: var Bytes): Result[PgError, Int] { _pg_params_push_hdr(p, 0, -1) }
+
+pub fn pg_params_push_int(p: var Bytes, v: Int): Result[PgError, Int] {
+    var tmp = bytes_new(24); let used = bytes_put_text_int(tmp, 0, v);
+    let n = _pg_params_push_hdr(p, 0, used)?;
+    bytes_push_copy(p, tmp, 0, used); Ok(n)
+}
+
+pub fn pg_params_push_text(p: var Bytes, s: borrow Str): Result[PgError, Int] {
+    let b = bytes_from_str(s);
+    if _pg_has_nul(b) { return Err(PgError::Protocol); }
+    let n = _pg_params_push_hdr(p, 0, bytes_len(b))?;
+    bytes_push_copy(p, b, 0, bytes_len(b)); Ok(n)
+}
+
+pub fn pg_params_push_bytes(p: var Bytes, b: borrow Bytes): Result[PgError, Int] {
+    let n = _pg_params_push_hdr(p, 1, bytes_len(b))?;
+    bytes_push_copy(p, b, 0, bytes_len(b)); Ok(n)
+}
+
+fn _pg_write_bind_fmts(out: var Bytes, params: borrow Bytes, n: Int): Result[PgError, Int] {
+    bytes_push_be(out, 2, n);
+    var pos = 2; var i = 0;
+    while i < n {
+        if pos + 5 > bytes_len(params) { return Err(PgError::Protocol); }
+        bytes_push_be(out, 2, widen(bytes_get(params, pos)));
+        let plen = widen(bytes_get_i32(params, pos + 1));
+        pos = pos + 5 + (if plen < 0 { 0 } else { plen });
+        i = i + 1;
+    }
+    if pos != bytes_len(params) { return Err(PgError::Protocol); }
+    Ok(n)
+}
+
+pub fn pg_enc_bind(out: var Bytes, portal: borrow Str, stmt: borrow Str, params: borrow Bytes): Result[PgError, Int] {
+    let n = pg_params_count(params);
+    if n < 0 || n > PG_MAX_COLS { return Err(PgError::Protocol); }
+    let p = _pg_msg_begin(out, 66);
+    discard _pg_push_cstr(out, portal)?; discard _pg_push_cstr(out, stmt)?;
+    discard _pg_write_bind_fmts(out, params, n)?;
+    bytes_push_be(out, 2, n);
+    var pos = 2; var i = 0;
+    while i < n {
+        let plen = widen(bytes_get_i32(params, pos + 1));
+        if plen < 0 { bytes_push_be(out, 4, 4294967295); pos = pos + 5; }
+        else { bytes_push_be(out, 4, plen); bytes_push_copy(out, params, pos + 5, plen); pos = pos + 5 + plen; }
+        i = i + 1;
+    }
+    bytes_push_be(out, 2, 1); bytes_push_be(out, 2, 0);
+    _pg_msg_end(out, p)
+}
+
+pub fn pg_enc_describe(out: var Bytes, kind_byte: Int, name: borrow Str): Result[PgError, Int] {
+    let p = _pg_msg_begin(out, 68); bytes_push_be(out, 1, kind_byte); discard _pg_push_cstr(out, name)?; _pg_msg_end(out, p)
+}
+
+pub fn pg_enc_execute(out: var Bytes, portal: borrow Str, max_rows: Int): Result[PgError, Int] {
+    let p = _pg_msg_begin(out, 69); discard _pg_push_cstr(out, portal)?; bytes_push_be(out, 4, max_rows); _pg_msg_end(out, p)
+}
+
+pub fn pg_enc_sync(out: var Bytes): Int { bytes_push_be(out, 1, 83); bytes_push_be(out, 4, 4); 5 }
+pub fn pg_enc_terminate(out: var Bytes): Int { bytes_push_be(out, 1, 88); bytes_push_be(out, 4, 4); 5 }
+
+fn _pg_is_ws(c: Int): Bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+fn _pg_scan_placeholder(b: borrow Bytes, i: Int, n: Int, param_count: Int, seen: var Bytes): Result[PgError, Int] {
+    if i + 1 >= n { return Err(PgError::Protocol); }
+    let d0 = widen(bytes_get(b, i + 1));
+    if d0 < 49 || d0 > 57 { return Err(PgError::Protocol); }
+    var idx = d0 - 48; var j = i + 2;
+    while j < n {
+        let d = widen(bytes_get(b, j));
+        if d < 48 || d > 57 { break; }
+        idx = idx * 10 + (d - 48);
+        if idx > param_count { return Err(PgError::Protocol); }
+        j = j + 1;
+    }
+    if idx < 1 || idx > param_count { return Err(PgError::Protocol); }
+    bytes_put_be(seen, idx - 1, 1, 1);
+    Ok(j)
+}
+
+fn _pg_check_sql_chars(b: borrow Bytes, param_count: Int, seen: var Bytes): Result[PgError, Int] {
+    let n = bytes_len(b); var i = 0; var saw_semi = false;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if saw_semi && !_pg_is_ws(c) { return Err(PgError::Protocol); }
+        if c == 0 || c == 39 { return Err(PgError::Protocol); }
+        if c == 45 && i + 1 < n && widen(bytes_get(b, i + 1)) == 45 { return Err(PgError::Protocol); }
+        if c == 47 && i + 1 < n && widen(bytes_get(b, i + 1)) == 42 { return Err(PgError::Protocol); }
+        if c == 59 { saw_semi = true; i = i + 1; continue; }
+        if c == 36 { i = _pg_scan_placeholder(b, i, n, param_count, seen)?; continue; }
+        i = i + 1;
+    }
+    Ok(0)
+}
+
+pub fn sql_prepare_checked(sql: borrow Str, param_count: Int): Result[PgError, Int] {
+    if param_count < 0 || param_count > PG_MAX_COLS { return Err(PgError::Limit); }
+    let b = bytes_from_str(sql); let n = bytes_len(b);
+    if n == 0 { return Err(PgError::Protocol); }
+    if n > 1048576 { return Err(PgError::Limit); }
+    var seen = bytes_new(if param_count > 0 { param_count } else { 1 });
+    discard _pg_check_sql_chars(b, param_count, seen)?;
+    var k = 0;
+    while k < param_count { if widen(bytes_get(seen, k)) == 0 { return Err(PgError::Protocol); } k = k + 1; }
+    Ok(param_count)
+}
+
+pub fn sql_ident(name: borrow Str): Result[PgError, Int] {
+    let b = bytes_from_str(name); let n = bytes_len(b);
+    if n < 1 || n > 63 { return Err(PgError::Protocol); }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        let digit = c >= 48 && c <= 57;
+        if (i == 0 && !alpha) || (i > 0 && !alpha && !digit) { return Err(PgError::Protocol); }
+        i = i + 1;
+    }
+    Ok(n)
+}
+
+// ---------- Backend Frame Decoder ----------
+
+pub fn pg_frame_peek(buf: borrow Bytes, pos: Int, max_frame: Int): Result[PgError, Int] {
+    let total = bytes_len(buf);
+    if pos < 0 || pos > total { return Err(PgError::Protocol); }
+    if total - pos < 5 { return Ok(0); }
+    let flen = widen(bytes_get_i32(buf, pos + 1));
+    if flen < 4 { return Err(PgError::Protocol); }
+    if flen > max_frame || flen > PG_MAX_FRAME_BYTES { return Err(PgError::Limit); }
+    if flen + 1 > total - pos { return Ok(0); }
+    Ok(1 + flen)
+}
+
+pub fn pg_frame_head(buf: borrow Bytes, pos: Int, max_frame: Int): Result[PgError, Option[PgFrameHead]] {
+    let sz = pg_frame_peek(buf, pos, max_frame)?;
+    if sz == 0 { return Ok(None); }
+    Ok(Some(PgFrameHead { tag: widen(bytes_get(buf, pos)), body_off: pos + 5, body_len: sz - 5, next_pos: pos + sz }))
+}
+
+pub fn pg_decode_auth(buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, PgAuthInfo] {
+    if body_len < 4 || body_off < 0 || body_off + body_len > bytes_len(buf) { return Err(PgError::Protocol); }
+    let kind = widen(bytes_get_i32(buf, body_off));
+    if kind == 5 && body_len != 8 { return Err(PgError::Protocol); }
+    Ok(PgAuthInfo { kind: kind, data_off: body_off + 4, data_len: body_len - 4 })
+}
+
+pub fn pg_decode_backend_key(buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, Int] {
+    if body_len != 8 || body_off < 0 || body_off + 8 > bytes_len(buf) { return Err(PgError::Protocol); }
+    Ok(widen(bytes_get_i32(buf, body_off)))
+}
+
+pub fn pg_decode_backend_secret(buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, Int] {
+    if body_len != 8 || body_off < 0 || body_off + 8 > bytes_len(buf) { return Err(PgError::Protocol); }
+    Ok(widen(bytes_get_i32(buf, body_off + 4)))
+}
+
+pub fn pg_decode_ready(buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, Int] {
+    if body_len != 1 || body_off < 0 || body_off + 1 > bytes_len(buf) { return Err(PgError::Protocol); }
+    let st = widen(bytes_get(buf, body_off));
+    if st != 73 && st != 84 && st != 69 { return Err(PgError::Protocol); }
+    Ok(st)
+}
+
+fn _pg_find_nul(buf: borrow Bytes, from: Int, end: Int): Int {
+    var i = from; while i < end { if widen(bytes_get(buf, i)) == 0 { return i; } i = i + 1; } -1
+}
+
+pub fn pg_decode_err_fields(buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, PgErrFields] {
+    if body_off < 0 || body_len < 1 || body_off + body_len > bytes_len(buf) { return Err(PgError::Protocol); }
+    let end = body_off + body_len; var p = body_off;
+    var sev_off = 0; var sev_len = 0; var code_off = 0; var code_len = 0; var msg_off = 0; var msg_len = 0;
+    while p < end {
+        let ft = widen(bytes_get(buf, p)); p = p + 1;
+        if ft == 0 { return Ok(PgErrFields { sev_off: sev_off, sev_len: sev_len, code_off: code_off, code_len: code_len, msg_off: msg_off, msg_len: msg_len }); }
+        let z = _pg_find_nul(buf, p, end);
+        if z < 0 { return Err(PgError::Protocol); }
+        if ft == 83 { sev_off = p; sev_len = z - p; }
+        else if ft == 67 { code_off = p; code_len = z - p; }
+        else if ft == 77 { msg_off = p; msg_len = z - p; }
+        p = z + 1;
+    }
+    Err(PgError::Protocol)
+}
+
+pub fn pg_decode_cmd_affected(buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, Int] {
+    if body_off < 0 || body_len < 1 || body_off + body_len > bytes_len(buf) { return Err(PgError::Protocol); }
+    let end = body_off + body_len - 1;
+    if widen(bytes_get(buf, end)) != 0 { return Err(PgError::Protocol); }
+    var sp = end - 1;
+    while sp >= body_off && widen(bytes_get(buf, sp)) != 32 { sp = sp - 1; }
+    if sp < body_off || sp + 1 >= end { return Ok(0); }
+    var i = sp + 1; var acc = 0;
+    while i < end {
+        let d = widen(bytes_get(buf, i));
+        if d < 48 || d > 57 { return Ok(0); }
+        let dig = d - 48;
+        if acc > 922337203685477580 || (acc == 922337203685477580 && dig > 7) { return Err(PgError::Protocol); }
+        acc = acc * 10 + dig; i = i + 1;
+    }
+    Ok(acc)
+}
+
+pub fn pg_decode_row_desc_names(buf: borrow Bytes, body_off: Int, body_len: Int, names_out: var Bytes): Result[PgError, Int] {
+    if body_off < 0 || body_len < 2 || body_off + body_len > bytes_len(buf) { return Err(PgError::Protocol); }
+    let end = body_off + body_len; let ncols = bytes_get_be(buf, body_off, 2);
+    if ncols > PG_MAX_COLS { return Err(PgError::Limit); }
+    bytes_clear(names_out);
+    var p = body_off + 2; var c = 0;
+    while c < ncols {
+        let z = _pg_find_nul(buf, p, end);
+        if z < 0 || z + 19 > end { return Err(PgError::Protocol); }
+        let nlen = z - p;
+        bytes_push_be(names_out, 4, nlen); bytes_push_copy(names_out, buf, p, nlen);
+        p = z + 19; c = c + 1;
+    }
+    if p != end { return Err(PgError::Protocol); }
+    Ok(ncols)
+}
+
+pub fn pg_row_cell_span(buf: borrow Bytes, body_off: Int, body_len: Int, col: Int): Result[PgError, PgRowSpan] {
+    if col < 0 || body_off < 0 || body_len < 2 || body_off + body_len > bytes_len(buf) { return Err(PgError::Protocol); }
+    let end = body_off + body_len; let ncols = bytes_get_be(buf, body_off, 2);
+    if ncols > PG_MAX_COLS { return Err(PgError::Limit); }
+    if col >= ncols { return Err(PgError::Protocol); }
+    var p = body_off + 2; var c = 0;
+    while c < ncols {
+        if p + 4 > end { return Err(PgError::Protocol); }
+        let flen = widen(bytes_get_i32(buf, p)); p = p + 4;
+        if flen < -1 { return Err(PgError::Protocol); }
+        let step = if flen < 0 { 0 } else { flen };
+        if p + step > end { return Err(PgError::Protocol); }
+        if c == col { return Ok(PgRowSpan { off: p, len: step, is_null: flen < 0 }); }
+        p = p + step; c = c + 1;
+    }
+    Err(PgError::Protocol)
+}
+
+pub fn pg_row_col_slice(buf: borrow Bytes, body_off: Int, body_len: Int, col: Int): borrow[buf] Slice {
+    match pg_row_cell_span(buf, body_off, body_len, col) {
+        Ok(sp) => if sp.is_null { slice(buf, 0, 0) } else { slice(buf, sp.off, sp.len) },
+        Err(_) => slice(buf, 0, 0),
+    }
+}
+
+pub fn pg_rows_new(): PgRows { PgRows { ncols: 0, nrows: 0, affected: 0, col_names: bytes_new(0), data: bytes_new(0), row_offs: bytes_new(0) } }
+
+pub fn pg_rows_finish(ncols: Int, nrows: Int, affected: Int, col_names: Bytes, data: Bytes, row_offs: Bytes): PgRows {
+    PgRows { ncols: ncols, nrows: nrows, affected: affected, col_names: col_names, data: data, row_offs: row_offs }
+}
+
+pub fn pg_rows_push_into(data: var Bytes, row_offs: var Bytes, buf: borrow Bytes, body_off: Int, body_len: Int): Result[PgError, Int] {
+    if body_off < 0 || body_len < 2 || body_off + body_len > bytes_len(buf) { return Err(PgError::Protocol); }
+    let ncols = bytes_get_be(buf, body_off, 2);
+    if ncols > PG_MAX_COLS { return Err(PgError::Limit); }
+    if ncols > 0 { discard pg_row_cell_span(buf, body_off, body_len, ncols - 1)?; }
+    else if body_len != 2 { return Err(PgError::Protocol); }
+    let off = bytes_len(data);
+    bytes_push_be(row_offs, 8, off); bytes_push_be(row_offs, 8, body_len);
+    bytes_push_copy(data, buf, body_off, body_len);
+    Ok(ncols)
+}
+
+pub fn pg_rows_count(rows: borrow PgRows): Int { rows.nrows }
+pub fn pg_rows_cols(rows: borrow PgRows): Int { rows.ncols }
+pub fn pg_rows_affected(rows: borrow PgRows): Int { rows.affected }
+
+fn _pg_row_span(rows: borrow PgRows, row: Int, col: Int): Result[PgError, PgRowSpan] {
+    if row < 0 || row >= rows.nrows || col < 0 || col >= rows.ncols { return Err(PgError::Protocol); }
+    pg_row_cell_span(rows.data, bytes_get_be(rows.row_offs, row * 16, 8), bytes_get_be(rows.row_offs, row * 16 + 8, 8), col)
+}
+
+pub fn pg_rows_is_null(rows: borrow PgRows, row: Int, col: Int): Result[PgError, Bool] {
+    let sp = _pg_row_span(rows, row, col)?; Ok(sp.is_null)
+}
+
+pub fn pg_rows_bytes(rows: borrow PgRows, row: Int, col: Int): Result[PgError, Bytes] {
+    let sp = _pg_row_span(rows, row, col)?;
+    if sp.is_null { return Err(PgError::Protocol); }
+    var out = bytes_new(sp.len); bytes_copy(out, 0, rows.data, sp.off, sp.len); Ok(out)
+}
+
+pub fn pg_rows_str(rows: borrow PgRows, row: Int, col: Int): Result[PgError, Str] {
+    let b = pg_rows_bytes(rows, row, col)?;
+    match str_from_bytes(b) { Ok(s) => Ok(s), Err(_) => Err(PgError::Protocol) }
+}
+
+pub fn pg_rows_int(rows: borrow PgRows, row: Int, col: Int): Result[PgError, Int] {
+    let sp = _pg_row_span(rows, row, col)?;
+    if sp.is_null || sp.len == 0 { return Err(PgError::Protocol); }
+    var i = sp.off; let end = sp.off + sp.len; var neg = false;
+    if widen(bytes_get(rows.data, i)) == 45 { neg = true; i = i + 1; if i >= end { return Err(PgError::Protocol); } }
+    let min_div10 = -922337203685477580;
+    let max_last = if neg { 8 } else { 7 };
+    var acc = 0;
+    while i < end {
+        let d = widen(bytes_get(rows.data, i));
+        if d < 48 || d > 57 { return Err(PgError::Protocol); }
+        let dig = d - 48;
+        if acc < min_div10 || (acc == min_div10 && dig > max_last) { return Err(PgError::Protocol); }
+        acc = acc * 10 - dig; i = i + 1;
+    }
+    Ok(if neg { acc } else { 0 - acc })
+}
+
+pub fn pg_rows_col_name(rows: borrow PgRows, col: Int): Result[PgError, Str] {
+    if col < 0 || col >= rows.ncols { return Err(PgError::Protocol); }
+    var p = 0; var c = 0; let total = bytes_len(rows.col_names);
+    while c <= col {
+        if p + 4 > total { return Err(PgError::Protocol); }
+        let nlen = bytes_get_be(rows.col_names, p, 4); p = p + 4;
+        if p + nlen > total { return Err(PgError::Protocol); }
+        if c == col {
+            var tmp = bytes_new(nlen); bytes_copy(tmp, 0, rows.col_names, p, nlen);
+            match str_from_bytes(tmp) { Ok(s) => { return Ok(s); }, Err(_) => { return Err(PgError::Protocol); } }
+        }
+        p = p + nlen; c = c + 1;
+    }
+    Err(PgError::Protocol)
+}
+
+fn _pg_hex_val(c: Int): Int {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { -1 }
+}
+
+pub fn pg_bytea_decode(raw: borrow Bytes): Result[PgError, Bytes] {
+    let n = bytes_len(raw);
+    if n >= 2 && widen(bytes_get(raw, 0)) == 92 && widen(bytes_get(raw, 1)) == 120 {
+        let hex_len = n - 2;
+        if hex_len % 2 != 0 { return Err(PgError::Protocol); }
+        var out = bytes_new(hex_len / 2); var i = 0;
+        while i < hex_len / 2 {
+            let hi = _pg_hex_val(widen(bytes_get(raw, 2 + i * 2)));
+            let lo = _pg_hex_val(widen(bytes_get(raw, 2 + i * 2 + 1)));
+            if hi < 0 || lo < 0 { return Err(PgError::Protocol); }
+            bytes_put_be(out, i, 1, (hi * 16) + lo); i = i + 1;
+        }
+        return Ok(out);
+    }
+    var copy = bytes_new(n); bytes_copy(copy, 0, raw, 0, n); Ok(copy)
+}
+
+// ---------- Dual-Engine Tests ----------
+
+fn _pg_build_data_row(c0: borrow Str, c1_null: Bool, c1: borrow Str): Bytes {
+    var body = bytes_with_cap(64);
+    bytes_push_be(body, 2, 2);
+    let b0 = bytes_from_str(c0); bytes_push_be(body, 4, bytes_len(b0)); bytes_push_copy(body, b0, 0, bytes_len(b0));
+    if c1_null { bytes_push_be(body, 4, 4294967295); }
+    else { let b1 = bytes_from_str(c1); bytes_push_be(body, 4, bytes_len(b1)); bytes_push_copy(body, b1, 0, bytes_len(b1)); }
+    var frame = bytes_with_cap(64);
+    bytes_push_be(frame, 1, 68); bytes_push_be(frame, 4, 4 + bytes_len(body)); bytes_push_copy(frame, body, 0, bytes_len(body));
+    frame
+}
+
+fn _pg_fuzz_step(seed: Int): Int { (seed * 1103515245 + 12345) & 2147483647 }
+
+test "wire_v3 startup, ssl, cancel, query, parse, bind, execute, sync, terminate roundtrips" {
+    var buf = bytes_with_cap(256);
+    check pg_enc_startup(buf, "alice", "appdb") is Ok(_);
+    check bytes_get_be(buf, 4, 4) == 196608;
+    check bytes_get_be(buf, 0, 4) == bytes_len(buf);
+    var ssl = bytes_with_cap(16);
+    check pg_enc_ssl_request(ssl) == 8;
+    check bytes_get_be(ssl, 4, 4) == 80877103;
+    var can = bytes_with_cap(32);
+    check pg_enc_cancel_request(can, 42, 999) == 16;
+    check bytes_get_be(can, 4, 4) == 80877102;
+    var params = pg_params_new();
+    check pg_params_push_int(params, -77) is Ok(1);
+    check pg_params_push_text(params, "hello") is Ok(2);
+    check pg_params_push_null(params) is Ok(3);
+    check pg_params_push_bytes(params, bytes_from_str("raw")) is Ok(4);
+    check pg_params_count(params) == 4;
+    var ext = bytes_with_cap(256);
+    check pg_enc_parse(ext, "", "SELECT $1, $2, $3, $4", 4) is Ok(_);
+    check pg_enc_bind(ext, "", "", params) is Ok(_);
+    check pg_enc_describe(ext, 80, "") is Ok(_);
+    check pg_enc_execute(ext, "", 100) is Ok(_);
+    check pg_enc_sync(ext) == 5;
+    check pg_enc_terminate(ext) == 5;
+}
+
+test "wire_v3 SQLSTATE mapping and PII-free PgError" {
+    check match pg_error_from_sqlstate(bytes_from_str("23505")) { PgError::Constraint(23505) => true, _ => false };
+    check match pg_error_from_sqlstate(bytes_from_str("40001")) { PgError::Serialization => true, _ => false };
+    check match pg_error_from_sqlstate(bytes_from_str("28P01")) { PgError::Auth => true, _ => false };
+    check match pg_error_from_sqlstate(bytes_from_str("57014")) { PgError::Timeout => true, _ => false };
+    check match pg_error_from_sqlstate(bytes_from_str("42601")) { PgError::Other(42601) => true, _ => false };
+    check pg_error_is_retryable(PgError::Serialization);
+    check !pg_error_is_retryable(PgError::Constraint(23505));
+}
+
+test "wire_v3 sql_prepare_checked and sql_ident guards" {
+    check sql_prepare_checked("SELECT id FROM t WHERE a = $1 AND b = $2;", 2) is Ok(2);
+    check sql_prepare_checked("SELECT 'x'", 0) is Err(_);
+    check sql_prepare_checked("SELECT 1 -- comment", 0) is Err(_);
+    check sql_prepare_checked("SELECT /* c */ 1", 0) is Err(_);
+    check sql_prepare_checked("SELECT 1; DROP TABLE t", 0) is Err(_);
+    check sql_prepare_checked("SELECT $2", 1) is Err(_);
+    check sql_prepare_checked("SELECT $1", 2) is Err(_);
+    check sql_prepare_checked("SELECT $0", 1) is Err(_);
+    check sql_prepare_checked("", 0) is Err(_);
+    check sql_ident("caiman_fence") is Ok(12);
+    check sql_ident("1bad") is Err(_);
+    check sql_ident("bad-name") is Err(_);
+}
+
+test "wire_v3 arena zero-copy row decoding and PgRows bounds" {
+    let frame = _pg_build_data_row("42", true, "");
+    check pg_frame_head(frame, 0, PG_MAX_FRAME_BYTES) is Ok(Some(_));
+    arena a budget 4096 {
+        check pg_row_cell_span(frame, 5, bytes_len(frame) - 5, 0) is Ok(_);
+        check bytes_eq_str(pg_row_col_slice(frame, 5, bytes_len(frame) - 5, 0), "42");
+        check match pg_row_cell_span(frame, 5, bytes_len(frame) - 5, 1) { Ok(x) => x.is_null, Err(_) => false };
+    };
+    var data = bytes_with_cap(128);
+    var offs = bytes_with_cap(32);
+    check pg_rows_push_into(data, offs, frame, 5, bytes_len(frame) - 5) is Ok(2);
+    let rows = pg_rows_finish(2, 1, 0, bytes_new(0), data, offs);
+    check match pg_rows_int(rows, 0, 0) { Ok(42) => true, _ => false };
+    check match pg_rows_is_null(rows, 0, 1) { Ok(true) => true, _ => false };
+    var data2 = bytes_with_cap(128); var offs2 = bytes_with_cap(32);
+    let f_min = _pg_build_data_row("-9223372036854775808", false, "9223372036854775807");
+    let f_ovf = _pg_build_data_row("9223372036854775808", false, "-9223372036854775809");
+    check pg_rows_push_into(data2, offs2, f_min, 5, bytes_len(f_min) - 5) is Ok(2);
+    check pg_rows_push_into(data2, offs2, f_ovf, 5, bytes_len(f_ovf) - 5) is Ok(2);
+    let rows2 = pg_rows_finish(2, 2, 0, bytes_new(0), data2, offs2);
+    check match pg_rows_int(rows2, 0, 0) { Ok(v) => v == (-9223372036854775807 - 1), Err(_) => false };
+    check match pg_rows_int(rows2, 0, 1) { Ok(v) => v == 9223372036854775807, Err(_) => false };
+    check match pg_rows_int(rows2, 1, 0) { Err(PgError::Protocol) => true, _ => false };
+    check match pg_rows_int(rows2, 1, 1) { Err(PgError::Protocol) => true, _ => false };
+}
+
+test "wire_v3 decoder frame limit and 2000-seed mutation fuzz" {
+    var big = bytes_new(5);
+    bytes_put_be(big, 0, 1, 68);
+    bytes_put_be(big, 1, 4, 20000000);
+    check match pg_frame_peek(big, 0, PG_MAX_FRAME_BYTES) { Err(PgError::Limit) => true, _ => false };
+    let base = _pg_build_data_row("99", false, "ok");
+    var seed = 1337;
+    var i = 0;
+    while i < 2000 {
+        seed = _pg_fuzz_step(seed);
+        var mut_buf = bytes_new(bytes_len(base));
+        bytes_copy(mut_buf, 0, base, 0, bytes_len(base));
+        bytes_put_be(mut_buf, seed % bytes_len(mut_buf), 1, (seed / 7) % 256);
+        discard pg_frame_head(mut_buf, 0, 4096);
+        discard pg_row_cell_span(mut_buf, 5, bytes_len(mut_buf) - 5, 0);
+        discard pg_decode_err_fields(mut_buf, 5, bytes_len(mut_buf) - 5);
+        var dummy = bytes_new(0);
+        discard pg_decode_row_desc_names(mut_buf, 5, bytes_len(mut_buf) - 5, dummy);
+        i = i + 1;
+    }
+    check i == 2000;
+}

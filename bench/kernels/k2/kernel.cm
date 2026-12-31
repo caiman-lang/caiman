@@ -1,0 +1,171 @@
+// K2 record decode and re-encode (docs/plans/PERF_STRATEGY.md section 4). N Kafka-style records in one Bytes buffer:
+//   frame = varint(body length, unsigned LEB128, 7 bits per byte, bit 7 = more) then body
+//   body  = header (16 bytes, big-endian: offset Int64, key length UInt16, value length UInt32, attributes UInt16)
+//           then key bytes, then value bytes
+// Each record is decoded into a Rec (fields are offsets into the input, not copies), then re-encoded into a
+// second Bytes buffer of the same size. Output: "chk 1" (checksum over the decoded fields), "chk 2" (1 if the
+// two buffers are byte-for-byte equal, else 0), "chk 3" (total bytes). Input is generated here with the same
+// formulas as twin.rs. N is the static below (run_kernels.py substitutes it for --scale small).
+// No `%` and no bit operators: mod is x - (x / m) * m.
+
+static N: Int = 1000000;
+
+struct Rec {
+    offset: Int,
+    key_at: Int,
+    key_len: Int,
+    val_at: Int,
+    val_len: Int,
+    body: Int,
+    next: Int,
+}
+
+fn key_len_of(i: Int): Int {
+    i - (i / 40) * 40
+}
+
+fn val_len_of(i: Int): Int {
+    let x = i * 7;
+    x - (x / 200) * 200
+}
+
+fn low8(x: Int): Int {
+    x - (x / 256) * 256
+}
+
+fn varint_len(x: Int): Int {
+    if x > 127 {
+        2
+    } else {
+        1
+    }
+}
+
+fn decode(inp: borrow Bytes, p: Int): Rec {
+    var pos = p;
+    var body = 0;
+    var mul = 1;
+    var more = true;
+    while more {
+        let x = widen(bytes_get(inp, pos));
+        let hi = x / 128;
+        body = body + (x - hi * 128) * mul;
+        mul = mul * 128;
+        pos = pos + 1;
+        more = hi == 1;
+    }
+    let offset = bytes_get_be(inp, pos, 8);
+    let klen = bytes_get_be(inp, pos + 8, 2);
+    let vlen = bytes_get_be(inp, pos + 10, 4);
+    let start = pos + 16;
+    Rec {
+        offset: offset,
+        key_at: start,
+        key_len: klen,
+        val_at: start + klen,
+        val_len: vlen,
+        body: body,
+        next: pos + body,
+    }
+}
+
+fn emit(tag: Int, v: Int) {
+    var buf = bytes_new(26);
+    bytes_put_be(buf, 0, 1, 99);
+    bytes_put_be(buf, 1, 1, 104);
+    bytes_put_be(buf, 2, 1, 107);
+    bytes_put_be(buf, 3, 1, 32);
+    bytes_put_be(buf, 4, 1, 48 + tag);
+    bytes_put_be(buf, 5, 1, 32);
+    var n = v;
+    var pos = 25;
+    while pos > 5 {
+        let q = n / 10;
+        bytes_put_be(buf, pos, 1, 48 + (n - q * 10));
+        n = q;
+        pos = pos - 1;
+    }
+    raw_line(buf);
+}
+
+pub fn main() {
+    // The language moves a unique or var Bytes into a unique parameter (R-OWN-2), so the writes are inline.
+    let n = N;
+    var total = 0;
+    var i = 0;
+    while i < n {
+        let body = 16 + key_len_of(i) + val_len_of(i);
+        total = total + varint_len(body) + body;
+        i = i + 1;
+    }
+    var inp = bytes_new(total);
+    var p = 0;
+    i = 0;
+    while i < n {
+        let klen = key_len_of(i);
+        let vlen = val_len_of(i);
+        let body = 16 + klen + vlen;
+        var rest = body;
+        var q = p;
+        while rest > 127 {
+            let h = rest / 128;
+            bytes_put_be(inp, q, 1, rest - h * 128 + 128);
+            rest = h;
+            q = q + 1;
+        }
+        bytes_put_be(inp, q, 1, rest);
+        q = q + 1;
+        bytes_put_be(inp, q, 8, i);
+        bytes_put_be(inp, q + 8, 2, klen);
+        bytes_put_be(inp, q + 10, 4, vlen);
+        bytes_put_be(inp, q + 14, 2, 1);
+        var j = 0;
+        while j < klen {
+            bytes_put_be(inp, q + 16 + j, 1, low8(i + j));
+            j = j + 1;
+        }
+        j = 0;
+        while j < vlen {
+            bytes_put_be(inp, q + 16 + klen + j, 1, low8(i * 3 + j));
+            j = j + 1;
+        }
+        p = q + body;
+        i = i + 1;
+    }
+    var out = bytes_new(total);
+    var cs = 0;
+    p = 0;
+    i = 0;
+    while i < n {
+        let r = decode(inp, p);
+        cs = cs + r.offset + r.key_len * 3 + r.val_len * 5;
+        if r.val_len > 0 {
+            cs = cs + widen(bytes_get(inp, r.val_at));
+        }
+        var rest = r.body;
+        var q = p;
+        while rest > 127 {
+            let h = rest / 128;
+            bytes_put_be(out, q, 1, rest - h * 128 + 128);
+            rest = h;
+            q = q + 1;
+        }
+        bytes_put_be(out, q, 1, rest);
+        q = q + 1;
+        bytes_put_be(out, q, 8, r.offset);
+        bytes_put_be(out, q + 8, 2, r.key_len);
+        bytes_put_be(out, q + 10, 4, r.val_len);
+        bytes_put_be(out, q + 14, 2, 1);
+        bytes_copy(out, q + 16, inp, r.key_at, r.key_len);
+        bytes_copy(out, q + 16 + r.key_len, inp, r.val_at, r.val_len);
+        p = r.next;
+        i = i + 1;
+    }
+    var eq = 0;
+    if bytes_eq(inp, 0, out, 0, total) {
+        eq = 1;
+    }
+    emit(1, cs);
+    emit(2, eq);
+    emit(3, total);
+}

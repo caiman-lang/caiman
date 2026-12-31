@@ -1,0 +1,545 @@
+// std/h2_server/h2_server.cm: Listener accept loop, bounded permits, TLS 1.3/mTLS SPIFFE verification, and drain fan-out.
+import std.data;
+import std.io;
+import std.acl;
+import std.tls.tls;
+import std.h2.frame;
+import std.h2.fsm;
+import stream_io;
+import conn_driver;
+
+unique type _H2StopSlot {
+    stop_ch: Channel[Int],
+    exited_ch: Channel[Int],
+}
+
+unique type _H2StreamChEntry {
+    sid: Int,
+    data_ch: Channel[Bytes],
+    credit_ch: Channel[Int],
+    state_ch: Channel[Int],
+}
+
+unique type _H2ConnIO {
+    tx_out_ch: Channel[Bytes],
+    map_ch: Channel[_H2StreamChEntry],
+}
+
+unique type H2Server {
+    cfg: H2ServerCfg,
+    tls_ctx: Int,
+    acl_ch: Channel[SubjectTab],
+    conns_sem: Channel[Int],
+    global_streams_sem: Channel[Int],
+    drain_ch: Channel[Int],
+    stop_fanout_ch: Channel[_H2StopSlot],
+    stop_fanout_lk: Channel[Int],
+    conn_done_ch: Channel[H2DrainStats],
+}
+
+unique type _H2DriverCtx {
+    cfg: H2ServerCfg,
+    tls_ctx: Int,
+    acl_ch: Channel[SubjectTab],
+    conns_sem: Channel[Int],
+    global_streams_sem: Channel[Int],
+    stop_ch: Channel[Int],
+    exited_ch: Channel[Int],
+    req_ch: Channel[H2StreamReq],
+    conn_done_ch: Channel[H2DrainStats],
+}
+
+fn _h2_sem_new(n: Int): Channel[Int] with Suspend {
+    let ch: Channel[Int] = channel(n, Fail);
+    var i = 0;
+    while i < n { discard send(ch, 1); i = i + 1; }
+    ch
+}
+
+fn _h2_spiffe_policy(): Bytes {
+    var pol = acl_policy_new();
+    var r = 0;
+    while r < 62 { discard acl_policy_allow(pol, r, 1); r = r + 1; }
+    pol
+}
+
+/// Registers an authorized SPIFFE URI SAN in `tab` for mTLS peer verification.
+pub fn h2_server_acl_allow_spiffe(tab: var SubjectTab, spiffe_uri: borrow Bytes, id: Int): Bool {
+    acl_tab_add(tab, spiffe_uri, id, 2)
+}
+
+/// Constructs an `H2Server` with bounded `max_conns`, `max_global_streams`, and drain fan-out channels.
+pub fn h2_server_new(cfg: H2ServerCfg, tls_ctx: Int, own acl: SubjectTab): Result[H2ServerErr, H2Server] with Suspend {
+    if !h2_server_cfg_valid(cfg) { return Err(H2ServerErr::BadCfg); }
+    let eff_ctx = match cfg.transport_mode {
+        H2TransportMode::CleartextTrustedMesh => 0,
+        _ => { if tls_ctx < 0 { return Err(H2ServerErr::BadCfg); } tls_ctx },
+    };
+    let acl_ch: Channel[SubjectTab] = channel(1, Block);
+    discard send(acl_ch, acl);
+    let stop_fanout_lk: Channel[Int] = channel(1, Block);
+    discard send(stop_fanout_lk, 1);
+    Ok(H2Server {
+        cfg: cfg, tls_ctx: eff_ctx, acl_ch: acl_ch,
+        conns_sem: _h2_sem_new(cfg.max_conns),
+        global_streams_sem: _h2_sem_new(cfg.max_global_streams),
+        drain_ch: channel(4, DropOldest),
+        stop_fanout_ch: channel(cfg.max_conns + 16, Fail),
+        stop_fanout_lk: stop_fanout_lk,
+        conn_done_ch: channel(cfg.max_conns + 16, Block),
+    })
+}
+
+/// Verifies TLS 1.3 (`tls_version == 772`) and negotiated ALPN `"h2"`.
+pub fn h2_server_verify_tls_alpn(sess: borrow TlsSession): Result[H2ServerErr, Int] with Foreign[Tls] {
+    if tls_version(sess) != 772 { return Err(H2ServerErr::TlsHandshakeFailed); }
+    var abuf = bytes_new(16);
+    let n = tls_alpn_into(sess, abuf);
+    let h2 = bytes_from_str("h2");
+    if n != 2 || !bytes_eq(abuf, 0, h2, 0, 2) { return Err(H2ServerErr::AlpnNotH2); }
+    Ok(772)
+}
+
+/// Verifies TLS 1.3, ALPN `"h2"`, and mTLS SPIFFE URI SAN authorization against `acl`.
+pub fn h2_server_verify_mtls_peer(sess: borrow TlsSession, acl: borrow SubjectTab, now_ms: Int): Result[H2ServerErr, Bytes] with Foreign[Tls] {
+    let _ = now_ms;
+    discard h2_server_verify_tls_alpn(sess)?;
+    var uri = bytes_new(512);
+    let un = tls_peer_uri_san_into(sess, uri);
+    if un <= 0 { return Err(H2ServerErr::UnauthorizedPeer); }
+    bytes_truncate(uri, un);
+    let who = match acl_tab_find(acl, uri) { Some(p) => p, None => { return Err(H2ServerErr::UnauthorizedPeer); } };
+    let pol = _h2_spiffe_policy();
+    let g = match acl_authorize_bit_tab(pol, acl, who, 1) { Ok(gr) => gr, Err(_) => { return Err(H2ServerErr::UnauthorizedPeer); } };
+    if !acl_check_tab(pol, acl, who, g, 1) { return Err(H2ServerErr::UnauthorizedPeer); }
+    Ok(uri)
+}
+
+/// Returns a cloned handle to `srv.drain_ch` so an owner can trigger drain after spawning the listener.
+pub fn h2_server_drain_ch(srv: borrow H2Server): Channel[Int] { srv.drain_ch.clone() }
+
+/// Signals `srv.drain_ch` and fans out `stop_ch` notifications to every active connection driver.
+pub fn h2_server_fanout_drain(srv: borrow H2Server): Int with Suspend {
+    discard send(srv.drain_ch, 1);
+    discard recv(srv.stop_fanout_lk);
+    var signaled = 0;
+    while true {
+        match try_recv(srv.stop_fanout_ch) {
+            None => { discard send(srv.stop_fanout_lk, 1); return signaled; },
+            Some(slot) => {
+                if try_recv(slot.exited_ch) is None {
+                    discard send(slot.stop_ch, 1);
+                    signaled = signaled + 1;
+                }
+            },
+        }
+    }
+    discard send(srv.stop_fanout_lk, 1);
+    signaled
+}
+
+/// Signals graceful shutdown on `srv`.
+pub fn h2_server_trigger_drain(srv: borrow H2Server) with Suspend {
+    discard h2_server_fanout_drain(srv);
+}
+
+/// Releases internal `H2Server` resources after serving finishes.
+pub fn h2_server_close(own srv: H2Server) with Suspend {
+    let H2Server { cfg, tls_ctx, acl_ch, conns_sem, global_streams_sem, drain_ch, stop_fanout_ch, stop_fanout_lk, conn_done_ch } = srv;
+    let _ = cfg; let _ = tls_ctx;
+    discard try_recv(acl_ch);
+    while try_recv(conns_sem) is Some(_) {}
+    while try_recv(global_streams_sem) is Some(_) {}
+    while try_recv(drain_ch) is Some(_) {}
+    while try_recv(stop_fanout_ch) is Some(_) {}
+    while try_recv(stop_fanout_lk) is Some(_) {}
+    while try_recv(conn_done_ch) is Some(_) {}
+}
+
+fn _h2_handshake_tls(s: borrow TlsSession, conn: borrow Conn, dctx: borrow _H2DriverCtx, h2c: var H2Conn): Bool with Foreign[Tls], Net, Suspend, Clock {
+    if tls_accept(conn, s, dctx.cfg.io_timeout_ms) is Err(_) { return false; }
+    match dctx.cfg.transport_mode {
+        H2TransportMode::MtlsSpiffe => {
+            let tab = recv(dctx.acl_ch);
+            let vr = h2_server_verify_mtls_peer(s, tab, monotonic_ms());
+            discard send(dctx.acl_ch, tab);
+            match vr {
+                Ok(uri) => {
+                    vec_clear(h2c.spiffe_v);
+                    var si = 0; while si < bytes_len(uri) { vec_push(h2c.spiffe_v, bytes_get(uri, si)); si = si + 1; }
+                    true
+                },
+                Err(_) => false,
+            }
+        },
+        _ => h2_server_verify_tls_alpn(s) is Ok(_),
+    }
+}
+
+fn _h2_release_stream_permits(h2c: borrow H2Conn, sem: Channel[Int], held: var Int) with Suspend {
+    while held > h2c.open_stream_count { discard send(sem, 1); held = held - 1; }
+}
+
+fn _h2_find_rx_ch(map_ch: Channel[_H2StreamChEntry], map_n: Int, sid: Int): Option[Channel[Bytes]] with Suspend {
+    let tgt_ch: Channel[Channel[Bytes]] = channel(1, Fail);
+    var i = 0;
+    while i < map_n {
+        let ent = recv(map_ch);
+        if ent.sid == sid { discard send(tgt_ch, ent.data_ch.clone()); }
+        discard send(map_ch, ent);
+        i = i + 1;
+    }
+    try_recv(tgt_ch)
+}
+
+fn _h2_try_deliver_rx(h2c: var H2Conn, io: borrow _H2ConnIO, map_n: Int, idx: Int, blocked: var Vec[Int]): Int with Suspend {
+    let sid = h2_conn_rx_sid_at(h2c, idx);
+    if h2_vec_contains_int(blocked, sid) { return idx + 1; }
+    match _h2_find_rx_ch(io.map_ch, map_n, sid) {
+        None => { h2_conn_drop_rx_at(h2c, idx); idx },
+        Some(dch) => {
+            let buf = h2_conn_peek_rx_at(h2c, idx);
+            if send(dch, buf) is Ok(_) { h2_conn_drop_rx_at(h2c, idx); idx }
+            else { vec_push(blocked, sid); idx + 1 }
+        },
+    }
+}
+
+fn _h2_flush_pending_rx(h2c: var H2Conn, io: borrow _H2ConnIO, map_n: Int) with Suspend {
+    var blocked: Vec[Int] = [];
+    var idx = 0;
+    while idx < h2_conn_rx_count(h2c) {
+        idx = _h2_try_deliver_rx(h2c, io, map_n, idx, blocked);
+    }
+}
+
+fn _h2_forward_reqs_and_rx(h2c: var H2Conn, dctx: borrow _H2DriverCtx, io: borrow _H2ConnIO, held: var Int, map_n: var Int, out_wire: var Bytes) with Suspend {
+    while true {
+        match h2_conn_take_req(h2c, io.tx_out_ch.clone()) {
+            None => { break; },
+            Some(req) => {
+                if try_recv(dctx.global_streams_sem) is Some(_) {
+                    held = held + 1;
+                    discard send(io.map_ch, _H2StreamChEntry { sid: req.stream_id, data_ch: req.rx.data_ch.clone(), credit_ch: req.rx.credit_ch.clone(), state_ch: req.rx.state_ch.clone() });
+                    map_n = map_n + 1;
+                    discard send(dctx.req_ch, req);
+                } else {
+                    let sid = req.stream_id;
+                    discard h2_encode_rst_stream(out_wire, sid, H2_ERR_REFUSED_STREAM);
+                    h2_conn_close_stream_local(h2c, sid);
+                }
+            },
+        }
+    }
+    let mn = map_n + 0;
+    _h2_flush_pending_rx(h2c, io, mn);
+}
+
+fn _h2_close_rx_entry(ent: borrow _H2StreamChEntry) with Suspend {
+    discard send(ent.data_ch, bytes_new(0));
+    let sv = recv(ent.state_ch);
+    discard send(ent.state_ch, sv | 1);
+}
+
+fn _h2_collect_rx_credits(h2c: var H2Conn, io: borrow _H2ConnIO, map_n: var Int, out_wire: var Bytes) with Suspend {
+    let total = map_n + 0;
+    var i = 0;
+    while i < total {
+        let ent = recv(io.map_ch);
+        let sid = ent.sid;
+        let cch = ent.credit_ch.clone();
+        while try_recv(cch) is Some(inc) {
+            if inc > 0 { h2_conn_replenish_rx_credit(h2c, sid, inc, out_wire); }
+        }
+        if h2_conn_stream_state(h2c, sid) is Closed {
+            _h2_close_rx_entry(ent);
+            map_n = map_n - 1;
+        } else { discard send(io.map_ch, ent); }
+        i = i + 1;
+    }
+}
+
+fn _h2_track_one_hdr(h2c: var H2Conn, hdr: borrow H2FrameHeader, now_ms: Int) {
+    if hdr.stream_id <= 0 { return {}; }
+    if hdr.frame_type == H2_DATA && hdr.length > 0 { discard h2_conn_consume_send_window(h2c, hdr.stream_id, hdr.length, now_ms); }
+    let is_end = (hdr.frame_type == H2_DATA || hdr.frame_type == H2_HEADERS) && (hdr.flags & H2_FLAG_END_STREAM) != 0;
+    if is_end || hdr.frame_type == H2_RST_STREAM { h2_conn_close_stream_local(h2c, hdr.stream_id); }
+}
+
+fn _h2_track_outbound_wire(h2c: var H2Conn, buf: borrow Bytes, now_ms: Int) {
+    let total = bytes_len(buf);
+    var pos = 0;
+    while pos + 9 <= total {
+        match h2_frame_decode_header(buf, pos, h2c.cfg.max_frame_size) {
+            Err(_) => { return {}; },
+            Ok(hdr) => {
+                if pos + 9 + hdr.length > total { return {}; }
+                _h2_track_one_hdr(h2c, hdr, now_ms);
+                pos = pos + 9 + hdr.length;
+            },
+        }
+    }
+}
+
+fn _h2_flush_tls(c: borrow Conn, s: borrow TlsSession, h2c: var H2Conn, io: borrow _H2ConnIO, out_wire: var Bytes, timeout_ms: Int): Bool with Foreign[Tls], Net, Suspend, Clock {
+    let now_ms = monotonic_ms();
+    var batch = bytes_with_cap(bytes_len(out_wire) + 1024);
+    if bytes_len(out_wire) > 0 { bytes_push_copy(batch, out_wire, 0, bytes_len(out_wire)); bytes_clear(out_wire); }
+    var cnt = 0;
+    while cnt < 64 {
+        match try_recv(io.tx_out_ch) {
+            None => { break; },
+            Some(pkt) => { _h2_track_outbound_wire(h2c, pkt, now_ms); bytes_push_copy(batch, pkt, 0, bytes_len(pkt)); cnt = cnt + 1; },
+        }
+    }
+    if bytes_len(batch) == 0 { return true; }
+    h2_flush_tls_record(c, s, batch, timeout_ms) is Ok(_)
+}
+
+fn _h2_flush_plain(c: borrow Conn, h2c: var H2Conn, io: borrow _H2ConnIO, out_wire: var Bytes, timeout_ms: Int): Bool with Net, Suspend, Clock {
+    let now_ms = monotonic_ms();
+    var parts = vb_new(65536);
+    if bytes_len(out_wire) > 0 { discard vb_push(parts, out_wire); bytes_clear(out_wire); }
+    var cnt = 0;
+    while cnt < 64 {
+        match try_recv(io.tx_out_ch) {
+            None => { break; },
+            Some(pkt) => {
+                _h2_track_outbound_wire(h2c, pkt, now_ms);
+                if !vb_push(parts, pkt) {
+                    if h2_flush_cleartext_parts(c, parts, timeout_ms) is Err(_) { return false; }
+                    parts = vb_new(65536);
+                    discard vb_push(parts, pkt);
+                }
+                cnt = cnt + 1;
+            },
+        }
+    }
+    if vb_len(parts) == 0 { return true; }
+    h2_flush_cleartext_parts(c, parts, timeout_ms) is Ok(_)
+}
+
+fn _h2_cancel_remaining_streams(h2c: var H2Conn, out_wire: var Bytes) {
+    while vec_len(h2c.stream_sids) > 0 {
+        let sid = h2c.stream_sids[0];
+        discard h2_encode_rst_stream(out_wire, sid, H2_ERR_CANCEL);
+        h2_conn_close_stream_local(h2c, sid);
+    }
+}
+
+fn _h2_drain_tick(h2c: var H2Conn, stop_ch: Channel[Int], budget_ms: Int, out_wire: var Bytes, stats: var H2DrainStats, drain_t0: var Int): Int with Suspend, Clock {
+    let now = monotonic_ms();
+    if h2c.goaway_phase == 0 && try_recv(stop_ch) is Some(_) {
+        drain_t0 = now;
+        stats.active_at_start = h2c.open_stream_count;
+        discard h2_conn_begin_drain_phase1(h2c, bytes_from_str("CMDRN001"), out_wire);
+        return 0;
+    }
+    if h2c.goaway_phase == 1 && now - drain_t0 >= 1000 {
+        let open_cnt = h2c.open_stream_count;
+        discard h2_conn_advance_drain_phase2(h2c, bytes_from_str("CMDRN001"), open_cnt, out_wire);
+        return 0;
+    }
+    if h2c.goaway_phase == 2 {
+        stats.phase2_last_peer_sid = h2c.last_peer_sid;
+        if h2c.open_stream_count == 0 {
+            stats.completed_cleanly = true;
+            if stats.phase1_ping_rtt_ms == 0 { stats.phase1_ping_rtt_ms = now - drain_t0; }
+            return 1;
+        }
+        if now - drain_t0 >= budget_ms {
+            _h2_cancel_remaining_streams(h2c, out_wire);
+            stats.completed_cleanly = false;
+            return 1;
+        }
+    }
+    0
+}
+
+fn _h2_wait_ms(h2c: borrow H2Conn): Int {
+    if h2c.open_stream_count > 0 || h2c.goaway_phase > 0 { return 2; }
+    20
+}
+
+fn _h2_loop_tls(c: borrow Conn, s: borrow TlsSession, dctx: borrow _H2DriverCtx, h2c: var H2Conn): H2DrainStats with Foreign[Tls], Net, Suspend, Clock {
+    var stats = H2DrainStats { active_at_start: 0, phase1_ping_rtt_ms: 0, phase2_last_peer_sid: 0, completed_cleanly: true };
+    var out_wire = bytes_with_cap(1024); var out_reqs = vb_new(256); var rbuf = bytes_new(16384);
+    let io = _H2ConnIO { tx_out_ch: channel(128, Block), map_ch: channel(h2c.max_streams + 4, Block) };
+    var map_n = 0; var held = 0; var drain_t0 = 0;
+    while true {
+        if _h2_drain_tick(h2c, dctx.stop_ch, dctx.cfg.drain_budget_ms, out_wire, stats, drain_t0) != 0 { break; }
+        let mn = map_n + 0;
+    _h2_flush_pending_rx(h2c, io, mn);
+        _h2_collect_rx_credits(h2c, io, map_n, out_wire);
+        if !_h2_flush_tls(c, s, h2c, io, out_wire, dctx.cfg.io_timeout_ms) { break; }
+        _h2_release_stream_permits(h2c, dctx.global_streams_sem, held);
+        let wait_ms = _h2_wait_ms(h2c);
+        match tls_recv(c, s, rbuf, wait_ms) {
+            Ok(n) => {
+                let sr = h2_conn_step_wire_chunk(h2c, bd_sub(rbuf, 0, n), monotonic_ms(), out_wire, out_reqs);
+                _h2_forward_reqs_and_rx(h2c, dctx, io, held, map_n, out_wire);
+                discard _h2_flush_tls(c, s, h2c, io, out_wire, dctx.cfg.io_timeout_ms);
+                if sr is Err(_) { break; }
+            },
+            Err(TlsError::Timeout) => { discard h2_conn_evict_stalled(h2c, monotonic_ms(), out_wire); },
+            Err(_) => { break; },
+        }
+    }
+    _h2_cancel_remaining_streams(h2c, out_wire);
+    _h2_collect_rx_credits(h2c, io, map_n, out_wire);
+    discard _h2_flush_tls(c, s, h2c, io, out_wire, 500);
+    _h2_release_stream_permits(h2c, dctx.global_streams_sem, held);
+    stats
+}
+
+fn _h2_loop_plain(c: borrow Conn, dctx: borrow _H2DriverCtx, h2c: var H2Conn): H2DrainStats with Net, Suspend, Clock {
+    var stats = H2DrainStats { active_at_start: 0, phase1_ping_rtt_ms: 0, phase2_last_peer_sid: 0, completed_cleanly: true };
+    var out_wire = bytes_with_cap(1024); var out_reqs = vb_new(256); var rbuf = bytes_new(16384);
+    let io = _H2ConnIO { tx_out_ch: channel(128, Block), map_ch: channel(h2c.max_streams + 4, Block) };
+    var map_n = 0; var held = 0; var drain_t0 = 0;
+    while true {
+        if _h2_drain_tick(h2c, dctx.stop_ch, dctx.cfg.drain_budget_ms, out_wire, stats, drain_t0) != 0 { break; }
+        let mn = map_n + 0;
+    _h2_flush_pending_rx(h2c, io, mn);
+        _h2_collect_rx_credits(h2c, io, map_n, out_wire);
+        if !_h2_flush_plain(c, h2c, io, out_wire, dctx.cfg.io_timeout_ms) { break; }
+        _h2_release_stream_permits(h2c, dctx.global_streams_sem, held);
+        let wait_ms = _h2_wait_ms(h2c);
+        net_deadline(wait_ms); let rr = tcp_read(c, rbuf, 0, 16384); net_deadline(0);
+        match rr {
+            Ok(n) => {
+                if n <= 0 { break; }
+                let sr = h2_conn_step_wire_chunk(h2c, bd_sub(rbuf, 0, n), monotonic_ms(), out_wire, out_reqs);
+                _h2_forward_reqs_and_rx(h2c, dctx, io, held, map_n, out_wire);
+                discard _h2_flush_plain(c, h2c, io, out_wire, dctx.cfg.io_timeout_ms);
+                if sr is Err(_) { break; }
+            },
+            Err(IoError::TimedOut) => { discard h2_conn_evict_stalled(h2c, monotonic_ms(), out_wire); },
+            Err(_) => { break; },
+        }
+    }
+    _h2_cancel_remaining_streams(h2c, out_wire);
+    _h2_collect_rx_credits(h2c, io, map_n, out_wire);
+    discard _h2_flush_plain(c, h2c, io, out_wire, 500);
+    _h2_release_stream_permits(h2c, dctx.global_streams_sem, held);
+    stats
+}
+
+fn _h2_conn_driver(own conn: Conn, dctx: _H2DriverCtx) with Foreign[Tls], Net, Suspend, Clock {
+    var stats = H2DrainStats { active_at_start: 0, phase1_ping_rtt_ms: 0, phase2_last_peer_sid: 0, completed_cleanly: true };
+    match h2_conn_driver_new(dctx.cfg, monotonic_ms()) {
+        Err(_) => {},
+        Ok(h2c_init) => {
+            var h2c = h2c_init;
+            let tls: Option[TlsSession] = match dctx.cfg.transport_mode {
+                H2TransportMode::CleartextTrustedMesh => None,
+                _ => tls_session_new(dctx.tls_ctx, ""),
+            };
+            match tls {
+                Some(s) => {
+                    if _h2_handshake_tls(s, conn, dctx, h2c) { stats = _h2_loop_tls(conn, s, dctx, h2c); }
+                    discard tls_shutdown_send(conn, s, 200);
+                    discard s.close();
+                },
+                None => {
+                    if dctx.cfg.transport_mode is CleartextTrustedMesh { stats = _h2_loop_plain(conn, dctx, h2c); }
+                },
+            }
+        },
+    }
+    discard conn.close();
+    discard send(dctx.exited_ch, 1);
+    discard send(dctx.conns_sem, 1);
+    discard send(dctx.conn_done_ch, stats);
+}
+
+fn _h2_prune_stop_fanout(stop_fanout_ch: Channel[_H2StopSlot], cap: Int) with Suspend {
+    let keep_ch: Channel[_H2StopSlot] = channel(cap, Fail);
+    while true {
+        match try_recv(stop_fanout_ch) {
+            None => { break; },
+            Some(slot) => {
+                if try_recv(slot.exited_ch) is None { discard send(keep_ch, slot); }
+            },
+        }
+    }
+    while true {
+        match try_recv(keep_ch) {
+            None => { break; },
+            Some(slot) => { discard send(stop_fanout_ch, slot); },
+        }
+    }
+}
+
+fn _h2_push_stop_slot(srv: borrow H2Server, stop_ch: Channel[Int], exited_ch: Channel[Int]): Bool with Suspend {
+    discard recv(srv.stop_fanout_lk);
+    let slot = _H2StopSlot { stop_ch: stop_ch.clone(), exited_ch: exited_ch.clone() };
+    var pushed = send(srv.stop_fanout_ch, slot) is Ok(_);
+    if !pushed {
+        _h2_prune_stop_fanout(srv.stop_fanout_ch, srv.cfg.max_conns + 16);
+        let slot2 = _H2StopSlot { stop_ch: stop_ch.clone(), exited_ch: exited_ch.clone() };
+        pushed = send(srv.stop_fanout_ch, slot2) is Ok(_);
+    }
+    discard send(srv.stop_fanout_lk, 1);
+    pushed
+}
+
+fn _h2_spawn_conn(srv: borrow H2Server, own conn: Conn, req_ch: Channel[H2StreamReq]): Bool with Foreign[Tls], Net, Suspend, Spawn, Clock {
+    if try_recv(srv.conns_sem) is None { discard conn.close(); return false; }
+    let stop_ch: Channel[Int] = channel(1, DropOldest);
+    let exited_ch: Channel[Int] = channel(1, DropOldest);
+    if !_h2_push_stop_slot(srv, stop_ch, exited_ch) {
+        discard conn.close(); discard send(srv.conns_sem, 1); return false;
+    }
+    let dctx = _H2DriverCtx {
+        cfg: srv.cfg, tls_ctx: srv.tls_ctx, acl_ch: srv.acl_ch.clone(),
+        conns_sem: srv.conns_sem.clone(), global_streams_sem: srv.global_streams_sem.clone(),
+        stop_ch: stop_ch, exited_ch: exited_ch, req_ch: req_ch, conn_done_ch: srv.conn_done_ch.clone(),
+    };
+    discard spawn _h2_conn_driver(conn, dctx);
+    true
+}
+
+/// Accepts one connection on `l` within `timeout_ms` and spawns its `_h2_conn_driver` riverflow.
+pub fn h2_server_accept_one(srv: borrow H2Server, l: borrow Listener, req_ch: Channel[H2StreamReq], timeout_ms: Int): Result[H2ServerErr, Bool] with Foreign[Tls], Net, Suspend, Spawn, Clock {
+    if try_recv(srv.drain_ch) is Some(_) { return Ok(false); }
+    net_deadline(timeout_ms); let ar = tcp_accept(l); net_deadline(0);
+    match ar {
+        Ok(c) => if _h2_spawn_conn(srv, c, req_ch) { Ok(true) } else { Err(H2ServerErr::Closed) },
+        Err(IoError::TimedOut) => Ok(false),
+        Err(_) => Err(H2ServerErr::Closed),
+    }
+}
+
+fn _h2_drain_wait_all(conn_done_ch: Channel[H2DrainStats], spawned: Int, finished_in: Int): H2DrainStats with Suspend {
+    var agg = H2DrainStats { active_at_start: 0, phase1_ping_rtt_ms: 0, phase2_last_peer_sid: 0, completed_cleanly: true };
+    var finished = finished_in;
+    while finished < spawned {
+        let st = recv(conn_done_ch);
+        agg.active_at_start = agg.active_at_start + st.active_at_start;
+        if st.phase1_ping_rtt_ms > agg.phase1_ping_rtt_ms { agg.phase1_ping_rtt_ms = st.phase1_ping_rtt_ms; }
+        if st.phase2_last_peer_sid > agg.phase2_last_peer_sid { agg.phase2_last_peer_sid = st.phase2_last_peer_sid; }
+        if !st.completed_cleanly { agg.completed_cleanly = false; }
+        finished = finished + 1;
+    }
+    agg
+}
+
+/// Binds `port`, accepts connections until drained, fans out 2-phase `GOAWAY+PING`, and returns aggregate `H2DrainStats`.
+pub fn h2_server_listen_and_serve(srv: borrow H2Server, port: Int, req_ch: Channel[H2StreamReq], ready_ch: Channel[Int]): Result[H2ServerErr, H2DrainStats] with Foreign[Tls], Net, Suspend, Spawn, Clock {
+    let l = match tcp_listen(port) { Ok(lh) => lh, Err(_) => { return Err(H2ServerErr::BindFailed); } };
+    discard send(ready_ch, 1);
+    var spawned = 0; var finished = 0;
+    while try_recv(srv.drain_ch) is None {
+        while try_recv(srv.conn_done_ch) is Some(_) { finished = finished + 1; }
+        net_deadline(25); let ar = tcp_accept(l); net_deadline(0);
+        match ar {
+            Ok(c) => { if _h2_spawn_conn(srv, c, req_ch.clone()) { spawned = spawned + 1; } },
+            Err(IoError::TimedOut) => {},
+            Err(_) => { break; },
+        }
+    }
+    discard l.close();
+    discard h2_server_fanout_drain(srv);
+    Ok(_h2_drain_wait_all(srv.conn_done_ch, spawned, finished))
+}

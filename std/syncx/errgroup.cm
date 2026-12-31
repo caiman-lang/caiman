@@ -1,0 +1,60 @@
+// std/syncx/errgroup.cm: Structured bounded fan-out with sibling CancelToken propagation and full drain (B-2497).
+import std.ctx.ctx;
+import types;
+
+/// Creates an unbounded `ErrGroup` whose child `CancelScope` derives from `parent_ctx`.
+pub fn errgroup_new[E](parent_ctx: borrow Context): Result[SyncxErr, ErrGroup[E]] {
+    Ok(__syncx_eg_new(parent_ctx, 0))
+}
+
+/// Creates a bounded `ErrGroup` permitting at most `max_concurrency` active workers.
+pub fn errgroup_with_limit[E](parent_ctx: borrow Context, max_concurrency: Int): Result[SyncxErr, ErrGroup[E]] {
+    if max_concurrency < 1 {
+        return Err(SyncxErr::InvalidConfig);
+    }
+    Ok(__syncx_eg_new(parent_ctx, max_concurrency))
+}
+
+/// Returns the group's child `Context` cancelled as soon as any sibling fails.
+pub fn errgroup_ctx[E](eg: borrow ErrGroup[E]): Context {
+    __syncx_eg_ctx(eg)
+}
+
+/// Acquires a bounded worker slot (`EgWorker`), failing fast with `Canceled` if a sibling already failed.
+pub fn errgroup_checkout[E](eg: borrow ErrGroup[E]): Result[SyncxErr, EgWorker[E]] with Suspend, Clock {
+    let gctx = __syncx_eg_ctx(eg);
+    ctx_check(gctx)?;
+    while true {
+        match __syncx_eg_checkout(eg) {
+            Ok(w) => { return Ok(w); },
+            Err(SyncxErr::Full) => {
+                let sch = __syncx_eg_sem_chan(eg);
+                select {
+                    _ <- recv(sch) => {},
+                    ce <- ctx_done(gctx) => {
+                        let se: SyncxErr = convert(ce);
+                        return Err(se);
+                    },
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+    }
+    Err(SyncxErr::Canceled)
+}
+
+/// Marks a worker slot as completed successfully.
+pub fn eg_worker_ok[E](own w: EgWorker[E]) {
+    __syncx_eg_ok(w);
+}
+
+/// Records the first worker failure `err` and cancels all sibling riverflows via the group `CancelToken`.
+pub fn eg_worker_fail[E](own w: EgWorker[E], err: E) {
+    __syncx_eg_fail(w, err);
+}
+
+/// Waits until all checked-out workers have completed or unwound (`active == 0`), then returns the first error or `Ok(())`.
+pub fn errgroup_wait[E](eg: borrow ErrGroup[E]): Result[E, Unit] with Suspend {
+    discard recv(__syncx_eg_wait_chan(eg));
+    __syncx_eg_wait(eg)
+}

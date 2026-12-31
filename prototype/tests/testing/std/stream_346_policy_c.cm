@@ -1,0 +1,197 @@
+// Lane 346 (B-995): a model test. 5,000 LCG events (seed 346, out-of-order jitter up to twice the lateness, a
+// far-future event every 97th) go through std/stream.cm and through a naive reference written here: every applied
+// event is kept in an array, linked to the previous event of its key, and every query walks the whole chain of its
+// key. Eviction is the plain rule of the note (idle means last_ts + idle_ms < watermark). Three configurations.
+// The mismatch count over the class, the features, the lateness, every counter and the key set must be 0.
+import std.data;
+import std.stream;
+
+fn mk(window: Int, bucket: Int, late: Int, idle: Int, keys: Int, sweep: Int, vel: Int): SeCfg {
+    SeCfg { window_ms: window, bucket_ms: bucket, lateness_ms: late, idle_ms: idle, max_ahead_ms: 3600000,
+            max_keys: keys, sweep_every: sweep, vel_n: vel, out_min_events: 5, out_min_amount: 20000,
+            out_factor: 5, cooldown_ms: 60000 }
+}
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// ctr: 0 read, 1 applied, 2 late, 3 future, 4 bad, 5 refused, 6 evicted, 7 sweeps, 8 events since the sweep,
+// 9 max_ts (-1 none), 10 applied events stored, 11 alerts of rule set A.
+fn ref_sweep(c: borrow SeCfg, ctr: var Vec[Int], last: var Bytes, lts: var Bytes, alr: var Bytes): Int {
+    ctr[7] = ctr[7] + 1;
+    ctr[8] = 0;
+    if ctr[9] < 0 { return 0; }
+    let w = ctr[9] - c.lateness_ms;
+    var dead = vi_new(mi_len(lts) + 1);
+    var i = 0;
+    while i < mi_len(lts) {
+        let k = mi_key_at(lts, i);
+        if mi_get_or(lts, k, 0) + c.idle_ms < w { discard vi_push(dead, k); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vi_len(dead) {
+        let k = vi_get(dead, i);
+        discard mi_remove(lts, k);
+        discard mi_remove(last, k);
+        discard mi_remove(alr, k);
+        ctr[6] = ctr[6] + 1;
+        i = i + 1;
+    }
+    0
+}
+
+// out: 0 class, 1 wcount, 2 wsum, 3 pcount, 4 psum, 5 since_a, 6 behind_ms.
+fn ref_apply(c: borrow SeCfg, ctr: var Vec[Int], ev: var Vec[Int], last: var Bytes, lts: var Bytes, alr: var Bytes,
+             out: var Vec[Int], key: Int, ts: Int, amt: Int): Int {
+    if ctr[8] >= c.sweep_every { discard ref_sweep(c, ctr, last, lts, alr); }
+    ctr[0] = ctr[0] + 1;
+    ctr[8] = ctr[8] + 1;
+    out[0] = 0;
+    if ctr[9] >= 0 && ts > ctr[9] + c.max_ahead_ms {
+        ctr[3] = ctr[3] + 1;
+        out[0] = 3;
+        return out[0];
+    }
+    if ctr[9] >= 0 && ts < ctr[9] - c.lateness_ms {
+        ctr[2] = ctr[2] + 1;
+        out[0] = 2;
+        out[6] = ctr[9] - c.lateness_ms - ts;
+        return out[0];
+    }
+    if !mi_has(lts, key) {
+        if mi_len(lts) >= c.max_keys { discard ref_sweep(c, ctr, last, lts, alr); }
+        if mi_len(lts) >= c.max_keys {
+            ctr[5] = ctr[5] + 1;
+            out[0] = 5;
+            return out[0];
+        }
+        discard mi_put(lts, key, ts);
+        discard mi_put(last, key, 0 - 1);
+        discard mi_put(alr, key, 0 - 1);
+    }
+    let b = ts / c.bucket_ms;
+    let wb = c.window_ms / c.bucket_ms;
+    var wc = 1;
+    var ws = amt;
+    var pc = 0;
+    var ps = 0;
+    var j = mi_get_or(last, key, 0 - 1);
+    while j >= 0 {
+        pc = pc + 1;
+        ps = ps + ev[4 * j + 1];
+        let bj = ev[4 * j + 3];
+        if bj >= b - wb + 1 && bj <= b {
+            wc = wc + 1;
+            ws = ws + ev[4 * j + 1];
+        }
+        j = ev[4 * j + 2];
+    }
+    let la = mi_get_or(alr, key, 0 - 1);
+    out[0] = 1;
+    out[1] = wc;
+    out[2] = ws;
+    out[3] = pc;
+    out[4] = ps;
+    out[5] = if la < 0 { 1152921504606846976 } else { ts - la };
+    let n = ctr[10];
+    ev[4 * n] = ts;
+    ev[4 * n + 1] = amt;
+    ev[4 * n + 2] = mi_get_or(last, key, 0 - 1);
+    ev[4 * n + 3] = b;
+    ctr[10] = n + 1;
+    discard mi_put(last, key, n);
+    let prev_ts = mi_get_or(lts, key, 0);
+    discard mi_put(lts, key, if ts > prev_ts { ts } else { prev_ts });
+    if ts > ctr[9] { ctr[9] = ts; }
+    ctr[1] = ctr[1] + 1;
+    out[0]
+}
+
+fn run_model(c: borrow SeCfg, st: var Bytes, n: Int, nkeys: Int, seed0: Int): Int {
+    var ctr = vec_fill(16, 0);
+    ctr[9] = 0 - 1;
+    var ev = vec_fill(4 * n + 8, 0);
+    var out = vec_fill(8, 0);
+    var last = mi_new(nkeys + 8);
+    var lts = mi_new(nkeys + 8);
+    var alr = mi_new(nkeys + 8);
+    var seed = seed0;
+    var base = 1000000;
+    var mism = 0;
+    var i = 0;
+    while i < n {
+        seed = lcg(seed);
+        base = base + (seed / 65536) % 1500;
+        seed = lcg(seed);
+        let key = 1 + (seed / 65536) % nkeys;
+        seed = lcg(seed);
+        let amt = 100 + (seed / 65536) % 30000;
+        seed = lcg(seed);
+        var ts = base - (seed / 8) % (2 * c.lateness_ms + 1);
+        if ts < 0 { ts = 0; }
+        if i % 97 == 96 { ts = base + c.max_ahead_ms + 7; }
+        let o = se_apply(c, st, Ev { key: key, ts: ts, amount: amt }, i + 1);
+        discard ref_apply(c, ctr, ev, last, lts, alr, out, key, ts, amt);
+        if o.cls != out[0] { mism = mism + 1; }
+        if o.cls == 2 && o.behind_ms != out[6] { mism = mism + 1; }
+        if o.cls == 1 && out[0] == 1 {
+            if o.feat.wcount != out[1] || o.feat.wsum != out[2] { mism = mism + 1; }
+            if o.feat.pcount != out[3] || o.feat.psum != out[4] { mism = mism + 1; }
+            if o.feat.since_a != out[5] || o.feat.amount != amt { mism = mism + 1; }
+            let score = (if out[1] >= c.vel_n { 60 } else { 0 })
+                + (if out[3] >= c.out_min_events && amt >= c.out_min_amount && amt * out[3] > c.out_factor * out[4] { 50 } else { 0 });
+            let mine = se_decide_v1(c, o.feat);
+            if mine != score { mism = mism + 1; }
+            if score >= 50 && out[5] >= c.cooldown_ms {
+                discard mi_put(alr, key, ts);
+                ctr[11] = ctr[11] + 1;
+            }
+            if se_alert_ok_v1(c, o.feat, mine) { se_mark_alert(st, key, 0, ts); }
+        }
+        i = i + 1;
+    }
+    var k = 0;
+    while k < 8 { if se_stat(st, k) != ctr[k] { mism = mism + 1; } k = k + 1; }
+    if se_stat(st, 8) != ctr[11] { mism = mism + 1; }
+    if se_stat(st, 9) != 0 || se_stat(st, 10) != 0 { mism = mism + 1; }
+    if se_keys(st) != mi_len(lts) { mism = mism + 1; }
+    var q = 1;
+    while q <= nkeys {
+        if se_has(st, q) != mi_has(lts, q) { mism = mism + 1; }
+        q = q + 1;
+    }
+    if se_resume(st) != n { mism = mism + 1; }
+    mism
+}
+
+test "model A: no eviction, a roomy table, a one-minute window" {
+    let c = mk(60000, 10000, 60000, 1099511627776, 64, 100, 5);
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_model(c, st, 1000, 40, 346) == 0;
+    check se_stat(st, 1) > 400;
+    check se_stat(st, 2) > 15;
+    check se_stat(st, 3) > 5;
+    check se_stat(st, 8) > 1;
+    check se_stat(st, 6) == 0;
+}
+
+test "model B: short idle time, 16 rows for 40 keys: evictions, sweeps and refusals" {
+    let c = mk(30000, 5000, 20000, 30000, 16, 50, 3);
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_model(c, st, 1000, 40, 346) == 0;
+    check se_stat(st, 6) > 5;
+    check se_stat(st, 7) > 10;
+    check se_stat(st, 5) > 0;
+    check se_stat(st, 2) > 15;
+}
+
+test "model C: 24 rows for 60 keys, a 100 s window with 25 s buckets" {
+    let c = mk(100000, 25000, 50000, 200000, 24, 24, 4);
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_model(c, st, 1000, 60, 346) == 0;
+    check se_stat(st, 5) > 0;
+    check se_stat(st, 3) > 5;
+}

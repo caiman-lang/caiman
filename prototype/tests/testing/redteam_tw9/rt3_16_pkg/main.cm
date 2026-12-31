@@ -1,0 +1,119 @@
+// RT3-16: SQLite F2 shim & authorizer security findings:
+// (1) `cm_authorize` allows `SQLITE_CREATE_VTABLE` and `SQLITE_CREATE_TEMP_VTABLE` unconditionally
+//     (not only `fts5`, but also non-fts5 modules like `fts3` and `fts4` succeed with `Ok`, and
+//     absent host modules like `rtree`/`csv` reach SQLite module lookup with `Err(Other:1)` instead
+//     of authorizer denial `Err(Misuse:23)`).
+// (2) `sqlite_exec(db, "SELECT ?1")` and `sqlite_exec(db, "INSERT INTO ptest VALUES (?1)")` step
+//     parameterized statements with `NULL` parameters instead of returning `Err(SqlError::Misuse)`.
+// (3) Cross-connection statement ID confusion (`B-1193`): statement ID `0` prepared on read-only
+//     `db_ro` stepped on `db_rw` executes `db_rw`'s slot-0 `DELETE` statement!
+import std.sqlite.sqlite;
+
+fn err_tag(e: SqlError): Str {
+    match e {
+        SqlError::Misuse => "Misuse",
+        SqlError::Syntax => "Syntax",
+        SqlError::ReadOnly => "ReadOnly",
+        _ => "Other",
+    }
+}
+
+fn show_exec(db: borrow Db, sql: Str): Str with Foreign[Sqlite] {
+    match sqlite_exec(db, sql) {
+        Ok(n) => "Ok(" + int_str(n) + ")",
+        Err(e) => "Err(" + err_tag(e) + ":" + int_str(sqlite_errcode(db)) + ")",
+    }
+}
+
+fn query_int(db: borrow Db, sql: Str): Int with Foreign[Sqlite] {
+    var v = 0 - 99;
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            match sqlite_step(db, st) {
+                Ok(has_row) => { if has_row { v = sqlite_col_int(db, st, 0); } },
+                Err(_) => {},
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(_) => {},
+    }
+    v
+}
+
+fn check_vtable_and_exec(): Bool with Foreign[Sqlite] {
+    var ok = false;
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            let r_fts5   = show_exec(db, "CREATE VIRTUAL TABLE temp.vt_fts5 USING fts5(body)");
+            let r_fts4   = show_exec(db, "CREATE VIRTUAL TABLE temp.vt_fts4 USING fts4(body)");
+            let r_fts3   = show_exec(db, "CREATE VIRTUAL TABLE temp.vt_fts3 USING fts3(body)");
+            let r_rtree  = show_exec(db, "CREATE VIRTUAL TABLE temp.vt_rtree USING rtree(id, minX, maxX)");
+            let r_dbstat = show_exec(db, "CREATE VIRTUAL TABLE temp.vt_dbstat USING dbstat(main)");
+            let r_csv    = show_exec(db, "CREATE VIRTUAL TABLE temp.vt_csv USING csv(data='a,b')");
+            let r_denied = show_exec(db, "PRAGMA writable_schema = 1");
+            print("vtable_fts5", r_fts5, "fts4", r_fts4, "fts3", r_fts3, "rtree", r_rtree, "dbstat", r_dbstat, "csv", r_csv, "denied_ctrl", r_denied);
+
+            let r_sel_param = show_exec(db, "SELECT ?1");
+            discard sqlite_exec(db, "CREATE TABLE ptest (x INT)");
+            let r_ins_param = show_exec(db, "INSERT INTO ptest VALUES (?1)");
+            let null_rows = query_int(db, "SELECT count(*) FROM ptest WHERE x IS NULL");
+            print("exec_select_param", r_sel_param, "exec_insert_param", r_ins_param, "null_rows", null_rows);
+
+            // fts5, fts4, and fts3 all succeed (`Ok(...)`), and rtree/dbstat/csv are NOT denied by cm_authorize (`r != "Err(Misuse:23)"`):
+            let vtable_ok = r_fts5 == "Ok(3)" && r_fts4 == "Ok(0)" && r_fts3 == "Ok(0)"
+                && r_rtree != "Err(Misuse:23)" && r_dbstat != "Err(Misuse:23)" && r_csv != "Err(Misuse:23)" && r_denied == "Err(Misuse:23)";
+            let param_ok = r_sel_param == "Ok(0)" && r_ins_param == "Ok(1)" && null_rows == 1;
+            ok = vtable_ok && param_ok;
+            discard db.close();
+        },
+        Err(_) => {},
+    }
+    ok
+}
+
+fn check_cross_conn(): Bool with Foreign[Sqlite], Disk {
+    // Use `/private/tmp/...` so macOS's `/tmp -> private/tmp` symlink does not trip SQLITE_OPEN_NOFOLLOW:
+    let db_path = "/private/tmp/tw9_w2_scratch/rt3_16_cross.db";
+    discard file_unlink(db_path);
+    match sqlite_open(db_path, false) {
+        Ok(setup) => {
+            discard sqlite_exec(setup, "CREATE TABLE acct (id INT, bal INT)");
+            discard sqlite_exec(setup, "INSERT INTO acct VALUES (1, 1000)");
+            discard setup.close();
+        },
+        Err(e) => { print("open_setup_err", err_tag(e)); return false; },
+    }
+    var confused = false;
+    match sqlite_open(db_path, true) {
+        Ok(db_ro) => {
+            match sqlite_open(db_path, false) {
+                Ok(db_rw) => {
+                    let st_ro = match sqlite_prepare(db_ro, "SELECT bal FROM acct WHERE id = 1") { Ok(id) => id, Err(_) => 0 - 1 };
+                    let st_rw = match sqlite_prepare(db_rw, "DELETE FROM acct WHERE id = 1") { Ok(id) => id, Err(_) => 0 - 2 };
+                    let step_ok = match sqlite_step(db_rw, st_ro) { Ok(has_row) => !has_row, Err(_) => false };
+                    discard sqlite_finalize(db_rw, st_rw);
+                    discard sqlite_finalize(db_ro, st_ro);
+                    let remaining = query_int(db_rw, "SELECT count(*) FROM acct");
+                    print("st_ro_id", st_ro, "st_rw_id", st_rw, "cross_step_ok", step_ok, "remaining_rows", remaining);
+                    confused = st_ro == 0 && st_rw == 0 && step_ok && remaining == 0;
+                    discard db_rw.close();
+                },
+                Err(e) => { print("open_rw_err", err_tag(e)); },
+            }
+            discard db_ro.close();
+        },
+        Err(e) => { print("open_ro_err", err_tag(e)); },
+    }
+    discard file_unlink(db_path);
+    confused
+}
+
+pub fn main() with Foreign[Sqlite], Disk {
+    let ok1 = check_vtable_and_exec();
+    let ok2 = check_cross_conn();
+    let ok = ok1 && ok2;
+    print("RT3_16_CONFIRMED", ok);
+    if !ok {
+        exit(1);
+    }
+}

@@ -1,0 +1,258 @@
+// Lane 379 (B-1092): the idle watermark advance of std/stream.cm (docs/spec/STD_STREAM.md section 9). A silence longer than
+// max_ahead_ms makes every event FUTURE because only an applied event moves max_ts; se_advance(cfg, st, to_ts, resume)
+// is the explicit, replayable way to move it, and the text form of a tick is the line `t,TS` (se_tick_parse). The
+// expected values are worked out by hand: the two-hour silence is 7,200,000 ms and max_ahead_ms is 3,600,000.
+import std.stream;
+
+fn c0(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn ap(c: borrow SeCfg, st: var Bytes, key: Int, ts: Int, amt: Int): SeOut {
+    se_apply(c, st, Ev { key: key, ts: ts, amount: amt }, 0)
+}
+
+// 50 events one second apart for key 1 from 1,000,000: max_ts 1,049,000.
+fn warm(c: borrow SeCfg): Bytes {
+    var st = se_new(c);
+    var i = 0;
+    while i < 50 {
+        discard ap(c, st, 1, 1000000 + 1000 * i, 5);
+        i = i + 1;
+    }
+    st
+}
+
+// How many of 100 events one second apart from t0 are of class cls.
+fn burst(c: borrow SeCfg, st: var Bytes, t0: Int, cls: Int): Int {
+    var n = 0;
+    var i = 0;
+    while i < 100 {
+        if ap(c, st, 1, t0 + 1000 * i, 5).cls == cls {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn crc(st: borrow Bytes): Int {
+    widen(crc32c(st, 0, bytes_len(st)))
+}
+
+fn put(st: var Bytes, slot: Int, v: Int) {
+    bytes_put_be(st, 8 * slot, 8, v);
+}
+
+test "(a) after a silence of two hours every event is FUTURE and max_ts does not move" {
+    let c = c0();
+    var st = warm(c);
+    check se_max_ts(st) == 1049000;
+    check burst(c, st, 1049000 + 7200000, 3) == 100;
+    check se_max_ts(st) == 1049000;
+    check se_stat(st, 3) == 100;
+    check se_stat(st, 1) == 50;
+}
+
+test "(b) a tick to the time of the first new event lets the same hundred events be applied" {
+    let c = c0();
+    var st = warm(c);
+    let t = 1049000 + 7200000;
+    let n = se_advance(c, st, t, 777);
+    check n == 1;
+    check se_max_ts(st) == t;
+    check se_watermark(st) == t - 60000;
+    check se_resume(st) == 777;
+    check se_stat(st, 6) == 1;
+    check se_stat(st, 0) == 50;
+    check burst(c, st, t, 1) == 100;
+    check se_max_ts(st) >= t;
+    check se_max_ts(st) == t + 99000;
+    check se_stat(st, 3) == 0;
+}
+
+test "(c) a tick that does not move max_ts answers -1 and changes nothing but the resume point" {
+    let c = c0();
+    var st = warm(c);
+    put(st, 12, 5);
+    let before = crc(st);
+    check se_advance(c, st, 1049000, 5) == 0 - 1;
+    check crc(st) == before;
+    check se_advance(c, st, 1048999, 5) == 0 - 1;
+    check se_advance(c, st, 0, 5) == 0 - 1;
+    check se_advance(c, st, 0 - 1, 5) == 0 - 1;
+    check se_advance(c, st, 4398046511104, 5) == 0 - 1;
+    check se_advance(c, st, 9223372036854775807, 5) == 0 - 1;
+    check se_advance(c, st, 0 - 9223372036854775807 - 1, 5) == 0 - 1;
+    check crc(st) == before;
+    check se_advance(c, st, 1049000, 9) == 0 - 1;
+    check se_resume(st) == 9;
+    put(st, 12, 5);
+    check crc(st) == before;
+    check se_max_ts(st) == 1049000;
+}
+
+test "(c) before the first applied event, on another configuration and on a bad configuration" {
+    let c = c0();
+    var fresh = se_new(c);
+    check se_advance(c, fresh, 5000, 31) == 0 - 1;
+    check se_max_ts(fresh) == 0 - 1;
+    check se_resume(fresh) == 31;
+    check se_stat(fresh, 7) == 0;
+    var st = warm(c);
+    put(st, 12, 5);
+    let d = SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 30000, idle_ms: 600000, max_ahead_ms: 3600000,
+                    max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+                    out_factor: 5, cooldown_ms: 60000 };
+    let before = crc(st);
+    check se_advance(d, st, 2000000, 99) == 0 - 1;
+    check crc(st) == before;
+    check se_resume(st) == 5;
+    let bad = SeCfg { window_ms: 60000, bucket_ms: 7000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+                      max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+                      out_factor: 5, cooldown_ms: 60000 };
+    var bs = se_new(bad);
+    check bytes_len(bs) == 256;
+    let bb = crc(bs);
+    check se_advance(bad, bs, 5000, 12) == 0 - 1;
+    check crc(bs) == bb;
+    var junk = bytes_new(40);
+    check se_advance(c, junk, 5000, 12) == 0 - 1;
+    check bytes_get_be(junk, 0, 8) == 0;
+}
+
+test "(d) a tick evicts a key idle past idle_ms and the evicted counter rises by the same number" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 1000000, 5);
+    discard ap(c, st, 2, 1300000, 5);
+    check se_keys(st) == 2;
+    check se_advance(c, st, 1300001, 0) == 0;
+    check se_stat(st, 6) == 0;
+    check se_max_ts(st) == 1300001;
+    check se_advance(c, st, 1800000, 0) == 1;
+    check se_stat(st, 6) == 1;
+    check se_has(st, 1) == false;
+    check se_has(st, 2);
+    check se_keys(st) == 1;
+    check se_advance(c, st, 3000000, 0) == 1;
+    check se_stat(st, 6) == 2;
+    check se_keys(st) == 0;
+    check se_stat(st, 7) == 3;
+}
+
+test "(e) after a tick to T an event at T - lateness - 1 is LATE and one at T - lateness is applied" {
+    let c = c0();
+    var st = warm(c);
+    let t = 3000000;
+    check se_advance(c, st, t, 0) >= 0;
+    check se_watermark(st) == t - 60000;
+    check ap(c, st, 7, t - 60000 - 1, 5).cls == 2;
+    check ap(c, st, 7, t - 60000, 5).cls == 1;
+    check se_max_ts(st) == t;
+    check se_stat(st, 2) == 1;
+}
+
+test "a tick far ahead makes every older event LATE and the largest legal tick is accepted" {
+    let c = c0();
+    var st = warm(c);
+    check se_advance(c, st, 4398046511103, 0) >= 0;
+    check se_max_ts(st) == 4398046511103;
+    check ap(c, st, 1, 1049001, 5).cls == 2;
+    check ap(c, st, 1, 4398046511103 - 60000, 5).cls == 1;
+}
+
+test "a tick counts neither as read nor as bad and moves the sweep counter" {
+    let c = c0();
+    var st = warm(c);
+    let read = se_stat(st, 0);
+    let bad = se_stat(st, 4);
+    check se_advance(c, st, 2000000, 0) >= 0;
+    check se_stat(st, 0) == read;
+    check se_stat(st, 4) == bad;
+    check se_stat(st, 7) == 1;
+}
+
+fn pt(s: Str): Int {
+    let b = bytes_from_str(s);
+    match se_tick_parse(b, 0, bytes_len(b)) { Some(t) => t, None => 0 - 1 }
+}
+
+test "(f) the tick line parser reads t,TS in decimal" {
+    check pt("t,5") == 5;
+    check pt("t,0") == 0;
+    check pt("t,007") == 7;
+    check pt("t,5\r") == 5;
+    check pt("t,999999999999999999") == 999999999999999999;
+    check pt("t,4398046511103") == 4398046511103;
+}
+
+test "(f) the tick line parser refuses every other shape" {
+    check pt("") == 0 - 1;
+    check pt("t") == 0 - 1;
+    check pt("t,") == 0 - 1;
+    check pt("t,\r") == 0 - 1;
+    check pt("T,5") == 0 - 1;
+    check pt("t,5,") == 0 - 1;
+    check pt("t,-5") == 0 - 1;
+    check pt("t,+5") == 0 - 1;
+    check pt("t, 5") == 0 - 1;
+    check pt("t,5 ") == 0 - 1;
+    check pt(" t,5") == 0 - 1;
+    check pt("t;5") == 0 - 1;
+    check pt("tt,5") == 0 - 1;
+    check pt("t,5\r\r") == 0 - 1;
+    check pt("t,5\n") == 0 - 1;
+    check pt("t,1e3") == 0 - 1;
+    check pt("t,1.5") == 0 - 1;
+    check pt("t,1234567890123456789") == 0 - 1;
+    check pt("1,2,3") == 0 - 1;
+}
+
+test "(f) the tick line parser reads inside a larger buffer and refuses long lines and bad ranges" {
+    let b = bytes_from_str("xxt,7yy");
+    check match se_tick_parse(b, 2, 3) { Some(t) => t == 7, None => false };
+    check match se_tick_parse(b, 0, 3) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 2, 4) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 2, 0) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 2, 0 - 1) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 0 - 1, 3) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 6, 3) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 8, 1) { Some(t) => false, None => true };
+    check match se_tick_parse(b, 2, 9223372036854775807) { Some(t) => false, None => true };
+    var l = bytes_new(300);
+    var q = 0;
+    while q < 300 {
+        bytes_put_be(l, q, 1, 48);
+        q = q + 1;
+    }
+    bytes_put_be(l, 0, 2, 29740);
+    check match se_tick_parse(l, 0, 20) { Some(t) => t == 0, None => false };
+    check match se_tick_parse(l, 0, 21) { Some(t) => false, None => true };
+    check match se_tick_parse(l, 0, 256) { Some(t) => false, None => true };
+    check match se_tick_parse(l, 0, 257) { Some(t) => false, None => true };
+    check match se_tick_parse(l, 0, 300) { Some(t) => false, None => true };
+}
+
+test "(g) two states fed the same events and the same ticks have equal bytes and equal crc32c" {
+    let c = c0();
+    var a = se_new(c);
+    var b = se_new(c);
+    var i = 0;
+    while i < 300 {
+        let t = 1000000 + 700 * i + (i * 37) % 500;
+        discard ap(c, a, 1 + i % 9, t, 100 + i % 7);
+        discard ap(c, b, 1 + i % 9, t, 100 + i % 7);
+        if i % 100 == 99 {
+            check se_advance(c, a, t + 800000, i) == se_advance(c, b, t + 800000, i);
+        }
+        i = i + 1;
+    }
+    check a == b;
+    check crc(a) == crc(b);
+    check se_stat(a, 6) > 0;
+    check se_advance(c, a, 9000000, 1) >= 0;
+    check crc(a) != crc(b);
+}

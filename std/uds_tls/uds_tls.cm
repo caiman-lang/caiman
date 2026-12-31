@@ -1,0 +1,514 @@
+// Zero-port AF_UNIX (0600 + PEERCRED) and socketpair/pipe transport with mandatory mutual TLS 1.3
+// (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT), ALPN "h2", and AES-256-GCM frame encryption.
+// No cryptography is written in Caiman; programs that use foreign calls run on the C engine (--run-c).
+
+import std.data;
+
+/// Why a UDS / mTLS / AES-256-GCM call failed.
+enum UdsTlsError { Io, Timeout, Perms, PeerCred, Verify, Alpn, Protocol, Crypto, Closed, Truncated }
+impl Error for UdsTlsError { code: "uds_tls", retryable: false, personal: false }
+
+/// An AF_UNIX stream listener bound at 0600 inside a 0700 directory. Closed once via cm_uds_listener_close.
+@foreign(lib: UdsTls, reason: "closes the AF_UNIX listener fd, unlinks its socket path, and frees its struct; takes the one pointer cm_uds_listen_0600 returned", closes: cm_uds_listener_close)
+resource type UdsListener closes UdsTlsError { }
+
+/// An authenticated TLS 1.3 (ALPN h2) connection over AF_UNIX, socketpair, or pipes. Closed once via cm_uds_conn_close.
+@foreign(lib: UdsTls, reason: "frees the SSL session and closes the underlying fds; takes the one pointer cm_uds_accept_begin/connect_begin/pipe_begin returned", closes: cm_uds_conn_close)
+resource type UdsTlsConn closes UdsTlsError { }
+
+@foreign(lib: UdsTls, reason: "reads cert, key, and client CA paths inside their lengths and stores a TLS 1.3 mTLS+h2 server SSL_CTX in the shim table; keeps no Caiman pointer", symbol: "cm_uds_ctx_server")
+fn uds_raw_ctx_server(cert: borrow Str, key: borrow Str, client_ca: borrow Str): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads CA, client cert, and client key paths inside their lengths and stores a TLS 1.3 mTLS+h2 client SSL_CTX in the shim table; keeps no Caiman pointer", symbol: "cm_uds_ctx_client")
+fn uds_raw_ctx_client(ca: borrow Str, cert: borrow Str, key: borrow Str): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "checks parent dir (0700, no symlink), binds AF_UNIX socket at 0600, listens, and returns an owned UdsListener or NULL; keeps no Caiman pointer", symbol: "cm_uds_listen_0600")
+fn uds_raw_listen_0600(path: borrow Str, backlog: Int): Option[UdsListener] with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "non-blocking accept on listener with lstat perm check and PEERCRED UID check; returns UdsTlsConn or NULL (last_err holds status)", symbol: "cm_uds_accept_begin")
+fn uds_raw_accept_begin(ctx: Int, listener: borrow UdsListener, expected_uid: Int): Option[UdsTlsConn] with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "checks dir 0700 and socket 0600 perms, connects AF_UNIX non-blockingly, checks PEERCRED UID, and returns UdsTlsConn or NULL", symbol: "cm_uds_connect_begin")
+fn uds_raw_connect_begin(ctx: Int, path: borrow Str, host: borrow Str, expected_uid: Int): Option[UdsTlsConn] with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "wraps socketpair or pipe fds with PEERCRED/fstat UID check and returns UdsTlsConn or NULL; takes ownership of fds > 2", symbol: "cm_uds_pipe_begin")
+fn uds_raw_pipe_begin(ctx: Int, rfd: Int, wfd: Int, host: borrow Str, expected_uid: Int): Option[UdsTlsConn] with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "advances non-blocking TLS 1.3 handshake and verifies peer cert and ALPN h2; never blocks", symbol: "cm_uds_handshake_step")
+fn uds_raw_handshake_step(conn: borrow UdsTlsConn): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "encrypts up to 16384 bytes from data[off..off+n] via SSL_write; never blocks", symbol: "cm_uds_send_step")
+fn uds_raw_send_step(conn: borrow UdsTlsConn, data: borrow Bytes, off: Int, n: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "encrypts data[off..off+n] across TLS 1.3 records via SSL_write; never blocks", symbol: "cm_uds_send_all_step")
+fn uds_raw_send_all_step(conn: borrow UdsTlsConn, data: borrow Bytes, off: Int, n: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "decrypts up to 16384 bytes into out via SSL_read; never blocks", symbol: "cm_uds_recv_step")
+fn uds_raw_recv_step(conn: borrow UdsTlsConn, out: var Bytes): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "decrypts up to 16384 bytes into out[off..off+max_n] via SSL_read; never blocks", symbol: "cm_uds_recv_into_step")
+fn uds_raw_recv_into_step(conn: borrow UdsTlsConn, out: var Bytes, off: Int, max_n: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "sends TLS close_notify via SSL_shutdown; never blocks", symbol: "cm_uds_shutdown_step")
+fn uds_raw_shutdown_step(conn: borrow UdsTlsConn): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads negotiated TLS version on conn; keeps nothing", symbol: "cm_uds_version")
+fn uds_raw_version(conn: borrow UdsTlsConn): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads X509 verify result on conn; keeps nothing", symbol: "cm_uds_verify_code")
+fn uds_raw_verify_code(conn: borrow UdsTlsConn): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads verified peer UID on conn; keeps nothing", symbol: "cm_uds_peer_uid")
+fn uds_raw_peer_uid(conn: borrow UdsTlsConn): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "copies selected ALPN protocol string into out; keeps nothing", symbol: "cm_uds_alpn")
+fn uds_raw_alpn(conn: borrow UdsTlsConn, out: var Bytes): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads last shim error code; keeps nothing", symbol: "cm_uds_last_err")
+fn uds_raw_last_err(): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads active UdsListener + UdsTlsConn count; keeps nothing", symbol: "cm_uds_live")
+fn uds_raw_live(): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads geteuid(); keeps nothing", symbol: "cm_uds_current_uid")
+fn uds_raw_current_uid(): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "creates non-blocking AF_UNIX socketpair and writes two 64-bit fds into out (len >= 16)", symbol: "cm_uds_socketpair_fds")
+fn uds_raw_socketpair_fds(out: var Bytes): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "creates two non-blocking pipe pairs and writes four 64-bit fds into out (len >= 32)", symbol: "cm_uds_pipe_fds")
+fn uds_raw_pipe_fds(out: var Bytes): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "reads 64-bit fd at index idx from fds buffer; keeps nothing", symbol: "cm_uds_fd_at")
+fn uds_raw_fd_at(fds: borrow Bytes, idx: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "closes a raw file descriptor; keeps nothing", symbol: "cm_uds_fd_close")
+fn uds_raw_fd_close(fd: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "polls conn fd for readiness up to max_wait_us microseconds; keeps nothing", symbol: "cm_uds_poll_conn")
+fn uds_raw_poll_conn(conn: borrow UdsTlsConn, max_wait_us: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "polls listener fd for readiness up to max_wait_us microseconds; keeps nothing", symbol: "cm_uds_poll_listener")
+fn uds_raw_poll_listener(listener: borrow UdsListener, max_wait_us: Int): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "seals plaintext with EVP_aes_256_gcm (32B key, 12B nonce, AAD, 16B tag appended to out); keeps nothing", symbol: "cm_aes256_gcm_seal")
+fn uds_raw_gcm_seal(key: borrow Bytes, nonce: borrow Bytes, aad: borrow Bytes, pt: borrow Bytes, out: var Bytes): Int with Foreign[UdsTls];
+
+@foreign(lib: UdsTls, reason: "verifies tag and opens ciphertext with EVP_aes_256_gcm into out; keeps nothing", symbol: "cm_aes256_gcm_open")
+fn uds_raw_gcm_open(key: borrow Bytes, nonce: borrow Bytes, aad: borrow Bytes, ct_tag: borrow Bytes, out: var Bytes): Int with Foreign[UdsTls];
+
+fn uds_err_from_code(code: Int): UdsTlsError {
+    if code == -2 { UdsTlsError::Perms }
+    else if code == -3 { UdsTlsError::PeerCred }
+    else if code == -4 { UdsTlsError::Verify }
+    else if code == -5 { UdsTlsError::Alpn }
+    else if code == -6 { UdsTlsError::Protocol }
+    else if code == -7 { UdsTlsError::Crypto }
+    else if code == -8 { UdsTlsError::Closed }
+    else if code == -9 { UdsTlsError::Truncated }
+    else { UdsTlsError::Io }
+}
+
+fn uds_wait_conn_step(conn: borrow UdsTlsConn, t0: Int, deadline_ms: Int, spins: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    let elapsed = monotonic_ms() - t0;
+    if elapsed >= deadline_ms {
+        return Err(UdsTlsError::Timeout);
+    }
+    if spins < 8 {
+        yield();
+        return Ok(spins + 1);
+    }
+    let wait_us = if spins < 16 { 50 } else { 200 };
+    let pr = uds_raw_poll_conn(conn, wait_us);
+    if pr < 0 {
+        return Err(uds_err_from_code(pr));
+    }
+    yield();
+    Ok(spins + 1)
+}
+
+fn uds_wait_listener_step(listener: borrow UdsListener, t0: Int, deadline_ms: Int, spins: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    let elapsed = monotonic_ms() - t0;
+    if elapsed >= deadline_ms {
+        return Err(UdsTlsError::Timeout);
+    }
+    if spins < 8 {
+        yield();
+        return Ok(spins + 1);
+    }
+    let wait_us = if spins < 16 { 50 } else { 200 };
+    let pr = uds_raw_poll_listener(listener, wait_us);
+    if pr < 0 {
+        return Err(uds_err_from_code(pr));
+    }
+    yield();
+    Ok(spins + 1)
+}
+
+fn uds_handshake_conn(conn: borrow UdsTlsConn, deadline_ms: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var spins = 0;
+    while true {
+        let r = uds_raw_handshake_step(conn);
+        if r == 1 {
+            return Ok(0);
+        }
+        if r != -10 {
+            return Err(uds_err_from_code(r));
+        }
+        spins = uds_wait_conn_step(conn, t0, deadline_ms, spins)?;
+    }
+    Err(UdsTlsError::Protocol)
+}
+
+/// Creates a TLS 1.3 mTLS server context requiring client certificates signed by `client_ca_path` and ALPN `h2`.
+pub fn uds_tls_ctx_server(cert_path: borrow Str, key_path: borrow Str, client_ca_path: borrow Str): Result[UdsTlsError, Int] with Foreign[UdsTls] {
+    let id = uds_raw_ctx_server(cert_path, key_path, client_ca_path);
+    if id >= 0 { Ok(id) } else { Err(uds_err_from_code(id)) }
+}
+
+/// Creates a TLS 1.3 mTLS client context trusting `ca_path`, presenting `cert_path`/`key_path`, and offering ALPN `h2`.
+pub fn uds_tls_ctx_client(ca_path: borrow Str, cert_path: borrow Str, key_path: borrow Str): Result[UdsTlsError, Int] with Foreign[UdsTls] {
+    let id = uds_raw_ctx_client(ca_path, cert_path, key_path);
+    if id >= 0 { Ok(id) } else { Err(uds_err_from_code(id)) }
+}
+
+/// Binds an `AF_UNIX` stream listener with mode `0600` inside a real `0700` directory (refusing symlinks and wider perms).
+pub fn uds_listen_0600(sock_path: borrow Str, backlog: Int): Result[UdsTlsError, UdsListener] with Foreign[UdsTls] {
+    match uds_raw_listen_0600(sock_path, backlog) {
+        Some(l) => Ok(l),
+        None => Err(uds_err_from_code(uds_raw_last_err())),
+    }
+}
+
+/// Accepts an `AF_UNIX` peer, verifies `LOCAL_PEERCRED`/`SO_PEERCRED` UID, and completes TLS 1.3 mTLS + ALPN `h2` handshake.
+pub fn uds_accept_mtls_h2(ctx: Int, listener: borrow UdsListener, expected_uid: Int, deadline_ms: Int): Result[UdsTlsError, UdsTlsConn] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var spins = 0;
+    while true {
+        match uds_raw_accept_begin(ctx, listener, expected_uid) {
+            Some(c) => {
+                match uds_handshake_conn(c, deadline_ms - (monotonic_ms() - t0)) {
+                    Ok(_) => { return Ok(c); },
+                    Err(e) => {
+                        discard c.close();
+                        return Err(e);
+                    },
+                }
+            },
+            None => {
+                let err = uds_raw_last_err();
+                if err != -10 {
+                    return Err(uds_err_from_code(err));
+                }
+                spins = uds_wait_listener_step(listener, t0, deadline_ms, spins)?;
+            },
+        }
+    }
+    Err(UdsTlsError::Io)
+}
+
+/// Connects to an `AF_UNIX` `0600` socket (inside a `0700` dir), checks peer UID, and completes TLS 1.3 mTLS + ALPN `h2`.
+pub fn uds_connect_mtls_h2(ctx: Int, sock_path: borrow Str, host: borrow Str, expected_uid: Int, deadline_ms: Int): Result[UdsTlsError, UdsTlsConn] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    match uds_raw_connect_begin(ctx, sock_path, host, expected_uid) {
+        Some(c) => {
+            match uds_handshake_conn(c, deadline_ms - (monotonic_ms() - t0)) {
+                Ok(_) => Ok(c),
+                Err(e) => {
+                    discard c.close();
+                    Err(e)
+                },
+            }
+        },
+        None => Err(uds_err_from_code(uds_raw_last_err())),
+    }
+}
+
+/// Creates a non-blocking `AF_UNIX` socketpair and stores two 64-bit descriptors in `out` (length >= 16).
+pub fn uds_socketpair_fds(out: var Bytes): Result[UdsTlsError, Int] with Foreign[UdsTls] {
+    let r = uds_raw_socketpair_fds(out);
+    if r == 0 { Ok(0) } else { Err(uds_err_from_code(r)) }
+}
+
+/// Creates two non-blocking pipe pairs and stores `[srv_r, srv_w, cli_r, cli_w]` in `out` (length >= 32).
+pub fn uds_pipe_fds(out: var Bytes): Result[UdsTlsError, Int] with Foreign[UdsTls] {
+    let r = uds_raw_pipe_fds(out);
+    if r == 0 { Ok(0) } else { Err(uds_err_from_code(r)) }
+}
+
+/// Reads file descriptor `idx` from a `Bytes` buffer populated by `uds_socketpair_fds` or `uds_pipe_fds`.
+pub fn uds_fd_at(fds: borrow Bytes, idx: Int): Int with Foreign[UdsTls] {
+    uds_raw_fd_at(fds, idx)
+}
+
+/// Closes a raw file descriptor.
+pub fn uds_fd_close(fd: Int): Int with Foreign[UdsTls] {
+    uds_raw_fd_close(fd)
+}
+
+/// Wraps `socketpair` or pipe file descriptors `(rfd, wfd)` with UID check and TLS 1.3 mTLS + ALPN `h2`.
+/// Empty `host` selects server accept mode; non-empty `host` selects client connect mode.
+pub fn uds_pipe_mtls_h2(ctx: Int, rfd: Int, wfd: Int, host: borrow Str, expected_uid: Int, deadline_ms: Int): Result[UdsTlsError, UdsTlsConn] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        if rfd > 2 { discard uds_raw_fd_close(rfd); }
+        if wfd > 2 && wfd != rfd { discard uds_raw_fd_close(wfd); }
+        return Err(UdsTlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    match uds_raw_pipe_begin(ctx, rfd, wfd, host, expected_uid) {
+        Some(c) => {
+            match uds_handshake_conn(c, deadline_ms - (monotonic_ms() - t0)) {
+                Ok(_) => Ok(c),
+                Err(e) => {
+                    discard c.close();
+                    Err(e)
+                },
+            }
+        },
+        None => Err(uds_err_from_code(uds_raw_last_err())),
+    }
+}
+
+/// Encrypts and writes up to 16,384 bytes from `data[off..off+n]` over the authenticated UDS/pipe TLS 1.3 session.
+pub fn uds_tls_send(conn: borrow UdsTlsConn, data: borrow Bytes, off: Int, n: Int, deadline_ms: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    if n < 0 || off < 0 || off > bytes_len(data) || n > bytes_len(data) - off {
+        return Err(UdsTlsError::Protocol);
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let want = if n > 16384 { 16384 } else { n };
+    let t0 = monotonic_ms();
+    var spins = 0;
+    while true {
+        let r = uds_raw_send_step(conn, data, off, want);
+        if r >= 0 {
+            return Ok(r);
+        }
+        if r != -10 {
+            return Err(uds_err_from_code(r));
+        }
+        spins = uds_wait_conn_step(conn, t0, deadline_ms, spins)?;
+    }
+    Err(UdsTlsError::Protocol)
+}
+
+/// Encrypts and sends all `n` bytes from `data[off..off+n]` across one or more TLS 1.3 records with zero heap allocations.
+pub fn uds_tls_send_all(conn: borrow UdsTlsConn, data: borrow Bytes, off: Int, n: Int, deadline_ms: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    let dlen = bytes_len(data);
+    if n < 0 || off < 0 || off > dlen || n > dlen - off {
+        return Err(UdsTlsError::Protocol);
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let t0 = monotonic_ms();
+    var cur = off;
+    var rem = n;
+    var spins = 0;
+    while rem > 0 {
+        let r = uds_raw_send_all_step(conn, data, cur, rem);
+        if r > 0 {
+            cur = cur + r;
+            rem = rem - r;
+            spins = 0;
+        } else if r == -10 {
+            spins = uds_wait_conn_step(conn, t0, deadline_ms, spins)?;
+        } else {
+            return Err(uds_err_from_code(r));
+        }
+    }
+    Ok(n)
+}
+
+/// Reads decrypted bytes into `out` (at most 16,384). `Err(Closed)` on clean close_notify; `Err(Truncated)` on EOF without it.
+pub fn uds_tls_recv(conn: borrow UdsTlsConn, out: var Bytes, deadline_ms: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    if bytes_len(out) == 0 {
+        return Err(UdsTlsError::Protocol);
+    }
+    let t0 = monotonic_ms();
+    var spins = 0;
+    while true {
+        let r = uds_raw_recv_step(conn, out);
+        if r > 0 {
+            return Ok(r);
+        }
+        if r != -10 {
+            return Err(uds_err_from_code(r));
+        }
+        spins = uds_wait_conn_step(conn, t0, deadline_ms, spins)?;
+    }
+    Err(UdsTlsError::Protocol)
+}
+
+/// Reads up to `min(max_n, 16384)` decrypted bytes directly into `out[off..off+max_n]` with zero heap allocations.
+pub fn uds_tls_recv_into(conn: borrow UdsTlsConn, out: var Bytes, off: Int, max_n: Int, deadline_ms: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    let olen = bytes_len(out);
+    if max_n <= 0 || off < 0 || off > olen || max_n > olen - off {
+        return Err(UdsTlsError::Protocol);
+    }
+    let t0 = monotonic_ms();
+    var spins = 0;
+    while true {
+        let r = uds_raw_recv_into_step(conn, out, off, max_n);
+        if r > 0 {
+            return Ok(r);
+        }
+        if r != -10 {
+            return Err(uds_err_from_code(r));
+        }
+        spins = uds_wait_conn_step(conn, t0, deadline_ms, spins)?;
+    }
+    Err(UdsTlsError::Protocol)
+}
+
+/// Queues and flushes TLS `close_notify` within `deadline_ms`.
+pub fn uds_tls_shutdown(conn: borrow UdsTlsConn, deadline_ms: Int): Result[UdsTlsError, Int] with Foreign[UdsTls], Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(UdsTlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var spins = 0;
+    while true {
+        let r = uds_raw_shutdown_step(conn);
+        if r == 0 {
+            return Ok(0);
+        }
+        if r != -10 {
+            return Err(uds_err_from_code(r));
+        }
+        spins = uds_wait_conn_step(conn, t0, deadline_ms, spins)?;
+    }
+    Err(UdsTlsError::Protocol)
+}
+
+/// Returns negotiated TLS protocol version (`772` for TLS 1.3; `0` before handshake).
+pub fn uds_tls_version(conn: borrow UdsTlsConn): Int with Foreign[UdsTls] {
+    uds_raw_version(conn)
+}
+
+/// Returns OpenSSL X509 verify code (`0` = OK).
+pub fn uds_tls_verify_code(conn: borrow UdsTlsConn): Int with Foreign[UdsTls] {
+    uds_raw_verify_code(conn)
+}
+
+/// Returns verified peer UID (`>= 0`), or `-1` if unavailable.
+pub fn uds_tls_peer_uid(conn: borrow UdsTlsConn): Int with Foreign[UdsTls] {
+    uds_raw_peer_uid(conn)
+}
+
+/// Copies the negotiated ALPN protocol into `out` and returns its byte length.
+pub fn uds_tls_alpn(conn: borrow UdsTlsConn, out: var Bytes): Int with Foreign[UdsTls] {
+    uds_raw_alpn(conn, out)
+}
+
+/// Returns the number of live `UdsListener` + `UdsTlsConn` handles.
+pub fn uds_tls_live(): Int with Foreign[UdsTls] {
+    uds_raw_live()
+}
+
+/// Returns the current process effective UID (`geteuid()`).
+pub fn uds_current_uid(): Int with Foreign[UdsTls] {
+    uds_raw_current_uid()
+}
+
+/// Encrypts `plaintext` with `AES-256-GCM` (32-byte `key`, 12-byte `nonce`, `aad`), returning ciphertext || 16-byte tag.
+pub fn aes256_gcm_seal(key: borrow Bytes, nonce: borrow Bytes, aad: borrow Bytes, plaintext: borrow Bytes): Result[UdsTlsError, Bytes] with Foreign[UdsTls] {
+    if bytes_len(key) != 32 || bytes_len(nonce) != 12 || bytes_len(plaintext) > 16777216 {
+        return Err(UdsTlsError::Crypto);
+    }
+    var out = bytes_new(bytes_len(plaintext) + 16);
+    let r = uds_raw_gcm_seal(key, nonce, aad, plaintext, out);
+    if r == bytes_len(out) { Ok(out) } else { Err(UdsTlsError::Crypto) }
+}
+
+/// Decrypts and authenticates `ct_tag` (ciphertext || 16-byte tag) with `AES-256-GCM` (32-byte `key`, 12-byte `nonce`, `aad`).
+pub fn aes256_gcm_open(key: borrow Bytes, nonce: borrow Bytes, aad: borrow Bytes, ct_tag: borrow Bytes): Result[UdsTlsError, Bytes] with Foreign[UdsTls] {
+    if bytes_len(key) != 32 || bytes_len(nonce) != 12 || bytes_len(ct_tag) < 16 || bytes_len(ct_tag) - 16 > 16777216 {
+        return Err(UdsTlsError::Crypto);
+    }
+    var out = bytes_new(bytes_len(ct_tag) - 16);
+    let r = uds_raw_gcm_open(key, nonce, aad, ct_tag, out);
+    if r == bytes_len(out) { Ok(out) } else { Err(UdsTlsError::Crypto) }
+}
+
+// ---- unit tests: run with `caiman-proto test --engine c std/uds_tls/uds_tls.cm` ----
+
+fn uts_is_crypto_err(r: Result[UdsTlsError, Bytes]): Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e { UdsTlsError::Crypto => true, _ => false },
+    }
+}
+
+fn uts_is_io_err(r: Result[UdsTlsError, Int]): Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e { UdsTlsError::Io => true, _ => false },
+    }
+}
+
+test "aes256_gcm_seal and aes256_gcm_open round-trip and reject bit-flips and bad lengths" {
+    let key = bytes_from_str("0123456789abcdef0123456789abcdef");
+    let nonce = bytes_from_str("0123456789ab");
+    let aad = bytes_from_str("aad-hdr");
+    let pt = bytes_from_str("encrypted-ipc-frame");
+    match aes256_gcm_seal(key, nonce, aad, pt) {
+        Ok(ct_tag) => {
+            check bytes_len(ct_tag) == bytes_len(pt) + 16;
+            check match aes256_gcm_open(key, nonce, aad, ct_tag) {
+                Ok(dec) => dec == pt,
+                Err(_) => false,
+            };
+            var bad_ct = bytes_new(bytes_len(ct_tag));
+            bytes_copy(bad_ct, 0, ct_tag, 0, bytes_len(ct_tag));
+            bytes_put_be(bad_ct, 0, 1, (widen(bytes_get(bad_ct, 0)) + 1) % 256);
+            check uts_is_crypto_err(aes256_gcm_open(key, nonce, aad, bad_ct));
+            var bad_tag = bytes_new(bytes_len(ct_tag));
+            bytes_copy(bad_tag, 0, ct_tag, 0, bytes_len(ct_tag));
+            let last = bytes_len(bad_tag) - 1;
+            bytes_put_be(bad_tag, last, 1, (widen(bytes_get(bad_tag, last)) + 1) % 256);
+            check uts_is_crypto_err(aes256_gcm_open(key, nonce, aad, bad_tag));
+        },
+        Err(_) => { check false; },
+    }
+    check uts_is_crypto_err(aes256_gcm_seal(bytes_new(16), nonce, aad, pt));
+    check uts_is_crypto_err(aes256_gcm_seal(key, bytes_new(8), aad, pt));
+    check uts_is_crypto_err(aes256_gcm_open(key, nonce, aad, bytes_new(15)));
+}
+
+test "uds_tls context and listener reject missing files and empty paths with live == 0" {
+    check uts_is_io_err(uds_tls_ctx_server("no_cert.pem", "no_key.pem", "no_ca.pem"));
+    check uts_is_io_err(uds_tls_ctx_client("no_ca.pem", "", ""));
+    check match uds_listen_0600("", 4) { Ok(l) => { discard l.close(); false }, Err(_) => true };
+    var fds = bytes_new(16);
+    check uds_fd_at(fds, -1) == -1;
+    check uds_fd_at(fds, 2) == -1;
+    check uds_fd_at(fds, 2305843009213693951) == -1;
+    check uds_fd_at(fds, 2305843009213693952) == -1;
+    check uds_fd_at(bytes_new(0), 2305843009213693951) == -1;
+    check uds_tls_live() == 0;
+    check uds_current_uid() >= 0;
+}

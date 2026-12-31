@@ -1,0 +1,1194 @@
+// std/kafka.cm: the wire codecs of a Kafka-subset client, pure Caiman (lane 345; B-989; docs/spec/STD_KAFKA.md): request framing
+// with header v1 and the four request bodies (ApiVersions v0, Metadata v1, Produce v3, Fetch v4), a record-batch builder (magic 2,
+// uncompressed, CRC-32C, zigzag varints, keys and values, no record headers written), response parsers behind one bounds-checked
+// reader, and a pull iterator over the records of a fetched byte range. The broker is broker/broker.cm (one topic `events`,
+// partition 0); the independent oracle is kafka-subset/tests/client.py. A response from the network is untrusted input, so no function
+// here stops the program on a bad argument or bad bytes: it answers -1, 0, false or a code that kf_err / kf_rec_err read. The transport
+// is std/kafkanet.cm (C backend only). Every integer on the wire is big-endian.
+// allow: file_too_long reason="one flat file in package std (tools/core_map.py scans std/*.cm only, B-979): the reader, the builders, the parsers and the record iterator share the result slots and the bounds-checked reader"
+import std.data;
+import std.io;
+
+// ---------- the bounds-checked reader ----------
+// Every read of a response goes through _kf_rd: it answers 0 beyond the window and records error 1 (short). A parse result is ONE
+// Bytes of 32 slots of 8 bytes (kf_res_new): slot 0 error code, 1 absolute offset of the error, 2 read position, 3 end of the window,
+// 4 correlation id, 5 start of the window, 6 type tag, 7 position of the last string read, 8 to 17 the fields of the parser that filled it,
+// 18 whether topic 0 partition 0 was present (1 or 0), 19 whether the last parse succeeded (1 or 0).
+
+fn _kf_get(s: borrow Bytes, k: Int): Int {
+    bytes_get_be(s, k * 8, 8)
+}
+
+fn _kf_set(s: var Bytes, k: Int, v: Int) {
+    bytes_put_be(s, k * 8, 8, v);
+}
+
+fn _kf_res_ok(r: borrow Bytes): Bool {
+    bytes_len(r) >= 256 && _kf_get(r, 6) == 5423976359985374035
+}
+
+fn _kf_clear_fields(r: var Bytes) {
+    _kf_set(r, 4, -1);
+    var i = 8;
+    while i <= 17 {
+        _kf_set(r, i, -1);
+        i = i + 1;
+    }
+    _kf_set(r, 18, 0);
+    _kf_set(r, 19, 0);
+}
+
+fn _kf_res_field(r: borrow Bytes, k: Int): Int {
+    if !_kf_res_ok(r) || _kf_get(r, 0) != 0 || _kf_get(r, 19) != 1 {
+        return -1;
+    }
+    _kf_get(r, k)
+}
+
+fn _kf_fail(r: var Bytes, code: Int, at: Int) {
+    if _kf_get(r, 0) == 0 {
+        _kf_set(r, 0, code);
+        _kf_set(r, 1, at);
+    }
+}
+
+// A new parse result: no error, nothing read.
+// core: id=std.kafka.kf_res_new cost=alloc alloc=yes syscalls=0 hot=none tune=one 256-byte allocation
+fn kf_res_new(): Bytes {
+    var r = bytes_new(256);
+    _kf_set(r, 6, 5423976359985374035);
+    _kf_clear_fields(r);
+    r
+}
+
+// The error code of the last parse: 0 none, 1 the window ends inside a fixed-size field, 2 a length is negative or runs past the window
+// (or the window itself is outside the buffer), 3 an array count is negative, 4 an array count is above 1000, 5 a field has a value its
+// version does not define. Once set it stays: every later parse on the same result answers -1 and changes nothing. -1 when r is not from kf_res_new.
+// core: id=std.kafka.kf_err cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_err(r: borrow Bytes): Int {
+    if !_kf_res_ok(r) {
+        return -1;
+    }
+    _kf_get(r, 0)
+}
+
+// The absolute offset (in the buffer that was parsed) of the field that caused the error; 0 when there is none, -1 when r is not from kf_res_new.
+// core: id=std.kafka.kf_err_offset cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_err_offset(r: borrow Bytes): Int {
+    if !_kf_res_ok(r) {
+        return -1;
+    }
+    _kf_get(r, 1)
+}
+
+// The correlation id read by the last parse (the first four bytes of the body), or -1 on an unparsed or failed result.
+// core: id=std.kafka.kf_corr cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_corr(r: borrow Bytes): Int {
+    _kf_res_field(r, 4)
+}
+
+// Starts a parse of the window [off, off + n) of b. False (error 2 or an earlier error left as it is) when the window is not inside b.
+fn _kf_begin(r: var Bytes, b: borrow Bytes, off: Int, n: Int): Bool {
+    if !_kf_res_ok(r) || _kf_get(r, 0) != 0 {
+        return false;
+    }
+    _kf_clear_fields(r);
+    if off < 0 || n < 0 || n > bytes_len(b) - off {
+        _kf_fail(r, 2, if off < 0 { 0 } else { off });
+        return false;
+    }
+    _kf_set(r, 2, off);
+    _kf_set(r, 3, off + n);
+    _kf_set(r, 5, off);
+    true
+}
+
+// Signed big-endian integer of w bytes (1, 2, 4 or 8) at the read position; 0 and error 1 when the window ends first.
+fn _kf_rd(r: var Bytes, b: borrow Bytes, w: Int): Int {
+    if _kf_get(r, 0) != 0 {
+        return 0;
+    }
+    let p = _kf_get(r, 2);
+    if w > _kf_get(r, 3) - p {
+        _kf_fail(r, 1, p);
+        return 0;
+    }
+    _kf_set(r, 2, p + w);
+    if w == 1 {
+        widen(bytes_get(b, p)) - 256 * (widen(bytes_get(b, p)) / 128)
+    } else if w == 2 {
+        widen(bytes_get_i16(b, p))
+    } else if w == 4 {
+        widen(bytes_get_i32(b, p))
+    } else {
+        widen(bytes_get_i64(b, p))
+    }
+}
+
+// An array count: error 3 when negative, 4 when above 1000 (the position of the count is the error offset).
+fn _kf_count(r: var Bytes, b: borrow Bytes): Int {
+    let at = _kf_get(r, 2);
+    let n = _kf_rd(r, b, 4);
+    if _kf_get(r, 0) != 0 {
+        return 0;
+    }
+    if n < 0 {
+        _kf_fail(r, 3, at);
+        return 0;
+    }
+    if n > 1000 {
+        _kf_fail(r, 4, at);
+        return 0;
+    }
+    n
+}
+
+// A string of the wire (int16 length, then the bytes). Answers the length and sets slot 7 to the absolute offset of its first byte.
+// A null string (length -1) answers -1 when nullable is true and is error 5 otherwise; a length below -1 or past the window is error 2.
+fn _kf_str(r: var Bytes, b: borrow Bytes, nullable: Bool): Int {
+    let at = _kf_get(r, 2);
+    let n = _kf_rd(r, b, 2);
+    if _kf_get(r, 0) != 0 {
+        return 0;
+    }
+    let here = _kf_get(r, 2);
+    if n == -1 {
+        if nullable {
+            _kf_set(r, 7, here);
+            return -1;
+        }
+        _kf_fail(r, 5, at);
+        return 0;
+    }
+    if n < 0 || n > _kf_get(r, 3) - here {
+        _kf_fail(r, 2, at);
+        return 0;
+    }
+    _kf_set(r, 7, here);
+    _kf_set(r, 2, here + n);
+    n
+}
+
+// Skips an array of fixed-size elements (int32 count, then count * w bytes): used for replicas and in-sync replicas.
+fn _kf_skip_i32s(r: var Bytes, b: borrow Bytes) {
+    let n = _kf_count(r, b);
+    let p = _kf_get(r, 2);
+    if _kf_get(r, 0) == 0 {
+        let end = _kf_get(r, 3);
+        if n * 4 > end - p {
+            _kf_fail(r, 1, end);
+        } else {
+            _kf_set(r, 2, p + n * 4);
+        }
+    }
+}
+
+// ---------- request builders ----------
+
+// Opens a request frame in out: the 4-byte size (written by _kf_close), then header v1 (api key, version, correlation id, nullable client
+// id; an empty client is written as null). Returns the start of the frame.
+fn _kf_open(out: var Bytes, api: Int, ver: Int, corr: Int, client: borrow Bytes): Int {
+    let mark = bytes_len(out);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, api);
+    bytes_push_be(out, 2, ver);
+    bytes_push_be(out, 4, corr);
+    let n = bytes_len(client);
+    if n == 0 {
+        bytes_push_be(out, 2, -1);
+    } else {
+        bytes_push_be(out, 2, n);
+        bytes_push_copy(out, client, 0, n);
+    }
+    mark
+}
+
+fn _kf_close(out: var Bytes, mark: Int) {
+    bytes_put_be(out, mark, 4, bytes_len(out) - mark - 4);
+}
+
+fn _kf_push_str(out: var Bytes, s: borrow Bytes) {
+    bytes_push_be(out, 2, bytes_len(s));
+    bytes_push_copy(out, s, 0, bytes_len(s));
+}
+
+// Appends an ApiVersions v0 request (no body) and returns its start. -1 and nothing appended when the client id is over 32767 bytes or the correlation id is outside 0 to 2^31-1.
+// core: id=std.kafka.kf_req_api_versions cost=On alloc=bounded syscalls=0 hot=none tune=appends 14 bytes plus the client id
+fn kf_req_api_versions(out: var Bytes, corr: Int, client: borrow Bytes): Int {
+    if bytes_len(client) > 32767 || corr < 0 || corr > 2147483647 {
+        return -1;
+    }
+    let mark = _kf_open(out, 18, 0, corr, client);
+    _kf_close(out, mark);
+    mark
+}
+
+// Appends a Metadata v1 request for one topic and returns its start. -1 and nothing appended for a topic over 249 bytes, a client id
+// over 32767 bytes or a correlation id outside 0 to 2^31-1.
+// core: id=std.kafka.kf_req_metadata cost=On alloc=bounded syscalls=0 hot=none tune=appends 20 bytes plus the topic and the client id
+fn kf_req_metadata(out: var Bytes, corr: Int, client: borrow Bytes, topic: borrow Bytes): Int {
+    if bytes_len(topic) > 249 || bytes_len(client) > 32767 || corr < 0 || corr > 2147483647 {
+        return -1;
+    }
+    let mark = _kf_open(out, 3, 1, corr, client);
+    bytes_push_be(out, 4, 1);
+    _kf_push_str(out, topic);
+    _kf_close(out, mark);
+    mark
+}
+
+// allow: too_many_params reason="one request carries its header fields, its routing fields and the record range; a record type would only move the same ten values"
+// Appends a Produce v3 request (null transactional id, one topic, one partition) with the record set batch[boff, boff + blen), and
+// returns its start. -1 and nothing appended for a topic over 249 bytes, a partition or timeout outside 0 to 2^31-1, acks outside the int16
+// range, a correlation id outside 0 to 2^31-1, a range outside batch, or a client id over 32767 bytes. acks is written as given (-1, 0 or 1 are the values the broker knows).
+// core: id=std.kafka.kf_req_produce cost=On alloc=bounded syscalls=0 hot=none tune=appends the record set once with bytes_push_copy
+fn kf_req_produce(out: var Bytes, corr: Int, client: borrow Bytes, acks: Int, timeout_ms: Int, topic: borrow Bytes, partition: Int, batch: borrow Bytes, boff: Int, blen: Int): Int {
+    if bytes_len(topic) > 249 || bytes_len(client) > 32767 || partition < 0 || partition > 2147483647 || timeout_ms < 0 || timeout_ms > 2147483647 {
+        return -1;
+    }
+    if corr < 0 || corr > 2147483647 || acks < -32768 || acks > 32767 {
+        return -1;
+    }
+    if boff < 0 || blen < 0 || blen > 1073741824 || blen > bytes_len(batch) - boff {
+        return -1;
+    }
+    let mark = _kf_open(out, 0, 3, corr, client);
+    bytes_push_be(out, 2, -1);
+    bytes_push_be(out, 2, acks);
+    bytes_push_be(out, 4, timeout_ms);
+    bytes_push_be(out, 4, 1);
+    _kf_push_str(out, topic);
+    bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 4, partition);
+    bytes_push_be(out, 4, blen);
+    bytes_push_copy(out, batch, boff, blen);
+    _kf_close(out, mark);
+    mark
+}
+
+// allow: too_many_params reason="one request carries its header fields and its routing fields; a record type would only move the same eight values"
+// Appends a Fetch v4 request (replica id -1, min bytes 1, isolation level 0, one topic, one partition) and returns its start. -1 and
+// nothing appended for a topic over 249 bytes, a partition, max_bytes or max_wait_ms outside the int32 range (max_bytes also below 1), a negative
+// offset or correlation id, or a client id over 32767 bytes. max_bytes is both the request limit and the partition limit.
+// core: id=std.kafka.kf_req_fetch cost=On alloc=bounded syscalls=0 hot=none tune=appends 56 bytes plus the topic and the client id
+fn kf_req_fetch(out: var Bytes, corr: Int, client: borrow Bytes, topic: borrow Bytes, partition: Int, offset: Int, max_bytes: Int, max_wait_ms: Int): Int {
+    if bytes_len(topic) > 249 || bytes_len(client) > 32767 || partition < 0 || partition > 2147483647 || offset < 0 || max_bytes < 1 || max_bytes > 2147483647 || max_wait_ms < 0 || max_wait_ms > 2147483647 {
+        return -1;
+    }
+    if corr < 0 || corr > 2147483647 {
+        return -1;
+    }
+    let mark = _kf_open(out, 1, 4, corr, client);
+    bytes_push_be(out, 4, -1);
+    bytes_push_be(out, 4, max_wait_ms);
+    bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 4, max_bytes);
+    bytes_push_be(out, 1, 0);
+    bytes_push_be(out, 4, 1);
+    _kf_push_str(out, topic);
+    bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 4, partition);
+    bytes_push_be(out, 8, offset);
+    bytes_push_be(out, 4, max_bytes);
+    _kf_close(out, mark);
+    mark
+}
+
+// ---------- record batch builder ----------
+// A batch under construction is one Bytes: the 61-byte header, then the records. While it is built the header holds the running record
+// count (at 57) and the maximum timestamp (at 35); kf_batch_finish writes the length, the last offset delta and the CRC-32C.
+
+fn _kf_zsize(n: Int): Int {
+    vr_size(vr_zigzag(n))
+}
+
+// A new batch with the base timestamp first_ts_ms: base offset 0, partition leader epoch -1, magic 2, attributes 0, producer id -1,
+// producer epoch -1, base sequence -1, no records.
+// core: id=std.kafka.kf_batch_new cost=alloc alloc=yes syscalls=0 hot=none tune=one allocation of 512 bytes, grown by the pushes
+fn kf_batch_new(first_ts_ms: Int): Bytes {
+    var b = bytes_with_cap(512);
+    bytes_push_be(b, 8, 0);
+    bytes_push_be(b, 4, 0);
+    bytes_push_be(b, 4, -1);
+    bytes_push_be(b, 1, 2);
+    bytes_push_be(b, 4, 0);
+    bytes_push_be(b, 2, 0);
+    bytes_push_be(b, 4, -1);
+    bytes_push_be(b, 8, first_ts_ms);
+    bytes_push_be(b, 8, first_ts_ms);
+    bytes_push_be(b, 8, -1);
+    bytes_push_be(b, 2, -1);
+    bytes_push_be(b, 4, -1);
+    bytes_push_be(b, 4, 0);
+    b
+}
+
+fn _kf_batch_ok(b: borrow Bytes): Bool {
+    if bytes_len(b) < 61 || widen(bytes_get(b, 16)) != 2 {
+        return false;
+    }
+    let count = widen(bytes_get_i32(b, 57));
+    count >= 0 && count <= 65535
+}
+
+// Adds one record (no record headers): the key when has_key is true (otherwise a null key; the key argument is then ignored), the
+// value, and the timestamp delta from the batch's base timestamp (|delta| and |base| below 2^61). False and no change when the batch would pass
+// 4,194,304 bytes or 65,535 records, or the delta or the base timestamp is out of range, or b was not made by kf_batch_new.
+// core: id=std.kafka.kf_batch_add cost=On alloc=bounded syscalls=0 hot=none tune=one varint pass over the record, one copy of key and value
+fn kf_batch_add(b: var Bytes, key: borrow Bytes, has_key: Bool, value: borrow Bytes, ts_delta_ms: Int): Bool {
+    if !_kf_batch_ok(b) {
+        return false;
+    }
+    let count = widen(bytes_get_i32(b, 57));
+    let base_ts = widen(bytes_get_i64(b, 27));
+    if count >= 65535 || ts_delta_ms >= 2305843009213693952 || ts_delta_ms <= -2305843009213693952 || base_ts > 2305843009213693952 || base_ts < -2305843009213693952 {
+        return false;
+    }
+    let vlen = bytes_len(value);
+    var klen = -1;
+    if has_key {
+        klen = bytes_len(key);
+    }
+    var body = 2 + _kf_zsize(ts_delta_ms) + _kf_zsize(count) + _kf_zsize(klen) + _kf_zsize(vlen) + vlen;
+    if has_key {
+        body = body + klen;
+    }
+    let total = _kf_zsize(body) + body;
+    if bytes_len(b) + total > 4194304 {
+        return false;
+    }
+    discard vr_put_signed(b, body);
+    bytes_push_be(b, 1, 0);
+    discard vr_put_signed(b, ts_delta_ms);
+    discard vr_put_signed(b, count);
+    discard vr_put_signed(b, klen);
+    if has_key {
+        bytes_push_copy(b, key, 0, klen);
+    }
+    discard vr_put_signed(b, vlen);
+    bytes_push_copy(b, value, 0, vlen);
+    bytes_push_be(b, 1, 0);
+    var top = widen(bytes_get_i64(b, 35));
+    if count == 0 || ts_delta_ms + base_ts > top {
+        top = ts_delta_ms + base_ts;
+    }
+    bytes_put_be(b, 35, 8, top);
+    bytes_put_be(b, 57, 4, count + 1);
+    true
+}
+
+// Completes the batch: writes the length, the last offset delta, the CRC-32C and returns the record count, or -1 when b was not made by
+// kf_batch_new. It may be called again after more records are added.
+// core: id=std.kafka.kf_batch_finish cost=On alloc=no syscalls=0 hot=none tune=one CRC-32C pass over the batch
+fn kf_batch_finish(b: var Bytes): Int {
+    if !_kf_batch_ok(b) {
+        return -1;
+    }
+    let count = widen(bytes_get_i32(b, 57));
+    let n = bytes_len(b);
+    bytes_put_be(b, 8, 4, n - 12);
+    bytes_put_be(b, 23, 4, count - 1);
+    bytes_put_be(b, 17, 4, widen(crc32c(b, 21, n - 21)));
+    count
+}
+
+// ---------- response parsers ----------
+// Each parser takes the response body: the window [off, off + n) of b that starts at the correlation id (the 4-byte size before it is
+// not part of the window). It answers 0, or -1 with kf_err set (the result is then not to be read). Every length is checked against the
+// window, an array may hold at most 1000 entries, and the bytes after the last field are ignored. A request here names one topic and
+// one partition, so the accessors report the FIRST partition of the FIRST topic; the other entries are walked and checked only.
+// The fields of a response that has no such partition read -1 (counts read 0): check the count first.
+
+fn _kf_start(r: var Bytes, b: borrow Bytes, off: Int, n: Int): Bool {
+    if !_kf_begin(r, b, off, n) {
+        return false;
+    }
+    let corr = _kf_rd(r, b, 4);
+    _kf_set(r, 4, corr);
+    _kf_get(r, 0) == 0
+}
+
+fn _kf_done(r: var Bytes): Int {
+    if _kf_get(r, 0) == 0 {
+        _kf_set(r, 19, 1);
+        0
+    } else {
+        _kf_clear_fields(r);
+        -1
+    }
+}
+
+// The correlation id at the start of a response body, or -1 when the window has fewer than 4 bytes (or is outside b). The ids this
+// client sends are never negative, so -1 cannot be mistaken for one.
+// core: id=std.kafka.kf_resp_corr cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_resp_corr(b: borrow Bytes, off: Int, n: Int): Int {
+    if off < 0 || n < 4 || n > bytes_len(b) - off {
+        return -1;
+    }
+    widen(bytes_get_i32(b, off))
+}
+
+// ApiVersions v0: correlation id, error (int16), then count entries of (key, min version, max version).
+// core: id=std.kafka.kf_api_versions_parse cost=On alloc=no syscalls=0 hot=none tune=one pass over at most 1000 entries
+fn kf_api_versions_parse(r: var Bytes, b: borrow Bytes, off: Int, n: Int): Int {
+    if !_kf_start(r, b, off, n) {
+        return -1;
+    }
+    let err = _kf_rd(r, b, 2);
+    let cnt = _kf_count(r, b);
+    let ents = _kf_get(r, 2);
+    var i = 0;
+    while i < cnt && _kf_get(r, 0) == 0 {
+        discard _kf_rd(r, b, 2);
+        discard _kf_rd(r, b, 2);
+        discard _kf_rd(r, b, 2);
+        i = i + 1;
+    }
+    if _kf_get(r, 0) == 0 {
+        _kf_set(r, 8, err);
+        _kf_set(r, 9, cnt);
+        _kf_set(r, 10, ents);
+    }
+    _kf_done(r)
+}
+
+// core: id=std.kafka.kf_av_error cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_av_error(r: borrow Bytes): Int {
+    _kf_res_field(r, 8)
+}
+
+// core: id=std.kafka.kf_av_count cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_av_count(r: borrow Bytes): Int {
+    _kf_res_field(r, 9)
+}
+
+fn _kf_api_field(r: borrow Bytes, b: borrow Bytes, key: Int, at: Int): Int {
+    if !_kf_res_ok(r) || _kf_get(r, 0) != 0 || _kf_get(r, 19) != 1 {
+        return -1;
+    }
+    let end = _kf_get(r, 3);
+    if end > bytes_len(b) {
+        return -1;
+    }
+    let n = _kf_get(r, 9);
+    var i = 0;
+    while i < n {
+        let p = _kf_get(r, 10) + 6 * i;
+        if p < 0 || p + 6 > end {
+            return -1;
+        }
+        if widen(bytes_get_i16(b, p)) == key {
+            return widen(bytes_get_i16(b, p + at));
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// The highest version the broker lists for api key, or -1 when it does not list the key. b must be the buffer that was parsed.
+// core: id=std.kafka.kf_api_max cost=On alloc=no syscalls=0 hot=none tune=scan of at most 1000 entries
+fn kf_api_max(r: borrow Bytes, b: borrow Bytes, key: Int): Int {
+    _kf_api_field(r, b, key, 4)
+}
+
+// The lowest version the broker lists for api key, or -1.
+// core: id=std.kafka.kf_api_min cost=On alloc=no syscalls=0 hot=none tune=scan of at most 1000 entries
+fn kf_api_min(r: borrow Bytes, b: borrow Bytes, key: Int): Int {
+    _kf_api_field(r, b, key, 2)
+}
+
+fn _kf_md_broker(r: var Bytes, b: borrow Bytes, k: Int) {
+    discard _kf_rd(r, b, 4);
+    let hl = _kf_str(r, b, false);
+    let hp = _kf_get(r, 7);
+    let port = _kf_rd(r, b, 4);
+    discard _kf_str(r, b, true);
+    if k == 0 && _kf_get(r, 0) == 0 {
+        _kf_set(r, 15, hp);
+        _kf_set(r, 16, hl);
+        _kf_set(r, 17, port);
+    }
+}
+
+fn _kf_md_topic(r: var Bytes, b: borrow Bytes, t: Int) {
+    let err = _kf_rd(r, b, 2);
+    discard _kf_str(r, b, false);
+    let at = _kf_get(r, 2);
+    let internal = _kf_rd(r, b, 1);
+    if _kf_get(r, 0) == 0 && internal != 0 && internal != 1 {
+        _kf_fail(r, 5, at);
+    }
+    let np = _kf_count(r, b);
+    if t == 0 && _kf_get(r, 0) == 0 {
+        _kf_set(r, 11, err);
+        _kf_set(r, 12, np);
+    }
+    var q = 0;
+    while q < np && _kf_get(r, 0) == 0 {
+        let perr = _kf_rd(r, b, 2);
+        discard _kf_rd(r, b, 4);
+        let leader = _kf_rd(r, b, 4);
+        _kf_skip_i32s(r, b);
+        _kf_skip_i32s(r, b);
+        if t == 0 && q == 0 && _kf_get(r, 0) == 0 {
+            _kf_set(r, 13, perr);
+            _kf_set(r, 14, leader);
+        }
+        q = q + 1;
+    }
+}
+
+// Metadata v1: brokers (node, host, port, rack), controller id, then topics (error, name, internal flag 0 or 1, partitions). Fields:
+// the broker count, the controller, the topic count, then for the first topic its error and partition count and, for its first
+// partition, the error and the leader; for the first broker the host (position in b and length) and the port.
+// core: id=std.kafka.kf_metadata_parse cost=On alloc=no syscalls=0 hot=none tune=one pass; arrays are limited to 1000 entries each
+fn kf_metadata_parse(r: var Bytes, b: borrow Bytes, off: Int, n: Int): Int {
+    if !_kf_start(r, b, off, n) {
+        return -1;
+    }
+    _kf_set(r, 12, 0);
+    let nb = _kf_count(r, b);
+    var k = 0;
+    while k < nb && _kf_get(r, 0) == 0 {
+        _kf_md_broker(r, b, k);
+        k = k + 1;
+    }
+    let ctl = _kf_rd(r, b, 4);
+    let nt = _kf_count(r, b);
+    var t = 0;
+    while t < nt && _kf_get(r, 0) == 0 {
+        _kf_md_topic(r, b, t);
+        t = t + 1;
+    }
+    if _kf_get(r, 0) == 0 {
+        _kf_set(r, 8, nb);
+        _kf_set(r, 9, ctl);
+        _kf_set(r, 10, nt);
+    }
+    _kf_done(r)
+}
+
+// core: id=std.kafka.kf_md_brokers cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_brokers(r: borrow Bytes): Int {
+    _kf_res_field(r, 8)
+}
+
+// core: id=std.kafka.kf_md_controller cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_controller(r: borrow Bytes): Int {
+    _kf_res_field(r, 9)
+}
+
+// core: id=std.kafka.kf_md_topics cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_topics(r: borrow Bytes): Int {
+    _kf_res_field(r, 10)
+}
+
+// The error of the first topic (-1 when the response has no topic).
+// core: id=std.kafka.kf_md_topic_error cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_topic_error(r: borrow Bytes): Int {
+    _kf_res_field(r, 11)
+}
+
+// The partition count of the first topic.
+// core: id=std.kafka.kf_md_partitions cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_partitions(r: borrow Bytes): Int {
+    _kf_res_field(r, 12)
+}
+
+// The error of the first partition of the first topic (-1 when there is none).
+// core: id=std.kafka.kf_md_p0_error cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_p0_error(r: borrow Bytes): Int {
+    _kf_res_field(r, 13)
+}
+
+// The leader node of that partition (-1 when there is none).
+// core: id=std.kafka.kf_md_leader cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_leader(r: borrow Bytes): Int {
+    _kf_res_field(r, 14)
+}
+
+// The position in the parsed buffer of the first broker's host text (-1 when there is no broker).
+// core: id=std.kafka.kf_md_host_at cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_host_at(r: borrow Bytes): Int {
+    _kf_res_field(r, 15)
+}
+
+// core: id=std.kafka.kf_md_host_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_host_len(r: borrow Bytes): Int {
+    _kf_res_field(r, 16)
+}
+
+// core: id=std.kafka.kf_md_port cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_md_port(r: borrow Bytes): Int {
+    _kf_res_field(r, 17)
+}
+
+fn _kf_pr_topic(r: var Bytes, b: borrow Bytes, t: Int) {
+    discard _kf_str(r, b, false);
+    let np = _kf_count(r, b);
+    var q = 0;
+    while q < np && _kf_get(r, 0) == 0 {
+        discard _kf_rd(r, b, 4);
+        let err = _kf_rd(r, b, 2);
+        let base = _kf_rd(r, b, 8);
+        discard _kf_rd(r, b, 8);
+        if t == 0 && q == 0 && _kf_get(r, 0) == 0 {
+            _kf_set(r, 9, err);
+            _kf_set(r, 10, base);
+            _kf_set(r, 18, 1);
+        }
+        q = q + 1;
+    }
+}
+
+// Produce v3: topics (name, partitions (index, error, base offset, log append time)), then the throttle time. Fields: the topic count,
+// the error and base offset of the first partition of the first topic, the throttle time in ms.
+// core: id=std.kafka.kf_produce_parse cost=On alloc=no syscalls=0 hot=none tune=one pass; arrays are limited to 1000 entries each
+fn kf_produce_parse(r: var Bytes, b: borrow Bytes, off: Int, n: Int): Int {
+    if !_kf_start(r, b, off, n) {
+        return -1;
+    }
+    let nt = _kf_count(r, b);
+    var t = 0;
+    while t < nt && _kf_get(r, 0) == 0 {
+        _kf_pr_topic(r, b, t);
+        t = t + 1;
+    }
+    let th = _kf_rd(r, b, 4);
+    if _kf_get(r, 0) == 0 {
+        _kf_set(r, 8, nt);
+        _kf_set(r, 11, th);
+    }
+    _kf_done(r)
+}
+
+// core: id=std.kafka.kf_pr_topics cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_pr_topics(r: borrow Bytes): Int {
+    _kf_res_field(r, 8)
+}
+
+// The partition error of the first partition (-1 when there is none); 0 is success.
+// core: id=std.kafka.kf_pr_error cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_pr_error(r: borrow Bytes): Int {
+    _kf_res_field(r, 9)
+}
+
+// The base offset the broker gave the first record of the batch (-1 when it refused or there is no partition).
+// core: id=std.kafka.kf_pr_base cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_pr_base(r: borrow Bytes): Int {
+    _kf_res_field(r, 10)
+}
+
+// core: id=std.kafka.kf_pr_throttle cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_pr_throttle(r: borrow Bytes): Int {
+    _kf_res_field(r, 11)
+}
+
+// The aborted-transactions array of a Fetch partition: -1 (null) or a count of (producer id, first offset) pairs.
+fn _kf_ft_aborted(r: var Bytes, b: borrow Bytes) {
+    let at = _kf_get(r, 2);
+    let na = _kf_rd(r, b, 4);
+    if _kf_get(r, 0) == 0 && na < -1 {
+        _kf_fail(r, 3, at);
+    }
+    if _kf_get(r, 0) == 0 && na > 1000 {
+        _kf_fail(r, 4, at);
+    }
+    var i = 0;
+    while i < na && _kf_get(r, 0) == 0 {
+        discard _kf_rd(r, b, 8);
+        discard _kf_rd(r, b, 8);
+        i = i + 1;
+    }
+}
+
+fn _kf_ft_topic(r: var Bytes, b: borrow Bytes, t: Int) {
+    discard _kf_str(r, b, false);
+    let np = _kf_count(r, b);
+    var q = 0;
+    while q < np && _kf_get(r, 0) == 0 {
+        discard _kf_rd(r, b, 4);
+        let err = _kf_rd(r, b, 2);
+        let hw = _kf_rd(r, b, 8);
+        let lso = _kf_rd(r, b, 8);
+        _kf_ft_aborted(r, b);
+        let at = _kf_get(r, 2);
+        let sz = _kf_rd(r, b, 4);
+        let pos = _kf_get(r, 2);
+        if _kf_get(r, 0) == 0 && (sz < -1 || sz > _kf_get(r, 3) - pos) {
+            _kf_fail(r, 2, at);
+        }
+        if _kf_get(r, 0) == 0 {
+            var len = sz;
+            if len < 0 {
+                len = 0;
+            }
+            _kf_set(r, 2, pos + len);
+            if t == 0 && q == 0 {
+                _kf_set(r, 9, err);
+                _kf_set(r, 10, hw);
+                _kf_set(r, 11, lso);
+                _kf_set(r, 12, pos);
+                _kf_set(r, 13, len);
+                _kf_set(r, 18, 1);
+            }
+        }
+        q = q + 1;
+    }
+}
+
+// Fetch v4: throttle time, then topics (name, partitions (index, error, high watermark, last stable offset, aborted transactions, the
+// record set as int32 size and bytes; size -1 is an empty set)). Fields: the topic count, for the first partition of the first topic
+// its error, high watermark, last stable offset and the place (position in b) and length of its record bytes, and the throttle time.
+// The record bytes are not looked into here: kf_rec_new reads them.
+// core: id=std.kafka.kf_fetch_parse cost=On alloc=no syscalls=0 hot=none tune=one pass; arrays are limited to 1000 entries each
+fn kf_fetch_parse(r: var Bytes, b: borrow Bytes, off: Int, n: Int): Int {
+    if !_kf_start(r, b, off, n) {
+        return -1;
+    }
+    _kf_set(r, 12, 0);
+    _kf_set(r, 13, 0);
+    let th = _kf_rd(r, b, 4);
+    let nt = _kf_count(r, b);
+    var t = 0;
+    while t < nt && _kf_get(r, 0) == 0 {
+        _kf_ft_topic(r, b, t);
+        t = t + 1;
+    }
+    if _kf_get(r, 0) == 0 {
+        _kf_set(r, 8, nt);
+        _kf_set(r, 14, th);
+    }
+    _kf_done(r)
+}
+
+// core: id=std.kafka.kf_ft_topics cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_topics(r: borrow Bytes): Int {
+    _kf_res_field(r, 8)
+}
+
+// The partition error of the first partition (-1 when there is none); 0 is success.
+// core: id=std.kafka.kf_ft_error cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_error(r: borrow Bytes): Int {
+    _kf_res_field(r, 9)
+}
+
+// core: id=std.kafka.kf_ft_hw cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_hw(r: borrow Bytes): Int {
+    _kf_res_field(r, 10)
+}
+
+// core: id=std.kafka.kf_ft_lso cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_lso(r: borrow Bytes): Int {
+    _kf_res_field(r, 11)
+}
+
+// The position in the parsed buffer of the first partition's record bytes (0 when there are none).
+// core: id=std.kafka.kf_ft_data_at cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_data_at(r: borrow Bytes): Int {
+    _kf_res_field(r, 12)
+}
+
+// core: id=std.kafka.kf_ft_data_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_data_len(r: borrow Bytes): Int {
+    _kf_res_field(r, 13)
+}
+
+// core: id=std.kafka.kf_ft_throttle cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_ft_throttle(r: borrow Bytes): Int {
+    _kf_res_field(r, 14)
+}
+
+// ---------- record iteration ----------
+// The state of a scan is ONE Bytes made by kf_rec_new: a header of 25 slots of 8 bytes (200 bytes), then a COPY of the record bytes
+// (so the scan does not depend on the buffer it was made from). Positions are relative to the start of the copy.
+//  0 error code  1 error offset  2 length of the data  3 verify the CRC (1 or 0)  4 the data ended inside a batch
+//  5 start of the next batch  6 end of the current batch  7 records still due in it  8 its base offset  9 its first timestamp
+// 10 start of the next record  11 start of the current batch  12 offset  13 timestamp  14 has a key  15 key position  16 key length
+// 17 has a value  18 value position  19 value length  20 header count  21 value of the last varint  22 a batch is open
+// 23 cursor inside the record  24 type tag
+
+fn _kf_rec_ok(s: borrow Bytes): Bool {
+    if bytes_len(s) < 200 || _kf_get(s, 24) != 5423976359985374036 {
+        return false;
+    }
+    let len = _kf_get(s, 2);
+    len >= 0 && len <= bytes_len(s) - 200
+}
+
+fn _kf_dr(s: borrow Bytes, p: Int, w: Int): Int {
+    if p < 0 || w > _kf_get(s, 2) - p {
+        return 0;
+    }
+    if w == 2 {
+        widen(bytes_get_i16(s, 200 + p))
+    } else if w == 4 {
+        widen(bytes_get_i32(s, 200 + p))
+    } else {
+        widen(bytes_get_i64(s, 200 + p))
+    }
+}
+
+// A scan over data[off, off + len). With verify_crc true each batch's CRC-32C is checked before its records are read. A window outside
+// data gives a scan in error 4.
+// core: id=std.kafka.kf_rec_new cost=On alloc=yes syscalls=0 hot=none tune=one allocation and one copy of the record bytes
+fn kf_rec_new(data: borrow Bytes, off: Int, len: Int, verify_crc: Bool): Bytes {
+    if off < 0 || len < 0 || len > bytes_len(data) - off || len > 268435456 - 200 {
+        var bad = bytes_new(200);
+        _kf_set(bad, 0, 4);
+        _kf_set(bad, 24, 5423976359985374036);
+        return bad;
+    }
+    var s = bytes_new(200 + len);
+    bytes_copy(s, 200, data, off, len);
+    _kf_set(s, 2, len);
+    if verify_crc {
+        _kf_set(s, 3, 1);
+    }
+    _kf_set(s, 24, 5423976359985374036);
+    s
+}
+
+// A zigzag varint at the cursor (slot 23), inside [cursor, end): false when it is cut off or longer than 9 bytes. The value is left in
+// slot 21 and the cursor moves past it.
+fn _kf_cur_vi(s: var Bytes, end: Int): Bool {
+    let p = _kf_get(s, 23);
+    var u = 0;
+    var k = 0;
+    while k < 9 {
+        if p + k >= end {
+            return false;
+        }
+        let c = widen(bytes_get(s, 200 + p + k));
+        u = u | ((c & 127) << (7 * k));
+        if c < 128 {
+            _kf_set(s, 23, p + k + 1);
+            if (u & 1) == 0 {
+                _kf_set(s, 21, u >> 1);
+            } else {
+                _kf_set(s, 21, 0 - (u >> 1) - 1);
+            }
+            return true;
+        }
+        k = k + 1;
+    }
+    false
+}
+
+// Reads one varint of a record into slot 21; error 4 at the record start when it is cut off or below lo.
+fn _kf_rv(s: var Bytes, end: Int, lo: Int, rp: Int): Bool {
+    if !_kf_cur_vi(s, end) || _kf_get(s, 21) < lo {
+        _kf_fail(s, 4, rp);
+        return false;
+    }
+    true
+}
+
+// A length-prefixed field of a record (key or value): slot 21 is -1 for null, else the length; the bytes must fit before rend.
+// Answers the field's position, -1 for null, or -2 on error 4.
+fn _kf_rfield(s: var Bytes, rend: Int, rp: Int): Int {
+    if !_kf_rv(s, rend, -1, rp) {
+        return -2;
+    }
+    let n = _kf_get(s, 21);
+    let p = _kf_get(s, 23);
+    if n == -1 {
+        return -1;
+    }
+    if n > rend - p {
+        _kf_fail(s, 4, rp);
+        return -2;
+    }
+    _kf_set(s, 23, p + n);
+    p
+}
+
+// The record headers are skipped: each is a key (length, bytes) and a value (length or -1, bytes). Answers the count or -1 on error 4.
+fn _kf_rheaders(s: var Bytes, rend: Int, rp: Int): Int {
+    if !_kf_rv(s, rend, 0, rp) {
+        return -1;
+    }
+    let hc = _kf_get(s, 21);
+    if hc * 2 > rend - _kf_get(s, 23) {
+        _kf_fail(s, 4, rp);
+        return -1;
+    }
+    var h = 0;
+    while h < hc {
+        if _kf_rfield(s, rend, rp) == -2 {
+            return -1;
+        }
+        if _kf_rfield(s, rend, rp) == -2 {
+            return -1;
+        }
+        h = h + 1;
+    }
+    hc
+}
+
+// allow: too_long reason="one record is decoded field by field with an error exit after each; the checks are the format"
+// allow: too_complex reason="one record is decoded field by field with an error exit after each; the checks are the format"
+// Reads the record at slot 10 (inside the batch ending at slot 6). Answers 1, or -1 with the error set.
+fn _kf_rec_read(s: var Bytes): Int {
+    let rp = _kf_get(s, 10);
+    let be = _kf_get(s, 6);
+    _kf_set(s, 23, rp);
+    if !_kf_rv(s, be, 0, rp) {
+        return -1;
+    }
+    let ln = _kf_get(s, 21);
+    let after = _kf_get(s, 23);
+    if ln > be - after {
+        _kf_fail(s, 5, rp);
+        return -1;
+    }
+    let rend = after + ln;
+    if after >= rend {
+        _kf_fail(s, 4, rp);
+        return -1;
+    }
+    _kf_set(s, 23, after + 1);
+    if !_kf_rv(s, rend, -2305843009213693952, rp) {
+        return -1;
+    }
+    let tsd = _kf_get(s, 21);
+    if tsd > 2305843009213693952 || !_kf_rv(s, rend, 0, rp) {
+        _kf_fail(s, 4, rp);
+        return -1;
+    }
+    let od = _kf_get(s, 21);
+    if od > 2147483647 {
+        _kf_fail(s, 4, rp);
+        return -1;
+    }
+    let kp = _kf_rfield(s, rend, rp);
+    let klen = _kf_get(s, 21);
+    if kp == -2 {
+        return -1;
+    }
+    let vp = _kf_rfield(s, rend, rp);
+    let vlen = _kf_get(s, 21);
+    if vp == -2 {
+        return -1;
+    }
+    let hc = _kf_rheaders(s, rend, rp);
+    if hc < 0 {
+        return -1;
+    }
+    if _kf_get(s, 23) != rend {
+        _kf_fail(s, 4, rp);
+        return -1;
+    }
+    let base = _kf_get(s, 8);
+    let ts0 = _kf_get(s, 9);
+    _kf_set(s, 12, base + od);
+    _kf_set(s, 13, ts0 + tsd);
+    _kf_set(s, 14, if kp >= 0 { 1 } else { 0 });
+    _kf_set(s, 15, kp);
+    _kf_set(s, 16, if kp >= 0 { klen } else { 0 });
+    _kf_set(s, 17, if vp >= 0 { 1 } else { 0 });
+    _kf_set(s, 18, vp);
+    _kf_set(s, 19, if vp >= 0 { vlen } else { 0 });
+    _kf_set(s, 20, hc);
+    _kf_set(s, 10, rend);
+    let left = _kf_get(s, 7);
+    _kf_set(s, 7, left - 1);
+    1
+}
+
+// Opens the batch at slot 5: 1 when it holds records, 0 at the end of the data (slot 4 says whether it ended inside a batch), -1 on error.
+// allow: too_complex reason="the batch header checks are a list: length, magic, CRC, compression, counts, ranges"
+// allow: too_long reason="the batch header checks are a list: length, magic, CRC, compression, counts, ranges"
+fn _kf_batch_open(s: var Bytes): Int {
+    var done = false;
+    while !done {
+        let len = _kf_get(s, 2);
+        let pos = _kf_get(s, 5);
+        if pos >= len {
+            return 0;
+        }
+        if len - pos < 12 {
+            _kf_set(s, 4, 1);
+            return 0;
+        }
+        let blen = _kf_dr(s, pos + 8, 4);
+        if blen < 49 || blen > 4194292 {
+            _kf_fail(s, 4, pos);
+            return -1;
+        }
+        if blen > len - pos - 12 {
+            _kf_set(s, 4, 1);
+            return 0;
+        }
+        let end = pos + 12 + blen;
+        if widen(bytes_get(s, 200 + pos + 16)) != 2 {
+            _kf_fail(s, 1, pos);
+            return -1;
+        }
+        if _kf_get(s, 3) == 1 && widen(crc32c(s, 200 + pos + 21, blen - 9)) != bytes_get_be(s, 200 + pos + 17, 4) {
+            _kf_fail(s, 2, pos);
+            return -1;
+        }
+        let attrs = _kf_dr(s, pos + 21, 2);
+        if (attrs & 7) != 0 || (attrs & 32) != 0 || attrs < 0 || attrs > 63 {
+            _kf_fail(s, 3, pos);
+            return -1;
+        }
+        let last = _kf_dr(s, pos + 23, 4);
+        let cnt = _kf_dr(s, pos + 57, 4);
+        let base = _kf_dr(s, pos, 8);
+        let ts0 = _kf_dr(s, pos + 27, 8);
+        if cnt < 0 || last + 1 != cnt || cnt * 7 > blen - 49 || base < 0 || base > 4611686018427387904 || ts0 > 2305843009213693952 || ts0 < -2305843009213693952 {
+            _kf_fail(s, 4, pos);
+            return -1;
+        }
+        _kf_set(s, 6, end);
+        _kf_set(s, 8, base);
+        _kf_set(s, 9, ts0);
+        _kf_set(s, 10, pos + 61);
+        _kf_set(s, 11, pos);
+        if cnt > 0 {
+            _kf_set(s, 7, cnt);
+            _kf_set(s, 22, 1);
+            return 1;
+        }
+        if pos + 61 != end {
+            _kf_fail(s, 4, pos);
+            return -1;
+        }
+        _kf_set(s, 5, end);
+        done = false;
+    }
+    0
+}
+
+// The next record: 1 when one is ready (read it with the kf_rec_ accessors), 0 at the end, -1 on error (kf_rec_err, or -1 when s is not
+// from kf_rec_new). The end is the end of the data, or a batch the data cuts short (kf_rec_partial is then true: a Fetch response may
+// end inside a batch; a batchLength above 4,194,292 is error 4 instead). A batch with compression, control-batch or reserved attribute
+// bits set is error 3. After an error every call answers -1.
+// core: id=std.kafka.kf_rec_next cost=On alloc=no syscalls=0 hot=none tune=one pass over the batch; a CRC pass per batch when verifying
+fn kf_rec_next(s: var Bytes): Int {
+    if !_kf_rec_ok(s) || _kf_get(s, 0) != 0 {
+        return -1;
+    }
+    if _kf_get(s, 7) == 0 {
+        if _kf_get(s, 22) == 1 {
+            let nextr = _kf_get(s, 10);
+            let bend = _kf_get(s, 6);
+            let bstart = _kf_get(s, 11);
+            if nextr != bend {
+                _kf_fail(s, 4, bstart);
+                return -1;
+            }
+            _kf_set(s, 5, bend);
+            _kf_set(s, 22, 0);
+        }
+        let st = _kf_batch_open(s);
+        if st <= 0 {
+            return st;
+        }
+    }
+    _kf_rec_read(s)
+}
+
+// core: id=std.kafka.kf_rec_err cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_err(s: borrow Bytes): Int {
+    if !_kf_rec_ok(s) {
+        return -1;
+    }
+    _kf_get(s, 0)
+}
+
+// The position, relative to the start of the data given to kf_rec_new, of the batch or record that caused the error.
+// core: id=std.kafka.kf_rec_err_offset cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_err_offset(s: borrow Bytes): Int {
+    if !_kf_rec_ok(s) {
+        return -1;
+    }
+    _kf_get(s, 1)
+}
+
+// True when the scan ended because the data stops inside a batch.
+// core: id=std.kafka.kf_rec_partial cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_partial(s: borrow Bytes): Bool {
+    if !_kf_rec_ok(s) {
+        return false;
+    }
+    _kf_get(s, 4) == 1
+}
+
+// The absolute offset of the current record (the batch's base offset plus the record's offset delta).
+// core: id=std.kafka.kf_rec_offset cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_offset(s: borrow Bytes): Int {
+    if !_kf_rec_ok(s) {
+        return -1;
+    }
+    _kf_get(s, 12)
+}
+
+// The timestamp in ms (the batch's base timestamp plus the record's delta).
+// core: id=std.kafka.kf_rec_timestamp cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_timestamp(s: borrow Bytes): Int {
+    if !_kf_rec_ok(s) {
+        return -1;
+    }
+    _kf_get(s, 13)
+}
+
+// core: id=std.kafka.kf_rec_has_key cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_has_key(s: borrow Bytes): Bool {
+    if !_kf_rec_ok(s) {
+        return false;
+    }
+    _kf_get(s, 14) == 1
+}
+
+// False for a null value (a tombstone).
+// core: id=std.kafka.kf_rec_has_value cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_has_value(s: borrow Bytes): Bool {
+    if !_kf_rec_ok(s) {
+        return false;
+    }
+    _kf_get(s, 17) == 1
+}
+
+// The number of record headers of the current record (they are skipped, not exposed).
+// core: id=std.kafka.kf_rec_header_count cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kf_rec_header_count(s: borrow Bytes): Int {
+    if !_kf_rec_ok(s) {
+        return -1;
+    }
+    _kf_get(s, 20)
+}
+
+// Replaces the contents of out with the current record's key; answers its length, or -1 (out left empty) for a null key or invalid scan.
+// core: id=std.kafka.kf_rec_key_into cost=On alloc=bounded syscalls=0 hot=none tune=one copy of the key
+fn kf_rec_key_into(s: borrow Bytes, out: var Bytes): Int {
+    bytes_clear(out);
+    if !_kf_rec_ok(s) || _kf_get(s, 14) != 1 {
+        return -1;
+    }
+    let pos = _kf_get(s, 15);
+    let n = _kf_get(s, 16);
+    if pos < 0 || n < 0 || n > _kf_get(s, 2) - pos {
+        return -1;
+    }
+    bytes_push_copy(out, s, 200 + pos, n);
+    n
+}
+
+// Replaces the contents of out with the current record's value; answers its length, or -1 (out left empty) for a null value or invalid scan.
+// core: id=std.kafka.kf_rec_value_into cost=On alloc=bounded syscalls=0 hot=none tune=one copy of the value
+fn kf_rec_value_into(s: borrow Bytes, out: var Bytes): Int {
+    bytes_clear(out);
+    if !_kf_rec_ok(s) || _kf_get(s, 17) != 1 {
+        return -1;
+    }
+    let pos = _kf_get(s, 18);
+    let n = _kf_get(s, 19);
+    if pos < 0 || n < 0 || n > _kf_get(s, 2) - pos {
+        return -1;
+    }
+    bytes_push_copy(out, s, 200 + pos, n);
+    n
+}

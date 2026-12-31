@@ -1,0 +1,121 @@
+// Pure-Caiman gRPC 5-byte length-prefixed framing over HTTP/2 DATA frames and HPACK headers/trailers.
+import std.data;
+import h2;
+import hpack;
+
+static GRPC_STATUS_OK: Int = 0;
+static GRPC_STATUS_RESOURCE_EXHAUSTED: Int = 8;
+static GRPC_STATUS_INTERNAL: Int = 13;
+
+enum GrpcErr {
+    Truncated,
+    BadFlag,
+    MsgTooLarge,
+    H2Error,
+    HpackError,
+    NotDataFrame,
+}
+
+impl Error for GrpcErr { code: "E_GRPC", retryable: false, personal: false }
+
+struct GrpcFrameInfo {
+    compressed: Bool,
+    payload_len: Int,
+    next_pos: Int,
+}
+
+pub fn grpc_encode_frame(compressed: Bool, payload: borrow Bytes, out: var Bytes): Result[GrpcErr, Int] {
+    let n = bytes_len(payload);
+    if n < 0 || n > 16777210 {
+        return Err(GrpcErr::MsgTooLarge);
+    }
+    bytes_push_be(out, 1, if compressed { 1 } else { 0 });
+    bytes_push_be(out, 4, n);
+    bytes_push_copy(out, payload, 0, n);
+    Ok(5 + n)
+}
+
+pub fn grpc_decode_frame(buf: borrow Bytes, pos: Int, max_msg_len: Int, out_payload: var Bytes): Result[GrpcErr, GrpcFrameInfo] {
+    let total = bytes_len(buf);
+    if pos < 0 || pos + 5 > total {
+        return Err(GrpcErr::Truncated);
+    }
+    let flag = bd_u8(buf, pos);
+    if flag != 0 && flag != 1 {
+        return Err(GrpcErr::BadFlag);
+    }
+    let plen = bytes_get_be(buf, pos + 1, 4);
+    if plen < 0 || plen > max_msg_len {
+        return Err(GrpcErr::MsgTooLarge);
+    }
+    if pos + 5 + plen > total {
+        return Err(GrpcErr::Truncated);
+    }
+    bytes_clear(out_payload);
+    bytes_push_copy(out_payload, buf, pos + 5, plen);
+    Ok(GrpcFrameInfo {
+        compressed: flag == 1,
+        payload_len: plen,
+        next_pos: pos + 5 + plen,
+    })
+}
+
+pub fn grpc_wrap_h2_data(
+    stream_id: Int,
+    end_stream: Bool,
+    compressed: Bool,
+    payload: borrow Bytes,
+    out_h2: var Bytes
+): Result[GrpcErr, Int] {
+    if stream_id <= 0 {
+        return Err(GrpcErr::H2Error);
+    }
+    let plen = bytes_len(payload);
+    if plen < 0 || plen + 5 > 16777215 {
+        return Err(GrpcErr::MsgTooLarge);
+    }
+    let flags = if end_stream { 1 } else { 0 };
+    if !h2_encode_hdr(out_h2, 0, flags, stream_id, 5 + plen) {
+        return Err(GrpcErr::H2Error);
+    }
+    let written = grpc_encode_frame(compressed, payload, out_h2)?;
+    Ok(9 + written)
+}
+
+pub fn grpc_unwrap_h2_data(
+    h2_buf: borrow Bytes,
+    pos: Int,
+    max_frame: Int,
+    max_msg: Int,
+    out_payload: var Bytes
+): Result[GrpcErr, GrpcFrameInfo] {
+    let hdr = match h2_decode_validate(h2_buf, pos, max_frame) {
+        Ok(h) => h,
+        Err(_) => { return Err(GrpcErr::H2Error); },
+    };
+    if hdr.frame_type != 0 {
+        return Err(GrpcErr::NotDataFrame);
+    }
+    if hdr.length < 5 {
+        return Err(GrpcErr::Truncated);
+    }
+    let info = grpc_decode_frame(h2_buf, pos + 9, max_msg, out_payload)?;
+    if info.next_pos != pos + 9 + hdr.length {
+        return Err(GrpcErr::Truncated);
+    }
+    Ok(info)
+}
+
+pub fn grpc_encode_request_headers(out: var Bytes, dt: var Bytes, authority: Str, path: Str): Bool {
+    let empty_nm = bytes_new(0);
+    if !hpack_encode_indexed(out, 3) { return false; }
+    if !hpack_encode_indexed(out, 6) { return false; }
+    if !hpack_encode_literal_inc(out, dt, 1, empty_nm, bytes_from_str(authority)) { return false; }
+    if !hpack_encode_literal_inc(out, dt, 4, empty_nm, bytes_from_str(path)) { return false; }
+    if !hpack_encode_literal_inc(out, dt, 31, empty_nm, bytes_from_str("application/grpc")) { return false; }
+    hpack_encode_literal_inc(out, dt, 0, bytes_from_str("te"), bytes_from_str("trailers"))
+}
+
+pub fn grpc_encode_trailers(out: var Bytes, status_code: Str): Bool {
+    hpack_encode_literal_no_idx(out, 0, bytes_from_str("grpc-status"), bytes_from_str(status_code))
+}

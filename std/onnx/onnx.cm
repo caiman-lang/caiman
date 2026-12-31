@@ -1,0 +1,526 @@
+// B-2381 (DECISIONS 119.2; docs/spec/STD_ONNX.md): Stage-F2 ONNX Runtime C API wrapper via POSIX dlopen,
+// two-model cascade arbiter, Classified[Str] raw text boundary, and audited PII redaction into opaque RedactedOcrText.
+import std.classified;
+
+enum OnnxError {
+    LibraryNotFound,
+    ModelLoad,
+    ShapeMismatch,
+    RunFailed,
+    AuditRefused,
+    InvalidInput,
+}
+
+impl Error for OnnxError { code: "onnx", retryable: false, personal: false }
+
+@foreign(lib: Onnx, reason: "releases ONNX Runtime memory info, session, session options, environment, cached output buffer and dlopen handle; takes the pointer cm_onnx_session_open returned", closes: cm_onnx_session_close)
+resource type OrtSession closes OnnxError { }
+
+struct RedactedOcrText {
+    text: Str,
+    redactions: Int,
+}
+
+trait CascadeValidator {
+    fn accepts(borrow self, out: borrow Bytes): Bool;
+}
+
+@foreign(lib: Onnx, reason: "dynamically loads libonnxruntime (CAIMAN_ORT_LIB or standard host paths) and opens an OrtSession for model_path; keeps only a copied C path string inside the session", symbol: "cm_onnx_session_open")
+fn ox_session_open_raw(model_path: borrow Str): Option[OrtSession] with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "reads the status code of the last failed cm_onnx_session_open call", symbol: "cm_onnx_open_status")
+fn ox_open_status_raw(): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "runs float32 tensor inference on sess using input_p[0..input_n] shaped [rows, cols] and caches output bytes inside sess; keeps no caller pointer", symbol: "cm_onnx_run_f32")
+fn ox_run_f32_raw(sess: borrow OrtSession, input_f32: borrow Bytes, rows: Int, cols: Int): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "runs uint8 tensor inference on sess using input_p[0..input_n] shaped [rows, cols] and caches output bytes inside sess; keeps no caller pointer", symbol: "cm_onnx_run_u8")
+fn ox_run_u8_raw(sess: borrow OrtSession, input_u8: borrow Bytes, rows: Int, cols: Int): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "copies the cached output tensor bytes of sess into dst[0..cap]; keeps nothing", symbol: "cm_onnx_copy_out")
+fn ox_copy_out_raw(sess: borrow OrtSession, dst: var Bytes): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "runs float32 tensor inference on sess and writes output bytes directly into out_f32[0..out_cap]; keeps no caller pointer", symbol: "cm_onnx_run_f32_into")
+fn ox_run_f32_into_raw(sess: borrow OrtSession, input_f32: borrow Bytes, rows: Int, cols: Int, out_f32: var Bytes): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "runs uint8 tensor inference on sess and writes output bytes directly into out_u8[0..out_cap]; keeps no caller pointer", symbol: "cm_onnx_run_u8_into")
+fn ox_run_u8_into_raw(sess: borrow OrtSession, input_u8: borrow Bytes, rows: Int, cols: Int, out_u8: var Bytes): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "reads the byte length of the last error message on sess", symbol: "cm_onnx_last_err_len")
+fn ox_last_err_len_raw(sess: borrow OrtSession): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "copies the last error message of sess into buf[0..cap]; keeps nothing", symbol: "cm_onnx_last_err_copy")
+fn ox_last_err_copy_raw(sess: borrow OrtSession, buf: var Bytes): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "records a caller-visible error message on sess inside its fixed buffer; keeps no pointer", symbol: "cm_onnx_set_err")
+fn ox_set_err_raw(sess: borrow OrtSession, msg: borrow Str) with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "writes a 64-bit float narrowed to IEEE-754 little-endian float32 at element index idx in buf; keeps nothing", symbol: "cm_onnx_f32_set")
+fn ox_f32_set_raw(buf: var Bytes, idx: Int, val: Float): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "reads an IEEE-754 little-endian float32 at element index idx in buf widened to Float; keeps nothing", symbol: "cm_onnx_f32_get")
+fn ox_f32_get_raw(buf: borrow Bytes, idx: Int): Float with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "reads the number of live OrtSession handles in this process", symbol: "cm_onnx_live")
+fn ox_live_raw(): Int with Foreign[Onnx];
+
+@foreign(lib: Onnx, reason: "reads the number of closed OrtSession handles in this process", symbol: "cm_onnx_closed")
+fn ox_closed_raw(): Int with Foreign[Onnx];
+
+fn _ox_err(code: Int): OnnxError {
+    if code == -1 {
+        OnnxError::LibraryNotFound
+    } else if code == -2 {
+        OnnxError::ModelLoad
+    } else if code == -3 {
+        OnnxError::ShapeMismatch
+    } else if code == -4 {
+        OnnxError::RunFailed
+    } else {
+        OnnxError::InvalidInput
+    }
+}
+
+pub fn onnx_session_open(model_path: borrow Str): Result[OnnxError, OrtSession] with Foreign[Onnx] {
+    match ox_session_open_raw(model_path) {
+        Some(sess) => Ok(sess),
+        None => Err(_ox_err(ox_open_status_raw())),
+    }
+}
+
+pub fn onnx_run_f32(sess: borrow OrtSession, input_f32: borrow Bytes, rows: Int, cols: Int): Result[OnnxError, Bytes] with Foreign[Onnx] {
+    let n = ox_run_f32_raw(sess, input_f32, rows, cols);
+    if n < 0 {
+        return Err(_ox_err(n));
+    }
+    var out = bytes_new(n);
+    let copied = ox_copy_out_raw(sess, out);
+    if copied < 0 {
+        Err(_ox_err(copied))
+    } else {
+        Ok(out)
+    }
+}
+
+pub fn onnx_run_f32_into(sess: borrow OrtSession, input_f32: borrow Bytes, rows: Int, cols: Int, out_f32: var Bytes): Result[OnnxError, Int] with Foreign[Onnx] {
+    let n = ox_run_f32_into_raw(sess, input_f32, rows, cols, out_f32);
+    if n < 0 { Err(_ox_err(n)) } else { Ok(n) }
+}
+
+pub fn onnx_run_u8(sess: borrow OrtSession, input_u8: borrow Bytes, rows: Int, cols: Int): Result[OnnxError, Bytes] with Foreign[Onnx] {
+    let n = ox_run_u8_raw(sess, input_u8, rows, cols);
+    if n < 0 {
+        return Err(_ox_err(n));
+    }
+    var out = bytes_new(n);
+    let copied = ox_copy_out_raw(sess, out);
+    if copied < 0 {
+        Err(_ox_err(copied))
+    } else {
+        Ok(out)
+    }
+}
+
+pub fn onnx_run_u8_into(sess: borrow OrtSession, input_u8: borrow Bytes, rows: Int, cols: Int, out_u8: var Bytes): Result[OnnxError, Int] with Foreign[Onnx] {
+    let n = ox_run_u8_into_raw(sess, input_u8, rows, cols, out_u8);
+    if n < 0 { Err(_ox_err(n)) } else { Ok(n) }
+}
+
+pub fn onnx_run_cascade[V: CascadeValidator](
+    primary: borrow OrtSession,
+    fallback: borrow OrtSession,
+    input_f32: borrow Bytes,
+    rows: Int,
+    cols: Int,
+    validator: borrow V
+): Result[OnnxError, Bytes] with Foreign[Onnx] {
+    match onnx_run_f32(primary, input_f32, rows, cols) {
+        Ok(out) => {
+            if validator.accepts(out) {
+                Ok(out)
+            } else {
+                match onnx_run_f32(fallback, input_f32, rows, cols) {
+                    Ok(fb_out) => {
+                        if validator.accepts(fb_out) {
+                            Ok(fb_out)
+                        } else {
+                            ox_set_err_raw(fallback, "both primary and fallback outputs rejected by validator");
+                            Err(OnnxError::RunFailed)
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+pub fn onnx_run_cascade_u8[V: CascadeValidator](
+    primary: borrow OrtSession,
+    fallback: borrow OrtSession,
+    input_u8: borrow Bytes,
+    rows: Int,
+    cols: Int,
+    validator: borrow V
+): Result[OnnxError, Bytes] with Foreign[Onnx] {
+    match onnx_run_u8(primary, input_u8, rows, cols) {
+        Ok(out) => {
+            if validator.accepts(out) {
+                Ok(out)
+            } else {
+                match onnx_run_u8(fallback, input_u8, rows, cols) {
+                    Ok(fb_out) => {
+                        if validator.accepts(fb_out) {
+                            Ok(fb_out)
+                        } else {
+                            ox_set_err_raw(fallback, "both primary and fallback outputs rejected by validator");
+                            Err(OnnxError::RunFailed)
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn _ox_decode_u8_classified(b: borrow Bytes): Result[OnnxError, Classified[Str]] {
+    var end = bytes_len(b);
+    while end > 0 && widen(bytes_get(b, end - 1)) == 0 {
+        end = end - 1;
+    }
+    match str_from_bytes(slice(b, 0, end)) {
+        Ok(s) => Ok(classify(s)),
+        Err(_) => Err(OnnxError::RunFailed),
+    }
+}
+
+fn _ox_decode_f32_classified(b: borrow Bytes): Result[OnnxError, Classified[Str]] with Foreign[Onnx] {
+    let n = bytes_len(b);
+    if n % 4 != 0 {
+        return Err(OnnxError::ShapeMismatch);
+    }
+    let count = n / 4;
+    var raw = bytes_with_cap(count);
+    var i = 0;
+    var stop = false;
+    while i < count && !stop {
+        let f = onnx_f32_get(b, i);
+        if f - f != 0.0 || f < 0.0 || f >= 255.5 {
+            return Err(OnnxError::RunFailed);
+        }
+        let v = to_int(f + 0.5);
+        if v <= 0 {
+            stop = true;
+        } else if v > 255 {
+            return Err(OnnxError::RunFailed);
+        } else {
+            bytes_push_be(raw, 1, v);
+            i = i + 1;
+        }
+    }
+    match str_from_bytes(raw) {
+        Ok(s) => Ok(classify(s)),
+        Err(_) => Err(OnnxError::RunFailed),
+    }
+}
+
+pub fn onnx_ocr_run_u8(sess: borrow OrtSession, input_u8: borrow Bytes, rows: Int, cols: Int): Result[OnnxError, Classified[Str]] with Foreign[Onnx] {
+    match onnx_run_u8(sess, input_u8, rows, cols) {
+        Ok(b) => _ox_decode_u8_classified(b),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn onnx_ocr_run_f32(sess: borrow OrtSession, input_f32: borrow Bytes, rows: Int, cols: Int): Result[OnnxError, Classified[Str]] with Foreign[Onnx] {
+    match onnx_run_f32(sess, input_f32, rows, cols) {
+        Ok(b) => _ox_decode_f32_classified(b),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn onnx_ocr_run_cascade_u8[V: CascadeValidator](
+    primary: borrow OrtSession,
+    fallback: borrow OrtSession,
+    input_u8: borrow Bytes,
+    rows: Int,
+    cols: Int,
+    validator: borrow V
+): Result[OnnxError, Classified[Str]] with Foreign[Onnx] {
+    match onnx_run_cascade_u8(primary, fallback, input_u8, rows, cols, validator) {
+        Ok(b) => _ox_decode_u8_classified(b),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------- PII redaction (runs after cls_reveal_str audit acceptance) ----------
+
+fn _ox_at(b: borrow Bytes, i: Int, n: Int): Int {
+    if i < 0 || i >= n { -1 } else { widen(bytes_get(b, i)) }
+}
+
+fn _ox_is_digit(c: Int): Bool { c >= 48 && c <= 57 }
+
+fn _ox_is_alpha(c: Int): Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn _ox_is_alnum(c: Int): Bool { _ox_is_digit(c) || _ox_is_alpha(c) }
+
+fn _ox_is_email_ch(c: Int): Bool {
+    _ox_is_alnum(c) || c == 46 || c == 95 || c == 45 || c == 43
+}
+
+fn _ox_is_tok_ch(c: Int): Bool {
+    _ox_is_alnum(c) || c == 95 || c == 45
+}
+
+fn _ox_eq3_us(b: borrow Bytes, i: Int, n: Int, a: Int, c: Int): Bool {
+    i + 3 <= n && widen(bytes_get(b, i)) == a && widen(bytes_get(b, i + 1)) == c && widen(bytes_get(b, i + 2)) == 95
+}
+
+fn _ox_eq4_us(b: borrow Bytes, i: Int, n: Int, a: Int, c: Int, d: Int): Bool {
+    i + 4 <= n && widen(bytes_get(b, i)) == a && widen(bytes_get(b, i + 1)) == c && widen(bytes_get(b, i + 2)) == d && widen(bytes_get(b, i + 3)) == 95
+}
+
+fn _ox_match_email(b: borrow Bytes, i: Int, n: Int): Int {
+    if i > 0 && _ox_is_alnum(_ox_at(b, i - 1, n)) { return -1; }
+    let first = _ox_at(b, i, n);
+    if !_ox_is_alnum(first) { return -1; }
+    var j = i;
+    while j < n && _ox_is_email_ch(_ox_at(b, j, n)) { j = j + 1; }
+    if _ox_at(b, j, n) != 64 { return -1; }
+    j = j + 1;
+    if !_ox_is_alnum(_ox_at(b, j, n)) { return -1; }
+    var dots = 0;
+    var last_alnum = false;
+    var done = false;
+    while !done && j < n && _ox_is_email_ch(_ox_at(b, j, n)) {
+        let c = _ox_at(b, j, n);
+        if c == 46 {
+            if !last_alnum { return -1; }
+            if _ox_is_alnum(_ox_at(b, j + 1, n)) {
+                dots = dots + 1;
+                last_alnum = false;
+                j = j + 1;
+            } else {
+                done = true;
+            }
+        } else {
+            last_alnum = _ox_is_alnum(c);
+            j = j + 1;
+        }
+    }
+    if dots >= 1 && last_alnum { j } else { -1 }
+}
+
+fn _ox_tok_prefix_len(b: borrow Bytes, i: Int, n: Int): Int {
+    if _ox_eq4_us(b, i, n, 116, 111, 107) { 4 }
+    else if _ox_eq3_us(b, i, n, 115, 107) { 3 }
+    else if _ox_eq3_us(b, i, n, 112, 107) { 3 }
+    else if _ox_eq4_us(b, i, n, 97, 112, 105) { 4 }
+    else if _ox_eq4_us(b, i, n, 107, 101, 121) { 4 }
+    else if _ox_eq4_us(b, i, n, 115, 101, 99) { 4 }
+    else { 0 }
+}
+
+fn _ox_match_token(b: borrow Bytes, i: Int, n: Int): Int {
+    if i > 0 && _ox_is_alnum(_ox_at(b, i - 1, n)) { return -1; }
+    let plen = _ox_tok_prefix_len(b, i, n);
+    if plen == 0 { return -1; }
+    var j = i + plen;
+    while j < n && _ox_is_tok_ch(_ox_at(b, j, n)) { j = j + 1; }
+    if j - (i + plen) >= 4 { j } else { -1 }
+}
+
+fn _ox_match_digits(b: borrow Bytes, i: Int, n: Int): Int {
+    if i > 0 && _ox_is_alnum(_ox_at(b, i - 1, n)) { return -1; }
+    var j = i;
+    let c0 = _ox_at(b, j, n);
+    if c0 == 43 || c0 == 40 {
+        if !_ox_is_digit(_ox_at(b, j + 1, n)) { return -1; }
+        j = j + 1;
+    } else if !_ox_is_digit(c0) {
+        return -1;
+    }
+    var digits = 0;
+    var groups = 0;
+    var last_end = i;
+    var active = true;
+    while active && j < n {
+        var gdigits = 0;
+        while j < n && _ox_is_digit(_ox_at(b, j, n)) {
+            gdigits = gdigits + 1;
+            j = j + 1;
+        }
+        if gdigits == 0 {
+            active = false;
+        } else {
+            digits = digits + gdigits;
+            groups = groups + 1;
+            last_end = j;
+            let sep = _ox_at(b, j, n);
+            if sep == 41 && _ox_at(b, j + 1, n) == 32 && _ox_is_digit(_ox_at(b, j + 2, n)) {
+                j = j + 2;
+            } else if (sep == 45 || sep == 32) && _ox_is_digit(_ox_at(b, j + 1, n)) {
+                j = j + 1;
+            } else {
+                active = false;
+            }
+        }
+    }
+    if (groups == 1 && digits >= 4) || (groups >= 2 && digits >= 7) {
+        last_end
+    } else {
+        -1
+    }
+}
+
+fn _ox_push_email(dst: var Bytes) {
+    bytes_push_be(dst, 1, 91); bytes_push_be(dst, 1, 69); bytes_push_be(dst, 1, 77);
+    bytes_push_be(dst, 1, 65); bytes_push_be(dst, 1, 73); bytes_push_be(dst, 1, 76);
+    bytes_push_be(dst, 1, 93);
+}
+
+fn _ox_push_token(dst: var Bytes) {
+    bytes_push_be(dst, 1, 91); bytes_push_be(dst, 1, 84); bytes_push_be(dst, 1, 79);
+    bytes_push_be(dst, 1, 75); bytes_push_be(dst, 1, 69); bytes_push_be(dst, 1, 78);
+    bytes_push_be(dst, 1, 93);
+}
+
+fn _ox_push_redacted(dst: var Bytes) {
+    bytes_push_be(dst, 1, 91); bytes_push_be(dst, 1, 82); bytes_push_be(dst, 1, 69);
+    bytes_push_be(dst, 1, 68); bytes_push_be(dst, 1, 65); bytes_push_be(dst, 1, 67);
+    bytes_push_be(dst, 1, 84); bytes_push_be(dst, 1, 69); bytes_push_be(dst, 1, 68);
+    bytes_push_be(dst, 1, 93);
+}
+
+fn _ox_redact_text(raw: Str): RedactedOcrText {
+    let src = bytes_from_str(raw);
+    let n = bytes_len(src);
+    var out = bytes_with_cap(n * 3 + 16);
+    var i = 0;
+    var count = 0;
+    while i < n {
+        let em = _ox_match_email(src, i, n);
+        if em > i {
+            _ox_push_email(out);
+            count = count + 1;
+            i = em;
+        } else {
+            let tk = _ox_match_token(src, i, n);
+            if tk > i {
+                _ox_push_token(out);
+                count = count + 1;
+                i = tk;
+            } else {
+                let dg = _ox_match_digits(src, i, n);
+                if dg > i {
+                    _ox_push_redacted(out);
+                    count = count + 1;
+                    i = dg;
+                } else {
+                    bytes_push_be(out, 1, widen(bytes_get(src, i)));
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    let clean = match str_from_bytes(out) {
+        Ok(s) => s,
+        Err(_) => "[REDACTED]",
+    };
+    RedactedOcrText { text: clean, redactions: count }
+}
+
+pub fn onnx_redact_pii(
+    raw: borrow Classified[Str],
+    audit: Channel[RevealEntry],
+    principal: Int,
+    object: Int,
+    reason: Int
+): Result[OnnxError, RedactedOcrText] with Suspend {
+    match cls_reveal_str(raw, audit, principal, 2, object, reason) {
+        Ok(text) => Ok(_ox_redact_text(text)),
+        Err(_) => Err(OnnxError::AuditRefused),
+    }
+}
+
+pub fn onnx_redacted_text(r: borrow RedactedOcrText): Str {
+    r.text
+}
+
+pub fn onnx_redacted_count(r: borrow RedactedOcrText): Int {
+    r.redactions
+}
+
+pub fn onnx_f32_set(buf: var Bytes, idx: Int, val: Float): Bool with Foreign[Onnx] {
+    ox_f32_set_raw(buf, idx, val) == 1
+}
+
+pub fn onnx_f32_get(buf: borrow Bytes, idx: Int): Float with Foreign[Onnx] {
+    ox_f32_get_raw(buf, idx)
+}
+
+pub fn onnx_last_error(sess: borrow OrtSession): Str with Foreign[Onnx] {
+    let n = ox_last_err_len_raw(sess);
+    if n <= 0 {
+        return "";
+    }
+    var buf = bytes_new(n);
+    discard ox_last_err_copy_raw(sess, buf);
+    match str_from_bytes(buf) {
+        Ok(s) => s,
+        Err(_) => "<invalid utf8 error>",
+    }
+}
+
+pub fn onnx_live(): Int with Foreign[Onnx] {
+    ox_live_raw()
+}
+
+pub fn onnx_closed(): Int with Foreign[Onnx] {
+    ox_closed_raw()
+}
+
+// ---------- unit tests (pure PII redaction & audit gate) ----------
+
+test "onnx_redact_pii redacts SSNs, emails, phones, tokens and emits audit entry" {
+    let raw = classify("User " + "alice" + "@" + "example.com" + " SSN 123-45-6789 key tok_live_9876543210 tel (555) 123-4567 items 12");
+    let ch: Channel[RevealEntry] = channel(2, Block);
+    match onnx_redact_pii(raw, ch.clone(), 42, 1001, 7) {
+        Ok(red) => {
+            check onnx_redacted_count(red) == 4;
+            check onnx_redacted_text(red) == "User [EMAIL] SSN [REDACTED] key [TOKEN] tel [REDACTED] items 12";
+        },
+        Err(_) => { check false; },
+    }
+    let e = recv(ch);
+    check e.principal == 42;
+    check e.kind == 2;
+    check e.object == 1001;
+    check e.reason == 7;
+}
+
+test "onnx_redact_pii handles trailing-period email and refuses full Fail/DropNewest channels" {
+    let raw = classify("Contact " + "alice" + "@" + "example.com.");
+    let ch: Channel[RevealEntry] = channel(2, Block);
+    match onnx_redact_pii(raw, ch.clone(), 11, 22, 33) {
+        Ok(red) => {
+            check onnx_redacted_count(red) == 1;
+            check onnx_redacted_text(red) == "Contact [EMAIL].";
+        },
+        Err(_) => { check false; },
+    }
+    discard recv(ch);
+
+    let raw2 = classify("secret 123-45-6789");
+    let ch_fail: Channel[RevealEntry] = channel(1, Fail);
+    discard send(ch_fail, RevealEntry { principal: 1, kind: 1, object: 1, reason: 1 });
+    check onnx_redact_pii(raw2, ch_fail, 2, 3, 4) is Err(OnnxError::AuditRefused);
+
+    let raw3 = classify("secret 123-45-6789");
+    let ch_drop: Channel[RevealEntry] = channel(1, DropNewest);
+    discard send(ch_drop, RevealEntry { principal: 1, kind: 1, object: 1, reason: 1 });
+    check onnx_redact_pii(raw3, ch_drop, 2, 3, 4) is Err(OnnxError::AuditRefused);
+}

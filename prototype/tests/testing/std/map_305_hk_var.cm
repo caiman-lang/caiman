@@ -1,0 +1,353 @@
+// Lane 305 (B-970): growth, limit, iteration and eviction of the hk_ table with variable-width keys (key width 0, Bytes
+// keys of 1 to 40 bytes) in std/data.cm.
+import std.data;
+
+// A key of 1 + i % 40 bytes. Byte 0 is q % 256 and byte 1 is q / 256 % 256 for q = i / 40, the rest is filler, so the
+// keys are distinct for i below 10,240 (a key of one byte holds q below 256).
+fn kk(i: Int): Bytes {
+    let len = 1 + i % 40;
+    let q = i / 40;
+    var b = bytes_with_cap(len);
+    var j = 0;
+    while j < len {
+        if j == 0 {
+            bytes_push_be(b, 1, q % 256);
+        } else if j == 1 {
+            bytes_push_be(b, 1, (q / 256) % 256);
+        } else {
+            bytes_push_be(b, 1, (i * 31 + j * 7) % 251);
+        }
+        j = j + 1;
+    }
+    b
+}
+
+fn kidx(kb: borrow Bytes): Int {
+    let len = bytes_len(kb);
+    var q = bytes_get_be(kb, 0, 1);
+    if len > 1 {
+        q = q + bytes_get_be(kb, 1, 1) * 256;
+    }
+    q * 40 + len - 1
+}
+
+fn mkn(cap: Int): Bytes {
+    hk_new(cap, 0)
+}
+
+fn start(): Int {
+    2
+}
+
+fn beq(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bd_eq_range(a, 0, b, 0, bytes_len(a))
+}
+fn hval(i: Int): Int {
+    i * 3 + 1
+}
+
+fn zeros(n: Int): Vec[Int] {
+    var v = [0];
+    var i = 1;
+    while i < n {
+        vec_push(v, 0);
+        i = i + 1;
+    }
+    v
+}
+
+// Sum over the entries of index * 31 + value, read through hk_key_at and hk_value_at.
+fn hsum(m: borrow Bytes): Int {
+    var s = 0;
+    var e = 0;
+    while e < hk_len(m) {
+        s = s + kidx(hk_key_at(m, e)) * 31 + hk_value_at(m, e);
+        e = e + 1;
+    }
+    s
+}
+
+// All of the first n keys are present with their values.
+fn hall(m: borrow Bytes, n: Int): Bool {
+    var i = 0;
+    while i < n {
+        if opt_or(hk_get(m, kk(i)), -1) != hval(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The walk by entry number meets every key of the model once with its model value: mv[i] is the value of key i, or -1.
+fn walk_ok(m: borrow Bytes, mv: borrow Vec[Int]): Bool {
+    var seen = zeros(vec_len(mv));
+    var want = 0;
+    var i = 0;
+    while i < vec_len(mv) {
+        if mv[i] >= 0 {
+            want = want + 1;
+        }
+        i = i + 1;
+    }
+    if hk_len(m) != want {
+        return false;
+    }
+    var e = 0;
+    while e < hk_len(m) {
+        let k = kidx(hk_key_at(m, e));
+        if k < 0 || k >= vec_len(mv) || seen[k] != 0 || mv[k] != hk_value_at(m, e) {
+            return false;
+        }
+        seen[k] = 1;
+        e = e + 1;
+    }
+    true
+}
+
+test "hk_capacity reads the capacity" {
+    check hk_capacity(mkn(0)) == 0;
+    check hk_capacity(mkn(5)) == 5;
+    check hk_capacity(hk_grown(mkn(5), 40)) == 40;
+}
+
+test "hk_next_cap doubles, never below 4, never above the limit" {
+    check hk_next_cap(mkn(2), 1000) == 4;
+    check hk_next_cap(mkn(4), 1000) == 8;
+    check hk_next_cap(mkn(0), 1000) == 4;
+    check hk_next_cap(mkn(600), 1000) == 1000;
+    check hk_next_cap(mkn(1000), 1000) == 1000;
+    check hk_next_cap(mkn(2), 3) == 3;
+}
+
+test "hk_ growth to 2,000 distinct keys, the D1 pattern" {
+    let n = 2000;
+    let limit = 100000;
+    var m = mkn(start());
+    var expect = start();
+    var regrows = 0;
+    var i = 0;
+    while i < n {
+        if !hk_put(m, kk(i), hval(i)) {
+            check hk_capacity(m) < limit;
+            m = hk_grown(m, hk_next_cap(m, limit));
+            regrows = regrows + 1;
+            expect = expect * 2;
+            check hk_capacity(m) == expect;
+            check hk_len(m) == i;
+            check hall(m, i);
+            check hk_put(m, kk(i), hval(i));
+        }
+        i = i + 1;
+    }
+    // the smallest k with start() * 2^k at or above 2,000
+    var want = 0;
+    var c = start();
+    while c < n {
+        c = c * 2;
+        want = want + 1;
+    }
+    check regrows == want && hk_capacity(m) == c;
+    check hk_len(m) == n && hall(m, n);
+    // an update, a remove and a get after the regrows behave as before
+    check hk_put(m, kk(5), 99);
+    check opt_or(hk_get(m, kk(5)), -1) == 99 && hk_len(m) == n;
+    check hk_remove(m, kk(7)) && !hk_has(m, kk(7)) && hk_len(m) == n - 1;
+    check !hk_remove(m, kk(7));
+    check opt_or(hk_get(m, kk(8)), -1) == hval(8);
+}
+
+test "hk_ limit 1,000: capacity ends at the limit, a new key is refused, an old key is updated" {
+    let limit = 1000;
+    var m = mkn(start());
+    var i = 0;
+    var refused = 0;
+    while i < 5000 {
+        if !hk_put(m, kk(i), hval(i)) {
+            if hk_capacity(m) < limit {
+                m = hk_grown(m, hk_next_cap(m, limit));
+                check hk_put(m, kk(i), hval(i));
+            } else {
+                refused = refused + 1;
+            }
+        }
+        i = i + 1;
+    }
+    check hk_capacity(m) == limit && hk_len(m) == limit && refused == 4000;
+    let before = hsum(m);
+    check !hk_put(m, kk(5000), 1);
+    check hk_len(m) == limit && hsum(m) == before && !hk_has(m, kk(5000));
+    check hk_put(m, kk(3), 12345);
+    check opt_or(hk_get(m, kk(3)), -1) == 12345 && hk_len(m) == limit;
+    check hk_capacity(m) == limit;
+}
+
+test "hk_grown keeps every entry, in order, and raises the capacity to the count" {
+    var m = mkn(10);
+    var i = 0;
+    while i < 10 {
+        check hk_put(m, kk(i), hval(i));
+        i = i + 1;
+    }
+    let small = hk_grown(m, 3);
+    check hk_capacity(small) == 10 && hk_len(small) == 10 && hall(small, 10);
+    var e = 0;
+    while e < 10 {
+        check beq(hk_key_at(small, e), hk_key_at(m, e)) && hk_value_at(small, e) == hk_value_at(m, e);
+        e = e + 1;
+    }
+    let big = hk_grown(m, 64);
+    check hk_capacity(big) == 64 && hk_len(big) == 10 && hsum(big) == hsum(m);
+    // the source table is not changed
+    check hk_capacity(m) == 10 && hk_len(m) == 10 && hall(m, 10);
+    // an empty table grows to an empty table
+    let e0 = hk_grown(mkn(0), 5);
+    check hk_capacity(e0) == 5 && hk_len(e0) == 0;
+}
+
+test "hk_grown after removes keeps the live entries and takes new ones" {
+    var m = mkn(60);
+    var i = 0;
+    while i < 60 {
+        check hk_put(m, kk(i), hval(i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 60 {
+        check hk_remove(m, kk(i));
+        i = i + 3;
+    }
+    let g = hk_grown(m, 200);
+    check hk_len(g) == 40 && hk_capacity(g) == 200;
+    i = 0;
+    while i < 60 {
+        if i % 3 == 0 {
+            check !hk_has(g, kk(i));
+        } else {
+            check opt_or(hk_get(g, kk(i)), -1) == hval(i);
+        }
+        i = i + 1;
+    }
+    var h = g;
+    i = 60;
+    while i < 220 {
+        check hk_put(h, kk(i), hval(i));
+        i = i + 1;
+    }
+    check hk_len(h) == 200 && !hk_put(h, kk(300), 1);
+}
+
+test "hk_ walk by entry number: 0, 1 and 100 entries, before and after 30 removals" {
+    var sizes = [0, 1, 100];
+    var s = 0;
+    while s < 3 {
+        let n = sizes[s];
+        var m = mkn(n + 1);
+        var mv = zeros(101);
+        var i = 0;
+        while i < 101 {
+            mv[i] = -1;
+            i = i + 1;
+        }
+        i = 0;
+        while i < n {
+            check hk_put(m, kk(i), hval(i));
+            mv[i] = hval(i);
+            i = i + 1;
+        }
+        check hk_len(m) == n && walk_ok(m, mv);
+        // thirty removals (only when there are that many entries)
+        if n == 100 {
+            var r = 0;
+            while r < 30 {
+                let k = (r * 37) % 100;
+                if mv[k] >= 0 {
+                    check hk_remove(m, kk(k));
+                    mv[k] = -1;
+                }
+                r = r + 1;
+            }
+            check hk_len(m) < 100 && walk_ok(m, mv);
+            // and a value set at an entry number shows through the walk and hk_get
+            let first = kidx(hk_key_at(m, 0));
+            hk_set_at(m, 0, 777);
+            mv[first] = 777;
+            check opt_or(hk_get(m, kk(first)), -1) == 777 && walk_ok(m, mv);
+        }
+        s = s + 1;
+    }
+}
+
+test "hk_ entry number out of range answers an empty key, 0, and does nothing" {
+    var m = mkn(8);
+    check hk_put(m, kk(1), 11) && hk_put(m, kk(2), 22);
+    check bytes_len(hk_key_at(m, -1)) == 0 && bytes_len(hk_key_at(m, 2)) == 0 && bytes_len(hk_key_at(m, 1000)) == 0;
+    check hk_value_at(m, -1) == 0 && hk_value_at(m, 2) == 0 && hk_value_at(m, 1000) == 0;
+    let before = hsum(m);
+    hk_set_at(m, -1, 5);
+    hk_set_at(m, 2, 5);
+    hk_set_at(m, 1000, 5);
+    check hsum(m) == before && hk_len(m) == 2;
+    var e = mkn(4);
+    check bytes_len(hk_key_at(e, 0)) == 0 && hk_value_at(e, 0) == 0;
+    hk_set_at(e, 0, 5);
+    check hk_len(e) == 0;
+}
+
+test "hk_retain_ge removes exactly the entries below the cutoff" {
+    let n = 1000;
+    var m = mkn(n);
+    var model = zeros(n);
+    var seed = 305;
+    var i = 0;
+    while i < n {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        let v = seed % 1000;
+        model[i] = v;
+        check hk_put(m, kk(i), v);
+        i = i + 1;
+    }
+    var below = 0;
+    i = 0;
+    while i < n {
+        if model[i] < 500 {
+            below = below + 1;
+        }
+        i = i + 1;
+    }
+    check below > 0 && below < n;
+    check hk_retain_ge(m, 500) == below;
+    check hk_len(m) == n - below && hk_capacity(m) == n;
+    i = 0;
+    while i < n {
+        if model[i] < 500 {
+            check !hk_has(m, kk(i));
+        } else {
+            check opt_or(hk_get(m, kk(i)), -1) == model[i];
+        }
+        i = i + 1;
+    }
+    var e = 0;
+    while e < hk_len(m) {
+        check hk_value_at(m, e) >= 500;
+        e = e + 1;
+    }
+    // a second call with the same cutoff removes nothing
+    check hk_retain_ge(m, 500) == 0 && hk_len(m) == n - below;
+    // a cutoff at or below every value removes nothing
+    check hk_retain_ge(m, 0) == 0 && hk_retain_ge(m, 500) == 0 && hk_len(m) == n - below;
+    // a cutoff above every value empties the table; it takes new keys afterwards
+    check hk_retain_ge(m, 1000000) == n - below;
+    check hk_len(m) == 0 && hk_capacity(m) == n;
+    check hk_put(m, kk(1), 7) && opt_or(hk_get(m, kk(1)), -1) == 7 && hk_len(m) == 1;
+    check hk_put(m, kk(2), 8) && hk_len(m) == 2;
+}
+
+test "hk_retain_ge on an empty table, with negative values, and the walk stays exact" {
+    var m = mkn(4);
+    check hk_retain_ge(m, 5) == 0;
+    check hk_put(m, kk(1), -5) && hk_put(m, kk(2), 0) && hk_put(m, kk(3), 5);
+    check hk_retain_ge(m, 0) == 1 && !hk_has(m, kk(1)) && hk_has(m, kk(2)) && hk_has(m, kk(3));
+    check hk_retain_ge(m, 1) == 1 && !hk_has(m, kk(2)) && hk_len(m) == 1;
+    check opt_or(hk_get(m, kk(3)), -1) == 5;
+}

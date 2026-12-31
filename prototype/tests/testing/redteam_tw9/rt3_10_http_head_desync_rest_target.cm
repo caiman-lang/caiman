@@ -1,0 +1,174 @@
+// RT3-10: Three HTTP/1.1 & REST framing/routing bugs:
+// (1) `hn_request` reuses `st` without updating `response-to-HEAD` (slot 6) from `method`, so:
+//     (1a) `st` with `flags=0` times out (`-2`) on a compliant `HEAD` response (`Content-Length: 32`, empty body), AND
+//     (1b) `st` with `flags=1048576` (for `HEAD`) reused for `GET` leaves the `GET` body unread on the keep-alive
+//          stream so the next `GET` parses attacker-controlled body bytes as a smuggled HTTP/1.1 response!
+// (2) `rest_json_close(w, -1)` discards `false` from `http_w_content_length` and emits headers with NO `Content-Length`.
+// (3) `http_feed` accepts `GET http://bad..host:999999/users/1 HTTP/1.1` with `Host: good.example`, and
+//     `rest_path_into` returns `"http://bad..host:999999/users/1"` without stripping the scheme/authority.
+import std.data;
+import std.io;
+import std.http;
+import std.httpnet;
+import std.rest;
+
+fn client_head_flags0(port: Int): Int with Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            var st = http_new(1, 8192, 4096, 32, 65536, 0); // flags = 0 (default client parser)
+            var out = bytes_new(0);
+            let lim = hn_lim_new(120, 120, 120, 120, 120, 10);
+            // Server sends valid RFC 9110 HEAD response (`Content-Length: 32` + no body); st must recognize HEAD from method even with flags=0.
+            let rc = hn_request(c, st, bytes_from_str("HEAD"), bytes_from_str("127.0.0.1"), bytes_from_str("/blob"), bytes_new(0), bytes_new(0), out, lim);
+            discard c.close();
+            rc
+        },
+        Err(_) => 0 - 99,
+    }
+}
+
+fn client_head_then_get_smuggle(port: Int): Int with Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            // st created with HEAD flag (1048576) for initial HEAD request, then reused per hn_request doc comment.
+            var st = http_new(1, 8192, 4096, 32, 65536, 1048576);
+            let lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+
+            var body1 = bytes_new(0);
+            let rc1 = hn_request(c, st, bytes_from_str("HEAD"), bytes_from_str("127.0.0.1"), bytes_from_str("/blob"), bytes_new(0), bytes_new(0), body1, lim);
+
+            var body2 = bytes_new(0);
+            let rc2 = hn_request(c, st, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/blob"), bytes_new(0), bytes_new(0), body2, lim);
+
+            var body3 = bytes_new(0);
+            let rc3 = hn_request(c, st, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/victim"), bytes_new(0), bytes_new(0), body3, lim);
+
+            discard c.close();
+            print("sub1b_head_rc", rc1, "get_rc", rc2, "get_body_len", bytes_len(body2), "victim_status", rc3);
+            if rc1 == 200 && bytes_len(body1) == 0 && rc2 == 200 && bytes_len(body2) == 38 && rc3 == 200 && bytes_eq_str(body3, "clean") {
+                1
+            } else {
+                0
+            }
+        },
+        Err(_) => 0 - 99,
+    }
+}
+
+fn test_sub1() with Net, Suspend, Spawn, Clock {
+    // 1a: flags=0 times out on valid HEAD response
+    var ok_1a = false;
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            let cli = spawn client_head_flags0(port);
+            match tcp_accept(l) {
+                Ok(a) => {
+                    var req = bytes_new(1024);
+                    discard tcp_read(a, req, 0, 1024);
+                    let resp = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n");
+                    discard tcp_write(a, resp, 0, bytes_len(resp));
+                    // Keep socket open (keep-alive) until client times out waiting for non-existent HEAD body:
+                    var drain = bytes_new(64);
+                    discard tcp_read(a, drain, 0, 64);
+                    discard a.close();
+                },
+                Err(_) => {},
+            }
+            let rc_1a = cli.join();
+            discard l.close();
+            print("sub1a_head_flags0_rc", rc_1a);
+            ok_1a = rc_1a == 200;
+        },
+        Err(_) => {},
+    }
+
+    // 1b: flags=1048576 reused for GET reads the full GET body and never smuggles it into /victim
+    var ok_1b = false;
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            let cli = spawn client_head_then_get_smuggle(port);
+            match tcp_accept(l) {
+                Ok(a) => {
+                    // Request 1: HEAD /blob
+                    var req1 = bytes_new(1024);
+                    discard tcp_read(a, req1, 0, 1024);
+                    let resp1 = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 38\r\n\r\n");
+                    discard tcp_write(a, resp1, 0, bytes_len(resp1));
+
+                    // Request 2: GET /blob -> body is 38 bytes containing a would-be smuggled response; must be read as GET body
+                    var req2 = bytes_new(1024);
+                    discard tcp_read(a, req2, 0, 1024);
+                    let resp2 = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 38\r\n\r\nHTTP/1.1 299 OK\r\nContent-Length: 0\r\n\r\n");
+                    discard tcp_write(a, resp2, 0, bytes_len(resp2));
+
+                    // Request 3: GET /victim receives clean server response
+                    var req3 = bytes_new(1024);
+                    discard tcp_read(a, req3, 0, 1024);
+                    let resp3 = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nclean");
+                    discard tcp_write(a, resp3, 0, bytes_len(resp3));
+                    discard a.close();
+                },
+                Err(_) => {},
+            }
+            let r_1b = cli.join();
+            discard l.close();
+            ok_1b = r_1b == 1;
+        },
+        Err(_) => {},
+    }
+
+    if !(ok_1a && ok_1b) {
+        exit(1);
+    }
+}
+
+pub fn main() with Net, Suspend, Spawn, Clock {
+    test_sub1();
+
+    // Sub-bug 2: rest_json_close(w, -1) rejects negative Content-Length and writes nothing
+    var w = bytes_new(0);
+    let closed_neg = rest_json_close(w, 0 - 1);
+    let sub2_ok = !closed_neg && bytes_len(w) == 0;
+    print("sub2_rest_json_close_neg1", closed_neg, "len", bytes_len(w), "ok", sub2_ok);
+
+    // Sub-bug 3: invalid absolute-form authority `http://bad..host:999999/users/1` is rejected (err 3, status 400),
+    // mismatched Host is rejected (err 12, status 400), and valid absolute-form target extracts origin path `/users/1`.
+    var rst = http_new(0, 4096, 4096, 16, 4096, 0);
+    let raw_req = bytes_from_str("GET http://bad..host:999999/users/1 HTTP/1.1\r\nHost: good.example\r\n\r\n");
+    discard http_feed(rst, raw_req, 0, bytes_len(raw_req));
+    let r1 = http_next(rst);
+
+    var mst = http_new(0, 4096, 4096, 16, 4096, 0);
+    let raw_mis = bytes_from_str("GET http://evil.example/users/1 HTTP/1.1\r\nHost: good.example\r\n\r\n");
+    discard http_feed(mst, raw_mis, 0, bytes_len(raw_mis));
+    let m1 = http_next(mst);
+
+    var vst = http_new(0, 4096, 4096, 16, 4096, 0);
+    let raw_ok = bytes_from_str("GET http://good.example/users/1 HTTP/1.1\r\nHost: GOOD.EXAMPLE\r\n\r\n");
+    discard http_feed(vst, raw_ok, 0, bytes_len(raw_ok));
+    let v1 = http_next(vst);
+    let v2 = http_next(vst);
+    let v3 = http_next(vst);
+    let v4 = http_next(vst);
+    var target_val = bytes_new(0);
+    http_target_into(vst, target_val);
+    var rpath = bytes_new(0);
+    rest_path_into(target_val, rpath);
+    var caps = rest_caps();
+    let route_matched = rest_match(rpath, "/users/:id", caps);
+
+    let sub3_ok = r1 == (0 - 1) && http_err(rst) == 3 && http_err_status(rst) == 400
+        && m1 == (0 - 1) && http_err(mst) == 12 && http_err_status(mst) == 400
+        && v1 == 1 && v2 == 2 && v3 == 3 && v4 == 5 && http_err(vst) == 0
+        && bytes_eq_str(rpath, "/users/1")
+        && route_matched;
+    print("sub3_bad_auth_err", http_err(rst), "mismatch_err", http_err(mst), "rest_path", bytes_eq_str(rpath, "/users/1"), "rest_matched", route_matched);
+
+    let all_ok = sub2_ok && sub3_ok;
+    print("RT3_10_FIXED", all_ok);
+    if !all_ok {
+        exit(1);
+    }
+}

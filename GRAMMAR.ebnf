@@ -1,0 +1,266 @@
+(* GRAMMAR.ebnf - Caiman v1 surface grammar. Proposal for the syntax round (DECISIONS.md 30.2), written 2026-10-11.
+   Companion to docs/spec/SYNTAX.md (the rationale). Nothing here is implemented; DECISIONS.md wins any conflict.
+
+   Notation (ISO 14977 flavour):  a , b  sequence;  a | b  choice;  [ a ]  optional;  { a }  zero or more;
+   ( a )  grouping;  "x"  terminal;  (* ... *)  comment;  ? ... ?  prose rule.  Terminals in the lexical part are
+   written as character classes in prose where a full definition adds nothing.
+
+   Lookahead budget: the grammar is LL(1) except at the places marked  (* LL(2) *)  and  (* LL(3) *)  and the four
+   places marked  (* CONTEXT *)  which need one parser flag, not more tokens. docs/spec/SYNTAX.md section 6 lists them all.
+   Parser technique: recursive descent for items, statements, types and patterns; Pratt for expressions
+   (binding powers in section 6). Error recovery anchors: ";" "}" and the item keywords. *)
+
+
+(* ================================================================== 1. LEXICAL *)
+
+Source        = { Token | Trivia } , EndOfFile ;
+
+(* Trivia is kept by the lexer and attached to the nearest node for the formatter (docs/design/COMPILER_ARCH.md section 5). *)
+Trivia        = Whitespace | LineComment | OuterDoc | InnerDoc ;
+Whitespace    = ? space, tab, carriage return, line feed ? ;
+LineComment   = "//" , { NotNewline } ;          (* but not "///" or "//!"; "////" is a plain comment *)
+OuterDoc      = "///" , { NotNewline } ;         (* attaches to the next item, field, variant or trait member *)
+InnerDoc      = "//!" , { NotNewline } ;         (* module documentation; only before the first item *)
+(* There are no block comments. *)
+
+Ident         = IdentStart , { IdentStart | Digit } ;     (* not a Keyword; "_" alone is the token Wildcard *)
+IdentStart    = ? "a".."z" | "A".."Z" | "_" ? ;
+(* Case is part of the syntax: an identifier starting with "A".."Z" is an UpperIdent (types, traits, variants,
+   effects, constants); any other is a LowerIdent (values, functions, modules, fields). The parser uses the
+   class only in patterns and in struct literals (section 5), never for name resolution. *)
+
+UpperIdent    = Ident whose first character is "A".."Z" ;
+LowerIdent    = Ident whose first character is "a".."z" or "_" ;
+Digit         = "0".."9" ;
+HexDigit      = Digit | "a".."f" | "A".."F" ;
+BinDigit      = "0" | "1" ;
+
+DecInt        = Digit , { [ "_" ] , Digit } ;                (* no leading, trailing or doubled "_" *)
+HexInt        = "0x" , HexDigit , { [ "_" ] , HexDigit } ;
+BinInt        = "0b" , BinDigit , { [ "_" ] , BinDigit } ;
+IntLit        = DecInt | HexInt | BinInt ;                   (* value up to 2^64 - 1; typed from context *)
+FloatLit      = DecInt , "." , DecInt , [ Exponent ] | DecInt , Exponent ;   (* lane 044: type Float; a digit on both sides of "." *)
+Exponent      = ( "e" | "E" ) , [ "+" | "-" ] , Digit , { Digit } ;
+DurationLit   = DecInt , ( "ns" | "us" | "ms" | "s" | "min" | "h" ) ;   (* no space; type Duration *)
+SizeLit       = DecInt , ( "KiB" | "MiB" | "GiB" ) ;         (* no space; type Int, the byte count *)
+(* A number directly followed by any other identifier character is a lexical error ("unknown literal suffix").
+   There are no integer type suffixes. Floating-point literals (FloatLit) are in the prototype since lane 044;
+   hexadecimal integer literals (HexInt) are in the prototype since B-1093. *)
+
+StrLit        = '"' , { StrChar | StrEscape } , '"' ;        (* may span lines; UTF-8 *)
+StrEscape     = "\" , ( "n" | "r" | "t" | "0" | "\" | '"' | "'"
+                      | "x" , HexDigit , HexDigit            (* value at most 0x7F *)
+                      | "u{" , HexDigit , { HexDigit } , "}" ) ;
+ByteStrLit    = 'b"' , { ByteChar | ByteEscape } , '"' ;     (* ASCII only; type Bytes, a fresh buffer each time *)
+ByteLit       = "b'" , ( ByteChar | ByteEscape ) , "'" ;     (* type UInt8 *)
+ByteEscape    = "\" , ( "n" | "r" | "t" | "0" | "\" | '"' | "'" | "x" , HexDigit , HexDigit ) ;
+
+Punct         = "(" | ")" | "{" | "}" | "[" | "]" | "," | ";" | ":" | "::" | "." | ".." | "=>" | "@"
+              | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+              | "==" | "!=" | "<" | "<=" | ">" | ">=" | "<<" | ">>"
+              | "+" | "-" | "*" | "/" | "%" | "!" | "&&" | "||" | "&" | "|" | "^" | "~" | "?" ;
+Wildcard      = "_" ;
+(* No generic angle brackets exist, so ">>" and ">>=" are never split. *)
+
+Keyword       = "fn" | "struct" | "enum" | "trait" | "impl" | "type" | "const" | "static" | "let" | "var"
+              | "if" | "else" | "match" | "while" | "loop" | "for" | "in" | "break" | "continue" | "return"
+              | "defer" | "discard" | "try" | "spawn" | "scope" | "arena" | "blocking" | "shield" | "timeout"
+              | "pub" | "unique" | "resource" | "wire" | "borrow" | "with" | "capability"
+              | "derive" | "attribute" | "unsafe" | "dyn" | "self" | "Self" | "true" | "false" | "mut"
+              | "select" ;
+(* "static" and "mut" are reserved only so that "static mut" can be reported as E0407 and "static" as "use const".
+   Contextual words, ordinary identifiers elsewhere: budget closes reason deadline on_unwind idempotent
+   nocancel unbudgeted. *)
+
+
+(* ================================================================== 2. MODULE AND ITEMS *)
+
+Module        = { InnerDoc } , { ImportItem } , { Item } , EndOfFile ;      (* module = file; package = directory + caiman.toml; the imports come before the first item *)
+
+Item          = { Attribute } , ( DeclItem | ImplItem | DeriveItem | AttributeDecl ) ;
+DeclItem      = ConstItem | TypeAlias | StructItem | EnumItem | TraitItem | CapabilityItem
+              | FnItem | TestItem | ExamplesItem | BenchItem ;
+Vis           = "pub" ;        (* on a FnItem only: its effects are declared and checked; visibility is the manifest's exposes (DECISIONS 116.157) *)
+
+Attribute     = "@" , Ident , [ "(" , [ AttrArg , { "," , AttrArg } , [ "," ] ] , ")" ] ;
+AttrArg       = [ Ident , ":" ] , ( Literal | Ident , { "." , Ident } ) ;
+AttributeDecl = "attribute" , Ident , "(" , AttrParam , { "," , AttrParam } , ")" , ";" ;
+AttrParam     = Ident , ":" , Type ;
+
+ImportItem    = "import" , Ident , { "." , Ident } , ";" ;   (* a loader line: handled before lexing, on its own line before the first item; no "as", no lists *)
+
+ConstItem     = "const" , Ident , ":" , Type , [ "=" , Expr ] , ";" ;   (* initializer required outside traits *)
+TypeAlias     = "type" , Ident , [ GenericParams ] , "=" , Type , ";" ;
+
+StructItem    = { TypeMod } , "struct" , Ident , [ GenericParams ] , [ "closes" , Type ] , StructBody ;
+TypeMod       = "unique" | "resource" | "wire" ;           (* "resource" implies "unique"; "closes" only on "resource" *)
+StructBody    = "{" , [ Member , { "," , Member } , [ "," ] ] , "}" ;
+Member        = Field | OnUnwind ;                         (* a comma after an OnUnwind block is optional *)
+Field         = { Attribute } , Ident , ":" , Type ;
+OnUnwind      = "on_unwind" , "(" , "self" , ")" , [ "deadline" , Expr ] , Block ;   (* only in a resource struct *)
+
+EnumItem      = [ "unique" ] , "enum" , Ident , [ GenericParams ] ,
+                "{" , [ Variant , { "," , Variant } , [ "," ] ] , "}" ;
+Variant       = { Attribute } , Ident , [ "(" , Type , { "," , Type } , [ "," ] , ")" ] ;
+
+TraitItem     = "trait" , Ident , [ GenericParams ] , [ ":" , Bounds ] , "{" , { TraitMember } , "}" ;
+TraitMember   = { Attribute } , ( FnSig , ( Block | ";" ) | ConstItem ) ;
+
+ImplItem      = [ "unsafe" ] , "impl" , [ GenericParams ] ,        (* "impl" then "[" is generics: LL(1) *)
+                ( "!" , TypePath , "for" , Type , [ "reason" , StrLit ] , ";"           (* negative claim *)
+                | TypePath , ( "for" , Type , ( ImplBody | [ "reason" , StrLit ] , ";" )  (* trait impl, claim *)
+                             | ImplBody ) ) ;                                           (* inherent impl *)
+ImplBody      = "{" , { ImplMember } , "}" ;
+ImplMember    = { Attribute } , ( FnItem | ConstItem ) ;
+(* "unsafe impl" must carry "reason"; every other impl must not (checker, R-SND-4). *)
+
+DeriveItem    = "derive" , TypePath , { "," , TypePath } , "for" , Type , ";" ;
+
+CapabilityItem= "capability" , Ident , [ GenericParams ] , ( ";" | "{" , { FnSig , ";" } , "}" ) ;
+(* Handler installation ("handle", "with_handler") is NOT specified in v1; see docs/spec/SYNTAX.md open question 8. *)
+
+FnItem        = [ Vis ] , { FnMod } , FnSig , ( Block | ";" | "=" , "todo" , ";" | "=" , Expr , ";" ) ;
+                                                             (* ";" only in traits, capabilities and "@foreign" items (116.183:
+                                                                a foreign function with no stand-in body); "= todo;" type-checks and
+                                                                stops with "not implemented" when called (103.33) *)
+TestItem      = "test" , StrLit , Block ;                    (* R-TST-1, docs/TESTING_RUNNER.md; present only under `caiman test` *)
+CheckStmt     = "check" , Expr , ";" ;                       (* a Stmt inside a TestItem block only; "check" is an ordinary name elsewhere *)
+ExamplesItem  = "examples" , Ident , "{" , { Example } , "}" ;   (* R-TST-3: one unit per row, named by its line *)
+BenchItem     = "bench" , Ident , "{" , { ( Expr | "(" , [ Expr , { "," , Expr } ] , ")" ) , [ "=>" , Expected ] , ";" } , "}" ;   (* lane 049, DECISIONS 103.50: the `examples` rows with `=> want` optional; only `caiman bench` reads them *)
+Example       = ( Cell | "(" , [ Cell , { "," , Cell } ] , ")" ) , "=>" , Expected , ";" ;
+Cell          = Expr | "each" , Ident , "in" , ( [ "-" ] , IntLit , ".." , [ "-" ] , IntLit | "[" , [ Expr , { "," , Expr } ] , "]" ) , [ "where" , Ident ] ;
+                                                             (* lane 131, DECISIONS 116.131: "each", "in" and "where" are read by
+                                                                position in an examples row only, never as words elsewhere; the range
+                                                                is half-open like `for`; the runner expands the row *)
+Expected      = Expr | "is" , Pattern | "panics" , [ StrLit ] ;  (* "any" cells: lane 042 (shipped narrowed as "each", lane 131) *)
+FnMod         = "idempotent" | "nocancel" ;
+FnSig         = "fn" , Ident , [ GenericParams ] , "(" , [ Params ] , ")" , [ ":" , Type ] , FnClauses ;
+FnClauses     = [ "with" , EffectList ] , [ "unbudgeted" , "reason" , StrLit ] ;
+(* A C function is an ordinary FnItem with the attribute  @foreign(lib: X, reason: "...", symbol: "...")  and ";" (or a
+   stand-in Block); it lists Foreign[X] in "with" and the package manifest declares [foreign.X] (DECISIONS 116.183, lane 221).
+   Stage F2 (DECISIONS 117.315, lane 315) uses the same Item = { Attribute } , DeclItem: @foreign(lib: X, reason: "...", closes: c_name)
+   before a StructItem with "resource" makes a foreign handle (empty braces), and @repr(c) or @repr(c, ctype: "name") before a
+   StructItem makes a C-layout struct; the schema is checked after parsing (E0707), and an attribute before an EnumItem is refused. *)
+
+EffectList    = Effect , { "," , Effect } ;                (* LL(2) inside a function type: see section 7 *)
+Effect        = "_" | Ident , { "." , Ident } , [ "[" , Type , { "," , Type } , "]" ] ;   (* "_" = inferred, private only *)
+GenericParams = "[" , GenericParam , { "," , GenericParam } , [ "," ] , "]" ;
+GenericParam  = Ident , [ "[" , Wildcard , { "," , Wildcard } , "]" ] , [ ":" , Bounds ] ;
+              (* F[_] parses so the checker can reject it (E0607); an effect variable is an ordinary parameter *)
+Bounds        = TypePath , [ TypeArgs ] , { "+" , TypePath , [ TypeArgs ] } ;
+Params        = Param , { "," , Param } , [ "," ] ;
+Param         = SelfParam | [ "own" | "var" ] , Ident , ":" , [ "var" ] , Type ;  (* SelfParam only first, only in a trait or impl; prefix "own"/"var" 116.118, postfix "var" until PM-3 *)
+SelfParam     = [ "unique" | "borrow" | "own" | "var" ] , "self" ;   (* sugar for  self: <mode> Self; "var self" not in a trait *)
+
+
+(* ================================================================== 3. TYPES *)
+
+Type          = ( "unique" | "borrow" , [ "[" , Ident , "]" ] ) , Type                          (* LL(3) after "borrow" *)
+              | BaseType , [ "@" , [ Ident ] ] ;                                              (* region: T@a, bare T@ *)
+BaseType      = TypePath , [ TypeArgs ]
+              | "(" , [ Type , { "," , Type } , [ "," ] ] , ")"          (* unit, parenthesised type, tuple; tuple deferred, 116.162: return a struct *)
+              | "[" , Type , ";" , Expr , "]"                            (* fixed array, inside wire types *)
+              | "fn" , "(" , [ Type , { "," , Type } , [ "," ] ] , ")" , [ ":" , Type ] , [ "with" , EffectList ]
+              | "dyn" , TypePath , [ TypeArgs ] ;
+TypePath      = ( Ident | "Self" ) , { "." , Ident } ;      (* module-qualified: json.Value *)
+TypeArgs      = "[" , Type , { "," , Type } , [ "," ] , "]" ;
+(* In type position "[" after a path always opens TypeArgs; "[" at the start of a type opens an array type. *)
+
+
+(* ================================================================== 4. PATTERNS *)
+
+Pattern       = AtomPattern , { "|" , AtomPattern } ;       (* or-pattern: arms of match, and inside a payload slot; `x is A | B` is E1406 (lane 153, P1). Every alternative binds the same names *)
+AtomPattern   = Wildcard
+              | [ "-" ] , IntLit | StrLit | ByteLit | "true" | "false"
+              | LowerIdent                                   (* binding *)
+              | VariantPath , [ "(" , [ Pattern , { "," , Pattern } , [ "," ] ] , ")" ]   (* a slot is a full Pattern; an uppercase name in a slot is a variant of its type (P2) *)
+              | VariantPath , "{" , [ FieldPat , { "," , FieldPat } , [ "," ] ] , [ ".." ] , "}"   (* struct pattern *)
+              | "(" , [ Pattern , { "," , Pattern } , [ "," ] ] , ")" ;                          (* tuple or grouping; tuple deferred, 116.162: only `let (tx, rx) = channel(..)` *)
+FieldPat      = LowerIdent , [ ":" , Pattern ] ;
+VariantPath   = [ LowerIdent , "." ] , UpperIdent , [ "::" , UpperIdent ] ;     (* LL(2): Ok(x), Light::Red, m.Kind::A *)
+(* "Ok", "Err", "Some" and "None" are prelude names and need no prefix. A lone UpperIdent is a variant, a struct
+   or a constant, never a binding; a lowercase identifier is always a binding. In the prototype an unqualified
+   UpperIdent names a variant of the scrutinee's enum, found by the scrutinee's type (R-MAT-5, E1412, E1413). *)
+
+
+(* ================================================================== 5. STATEMENTS AND EXPRESSIONS *)
+
+Block         = "{" , { Stmt } , [ Expr | WithBlock ] , "}" ;   (* the optional last Expr, without ";", is the value *)
+Stmt          = LetStmt | VarStmt | DiscardStmt | DeferStmt | WithBlock | AssignStmt | BlockLikeStmt | ExprStmt ;
+WithBlock     = "with" , Ident , "=" , Expr , Block ;        (* R-OWN-12, DECISIONS 116.155: only a statement (a ";" after it
+                                                                is allowed) or a block's last value, so "with" after a
+                                                                signature stays the effect list; the Expr is a resource,
+                                                                Ident names it in the Block only, and every exit of the
+                                                                Block closes it while it is open *)
+LetStmt       = "let" , Pattern , [ ":" , Type ] , "=" , Expr , ";" ;
+VarStmt       = "var" , Ident , [ ":" , Type ] , "=" , Expr , ";" ;
+DiscardStmt   = "discard" , Expr , ";" ;
+DeferStmt     = "defer" , Block ;                            (* runs at scope exit on every path, last in first out *)
+AssignStmt    = Expr , AssignOp , Expr , ";" ;               (* left side must be a variable or field path: checked after parsing *)
+AssignOp      = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+ExprStmt      = Expr , ";" ;
+BlockLikeStmt = BlockLike ;                                  (* CONTEXT: in statement position it ends the statement
+                                                                with no ";" and is not continued by "." or "?" *)
+BlockLike     = Block | IfExpr | MatchExpr | SelectExpr | WhileExpr | LoopExpr | ForExpr | TryExpr | ArenaExpr | ScopeExpr
+              | BlockingExpr | ShieldExpr | TimeoutExpr ;
+
+(* Expr is Pratt-parsed. Prefix and primary forms: *)
+Expr          = Binary ;                                     (* levels in section 6 *)
+Unary         = ( "-" | "!" | "~" ) , Unary | Postfix ;
+Postfix       = Primary , { "?"
+                          | "." , Ident , [ [ TypeArgs ] , CallArgs ]       (* field, or method call with type args *)
+                          | "::" , UpperIdent , [ CallArgs ] } ;            (* variant of a module-qualified enum *)
+Primary       = Literal
+              | Ident , [ TypeArgs ] , [ "::" , UpperIdent ] , [ CallArgs ]      (* variable, call, variant: LL(1); `name [` is TypeArgs only when its matching `]` is followed by `(` (lane 459, SYNTAX.md S2), otherwise an index read *)
+              | StructLit
+              | "(" , ")" | "(" , Expr , ")" | "(" , Expr , "," , [ Expr , { "," , Expr } , [ "," ] ] , ")"   (* tuple deferred, 116.162 *)
+              | "[" , [ Expr , { "," , Expr } , [ "," ] ] , "]"                 (* list literal *)
+              | BlockLike | JumpExpr | SpawnExpr ;
+Literal       = IntLit | FloatLit | DurationLit | SizeLit | StrLit | ByteStrLit | ByteLit | "true" | "false" ;
+CallArgs      = "(" , [ CallArg , { "," , CallArg } , [ "," ] ] , ")" ;
+CallArg       = [ LowerIdent , ":" ] , Expr ;               (* LL(2); named arguments come after positional ones *)
+StructLit     = UpperIdent , [ TypeArgs ] , "{" , [ FieldInit , { "," , FieldInit } , [ "," ] ] , "}" ;   (* CONTEXT *)
+FieldInit     = LowerIdent , [ ":" , Expr ] ;               (* "P { x }" means "P { x: x }" *)
+(* CONTEXT: StructLit is recognised only when the head is an UpperIdent AND the parser is not in a "header" context.
+   Header contexts (no struct literal unless parenthesised): the condition of if and while, the scrutinee of match,
+   the bounds of for, the operand of timeout, the budget of arena. *)
+
+IfExpr        = "if" , Expr , Block , [ "else" , ( IfExpr | Block ) ] ;
+MatchExpr     = "match" , Expr , "{" , [ Arm , { "," , Arm } , [ "," ] ] , "}" ;   (* "," optional after a block arm *)
+Arm           = Pattern , "=>" , Expr ;
+SelectExpr    = "select" , "{" , SelectArm , { "," , SelectArm } , [ "," ] , "}" ;
+SelectArm     = ( SelectRecvBind , "<" , "-" , ( "recv" , "(" , Expr , ")"
+                                               | "ctx_done" , "(" , Expr , ")" )
+                | "send" , "(" , Expr , "," , Expr , ")"
+                | "after" , Expr
+                | "default" ) , "=>" , Expr ;
+SelectRecvBind= LowerIdent | Wildcard ;
+WhileExpr     = "while" , Expr , Block ;
+LoopExpr      = "loop" , Block ;                              (* type Never unless it contains a break *)
+ForExpr       = "for" , Pattern , "in" , Expr , ".." , Expr , Block ;   (* half-open range; ".." is not an operator *)
+TryExpr       = "try" , Block ;
+ArenaExpr     = "arena" , Ident , [ "budget" , Expr | "unbudgeted" , "reason" , StrLit ] , Block ;
+ScopeExpr     = "scope" , Ident , Block ;
+BlockingExpr  = "blocking" , "(" , "deadline" , ":" , Expr , ")" , [ "with" , EffectList ] , Block ;
+ShieldExpr    = "shield" , "(" , "deadline" , ":" , Expr , ")" , Block ;
+TimeoutExpr   = "timeout" , Expr , Block ;                   (* timeout(2s) { ... } : the parentheses are an ordinary group *)
+SpawnExpr     = "spawn" , [ "(" , LowerIdent , ":" , Expr , { "," , LowerIdent , ":" , Expr } , ")" ] ,
+                Ident , [ TypeArgs ] , CallArgs ;            (* spawn(in: s, on: shard) f(x); LL(1) on "(" *)
+JumpExpr      = "return" , [ Expr ] | "break" | "continue" ; (* operand present unless the next token is ; } , ) ] *)
+
+
+(* ================================================================== 6. OPERATORS (binding power, low to high) *)
+
+Binary        = OrExpr ;
+OrExpr        = AndExpr , { "||" , AndExpr } ;                          (*  1  left  *)
+AndExpr       = CmpExpr , { "&&" , CmpExpr } ;                          (*  2  left  *)
+CmpExpr       = BitOrExpr , [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) , BitOrExpr
+                            | "is" , [ "not" ] , AtomPattern ] ;   (*  3  NON-associative; "is" is a keyword, "not" is contextual after it *)
+BitOrExpr     = BitXorExpr , { "|" , BitXorExpr } ;                     (*  4  left  *)
+BitXorExpr    = BitAndExpr , { "^" , BitAndExpr } ;                     (*  5  left  *)
+BitAndExpr    = ShiftExpr , { "&" , ShiftExpr } ;                       (*  6  left  *)
+ShiftExpr     = AddExpr , { ( "<<" | ">>" ) , AddExpr } ;               (*  7  left  *)
+AddExpr       = MulExpr , { ( "+" | "-" ) , MulExpr } ;                 (*  8  left  *)
+MulExpr       = Unary , { ( "*" | "/" | "%" ) , Unary } ;               (*  9  left  *)
+(* Unary "-" "!" "~" bind at 10; postfix "?" "." "::" and call at 11. "-" directly before an integer literal is
+   folded into the literal so that -128 is a valid Int8. "&&" and "||" short-circuit; shift counts are range checked. *)

@@ -1,0 +1,1113 @@
+// Lane 418 (C3): B-1142 first half, an array of objects (field kind 10, jd_add_objs, jd_arr_obj_into) in std/jsondecode.cm; the dumps, codes, fields and offsets are written by hand; ' in a text stands for a double quote, @ marks the offset of the expected error and $ in an expected text stands for that offset.
+import std.data;
+import std.io;
+import std.jsondecode;
+
+// ---------- helpers (each lane 332 and 418 file carries its own copy; they return Bytes, not Str: B-700) ----------
+
+fn tx(b: borrow Bytes): Str {
+    match str_from_bytes(b) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+// Bytes of a text where #hh stands for the byte hh, ' stands for a double quote and @ marks a position (dropped from
+// the output); answers the index in the output where @ stood, -1 when there is none. The corpus below is plain ASCII.
+fn prep_b(b: borrow Bytes, out: var Bytes): Int {
+    var m = -1;
+    var i = 0;
+    while i < bytes_len(b) {
+        let c = widen(bytes_get(b, i));
+        if c == 35 {
+            bytes_push_be(out, 1, tx_hex_val(widen(bytes_get(b, i + 1))) * 16 + tx_hex_val(widen(bytes_get(b, i + 2))));
+            i = i + 3;
+        } else if c == 64 {
+            m = bytes_len(out);
+            i = i + 1;
+        } else if c == 39 {
+            bytes_push_be(out, 1, 34);
+            i = i + 1;
+        } else {
+            bytes_push_be(out, 1, c);
+            i = i + 1;
+        }
+    }
+    m
+}
+
+fn prep(s: Str, out: var Bytes): Int {
+    prep_b(bytes_from_str(s), out)
+}
+
+fn body_of(s: Str): Bytes {
+    var out = bytes_with_cap(bytes_len(bytes_from_str(s)) + 1);
+    discard prep(s, out);
+    out
+}
+
+// The expected text: ' stands for a double quote and $ for the offset m.
+fn want_of(s: Str, m: Int): Bytes {
+    let wb = bytes_from_str(s);
+    var w = bytes_with_cap(bytes_len(wb) + 8);
+    var i = 0;
+    while i < bytes_len(wb) {
+        let c = widen(bytes_get(wb, i));
+        if c == 36 {
+            io_w_int(w, m);
+        } else if c == 39 {
+            io_w_byte(w, 34);
+        } else {
+            io_w_byte(w, c);
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// Counters: word 0 checks, word 1 mismatches.
+fn ct_new(): Bytes {
+    bytes_new(16)
+}
+
+fn ct_add(ct: var Bytes, k: Int, d: Int) {
+    bytes_put_be(ct, k * 8, 8, bytes_get_be(ct, k * 8, 8) + d);
+}
+
+fn ct_get(ct: borrow Bytes, k: Int): Int {
+    bytes_get_be(ct, k * 8, 8)
+}
+
+fn miss(ct: var Bytes, label: Str, text: Str, want: borrow Bytes, got: borrow Bytes) {
+    ct_add(ct, 1, 1);
+    print("MISMATCH", label, "doc", text, "want", tx(want), "got", tx(got));
+}
+
+fn expect_int(ct: var Bytes, label: Str, want: Int, got: Int) {
+    ct_add(ct, 0, 1);
+    if want != got {
+        ct_add(ct, 1, 1);
+        print("MISMATCH", label, "want", want, "got", got);
+    }
+}
+
+fn expect_true(ct: var Bytes, label: Str, got: Bool) {
+    expect_int(ct, label, 1, if got { 1 } else { 0 });
+}
+
+fn expect_false(ct: var Bytes, label: Str, got: Bool) {
+    expect_int(ct, label, 0, if got { 1 } else { 0 });
+}
+
+// ---------- the dump: every field through the public getters ----------
+
+fn dump_str(o: borrow Bytes, f: Int, w: var Bytes) {
+    var t = bytes_with_cap(8);
+    io_w_text(w, "\"");
+    if jd_get_str_into(o, f, t) {
+        io_w_bytes(w, t);
+    }
+    io_w_text(w, "\"");
+}
+
+fn dump_float(x: Float, w: var Bytes) {
+    io_w_int(w, to_int(x * 1000.0));
+}
+
+// k: i Int, f Float, b Bool, s Str
+fn dump_field(o: borrow Bytes, f: Int, k: Int, w: var Bytes) {
+    io_w_int(w, f);
+    io_w_text(w, ":");
+    if jd_is_null(o, f) {
+        io_w_text(w, "~");
+    } else if !jd_has(o, f) {
+        io_w_text(w, "-");
+    } else if k == 105 {
+        io_w_int(w, jd_get_int(o, f));
+    } else if k == 102 {
+        dump_float(jd_get_float(o, f), w);
+    } else if k == 98 {
+        io_w_text(w, if jd_get_bool(o, f) { "T" } else { "F" });
+    } else {
+        dump_str(o, f, w);
+    }
+}
+
+// The fields lo..hi of a slots buffer, kinds from kb (one letter per schema id).
+fn dump_range(o: borrow Bytes, kb: borrow Bytes, lo: Int, hi: Int, w: var Bytes) {
+    var g = lo;
+    while g <= hi {
+        if g > lo {
+            io_w_text(w, " ");
+        }
+        dump_field(o, g, widen(bytes_get(kb, g)), w);
+        g = g + 1;
+    }
+}
+
+// The array of objects f: - absent, ~ null, else [{children lo..hi},...] with each element read through jd_arr_obj_into
+// (? for an element it cannot give).
+fn dump_objs(o: borrow Bytes, f: Int, kb: borrow Bytes, lo: Int, hi: Int, w: var Bytes) {
+    io_w_int(w, f);
+    io_w_text(w, ":");
+    if jd_is_null(o, f) {
+        io_w_text(w, "~");
+    } else if !jd_has(o, f) {
+        io_w_text(w, "-");
+    } else {
+        io_w_text(w, "[");
+        var i = 0;
+        while i < jd_arr_len(o, f) {
+            if i > 0 {
+                io_w_text(w, ",");
+            }
+            var e = bytes_new(0);
+            if jd_arr_obj_into(o, f, i, e) {
+                io_w_text(w, "{");
+                dump_range(e, kb, lo, hi, w);
+                io_w_text(w, "}");
+            } else {
+                io_w_text(w, "?");
+            }
+            i = i + 1;
+        }
+        io_w_text(w, "]");
+    }
+}
+
+fn edump(code: Int, field: Int, off: Int): Bytes {
+    var w = io_w_new(16);
+    io_w_text(w, "E");
+    io_w_int(w, code);
+    io_w_text(w, "/");
+    io_w_int(w, field);
+    io_w_text(w, "/");
+    io_w_int(w, off);
+    w
+}
+
+fn name_of(sc: borrow Bytes, o: borrow Bytes): Bytes {
+    var t = bytes_with_cap(8);
+    if jd_err_name_into(sc, o, t) {
+        t
+    } else {
+        body_of("-")
+    }
+}
+
+// ---------- schema A: ids 0 tag Str, 1 items (array of objects, max 3), 2 id Int, 3 name Str (max 6, optional), 4 price Float
+// (optional), 5 on Bool (optional and nullable), 6 r Int 0..9 (optional), 7 last Int (optional, root, declared after the
+// children so the children ids are not contiguous with the root ids) ----------
+
+fn sch_a(fl: Int): Bytes {
+    var sc = jd_schema(10);
+    discard jd_add_str(sc, -1, "tag", 0, 8);
+    let it = jd_add_objs(sc, -1, "items", fl, 3);
+    discard jd_add_int(sc, it, "id", 0);
+    discard jd_add_str(sc, it, "name", 1, 6);
+    discard jd_add_float(sc, it, "price", 1);
+    discard jd_add_bool(sc, it, "on", 3);
+    discard jd_add_int_range(sc, it, "r", 1, 0, 9);
+    discard jd_add_int(sc, -1, "last", 1);
+    sc
+}
+
+fn dump_a(o: borrow Bytes): Bytes {
+    let kb = bytes_from_str("sOisfbii");
+    var w = io_w_new(64);
+    dump_field(o, 0, 115, w);
+    io_w_text(w, " ");
+    dump_objs(o, 1, kb, 2, 6, w);
+    io_w_text(w, " ");
+    dump_field(o, 7, 105, w);
+    w
+}
+
+// Schema B: ids 0 meta Obj, 1 rows (array of objects under meta, max 2), 2 x Int, 3 y Str (optional), 4 z Int
+fn sch_b(): Bytes {
+    var sc = jd_schema(6);
+    let m = jd_add_obj(sc, -1, "meta", 0);
+    let rw = jd_add_objs(sc, m, "rows", 0, 2);
+    discard jd_add_int(sc, rw, "x", 0);
+    discard jd_add_str(sc, rw, "y", 1, 4);
+    discard jd_add_int(sc, -1, "z", 0);
+    sc
+}
+
+fn dump_b(o: borrow Bytes): Bytes {
+    let kb = bytes_from_str("OOisi");
+    var w = io_w_new(64);
+    dump_objs(o, 1, kb, 2, 3, w);
+    io_w_text(w, " ");
+    dump_field(o, 4, 105, w);
+    w
+}
+
+// Schema C: ids 0 items (max 5), 1 a Int, 2 b Int, 3 c Int (optional): Missing reports the first missing id in declaration order
+fn sch_c(): Bytes {
+    var sc = jd_schema(4);
+    let it = jd_add_objs(sc, -1, "items", 0, 5);
+    discard jd_add_int(sc, it, "a", 0);
+    discard jd_add_int(sc, it, "b", 0);
+    discard jd_add_int(sc, it, "c", 1);
+    sc
+}
+
+// Schema D: two arrays of objects, ids 0 xs, 1 v Int (of xs), 2 ys, 3 v Str (of ys, max 4), 4 w Int (of ys, optional): the same
+// key under two arrays, children of the two arrays in one table
+fn sch_d(): Bytes {
+    var sc = jd_schema(5);
+    let xs = jd_add_objs(sc, -1, "xs", 0, 4);
+    discard jd_add_int(sc, xs, "v", 0);
+    let ys = jd_add_objs(sc, -1, "ys", 0, 4);
+    discard jd_add_str(sc, ys, "v", 0, 4);
+    discard jd_add_int(sc, ys, "w", 1);
+    sc
+}
+
+fn dump_d(o: borrow Bytes): Bytes {
+    let kb = bytes_from_str("OiOsi");
+    var w = io_w_new(64);
+    dump_objs(o, 0, kb, 1, 1, w);
+    io_w_text(w, " ");
+    dump_objs(o, 2, kb, 3, 4, w);
+    w
+}
+
+// ---------- cases ----------
+
+// kind: 0 schema A (flags fl), 1 schema B, 2 schema C, 3 schema D
+fn dump_kind(kind: Int, o: borrow Bytes): Bytes {
+    if kind == 0 {
+        dump_a(o)
+    } else if kind == 1 {
+        dump_b(o)
+    } else if kind == 3 {
+        dump_d(o)
+    } else {
+        var w = io_w_new(32);
+        dump_objs(o, 0, bytes_from_str("Oiii"), 1, 3, w);
+        w
+    }
+}
+
+fn sch_kind(kind: Int, fl: Int): Bytes {
+    if kind == 0 {
+        sch_a(fl)
+    } else if kind == 1 {
+        sch_b()
+    } else if kind == 3 {
+        sch_d()
+    } else {
+        sch_c()
+    }
+}
+
+// A valid document: want is the dump (flags 0 or 1).
+fn ok_case(ct: var Bytes, kind: Int, fl: Int, flags: Int, text: Str, want: Str) {
+    ct_add(ct, 0, 1);
+    let sc = sch_kind(kind, fl);
+    let o = jd_decode(sc, body_of(text), flags);
+    let w = want_of(want, 0);
+    var g = bytes_with_cap(8);
+    if jd_ok(o) {
+        g = dump_kind(kind, o);
+    } else {
+        g = edump(jd_err(o), jd_err_field(o), jd_err_offset(o));
+    }
+    if !same(w, g) {
+        miss(ct, "ok", text, w, g);
+    }
+}
+
+// A rejected document: want is E<code>/<field>/$ (with :<name> appended when name is true), $ is the offset of the @.
+fn err_case(ct: var Bytes, kind: Int, fl: Int, flags: Int, text: Str, code: Int, field: Int, name: Str) {
+    ct_add(ct, 0, 1);
+    let sc = sch_kind(kind, fl);
+    var body = bytes_with_cap(64);
+    let m = prep(text, body);
+    var w = edump(code, field, m);
+    if len(name) > 0 {
+        io_w_text(w, ":");
+        io_w_text(w, name);
+    }
+    let o = jd_decode(sc, body, flags);
+    var g = bytes_with_cap(8);
+    if jd_ok(o) {
+        g = body_of("ok");
+    } else {
+        g = edump(jd_err(o), jd_err_field(o), jd_err_offset(o));
+        if len(name) > 0 {
+            io_w_text(g, ":");
+            io_w_bytes(g, name_of(sc, o));
+        }
+    }
+    if !same(w, g) {
+        miss(ct, "err", text, w, g);
+    }
+}
+
+fn run_valid(ct: var Bytes) {
+    // 0, 1 and 3 elements
+    ok_case(ct, 0, 0, 0, "{'tag':'t','items':[]}", "0:'t' 1:[] 7:-");
+    ok_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1}]}", "0:'t' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:-");
+    ok_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'name':'ab','price':1.5,'on':true,'r':9},{'id':-2,'on':null},{'r':0,'id':3,'price':2e1}]}", "0:'t' 1:[{2:1 3:'ab' 4:1500 5:T 6:9},{2:-2 3:- 4:- 5:~ 6:-},{2:3 3:- 4:20000 5:- 6:0}] 7:-");
+    // keys of the element in two orders, the array before and after the root keys
+    ok_case(ct, 0, 0, 0, "{'items':[{'price':2.5,'id':7,'name':''},{'name':'q','id':8,'on':false}],'last':5,'tag':'zz'}", "0:'zz' 1:[{2:7 3:'' 4:2500 5:- 6:-},{2:8 3:'q' 4:- 5:F 6:-}] 7:5");
+    // the same key in two elements is not a duplicate; an escape in an element text is unescaped
+    ok_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'name':'#5cu0041'},{'id':1,'name':'B'}]}", "0:'t' 1:[{2:1 3:'A' 4:- 5:- 6:-},{2:1 3:'B' 4:- 5:- 6:-}] 7:-");
+    // unknown keys with flag 0 are skipped by depth, in the element and at the root
+    ok_case(ct, 0, 0, 0, "{'zz':[1,{'a':2}],'tag':'t','items':[{'zz':{'q':[1,{'a':2}]},'id':4,'yy':[1,2]}]}", "0:'t' 1:[{2:4 3:- 4:- 5:- 6:-}] 7:-");
+    // a root key inside an element is unknown there, a child key at the root is unknown there
+    ok_case(ct, 0, 0, 0, "{'tag':'t','id':1,'items':[{'id':2,'tag':'x','last':3}]}", "0:'t' 1:[{2:2 3:- 4:- 5:- 6:-}] 7:-");
+    // the array is optional or nullable: absent, null
+    ok_case(ct, 0, 1, 0, "{'tag':'t'}", "0:'t' 1:- 7:-");
+    ok_case(ct, 0, 1, 0, "{'tag':'t','items':null}", "0:'t' 1:~ 7:-");
+    ok_case(ct, 0, 2, 0, "{'tag':'t','items':null}", "0:'t' 1:~ 7:-");
+    ok_case(ct, 0, 3, 0, "{'tag':'t','items':[{'id':1}],'last':null}", "0:'t' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:~");
+    // the array under an Obj parent
+    ok_case(ct, 1, 0, 0, "{'meta':{'rows':[{'x':1,'y':'a'},{'x':2}]},'z':3}", "1:[{2:1 3:'a'},{2:2 3:-}] 4:3");
+    ok_case(ct, 1, 0, 0, "{'z':3,'meta':{'rows':[]}}", "1:[] 4:3");
+    // two arrays of objects in one document, the same child key under both, either order
+    ok_case(ct, 3, 0, 0, "{'xs':[{'v':1},{'v':2}],'ys':[{'v':'a','w':3},{'v':'b'}]}", "0:[{1:1},{1:2}] 2:[{3:'a' 4:3},{3:'b' 4:-}]");
+    ok_case(ct, 3, 0, 0, "{'ys':[{'w':3,'v':'a'}],'xs':[]}", "0:[] 2:[{3:'a' 4:3}]");
+    // schema C: the optional child is kept, the others are read
+    ok_case(ct, 2, 0, 0, "{'items':[{'a':1,'b':2},{'b':5,'c':6,'a':4}]}", "0:[{1:1 2:2 3:-},{1:4 2:5 3:6}]");
+}
+
+fn run_errors(ct: var Bytes) {
+    // Missing at the element's }, the first missing id in declaration order
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'name':'x'@}]}", 3, 2, "");
+    err_case(ct, 2, 0, 0, "{'items':[{'b':1,'c':1@}]}", 3, 1, "");
+    err_case(ct, 2, 0, 0, "{'items':[{'a':1@}]}", 3, 2, "");
+    err_case(ct, 2, 0, 0, "{'items':[{'a':1,'b':1},{'a':2@}]}", 3, 2, "");
+    // an empty element is Missing too
+    err_case(ct, 2, 0, 0, "{'items':[{@}]}", 3, 1, "");
+    // Missing after the array: the root's }
+    err_case(ct, 0, 0, 0, "{'items':[{'id':1}]@}", 3, 0, "");
+    // two arrays: a Missing in an element of the second, a Type in the first
+    err_case(ct, 3, 0, 0, "{'xs':[{'v':1}],'ys':[{'w':3@}]}", 3, 3, "");
+    err_case(ct, 3, 0, 0, "{'xs':[{'v':@'s'}],'ys':[]}", 2, 1, "");
+    // Duplicate in one element: the child id, at the second key; in the second element only
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,@'id':2}]}", 4, 2, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'id':2,'name':'a',@'name':'b'}]}", 4, 3, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1}],@'items':[]}", 4, 1, "");
+    // an unknown key with flag 1: code 6, no field, the key as the name, at the key; a root key under an element too
+    err_case(ct, 0, 0, 1, "{'tag':'t','items':[{'id':1,@'zz':2}]}", 6, -1, "zz");
+    err_case(ct, 0, 0, 1, "{'tag':'t','items':[{'id':1,@'tag':'x'}]}", 6, -1, "tag");
+    err_case(ct, 0, 0, 1, "{'tag':'t',@'id':1,'items':[]}", 6, -1, "id");
+    // an unknown key found before a later error is the one reported (the first error)
+    err_case(ct, 0, 0, 1, "{'tag':'t','items':[{@'zz':1,'id':'s'}]}", 6, -1, "zz");
+    // an element that is not an object: Type, the array's id, at the element token
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[@null]}", 2, 1, "");
+    err_case(ct, 0, 3, 0, "{'tag':'t','items':[{'id':1},@null]}", 2, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},@5]}", 2, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[@[1,[2]]]}", 2, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[@'s']}", 2, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[@true]}", 2, 1, "");
+    // the value of the array field is not an array
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':@{'id':1}}", 2, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':@5}", 2, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':@null}", 2, 1, "");
+    // the element after max_count (3) is Limit, checked before its kind
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'id':2},{'id':3},@{'id':4}]}", 7, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'id':2},{'id':3},@5]}", 7, 1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'id':2},{'id':3},@null]}", 7, 1, "");
+    // an object or an array as the value of an element's scalar field: Type, the child's id
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':@{'a':1}}]}", 2, 2, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':@[1]}]}", 2, 2, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'name':@5}]}", 2, 3, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'price':@'1.5'}]}", 2, 4, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'on':@1}]}", 2, 5, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'r':@1.5}]}", 2, 6, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':@null}]}", 2, 2, "");
+    // range and limit of a child
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,'r':@10}]}", 5, 6, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':@99999999999999999999}]}", 5, 2, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'id':2,'name':@'toolong'}]}", 7, 3, "");
+    // a syntax error inside an element
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':@x}]}", 1, -1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1@]}", 1, -1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1}@", 1, -1, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1,@}]}", 1, -1, "");
+    // the first error found is the one reported, in the element or after it
+    err_case(ct, 0, 0, 0, "{'items':[{'id':@'x'}],'tag':5}", 2, 2, "");
+    err_case(ct, 0, 0, 0, "{'tag':@5,'items':[{'id':'x'}]}", 2, 0, "");
+    err_case(ct, 0, 0, 0, "{'tag':'t','items':[{'id':1},{'id':@'x'},{'id':'y'}]}", 2, 2, "");
+    // the array under an Obj parent: a Missing child, a Missing array at the Obj's }
+    err_case(ct, 1, 0, 0, "{'meta':{'rows':[{'y':'a'@}]},'z':3}", 3, 2, "");
+    err_case(ct, 1, 0, 0, "{'meta':{@},'z':3}", 3, 1, "");
+    err_case(ct, 1, 0, 0, "{'meta':{'rows':[{'x':1},{'x':2},@{'x':3}]},'z':3}", 7, 1, "");
+}
+
+// After a failed decode no element is readable.
+fn run_after_error(ct: var Bytes) {
+    let sc = sch_a(0);
+    let o = jd_decode(sc, body_of("{'tag':'t','items':[{'id':1},{'id':'x'}]}"), 0);
+    expect_false(ct, "failed decode ok", jd_ok(o));
+    expect_int(ct, "failed decode len", 0, jd_arr_len(o, 1));
+    var e = bytes_new(0);
+    expect_false(ct, "failed decode obj_into", jd_arr_obj_into(o, 1, 0, e));
+    expect_int(ct, "failed decode e empty", 0, bytes_len(e));
+}
+
+// ---------- the schema adders ----------
+
+fn run_adders(ct: var Bytes) {
+    var sc = jd_schema(14);
+    let it = jd_add_objs(sc, -1, "items", 0, 4);
+    expect_int(ct, "objs id", 0, it);
+    expect_int(ct, "child int", 1, jd_add_int(sc, it, "a", 0));
+    expect_int(ct, "child range", 2, jd_add_int_range(sc, it, "b", 0, 1, 5));
+    expect_int(ct, "child float", 3, jd_add_float(sc, it, "c", 1));
+    expect_int(ct, "child bool", 4, jd_add_bool(sc, it, "d", 3));
+    expect_int(ct, "child str", 5, jd_add_str(sc, it, "e", 1, 3));
+    // not under a kind 10 parent: an Obj, an array of any kind, another kind 10
+    expect_int(ct, "obj under objs", -1, jd_add_obj(sc, it, "o", 0));
+    expect_int(ct, "ints under objs", -1, jd_add_ints(sc, it, "i", 0, 2));
+    expect_int(ct, "floats under objs", -1, jd_add_floats(sc, it, "f", 0, 2));
+    expect_int(ct, "strs under objs", -1, jd_add_strs(sc, it, "s", 0, 2, 2));
+    expect_int(ct, "objs under objs", -1, jd_add_objs(sc, it, "x", 0, 2));
+    // a key used twice under one parent; the same key under another parent
+    expect_int(ct, "duplicate under objs", -1, jd_add_int(sc, it, "a", 0));
+    expect_int(ct, "same key at the root", 6, jd_add_int(sc, -1, "a", 0));
+    expect_int(ct, "same key as the array", -1, jd_add_int(sc, -1, "items", 0));
+    // bad arguments of the array itself
+    expect_int(ct, "objs key twice", -1, jd_add_objs(sc, -1, "items", 0, 1));
+    expect_int(ct, "objs max -1", -1, jd_add_objs(sc, -1, "m1", 0, -1));
+    expect_int(ct, "objs max over", -1, jd_add_objs(sc, -1, "m2", 0, 1048577));
+    expect_int(ct, "objs flags 4", -1, jd_add_objs(sc, -1, "m3", 4, 1));
+    expect_int(ct, "objs flags -1", -1, jd_add_objs(sc, -1, "m4", -1, 1));
+    expect_int(ct, "objs empty key", -1, jd_add_objs(sc, -1, "", 0, 1));
+    expect_int(ct, "objs bad parent", -1, jd_add_objs(sc, 99, "m5", 0, 1));
+    expect_int(ct, "objs Int parent", -1, jd_add_objs(sc, 1, "m6", 0, 1));
+    expect_int(ct, "objs after a failed add", 7, jd_add_objs(sc, -1, "m7", 0, 0));
+    expect_int(ct, "objs max 1048576", 8, jd_add_objs(sc, -1, "m8", 3, 1048576));
+    // a scalar under a parent that is not an Obj or a kind 10 is still refused
+    expect_int(ct, "Int under Int", -1, jd_add_int(sc, 1, "z", 0));
+    // a full schema
+    var full = jd_schema(1);
+    expect_int(ct, "objs in a one-field schema", 0, jd_add_objs(full, -1, "a", 0, 1));
+    expect_int(ct, "child in a full schema", -1, jd_add_int(full, 0, "b", 0));
+    var bad = bytes_new(0);
+    expect_int(ct, "objs in a bad schema", -1, jd_add_objs(bad, -1, "a", 0, 1));
+    // depth: an element object counts as one level of the 8
+    var d = jd_schema(12);
+    var p = -1;
+    var i = 0;
+    while i < 7 {
+        p = jd_add_obj(d, p, "o", 0);
+        i = i + 1;
+    }
+    expect_int(ct, "objs under 7 objects", 7, jd_add_objs(d, p, "rows", 0, 1));
+    p = jd_add_obj(d, p, "p", 0);
+    expect_int(ct, "8 objects", 8, p);
+    expect_int(ct, "objs under 8 objects", -1, jd_add_objs(d, p, "rows", 0, 1));
+}
+
+// ---------- reading the elements ----------
+
+fn run_access(ct: var Bytes) {
+    let sc = sch_a(1);
+    let o = jd_decode(sc, body_of("{'tag':'t','items':[{'id':1,'name':'ab','price':1.5,'on':true,'r':9},{'id':-2,'on':null},{'id':3}]}"), 0);
+    expect_true(ct, "ok", jd_ok(o));
+    expect_int(ct, "len", 3, jd_arr_len(o, 1));
+    expect_int(ct, "len of a scalar", 0, jd_arr_len(o, 0));
+    expect_int(ct, "len of a child", 0, jd_arr_len(o, 2));
+    expect_int(ct, "jd_arr_int on objects", 0, jd_arr_int(o, 1, 0));
+    // the child ids are the ones the adders returned, the root fields are not in the element
+    var e = bytes_new(0);
+    expect_true(ct, "element 0", jd_arr_obj_into(o, 1, 0, e));
+    expect_true(ct, "e ok", jd_ok(e));
+    expect_int(ct, "e err", 0, jd_err(e));
+    expect_int(ct, "e id", 1, jd_get_int(e, 2));
+    expect_int(ct, "e r", 9, jd_get_int(e, 6));
+    expect_true(ct, "e on", jd_get_bool(e, 5));
+    expect_int(ct, "e price", 1500, to_int(jd_get_float(e, 4) * 1000.0));
+    expect_true(ct, "e name has", jd_has(e, 3));
+    expect_false(ct, "e tag has", jd_has(e, 0));
+    expect_false(ct, "e items has", jd_has(e, 1));
+    expect_false(ct, "e last has", jd_has(e, 7));
+    expect_int(ct, "e name", 2, len(jd_get_str(e, 3)));
+    expect_true(ct, "e name text", jd_get_str(e, 3) == "ab");
+    // the buffer is reused: cleared, then filled; an element with an absent and a null child
+    expect_true(ct, "element 1 into the same buffer", jd_arr_obj_into(o, 1, 1, e));
+    expect_int(ct, "e1 id", -2, jd_get_int(e, 2));
+    expect_true(ct, "e1 on is null", jd_is_null(e, 5));
+    expect_false(ct, "e1 name has", jd_has(e, 3));
+    var sink = bytes_new(0);
+    expect_false(ct, "e1 name into", jd_get_str_into(e, 3, sink));
+    expect_int(ct, "e1 name into unchanged", 0, bytes_len(sink));
+    expect_true(ct, "element 2", jd_arr_obj_into(o, 1, 2, e));
+    expect_int(ct, "e2 id", 3, jd_get_int(e, 2));
+    expect_false(ct, "e2 price has", jd_has(e, 4));
+    // false and an empty e: an index out of range, a negative index, a field that is not a present array of objects
+    var j = bytes_new(0);
+    bytes_push_be(j, 8, 7);
+    expect_false(ct, "index 3", jd_arr_obj_into(o, 1, 3, j));
+    expect_int(ct, "index 3 empty", 0, bytes_len(j));
+    bytes_push_be(j, 8, 7);
+    expect_false(ct, "index -1", jd_arr_obj_into(o, 1, -1, j));
+    expect_int(ct, "index -1 empty", 0, bytes_len(j));
+    bytes_push_be(j, 8, 7);
+    expect_false(ct, "index huge", jd_arr_obj_into(o, 1, 100000, j));
+    expect_int(ct, "index huge empty", 0, bytes_len(j));
+    bytes_push_be(j, 8, 7);
+    expect_false(ct, "a Str field", jd_arr_obj_into(o, 0, 0, j));
+    expect_int(ct, "a Str field empty", 0, bytes_len(j));
+    expect_false(ct, "a child field", jd_arr_obj_into(o, 2, 0, j));
+    expect_false(ct, "field -1", jd_arr_obj_into(o, -1, 0, j));
+    expect_false(ct, "field 99", jd_arr_obj_into(o, 99, 0, j));
+    expect_false(ct, "an absent field", jd_arr_obj_into(o, 7, 0, j));
+    expect_false(ct, "not a slots buffer", jd_arr_obj_into(bytes_new(4), 1, 0, j));
+    expect_false(ct, "an empty Bytes", jd_arr_obj_into(bytes_new(0), 0, 0, j));
+    // an absent and a null array, an array of 0 elements
+    let a = jd_decode(sc, body_of("{'tag':'t'}"), 0);
+    expect_false(ct, "absent array", jd_arr_obj_into(a, 1, 0, j));
+    let n = jd_decode(sc, body_of("{'tag':'t','items':null}"), 0);
+    expect_false(ct, "null array", jd_arr_obj_into(n, 1, 0, j));
+    expect_int(ct, "null array len", 0, jd_arr_len(n, 1));
+    let z = jd_decode(sc, body_of("{'tag':'t','items':[]}"), 0);
+    expect_true(ct, "empty array has", jd_has(z, 1));
+    expect_int(ct, "empty array len", 0, jd_arr_len(z, 1));
+    expect_false(ct, "empty array element 0", jd_arr_obj_into(z, 1, 0, j));
+}
+
+// ---------- rows mode ----------
+
+// The sequence of answers of jd_rows_next with schema A: R<dump> a row, X<code>/<field>/<offset> a rejected row, . the end,
+// !<code>/<offset> the reader failed.
+fn rows_seq(sc: borrow Bytes, body: borrow Bytes, multi: Bool, flags: Int): Bytes {
+    var r = jd_rows_open(body, multi);
+    var o = bytes_new(0);
+    var w = io_w_new(64);
+    var n = 0;
+    while n < 20 {
+        let c = jd_rows_next(r, sc, o, flags);
+        if n > 0 {
+            io_w_text(w, ";");
+        }
+        if c == 1 {
+            io_w_text(w, "R");
+            io_w_bytes(w, dump_a(o));
+        } else if c == 2 {
+            io_w_text(w, "X");
+            let e = edump(jd_err(o), jd_err_field(o), jd_err_offset(o));
+            bytes_push_copy(w, e, 1, bytes_len(e) - 1);
+        } else if c == 0 {
+            io_w_text(w, ".");
+            return w;
+        } else {
+            io_w_text(w, "!");
+            io_w_int(w, jd_err(o));
+            io_w_text(w, "/");
+            io_w_int(w, jd_err_offset(o));
+            return w;
+        }
+        n = n + 1;
+    }
+    io_w_text(w, "?no-end");
+    w
+}
+
+fn rows_case(ct: var Bytes, text: Str, multi: Bool, flags: Int, want: Str) {
+    ct_add(ct, 0, 1);
+    var body = bytes_with_cap(64);
+    let m = prep(text, body);
+    let sc = sch_a(0);
+    let w = want_of(want, m);
+    let g = rows_seq(sc, body, multi, flags);
+    if !same(w, g) {
+        miss(ct, "rows", text, w, g);
+    }
+}
+
+fn run_rows(ct: var Bytes) {
+    // an array of objects in each row, a row with none, a row with a bad element (rejected, the next row goes on)
+    rows_case(ct, "[{'tag':'a','items':[{'id':1},{'id':2,'name':'n'}]},{'tag':'b','items':[]},{'tag':'c','items':[{'id':@'x'}]},{'tag':'d','items':[{'id':4,'r':3}],'last':9}]", false, 0, "R0:'a' 1:[{2:1 3:- 4:- 5:- 6:-},{2:2 3:'n' 4:- 5:- 6:-}] 7:-;R0:'b' 1:[] 7:-;X2/2/$;R0:'d' 1:[{2:4 3:- 4:- 5:- 6:3}] 7:9;.");
+    // Limit in the middle of a row's array: the row is skipped by depth, the next row is read
+    rows_case(ct, "[{'tag':'a','items':[{'id':1},{'id':2},{'id':3},@{'id':4,'name':'x'}]},{'tag':'b','items':[{'id':1}]}]", false, 0, "X7/1/$;R0:'b' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:-;.");
+    // Missing in an element of the first row
+    rows_case(ct, "[{'tag':'a','items':[{'name':'q'@}]},{'tag':'b','items':[{'id':1}]}]", false, 0, "X3/2/$;R0:'b' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:-;.");
+    // an unknown key inside an element with flag 1: the row is rejected and the next row is read
+    rows_case(ct, "[{'tag':'a','items':[{'id':1,@'zz':1}]},{'tag':'b','items':[{'id':1}]}]", false, 1, "X6/-1/$;R0:'b' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:-;.");
+    // an element that is not an object, in a row
+    rows_case(ct, "[{'tag':'a','items':[@[1]]},{'tag':'b','items':[]}]", false, 0, "X2/1/$;R0:'b' 1:[] 7:-;.");
+    // the reader fails inside an element: the end of the stream, sticky
+    rows_case(ct, "[{'tag':'a','items':[{'id':1}]},{'tag':'b','items':[{'id':1@]}]", false, 0, "R0:'a' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:-;!1/$");
+    // several top-level objects (newline-delimited)
+    rows_case(ct, "{'tag':'a','items':[{'id':1}]}#0a{'tag':'b','items':[{'id':2},{'id':3}]}#0a", true, 0, "R0:'a' 1:[{2:1 3:- 4:- 5:- 6:-}] 7:-;R0:'b' 1:[{2:2 3:- 4:- 5:- 6:-},{2:3 3:- 4:- 5:- 6:-}] 7:-;.");
+}
+
+// ---------- the memory formula (spec section 2): at most 8 + 24 * m bytes per element plus its own text bytes ----------
+
+fn run_memory(ct: var Bytes) {
+    var sc = jd_schema(8);
+    let it = jd_add_objs(sc, -1, "items", 0, 1000);
+    discard jd_add_int(sc, it, "id", 0);
+    discard jd_add_float(sc, it, "v", 0);
+    discard jd_add_str(sc, it, "s", 0, 8);
+    var body = io_w_new(64);
+    io_w_text(body, "{\"items\":[");
+    var i = 0;
+    while i < 1000 {
+        if i > 0 {
+            io_w_text(body, ",");
+        }
+        io_w_text(body, "{\"id\":");
+        io_w_int(body, i);
+        io_w_text(body, ",\"v\":1.5,\"s\":\"ab\"}");
+        i = i + 1;
+    }
+    io_w_text(body, "]}");
+    let o = jd_decode(sc, body, 0);
+    expect_true(ct, "1000 elements ok", jd_ok(o));
+    expect_int(ct, "1000 elements len", 1000, jd_arr_len(o, 0));
+    // terms: the status and the slots of the 4 fields (32 + 24 * 4), then per element 8 + 24 * 3 (m = 3) and 3 + 2 text bytes
+    let table = 32 + 24 * 4;
+    let per = 8 + 24 * 3;
+    let text = 3 + 2;
+    let bound = table + 1000 * (per + text);
+    print("1000 elements: bytes_len", bytes_len(o), "bound", bound, "= table", table, "+ 1000 * (", per, "+", text, ")");
+    expect_true(ct, "within the formula", bytes_len(o) <= bound);
+    // the first, a middle and the last element read back
+    var e = bytes_new(0);
+    expect_true(ct, "e 0", jd_arr_obj_into(o, 0, 0, e));
+    expect_int(ct, "e 0 id", 0, jd_get_int(e, 1));
+    expect_true(ct, "e 0 s", jd_get_str(e, 3) == "ab");
+    expect_true(ct, "e 640", jd_arr_obj_into(o, 0, 640, e));
+    expect_int(ct, "e 640 id", 640, jd_get_int(e, 1));
+    expect_int(ct, "e 640 v", 1500, to_int(jd_get_float(e, 2) * 1000.0));
+    expect_true(ct, "e 999", jd_arr_obj_into(o, 0, 999, e));
+    expect_int(ct, "e 999 id", 999, jd_get_int(e, 1));
+    expect_false(ct, "e 1000", jd_arr_obj_into(o, 0, 1000, e));
+    // a decode that fails at element 3 keeps nothing of the later ones: the slots end where the failing element ended
+    var b2 = io_w_new(64);
+    io_w_text(b2, "{\"items\":[{\"id\":1,\"v\":1.5,\"s\":\"ab\"},{\"id\":2,\"v\":1.5,\"s\":\"ab\"},{\"id\":\"x\"},");
+    io_w_text(b2, "{\"id\":4,\"v\":1.5,\"s\":\"ab\"},{\"id\":5,\"v\":1.5,\"s\":\"ab\"}]}");
+    let f = jd_decode(sc, b2, 0);
+    expect_int(ct, "failed code", 2, jd_err(f));
+    expect_true(ct, "failed slots stop at element 3", bytes_len(f) <= table + 2 * (per + text) + per);
+}
+
+fn run_all(ct: var Bytes) {
+    run_valid(ct);
+    run_errors(ct);
+    run_after_error(ct);
+    run_adders(ct);
+    run_access(ct);
+    run_rows(ct);
+    run_memory(ct);
+}
+
+test "an array of objects: valid documents, order, unknown keys, optional and null" {
+    var ct = ct_new();
+    run_valid(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 16;
+}
+
+test "an array of objects: every rule error, the id, the code and the offset" {
+    var ct = ct_new();
+    run_errors(ct);
+    run_after_error(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 51;
+}
+
+test "an array of objects: the adders refuse what a kind 10 parent cannot hold" {
+    var ct = ct_new();
+    run_adders(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 31;
+}
+
+test "an array of objects: jd_arr_obj_into reads element i with the schema ids" {
+    var ct = ct_new();
+    run_access(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 47;
+}
+
+// The calls written in the test body (the unit cells of jd_add_objs and jd_arr_obj_into are filled by direct calls only).
+test "an array of objects: a schema, a decode and the element read in the body of one unit" {
+    var sc = jd_schema(3);
+    let it = jd_add_objs(sc, -1, "items", 0, 2);
+    let a = jd_add_int(sc, it, "a", 0);
+    let b = jd_add_str(sc, it, "b", 1, 4);
+    check it == 0 && a == 1 && b == 2;
+    let o = jd_decode(sc, body_of("{'items':[{'a':5,'b':'xy'},{'a':-6}]}"), 0);
+    check jd_ok(o);
+    check jd_arr_len(o, it) == 2;
+    var e = bytes_new(0);
+    check jd_arr_obj_into(o, it, 0, e);
+    check jd_get_int(e, a) == 5 && jd_get_str(e, b) == "xy";
+    check jd_arr_obj_into(o, it, 1, e);
+    check jd_get_int(e, a) == -6 && !jd_has(e, b);
+    check !jd_arr_obj_into(o, it, 2, e);
+    check bytes_len(e) == 0;
+    check jd_add_objs(sc, it, "c", 0, 1) == -1;
+}
+
+test "an array of objects: rows mode with the array inside each row" {
+    var ct = ct_new();
+    run_rows(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 7;
+}
+
+test "an array of objects: 1000 elements stay within the memory formula" {
+    var ct = ct_new();
+    run_memory(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 14;
+}
+
+// ---------- B-1597: O(1) array cursor and sparse _jd_pack ----------
+
+fn make_float_arr_body(n: Int): Bytes {
+    var w = io_w_new(n * 5 + 16);
+    io_w_text(w, "{\"a\":[");
+    var i = 0;
+    while i < n {
+        if i > 0 {
+            io_w_text(w, ",");
+        }
+        if i % 2 == 0 {
+            io_w_text(w, "1.5");
+        } else {
+            io_w_text(w, "2.5");
+        }
+        i = i + 1;
+    }
+    io_w_text(w, "]}");
+    w
+}
+
+fn make_str_arr_body(n: Int): Bytes {
+    var w = io_w_new(n * 5 + 16);
+    io_w_text(w, "{\"a\":[");
+    var i = 0;
+    while i < n {
+        if i > 0 {
+            io_w_text(w, ",");
+        }
+        if i % 2 == 0 {
+            io_w_text(w, "\"ab\"");
+        } else {
+            io_w_text(w, "\"cde\"");
+        }
+        i = i + 1;
+    }
+    io_w_text(w, "]}");
+    w
+}
+
+fn make_obj_arr_body(n: Int): Bytes {
+    var w = io_w_new(n * 20 + 16);
+    io_w_text(w, "{\"a\":[");
+    var i = 0;
+    while i < n {
+        if i > 0 {
+            io_w_text(w, ",");
+        }
+        if i % 2 == 0 {
+            io_w_text(w, "{\"id\":1,\"s\":\"xy\"}");
+        } else {
+            io_w_text(w, "{\"id\":2,\"s\":\"xyz\"}");
+        }
+        i = i + 1;
+    }
+    io_w_text(w, "]}");
+    w
+}
+
+fn sum_float_cursor(o: borrow Bytes, f: Int): Int {
+    var acc = 0;
+    var cur = jd_arr_first(o, f);
+    while cur >= 0 {
+        acc = acc + to_int(jd_arr_cursor_float(o, f, cur) * 2.0);
+        cur = jd_arr_next(o, f, cur);
+    }
+    acc
+}
+
+fn sum_str_cursor(o: borrow Bytes, f: Int): Int {
+    var acc = 0;
+    var buf = bytes_with_cap(16);
+    var cur = jd_arr_first(o, f);
+    while cur >= 0 {
+        bytes_clear(buf);
+        if jd_arr_cursor_str_into(o, f, cur, buf) {
+            acc = acc + bytes_len(buf);
+        }
+        cur = jd_arr_next(o, f, cur);
+    }
+    acc
+}
+
+fn sum_obj_cursor(o: borrow Bytes, f: Int, id_f: Int, s_f: Int): Int {
+    var acc = 0;
+    var e = bytes_new(0);
+    var sbuf = bytes_with_cap(16);
+    var cur = jd_arr_first(o, f);
+    while cur >= 0 {
+        if jd_arr_cursor_obj_into(o, f, cur, e) {
+            bytes_clear(sbuf);
+            discard jd_get_str_into(e, s_f, sbuf);
+            acc = acc + jd_get_int(e, id_f) + bytes_len(sbuf);
+        }
+        cur = jd_arr_next(o, f, cur);
+    }
+    acc
+}
+
+test "array cursor: direct calls, agreement with indexed getters, and edge cases" {
+    var sc = jd_schema(10);
+    let fi = jd_add_ints(sc, -1, "ints", 1, 10);
+    let ff = jd_add_floats(sc, -1, "floats", 1, 10);
+    let fs = jd_add_strs(sc, -1, "strs", 3, 10, 8);
+    let fo = jd_add_objs(sc, -1, "objs", 1, 10);
+    let oa = jd_add_int(sc, fo, "a", 0);
+    let ob = jd_add_str(sc, fo, "b", 1, 8);
+    let fempty = jd_add_floats(sc, -1, "empty", 1, 10);
+    let fnull = jd_add_strs(sc, -1, "nil", 3, 10, 8);
+    let fscal = jd_add_int(sc, -1, "scal", 1);
+
+    let o = jd_decode(sc, body_of("{'ints':[10,-20,30],'floats':[1.5,2.25],'strs':['hi','','xyz'],'objs':[{'a':1,'b':'ok'},{'a':2}],'empty':[],'nil':null,'scal':7}"), 0);
+    check jd_ok(o);
+
+    // Int array cursor
+    var ci = jd_arr_first(o, fi);
+    var idx = 0;
+    while ci >= 0 {
+        check jd_arr_cursor_int(o, fi, ci) == jd_arr_int(o, fi, idx);
+        ci = jd_arr_next(o, fi, ci);
+        idx = idx + 1;
+    }
+    check idx == 3;
+
+    // Float array cursor
+    var cf = jd_arr_first(o, ff);
+    idx = 0;
+    while cf >= 0 {
+        check jd_arr_cursor_float(o, ff, cf) == jd_arr_float(o, ff, idx);
+        cf = jd_arr_next(o, ff, cf);
+        idx = idx + 1;
+    }
+    check idx == 2;
+
+    // Str array cursor
+    var cs = jd_arr_first(o, fs);
+    idx = 0;
+    var s1 = bytes_with_cap(8);
+    var s2 = bytes_with_cap(8);
+    while cs >= 0 {
+        bytes_clear(s1);
+        bytes_clear(s2);
+        check jd_arr_cursor_str_into(o, fs, cs, s1);
+        check jd_arr_str_into(o, fs, idx, s2);
+        check same(s1, s2);
+        cs = jd_arr_next(o, fs, cs);
+        idx = idx + 1;
+    }
+    check idx == 3;
+
+    // Kind-10 object array cursor
+    var co = jd_arr_first(o, fo);
+    idx = 0;
+    var e1 = bytes_new(0);
+    var e2 = bytes_new(0);
+    while co >= 0 {
+        check jd_arr_cursor_obj_into(o, fo, co, e1);
+        check jd_arr_obj_into(o, fo, idx, e2);
+        check jd_get_int(e1, oa) == jd_get_int(e2, oa);
+        check jd_has(e1, ob) == jd_has(e2, ob);
+        check jd_get_str(e1, ob) == jd_get_str(e2, ob);
+        co = jd_arr_next(o, fo, co);
+        idx = idx + 1;
+    }
+    check idx == 2;
+
+    // Empty, null, absent, scalar, invalid buffer, invalid cursor, error status
+    check jd_arr_first(o, fempty) == -1;
+    check jd_arr_first(o, fnull) == -1;
+    check jd_arr_first(o, fscal) == -1;
+    check jd_arr_first(o, -1) == -1;
+    check jd_arr_first(o, 99) == -1;
+    check jd_arr_first(bytes_new(0), ff) == -1;
+    let bad = jd_decode(sc, body_of("{'ints':'bad'}"), 0);
+    check !jd_ok(bad);
+    check jd_arr_first(bad, fi) == -1;
+    check jd_arr_next(o, ff, -1) == -1;
+    check jd_arr_next(o, ff, 0) == -1;
+    check jd_arr_next(o, ff, 32) == -1;
+    check jd_arr_next(o, ff, jd_arr_first(o, fs)) == -1;
+    check jd_arr_cursor_int(o, fi, -1) == 0;
+    check jd_arr_cursor_float(o, ff, -1) == 0.0;
+    check jd_arr_cursor_float(o, fs, jd_arr_first(o, fs)) == 0.0;
+    var keep = body_of("keep");
+    check !jd_arr_cursor_str_into(o, fs, -1, keep);
+    check !jd_arr_cursor_str_into(o, ff, jd_arr_first(o, ff), keep);
+    check bytes_len(keep) == 4;
+    var dirty = body_of("dirty");
+    check !jd_arr_cursor_obj_into(o, fo, -1, dirty);
+    check bytes_len(dirty) == 0;
+    dirty = body_of("dirty");
+    check !jd_arr_cursor_obj_into(o, fs, jd_arr_first(o, fs), dirty);
+    check bytes_len(dirty) == 0;
+}
+
+test "array cursor: sequential traversal of 2000 Float, Str, and kind-10 object elements" {
+    var sc_f = jd_schema(2);
+    let ff = jd_add_floats(sc_f, -1, "a", 0, 5000);
+    let of2k = jd_decode(sc_f, make_float_arr_body(2000), 0);
+    check jd_ok(of2k);
+    check jd_arr_len(of2k, ff) == 2000;
+    check sum_float_cursor(of2k, ff) == 8000;
+
+    var sc_s = jd_schema(2);
+    let fs = jd_add_strs(sc_s, -1, "a", 0, 5000, 8);
+    let os2k = jd_decode(sc_s, make_str_arr_body(2000), 0);
+    check jd_ok(os2k);
+    check jd_arr_len(os2k, fs) == 2000;
+    check sum_str_cursor(os2k, fs) == 5000;
+
+    var sc_o = jd_schema(4);
+    let fo = jd_add_objs(sc_o, -1, "a", 0, 5000);
+    let id_f = jd_add_int(sc_o, fo, "id", 0);
+    let s_f = jd_add_str(sc_o, fo, "s", 0, 8);
+    let oo2k = jd_decode(sc_o, make_obj_arr_body(2000), 0);
+    check jd_ok(oo2k);
+    check jd_arr_len(oo2k, fo) == 2000;
+    check sum_obj_cursor(oo2k, fo, id_f, s_f) == 1000 * 3 + 1000 * 5;
+}
+
+fn nm_field(i: Int): Str {
+    var w = io_w_new(8);
+    io_w_text(w, "k");
+    io_w_int(w, i);
+    match str_from_bytes(w) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+}
+
+test "sparse _jd_pack: many schema fields with few present fields decode accurately" {
+    var sc = jd_schema(512);
+    let f = jd_add_objs(sc, -1, "items", 0, 1000);
+    var i = 0;
+    while i < 500 {
+        if i == 0 {
+            discard jd_add_int(sc, f, "k0", 0);
+        } else if i == 499 {
+            discard jd_add_str(sc, f, "k499", 3, 8);
+        } else {
+            discard jd_add_int(sc, f, nm_field(i), 1);
+        }
+        i = i + 1;
+    }
+    var body = io_w_new(4096);
+    io_w_text(body, "{\"items\":[");
+    i = 0;
+    while i < 300 {
+        if i > 0 {
+            io_w_text(body, ",");
+        }
+        if i % 3 == 0 {
+            io_w_text(body, "{\"k0\":");
+            io_w_int(body, i);
+            io_w_text(body, ",\"k499\":\"hi\"}");
+        } else if i % 3 == 1 {
+            io_w_text(body, "{\"k0\":");
+            io_w_int(body, i);
+            io_w_text(body, ",\"k499\":null}");
+        } else {
+            io_w_text(body, "{\"k0\":");
+            io_w_int(body, i);
+            io_w_text(body, "}");
+        }
+        i = i + 1;
+    }
+    io_w_text(body, "]}");
+    let o = jd_decode(sc, body, 0);
+    check jd_ok(o);
+    check jd_arr_len(o, f) == 300;
+    var cur = jd_arr_first(o, f);
+    var e = bytes_new(0);
+    var idx = 0;
+    while cur >= 0 {
+        check jd_arr_cursor_obj_into(o, f, cur, e);
+        check jd_get_int(e, 1) == idx;
+        if idx % 3 == 0 {
+            check jd_has(e, 500) && !jd_is_null(e, 500);
+            check jd_get_str(e, 500) == "hi";
+        } else if idx % 3 == 1 {
+            check !jd_has(e, 500) && jd_is_null(e, 500);
+        } else {
+            check !jd_has(e, 500) && !jd_is_null(e, 500);
+        }
+        check !jd_has(e, 2);
+        check !jd_has(e, 250);
+        cur = jd_arr_next(o, f, cur);
+        idx = idx + 1;
+    }
+    check idx == 300;
+}
+
+test "reuse e across sparse and empty elements clears only dirty slots (B-2319)" {
+    var sc = jd_schema(512);
+    let f = jd_add_objs(sc, -1, "items", 0, 100);
+    let c0 = jd_add_int(sc, f, "k0", 1);
+    let c1 = jd_add_str(sc, f, "k1", 3, 16);
+    var i = 2;
+    while i < 500 {
+        discard jd_add_int(sc, f, nm_field(i), 1);
+        i = i + 1;
+    }
+    let body = body_of("{'items':[{'k0':10,'k1':'alpha','k250':77},{'k0':20,'k1':null},{},{'k1':'z'},{}]}");
+    let o = jd_decode(sc, body, 0);
+    check jd_ok(o);
+    check jd_arr_len(o, f) == 5;
+    var e = bytes_new(0);
+    var cur = jd_arr_first(o, f);
+    // Element 0: k0=10, k1='alpha', k250=77 (schema id 251)
+    check jd_arr_cursor_obj_into(o, f, cur, e);
+    check jd_ok(e) && jd_get_int(e, c0) == 10 && jd_get_str(e, c1) == "alpha" && jd_get_int(e, 251) == 77;
+    cur = jd_arr_next(o, f, cur);
+    // Element 1: k0=20, k1=null, k250 absent (must not retain 77!)
+    check jd_arr_cursor_obj_into(o, f, cur, e);
+    check jd_get_int(e, c0) == 20 && jd_is_null(e, c1) && !jd_has(e, c1) && jd_get_str(e, c1) == "" && !jd_has(e, 251);
+    cur = jd_arr_next(o, f, cur);
+    // Element 2: empty {} (all prior fields must be cleared)
+    check jd_arr_cursor_obj_into(o, f, cur, e);
+    check jd_ok(e) && !jd_has(e, c0) && !jd_has(e, c1) && !jd_is_null(e, c1) && !jd_has(e, 251);
+    cur = jd_arr_next(o, f, cur);
+    // Element 3: k1='z'
+    check jd_arr_cursor_obj_into(o, f, cur, e);
+    check !jd_has(e, c0) && jd_get_str(e, c1) == "z";
+    cur = jd_arr_next(o, f, cur);
+    // Element 4: empty {} again
+    check jd_arr_cursor_obj_into(o, f, cur, e);
+    check !jd_has(e, c1);
+    // Reuse same e across a differently-sized schema (n=2)
+    var sc2 = jd_schema(2);
+    let g = jd_add_objs(sc2, -1, "a", 0, 4);
+    let gx = jd_add_int(sc2, g, "x", 0);
+    let o2 = jd_decode(sc2, body_of("{'a':[{'x':99}]}"), 0);
+    check jd_arr_obj_into(o2, g, 0, e);
+    check jd_ok(e) && jd_get_int(e, gx) == 99;
+    // Failing lookup still leaves e empty
+    check !jd_arr_obj_into(o2, g, 1, e);
+    check bytes_len(e) == 0;
+}
+
+pub fn main() {
+    var ct = ct_new();
+    run_all(ct);
+    print("418 objs checks", ct_get(ct, 0), "mismatches", ct_get(ct, 1));
+}

@@ -1,0 +1,458 @@
+// Lane 308 (B-963): std/csv.cm limits, errors and the promise that nothing stops the program. The error offsets of the
+// malformed corpus are in csv_308_reader_t.cm; here are the exact limits, the unbounded-quote case, strict UTF-8 across chunk
+// boundaries, the state after an error, bad arguments, and a window much smaller than the chunks.
+import std.data;
+import std.io;
+import std.csv;
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn hexval(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else {
+        -1
+    }
+}
+
+fn hex(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var out = io_w_new(8);
+    var i = 0;
+    var hi = -1;
+    while i < bytes_len(b) {
+        let d = hexval(widen(bytes_get(b, i)));
+        if d >= 0 {
+            if hi < 0 {
+                hi = d;
+            } else {
+                io_w_byte(out, hi * 16 + d);
+                hi = -1;
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn piece(pos: Int, len: Int, csz: Int, split: Int): Int {
+    if split >= 0 {
+        if pos < split {
+            split - pos
+        } else {
+            len - pos
+        }
+    } else if csz == 0 || len - pos < csz {
+        len - pos
+    } else {
+        csz
+    }
+}
+
+// Reads all of input with a reader made by csv_new and renders the events: [x] a field, ";" at a record end, "!E<code>@<offset>"
+// at an error. (Quoted fields are not marked here.) Chunk size csz (0 = whole) or a single split point.
+fn drive(delim: Int, window: Int, maxf: Int, maxn: Int, flags: Int, input: borrow Bytes, csz: Int, split: Int): Bytes {
+    var s = csv_new(delim, window, maxf, maxn, flags);
+    var out = io_w_new(64);
+    var fld = io_w_new(16);
+    var pos = 0;
+    var ended = false;
+    var guard = 0;
+    let len = bytes_len(input);
+    while guard < 200000 {
+        guard = guard + 1;
+        let e = csv_next(s);
+        if e == 0 {
+            if pos >= len {
+                if ended {
+                    io_w_text(out, "!stuck");
+                    break;
+                }
+                csv_end(s);
+                ended = true;
+            } else {
+                let t = csv_feed(s, input, pos, piece(pos, len, csz, split));
+                if t == 0 {
+                    io_w_text(out, "!full");
+                    break;
+                }
+                pos = pos + t;
+            }
+        } else if e == 1 {
+            discard csv_field_into(s, fld);
+            io_w_text(out, "[");
+            io_w_bytes(out, fld);
+            io_w_text(out, "]");
+        } else if e == 2 {
+            io_w_text(out, ";");
+        } else if e == 3 {
+            break;
+        } else {
+            io_w_text(out, "!E");
+            io_w_int(out, csv_err(s));
+            io_w_text(out, "@");
+            io_w_int(out, csv_offset(s));
+            break;
+        }
+    }
+    out
+}
+
+fn rep(b: Int, n: Int): Bytes {
+    var w = io_w_new(n + 8);
+    var i = 0;
+    while i < n {
+        io_w_byte(w, b);
+        i = i + 1;
+    }
+    w
+}
+
+fn cat3(a: borrow Bytes, b: borrow Bytes, c: borrow Bytes): Bytes {
+    bd_cat(bd_cat(a, b), c)
+}
+
+fn st(s: Str): Bytes {
+    bytes_from_str(s)
+}
+
+fn check_all(delim: Int, window: Int, maxf: Int, maxn: Int, flags: Int, input: borrow Bytes, want: borrow Bytes): Int {
+    var bad = 0;
+    var csz = 1;
+    while csz <= 64 {
+        if !same(drive(delim, window, maxf, maxn, flags, input, csz, -1), want) {
+            bad = bad + 1;
+            print("MISMATCH chunk", csz, "got", drive(delim, window, maxf, maxn, flags, input, csz, -1));
+        }
+        csz = csz * 4;
+    }
+    if !same(drive(delim, window, maxf, maxn, flags, input, 0, -1), want) {
+        bad = bad + 1;
+    }
+    bad
+}
+
+test "a field of exactly max_field bytes is accepted and one more is error 4" {
+    var bad = 0;
+    // unquoted, max_field 10
+    bad = bad + check_all(44, 64, 10, 8, 0, st("aaaaaaaaaa,b\n"), st("[aaaaaaaaaa][b];"));
+    bad = bad + check_all(44, 64, 10, 8, 0, st("aaaaaaaaaaa,b\n"), st("!E4@10"));
+    // quoted, doubled quotes count once each
+    bad = bad + check_all(44, 64, 10, 8, 0, st("\"aaaaa\"\"aaaa\"\n"), st("[aaaaa\"aaaa];"));
+    bad = bad + check_all(44, 64, 10, 8, 0, st("\"aaaaa\"\"aaaaa\"\n"), st("!E4@12"));
+    // max_field equal to the window
+    bad = bad + check_all(44, 64, 64, 8, 0, cat3(rep(120, 64), st(","), st("y\n")), cat3(st("["), cat3(rep(120, 64), st("]["), st("y]")), st(";")));
+    bad = bad + check_all(44, 64, 64, 8, 0, rep(120, 65), st("!E4@64"));
+    check bad == 0;
+}
+
+test "a record of exactly max_fields fields is accepted and one more is error 5" {
+    var bad = 0;
+    bad = bad + check_all(44, 64, 10, 3, 0, st("a,b,c\n"), st("[a][b][c];"));
+    bad = bad + check_all(44, 64, 10, 3, 0, st("a,b,c,d\n"), st("[a][b]!E5@5"));
+    bad = bad + check_all(44, 64, 10, 3, 0, st("a,b,c\nd,e,f,g\n"), st("[a][b][c];[d][e]!E5@11"));
+    bad = bad + check_all(44, 64, 10, 1, 0, st("a\nb\n"), st("[a];[b];"));
+    bad = bad + check_all(44, 64, 10, 1, 0, st("a,\n"), st("!E5@1"));
+    check bad == 0;
+}
+
+test "an unterminated quote followed by 1000 bytes is error 4 and the reader does not grow" {
+    // max_field 100: the opening quote is at offset 0, so the 101st content byte is at offset 101
+    let input = bd_cat(st("\""), rep(120, 1100));
+    var s = csv_new(44, 128, 100, 8, 0);
+    let size0 = bytes_len(s);
+    var pos = 0;
+    var e = 0;
+    var steps = 0;
+    while e == 0 && steps < 2000 {
+        e = csv_next(s);
+        if e == 0 {
+            if pos >= bytes_len(input) {
+                csv_end(s);
+            } else {
+                var n = bytes_len(input) - pos;
+                if n > 50 {
+                    n = 50;
+                }
+                pos = pos + csv_feed(s, input, pos, n);
+            }
+        }
+        steps = steps + 1;
+    }
+    check e == -1;
+    check csv_err(s) == 4;
+    check csv_offset(s) == 101;
+    check bytes_len(s) == size0;
+    // fed whole in one go, and ended without the 1000 bytes: error 2
+    check same(drive(44, 128, 100, 8, 0, input, 0, -1), st("!E4@101"));
+    check same(drive(44, 128, 100, 8, 0, st("\"abc"), 0, -1), st("!E2@0"));
+}
+
+fn one_char(k: Int): Str {
+    if k == 0 {
+        "C3 A9"
+    } else if k == 1 {
+        "E2 82 AC"
+    } else {
+        "F0 9F 98 80"
+    }
+}
+
+test "strict UTF-8 accepts 2-, 3- and 4-byte characters split at every chunk boundary" {
+    var bad = 0;
+    var k = 0;
+    while k < 3 {
+        let input = cat3(st("a,"), hex(one_char(k)), st(",b\n"));
+        var want = io_w_new(16);
+        io_w_text(want, "[a][");
+        io_w_bytes(want, hex(one_char(k)));
+        io_w_text(want, "][b];");
+        var sp = 1;
+        while sp < bytes_len(input) {
+            if !same(drive(44, 64, 64, 8, 1, input, 0, sp), want) {
+                bad = bad + 1;
+            }
+            sp = sp + 1;
+        }
+        bad = bad + check_all(44, 64, 64, 8, 1, input, want);
+        k = k + 1;
+    }
+    check bad == 0;
+}
+
+test "strict UTF-8 rejects an overlong form, a surrogate and a truncated tail, with the offset" {
+    var bad = 0;
+    // overlong 2-byte (C1 BF) after 'a,': the lead C1 is at offset 2
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 2C C1 BF 0A"), st("[a]!E6@2"));
+    // overlong 3-byte (E0 9F BF)
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 2C E0 9F BF 0A"), st("[a]!E6@2"));
+    // overlong 4-byte (F0 8F BF BF)
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 2C F0 8F BF BF 0A"), st("[a]!E6@2"));
+    // surrogate U+D800 (ED A0 80) and U+DFFF (ED BF BF)
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 2C ED A0 80 0A"), st("[a]!E6@2"));
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 2C ED BF BF 0A"), st("[a]!E6@2"));
+    // above U+10FFFF (F4 90 80 80)
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 2C F4 90 80 80 0A"), st("[a]!E6@2"));
+    // truncated tails at the end of input: 2-, 3- and 4-byte starts
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 0A 62 C3"), st("[a];!E6@3"));
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 0A 62 E2 82"), st("[a];!E6@3"));
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("61 0A 62 F0 9F 98"), st("[a];!E6@3"));
+    // a truncated tail inside an open quote: error 6 comes before error 2
+    bad = bad + check_all(44, 64, 64, 8, 1, hex("22 61 C3"), st("!E6@2"));
+    // the same bytes are accepted when the check is off
+    bad = bad + check_all(44, 64, 64, 8, 0, hex("61 2C C1 BF 0A"), hex("5B 61 5D 5B C1 BF 5D 3B"));
+    check bad == 0;
+}
+
+fn err_input(code: Int): Bytes {
+    if code == 1 {
+        st("\"a\"b\n")
+    } else if code == 2 {
+        st("\"abc")
+    } else if code == 3 {
+        st("a\"b\n")
+    } else if code == 4 {
+        st("abcdefgh\n")
+    } else if code == 5 {
+        st("a,b,c\n")
+    } else {
+        hex("C0 80")
+    }
+}
+
+test "after any error csv_next answers -1 and csv_feed answers 0, 100 times" {
+    var bad = 0;
+    var code = 1;
+    while code <= 6 {
+        // flags: strict quotes for 3, strict UTF-8 for 6; max_field 4 for code 4; max_fields 2 for code 5
+        var flags = 0;
+        if code == 3 {
+            flags = 2;
+        } else if code == 6 {
+            flags = 1;
+        }
+        var maxf = 64;
+        if code == 4 {
+            maxf = 4;
+        }
+        var maxn = 8;
+        if code == 5 {
+            maxn = 2;
+        }
+        var s = csv_new(44, 64, maxf, maxn, flags);
+        let input = err_input(code);
+        discard csv_feed(s, input, 0, bytes_len(input));
+        csv_end(s);
+        var e = csv_next(s);
+        var guard = 0;
+        while e != -1 && e != 3 && guard < 100 {
+            e = csv_next(s);
+            guard = guard + 1;
+        }
+        if e != -1 || csv_err(s) != code {
+            bad = bad + 1;
+            print("not the expected error: code", code, "event", e, "err", csv_err(s));
+        }
+        let off = csv_offset(s);
+        var i = 0;
+        while i < 100 {
+            if csv_next(s) != -1 || csv_feed(s, input, 0, 1) != 0 || csv_err(s) != code || csv_offset(s) != off {
+                bad = bad + 1;
+            }
+            i = i + 1;
+        }
+        code = code + 1;
+    }
+    check bad == 0;
+}
+
+fn bad_reader_ok(s: var Bytes): Bool {
+    let chunk = st("a,b\n");
+    var ok = csv_err(s) == 7;
+    var i = 0;
+    while i < 100 {
+        if csv_next(s) != -1 || csv_feed(s, chunk, 0, 4) != 0 {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    csv_end(s);
+    ok && csv_next(s) == -1 && csv_err(s) == 7
+}
+
+test "bad arguments are error 7 and never stop the program" {
+    // csv_new: delimiter equal to the quote, CR or LF, outside a byte; window 0, 63, too large; max_field 0 or above the window;
+    // max_fields 0; flags outside 0 to 7
+    var a = csv_new(34, 64, 64, 8, 0);
+    check bad_reader_ok(a);
+    var b = csv_new(13, 64, 64, 8, 0);
+    check bad_reader_ok(b);
+    var c = csv_new(10, 64, 64, 8, 0);
+    check bad_reader_ok(c);
+    var d = csv_new(44, 0, 64, 8, 0);
+    check bad_reader_ok(d);
+    var e = csv_new(44, 63, 63, 8, 0);
+    check bad_reader_ok(e);
+    var f = csv_new(44, 64, 65, 8, 0);
+    check bad_reader_ok(f);
+    var g = csv_new(44, 64, 0, 8, 0);
+    check bad_reader_ok(g);
+    var h = csv_new(44, 64, 64, 0, 0);
+    check bad_reader_ok(h);
+    var i = csv_new(44, 64, 64, 8, 8);
+    check bad_reader_ok(i);
+    var j = csv_new(256, 64, 64, 8, 0);
+    check bad_reader_ok(j);
+    var k = csv_new(-1, 64, 64, 8, 0);
+    check bad_reader_ok(k);
+    var l = csv_new(44, 1048577, 64, 8, 0);
+    check bad_reader_ok(l);
+    var m = csv_new(44, -5, -5, -5, -5);
+    check bad_reader_ok(m);
+    // strict UTF-8 with a delimiter that could be part of a UTF-8 sequence: error 7 (the events would depend on the chunking)
+    var n1 = csv_new(195, 64, 64, 8, 1);
+    check bad_reader_ok(n1);
+    var n2 = csv_new(128, 64, 64, 8, 5);
+    check bad_reader_ok(n2);
+    var n3 = csv_new(195, 64, 64, 8, 0);
+    check csv_err(n3) == 0;
+    var n4 = csv_new(127, 64, 64, 8, 1);
+    check csv_err(n4) == 0;
+    // csv_feed: a negative offset or length, a range outside the chunk
+    let chunk = st("a,b\n");
+    var s1 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s1, chunk, -1, 2) == 0;
+    check csv_err(s1) == 7;
+    check csv_next(s1) == -1;
+    var s2 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s2, chunk, 0, -1) == 0;
+    check csv_err(s2) == 7;
+    var s3 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s3, chunk, 2, 3) == 0;
+    check csv_err(s3) == 7;
+    var s4 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s4, chunk, 5, 0) == 0;
+    check csv_err(s4) == 7;
+    var s5 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s5, chunk, 0, 9223372036854775807) == 0;
+    check csv_err(s5) == 7;
+    var s6 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s6, chunk, 9223372036854775807, 1) == 0;
+    check csv_err(s6) == 7;
+    // a feed after csv_end
+    var s7 = csv_new(44, 64, 64, 8, 0);
+    csv_end(s7);
+    check csv_feed(s7, chunk, 0, 4) == 0;
+    check csv_err(s7) == 7;
+    // a zero-length feed is not an error
+    var s8 = csv_new(44, 64, 64, 8, 0);
+    check csv_feed(s8, chunk, 0, 0) == 0;
+    check csv_err(s8) == 0;
+    check csv_next(s8) == 0;
+    // the field functions on a reader that has no field answer false, -1 and false
+    var out = io_w_new(4);
+    check !csv_field_into(s8, out);
+    check csv_field_len(s8) == -1;
+    check !csv_field_quoted(s8);
+}
+
+test "a full window answers 0 until csv_next has consumed it" {
+    var s = csv_new(44, 64, 16, 8, 0);
+    let big = rep(97, 100);
+    check csv_feed(s, big, 0, 100) == 64;
+    check csv_feed(s, big, 0, 100) == 0;
+    check csv_err(s) == 0;
+}
+
+test "a window of 64 bytes reads 3,000 records fed in 4,096-byte chunks" {
+    var text = io_w_new(8192);
+    var i = 0;
+    while i < 3000 {
+        io_w_int(text, i);
+        io_w_text(text, ",\"x");
+        io_w_int(text, i % 7);
+        io_w_text(text, "\"\"y\",z\r\n");
+        i = i + 1;
+    }
+    var s = csv_new(44, 64, 32, 4, 0);
+    var fld = io_w_new(16);
+    var pos = 0;
+    var recs = 0;
+    var fields = 0;
+    var sum = 0;
+    var ended = false;
+    var e = 1;
+    while e != 3 && e != -1 {
+        e = csv_next(s);
+        if e == 0 {
+            if pos >= bytes_len(text) {
+                csv_end(s);
+                ended = true;
+            } else {
+                var n = bytes_len(text) - pos;
+                if n > 4096 {
+                    n = 4096;
+                }
+                pos = pos + csv_feed(s, text, pos, n);
+            }
+        } else if e == 1 {
+            fields = fields + 1;
+            if csv_col(s) == 0 {
+                discard csv_field_into(s, fld);
+                sum = sum + opt_or(csv_int(fld), -1000000);
+            }
+        } else if e == 2 {
+            recs = recs + 1;
+        }
+    }
+    check e == 3;
+    check recs == 3000;
+    check fields == 9000;
+    check sum == 2999 * 3000 / 2;
+}

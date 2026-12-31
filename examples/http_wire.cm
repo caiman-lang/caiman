@@ -1,0 +1,231 @@
+// Example (lane 333, B-966, HTTP half): HTTP/1.1 on the wire without a socket. A client request is built as text, parsed by
+// std/http.cm in chunks of 7 bytes (so every field is cut somewhere), routed by an exhaustive `match` on this program's own
+// route enum (the library takes no handler: the application owns the routing), answered with a chunked response written by
+// the response writer, and that response is parsed again by the response parser and printed. The same program runs in the
+// interpreter and in the C backend and prints the same bytes. The server pattern over real sockets is in
+// prototype/tests/host/http_333_server.cm (C backend only).
+import std.http;
+import std.data;
+import std.io;
+import std.text;
+
+enum Route { Health, UserGet(Int), UserCreate, NotFound, NotAllowed(Int) }
+
+// Index of the '?' of a target, or its length.
+fn path_end(t: borrow Bytes): Int {
+    let q = bd_find_byte(t, 0, 63);
+    if q < 0 {
+        bytes_len(t)
+    } else {
+        q
+    }
+}
+
+// The route of a request: method code (std/http.cm) and target. A known path with another method is NotAllowed with the
+// bit mask of the methods it does allow (1 GET, 2 POST).
+fn route(method: Int, t: borrow Bytes): Route {
+    let pe = path_end(t);
+    let path = bd_sub(t, 0, pe);
+    if bytes_eq_str(path, "/health") {
+        if method == 1 {
+            Route::Health
+        } else {
+            Route::NotAllowed(1)
+        }
+    } else if bytes_eq_str(path, "/users") {
+        if method == 3 {
+            Route::UserCreate
+        } else {
+            Route::NotAllowed(2)
+        }
+    } else if pe > 7 && bytes_eq_str(bd_sub(path, 0, 7), "/users/") {
+        match text_parse_int_radix(path, 7, pe - 7, 10) {
+            Some(id) => if method == 1 { Route::UserGet(id) } else { Route::NotAllowed(1) },
+            None => Route::NotFound,
+        }
+    } else {
+        Route::NotFound
+    }
+}
+
+// Writes one response with a Content-Length body, or a chunked one when chunked is true (the body is cut in pieces of 5 bytes).
+fn respond(w: var Bytes, status: Int, body: borrow Bytes, chunked: Bool) {
+    discard http_w_status(w, 11, status);
+    discard http_w_header(w, bytes_from_str("Date"), bytes_from_str("Sun, 06 Nov 1994 08:49:37 GMT"));
+    discard http_w_header(w, bytes_from_str("Content-Type"), bytes_from_str("text/plain"));
+    if chunked {
+        discard http_w_header(w, bytes_from_str("Transfer-Encoding"), bytes_from_str("chunked"));
+        http_w_head_end(w);
+        var off = 0;
+        while off < bytes_len(body) {
+            var n = 5;
+            if n > bytes_len(body) - off {
+                n = bytes_len(body) - off;
+            }
+            discard http_w_chunk(w, body, off, n);
+            off = off + n;
+        }
+        http_w_chunk_end(w);
+    } else {
+        discard http_w_content_length(w, bytes_len(body));
+        http_w_head_end(w);
+        io_w_bytes(w, body);
+    }
+}
+
+// Parses one message in chunks of `step` bytes; prints the start line, the headers and the body; answers the error code.
+fn show(kind: Int, msg: borrow Bytes, step: Int, body: var Bytes): Int {
+    var s = http_new(kind, 4096, 8192, 32, 65536, 0);
+    var pos = 0;
+    var ended = false;
+    var code = 0;
+    while true {
+        let ev = http_next(s);
+        if ev == 0 {
+            if pos < bytes_len(msg) {
+                var take = step;
+                if take > bytes_len(msg) - pos {
+                    take = bytes_len(msg) - pos;
+                }
+                pos = pos + http_feed(s, msg, pos, take);
+            } else if !ended {
+                http_end(s);
+                ended = true;
+            } else {
+                break;
+            }
+        } else if ev == 1 {
+            var line = bytes_with_cap(64);
+            if kind == 0 {
+                http_method_into(s, line);
+                io_w_text(line, " ");
+                http_target_into(s, line);
+            } else {
+                io_w_int(line, http_status(s));
+                io_w_text(line, " ");
+                http_reason_into(s, line);
+            }
+            io_w_text(line, " (HTTP/1.");
+            io_w_int(line, http_version(s) - 10);
+            io_w_text(line, ")");
+            raw_line(line);
+        } else if ev == 2 {
+            // the HEADER events are announced one by one; the fields are listed at HEAD_END
+        } else if ev == 3 {
+            var i = 0;
+            while i < http_header_count(s) {
+                var nm = bytes_with_cap(32);
+                var vl = bytes_with_cap(64);
+                discard http_header_at_into(s, i, nm, vl);
+                var line = bytes_with_cap(96);
+                io_w_text(line, "  ");
+                io_w_bytes(line, nm);
+                io_w_text(line, ": ");
+                io_w_bytes(line, vl);
+                raw_line(line);
+                i = i + 1;
+            }
+        } else if ev == 4 {
+            discard http_body_into(s, body);
+        } else if ev == 5 {
+            break;
+        } else {
+            code = http_err(s);
+            break;
+        }
+    }
+    code
+}
+
+fn serve(request: borrow Bytes): Bytes {
+    var s = http_new(0, 4096, 8192, 32, 65536, 0);
+    var pos = 0;
+    var target = bytes_with_cap(64);
+    var body = bytes_with_cap(64);
+    var done = false;
+    while !done {
+        let ev = http_next(s);
+        if ev == 0 {
+            if pos >= bytes_len(request) {
+                done = true;
+            } else {
+                var take = 7;
+                if take > bytes_len(request) - pos {
+                    take = bytes_len(request) - pos;
+                }
+                pos = pos + http_feed(s, request, pos, take);
+            }
+        } else if ev == 1 {
+            http_target_into(s, target);
+        } else if ev == 4 {
+            discard http_body_into(s, body);
+        } else if ev == 5 || ev < 0 {
+            done = true;
+        }
+    }
+    var w = bytes_with_cap(512);
+    if http_err(s) != 0 {
+        respond(w, http_err_status(s), bytes_from_str("bad request"), false);
+        return w;
+    }
+    match route(http_method(s), target) {
+        Route::Health => respond(w, 200, bytes_from_str("ok"), false),
+        Route::UserGet(id) => {
+            var b = bytes_with_cap(64);
+            io_w_text(b, "user ");
+            io_w_int(b, id);
+            io_w_text(b, " has a long name, so this body goes out in chunks");
+            respond(w, 200, b, true);
+        },
+        Route::UserCreate => {
+            var b = bytes_with_cap(64);
+            io_w_text(b, "created from ");
+            io_w_int(b, bytes_len(body));
+            io_w_text(b, " body bytes: ");
+            io_w_bytes(b, body);
+            respond(w, 201, b, true);
+        },
+        Route::NotFound => respond(w, 404, bytes_from_str("no such route"), false),
+        Route::NotAllowed(mask) => {
+            var b = bytes_with_cap(32);
+            io_w_text(b, "allowed mask ");
+            io_w_int(b, mask);
+            respond(w, 405, b, false);
+        },
+    }
+    w
+}
+
+fn exchange(label: Str, request: borrow Bytes) {
+    print("==", label);
+    var rb = bytes_with_cap(64);
+    discard show(0, request, 7, rb);
+    if bytes_len(rb) > 0 {
+        print("  request body:");
+        raw_line(rb);
+    }
+    let response = serve(request);
+    var pb = bytes_with_cap(128);
+    let code = show(1, response, 7, pb);
+    print("  response body:");
+    raw_line(pb);
+    print("  response parse error", code, "bytes", bytes_len(response));
+}
+
+pub fn main() {
+    var a = bytes_with_cap(256);
+    io_w_text(a, "GET /users/42?verbose=1 HTTP/1.1\r\nHost: example.com\r\nAccept: text/plain\r\n\r\n");
+    exchange("GET a user", a);
+    var b = bytes_with_cap(256);
+    io_w_text(b, "POST /users HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"n\":1\r\n1\r\n}\r\n0\r\n\r\n");
+    exchange("POST with a chunked body", b);
+    var c = bytes_with_cap(256);
+    io_w_text(c, "DELETE /health HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    exchange("wrong method", c);
+    var d = bytes_with_cap(256);
+    io_w_text(d, "GET /health HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
+    exchange("smuggling refused", d);
+    var e = bytes_with_cap(256);
+    io_w_text(e, "GET /nowhere HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    exchange("unknown path", e);
+}

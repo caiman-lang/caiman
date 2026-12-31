@@ -1,0 +1,107 @@
+// Lane 348, check C4 (the unit part): rl_shadow_step evaluates the active and the shadow table over the same features
+// with their own cooldown slots, and rl_w_diff writes one line for a decision that differs and nothing for one that
+// does not. The streams, the independence of the two slots over time and the sink-free signature are checked by
+// prototype/tests/rules_348.rs (test shadow).
+import std.stream;
+import std.rules;
+
+fn parse_str(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var t = bytes_new(0);
+    discard rl_parse(b, 0, bytes_len(b), t);
+    t
+}
+
+fn baseline(): Bytes {
+    parse_str("ruleset version=1 name=baseline threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n")
+}
+
+fn stricter(): Bytes {
+    parse_str("ruleset version=2 name=stricter threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 7\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n")
+}
+
+fn looser(): Bytes {
+    parse_str("ruleset version=3 name=looser threshold=50 cooldown_ms=30000\nrule velocity weight=60 when wcount >= 4\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 3 * psum\nend\n")
+}
+
+fn feat(a: Int, w: Int, ws: Int, p: Int, ps: Int): SeFeat {
+    SeFeat { amount: a, wcount: w, wsum: ws, pcount: p, psum: ps, since_a: 0, since_s: 0 }
+}
+
+fn line_of(offset: Int, key: Int, d: borrow RlDiff): Bytes {
+    var w = bytes_new(0);
+    rl_w_diff(w, offset, key, d);
+    w
+}
+
+test "a decision that differs is one diff line; one that agrees writes nothing" {
+    let a = baseline();
+    let s = stricter();
+    // wcount 5: the baseline alerts (60), the stricter set does not (velocity needs 7)
+    let d = rl_shadow_step(a, s, feat(5000, 5, 25000, 0, 0), 100000, 100000);
+    check d.differ;
+    check d.a.alert && !d.s.alert;
+    check d.a.score == 60 && d.s.score == 0;
+    check d.a.mask == 1 && d.s.mask == 0;
+    var direct = bytes_new(0);
+    rl_w_diff(direct, 42, 7, d);
+    let w = line_of(42, 7, d);
+    check direct == w;
+    let want = bytes_from_str("diff offset=42 key=7 active=1 shadow=0 score_a=60 score_s=0 mask_a=1 mask_s=0\n");
+    check w == want;
+    // both alert (wcount 8): no difference, no line
+    let e = rl_shadow_step(a, s, feat(5000, 8, 25000, 0, 0), 100000, 100000);
+    check !e.differ;
+    check bytes_len(line_of(43, 7, e)) == 0;
+    // neither alerts: no line
+    let f = rl_shadow_step(a, s, feat(5000, 1, 25000, 0, 0), 100000, 100000);
+    check !f.differ;
+    check bytes_len(line_of(44, 7, f)) == 0;
+}
+
+test "the two cooldown slots are separate: the shadow can be quiet while the active alerts, and the reverse" {
+    let a = baseline();
+    let s = baseline();
+    // the same table on both sides; the shadow slot is inside its cooldown (100 < 60000), the active slot is not
+    var d = rl_shadow_step(a, s, feat(5000, 5, 25000, 0, 0), 100000, 100);
+    check d.differ;
+    check d.a.alert && !d.s.alert;
+    check d.a.score == 60 && d.s.score == 60;
+    var w = line_of(1, 2, d);
+    check w == bytes_from_str("diff offset=1 key=2 active=1 shadow=0 score_a=60 score_s=60 mask_a=1 mask_s=1\n");
+    // the reverse: the active slot is inside its cooldown, the shadow slot is not
+    d = rl_shadow_step(a, s, feat(5000, 5, 25000, 0, 0), 100, 100000);
+    check d.differ;
+    check !d.a.alert && d.s.alert;
+    w = line_of(3, 4, d);
+    check w == bytes_from_str("diff offset=3 key=4 active=0 shadow=1 score_a=60 score_s=60 mask_a=1 mask_s=1\n");
+}
+
+test "a looser shadow set alerts where the baseline does not, and the cooldown differs" {
+    let a = baseline();
+    let l = looser();
+    // wcount 4: only the looser set fires; the looser cooldown is 30000, the baseline's is 60000
+    var d = rl_shadow_step(a, l, feat(5000, 4, 20000, 0, 0), 100000, 100000);
+    check d.differ && !d.a.alert && d.s.alert;
+    check d.s.score == 60;
+    // since 40000: the baseline is still in its cooldown, the looser set is not (for wcount 5 both score 60)
+    d = rl_shadow_step(a, l, feat(5000, 5, 20000, 0, 0), 40000, 40000);
+    check d.differ && !d.a.alert && d.s.alert;
+    // since 20000: both are in cooldown: no difference
+    d = rl_shadow_step(a, l, feat(5000, 5, 20000, 0, 0), 20000, 20000);
+    check !d.differ;
+    // outlier factor 3 against 5: amount * pcount = 150000, 3 * psum = 150000 is not enough, 5 * psum = 250000 neither
+    d = rl_shadow_step(a, l, feat(30000, 1, 30000, 5, 40000), 100000, 100000);
+    check d.differ && !d.a.alert && d.s.alert;
+    check d.s.mask == 2;
+}
+
+test "a shadow step with tables that are not tables decides nothing and does not stop" {
+    let a = baseline();
+    let none = bytes_new(0);
+    let d = rl_shadow_step(a, none, feat(5000, 5, 25000, 0, 0), 100000, 100000);
+    check d.differ && d.a.alert && !d.s.alert;
+    let e = rl_shadow_step(none, none, feat(5000, 5, 25000, 0, 0), 100000, 100000);
+    check !e.differ;
+    check e.a.score == 0 && e.s.score == 0;
+}

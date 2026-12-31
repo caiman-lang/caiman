@@ -1,0 +1,522 @@
+// std/cspark/plan_proto.cm: PlanProto v0 protobuf codec, DAG validator, and CSPK frame codec.
+import std.data;
+
+enum ColType { INT64, BOOL, UTF8, DATE32, TIMESTAMP_MS, DECIMAL64, FLOAT64 }
+struct Field { name: Str, col_type: ColType, nullable: Bool, scale: Int }
+struct FieldSpec { name_idx: Int, col_type: ColType, nullable: Bool, scale: Int }
+unique type Schema { schema_version: Int, names: Vec[Str], types: Vec[ColType], nullables: Vec[Bool], scales: Vec[Int] }
+struct PlanBudget { memory_bytes: Int, batch_rows: Int, fanout_bits: Int, chunk_bytes: Int }
+struct HttpRangeSpec { host: Str, port: Int, target: Str, tls: Bool, object_bytes: Int }
+struct HttpRangeRef { host_idx: Int, port: Int, target_idx: Int, tls: Bool, object_bytes: Int }
+enum SourceKind { LocalPath(Int), HttpRange(HttpRangeRef) }
+enum DataFormat { CSV, NDJSON, CSPARK_BATCH }
+struct CsvOptions { delimiter: Int, header: Bool, max_field: Int }
+enum AggFn { COUNT, SUM, MIN, MAX, MEAN }
+enum AggPhase { PARTIAL, FINAL, SINGLE }
+struct AggSpec { agg_fn: AggFn, column: Int }
+enum JoinType { INNER, LEFT_SEMI, LEFT_ANTI }
+enum SinkTarget { LocalPath(Int), Collect }
+enum ExprLit { I64(Int), B(Bool), Utf8(Int), F64(Float) }
+enum ExprOp { Col(Int), Lit(ExprLit), Call(Int, Int, Int) }
+struct ScanNode { source: SourceKind, schema_ver: Int, field_off: Int, field_len: Int, format: DataFormat, csv: CsvOptions }
+struct FilterNode { input: Int, pred_root: Int }
+struct ProjectNode { input: Int, expr_off: Int, expr_len: Int, name_off: Int, name_len: Int }
+struct AggNode { input: Int, key_off: Int, key_len: Int, agg_off: Int, agg_len: Int, phase: AggPhase }
+struct JoinNode { build: Int, probe: Int, bk_off: Int, bk_len: Int, pk_off: Int, pk_len: Int, join_type: JoinType }
+struct ExchangeNode { input: Int, key_off: Int, key_len: Int, partition_bits: Int }
+struct SinkNode { input: Int, target: SinkTarget, format: DataFormat }
+enum Node { Scan(ScanNode), Filter(FilterNode), Project(ProjectNode), Aggregate(AggNode), Join(JoinNode), Exchange(ExchangeNode), Sink(SinkNode) }
+unique type CsparkPlan {
+    version: Int, plan_digest: Bytes, nodes: Vec[Node], root: Int, budget: PlanBudget, deadline_ms: Int,
+    fields: Vec[FieldSpec], expr_ops: Vec[ExprOp], expr_args: Vec[Int], expr_roots: Vec[Int], int_pool: Vec[Int], agg_pool: Vec[AggSpec], str_pool: Vec[Str],
+}
+enum PlanError { Malformed(Int), Unsupported(Int, Int), UnknownFunction(Int), TypeMismatch(Int), Cycle, Budget }
+impl Error for PlanError { code: "E_CSPARK_PLAN", retryable: false, personal: false }
+unique type CsparkFrame { kind: Int, version: Int, body: Bytes, next_off: Int }
+struct _PbCur { pos: Int, end: Int }
+
+/// Creates an empty Schema.
+pub fn csp_schema_new(ver: Int): Schema { Schema { schema_version: ver, names: [], types: [], nullables: [], scales: [] } }
+/// Appends a field to Schema.
+pub fn csp_schema_add(s: var Schema, name: Str, ct: ColType, nullable: Bool, scale: Int) {
+    vec_push(s.names, name); vec_push(s.types, ct); vec_push(s.nullables, nullable); vec_push(s.scales, scale);
+}
+/// Number of fields in Schema.
+pub fn csp_schema_len(s: borrow Schema): Int { vec_len(s.types) }
+/// Returns Field i of Schema.
+pub fn csp_schema_field(s: borrow Schema, i: Int): Field { Field { name: s.names[i], col_type: s.types[i], nullable: s.nullables[i], scale: s.scales[i] } }
+/// Appends a Str to plan str_pool and returns its index.
+pub fn csp_plan_str(p: var CsparkPlan, s: Str): Int { let idx = vec_len(p.str_pool); vec_push(p.str_pool, s); idx }
+/// Creates an empty CsparkPlan.
+pub fn csp_plan_new(digest: Bytes, budget: PlanBudget, deadline_ms: Int): CsparkPlan {
+    CsparkPlan { version: 0, plan_digest: digest, nodes: [], root: -1, budget: budget, deadline_ms: deadline_ms, fields: [], expr_ops: [], expr_args: [], expr_roots: [], int_pool: [], agg_pool: [], str_pool: [] }
+}
+
+fn _pb_put_vi(w: var Bytes, f: Int, v: Int) { discard vr_put(w, f << 3); discard vr_put(w, v); }
+fn _pb_put_bytes(w: var Bytes, f: Int, b: borrow Bytes) { discard vr_put(w, (f << 3) | 2); discard vr_put(w, bytes_len(b)); bytes_push_copy(w, b, 0, bytes_len(b)); }
+fn _pb_put_u32_span(w: var Bytes, f: Int, xs: borrow Vec[Int], off: Int, len: Int) {
+    if len > 0 { var sub = bytes_with_cap(len * 2); var i = 0; while i < len { discard vr_put(sub, xs[off + i]); i = i + 1; } _pb_put_bytes(w, f, sub); }
+}
+fn _pb_get_vr(b: borrow Bytes, cur: var _PbCur): Result[PlanError, Int] {
+    var hi = 0; var lo = 0; var i = 0;
+    while i < 10 {
+        if cur.pos + i >= cur.end { return Err(PlanError::Malformed(cur.pos + i)); }
+        let bv = widen(bytes_get(b, cur.pos + i)); let d = bv & 127;
+        if (i == 9 && (bv & 128) != 0) || (i == 9 && d > 1) { return Err(PlanError::Malformed(cur.pos + i)); }
+        if i < 4 { lo = lo | (d << (i * 7)); } else if i == 4 { lo = lo | ((d & 15) << 28); hi = hi | (d >> 4); } else { hi = hi | ((d << (i * 7 - 32)) & 4294967295); }
+        if (bv & 128) == 0 { cur.pos = cur.pos + i + 1; return Ok(if hi >= 2147483648 { (hi - 4294967296) * 4294967296 + lo } else { hi * 4294967296 + lo }); }
+        i = i + 1;
+    }
+    Err(PlanError::Malformed(cur.pos))
+}
+fn _pb_get_tag(b: borrow Bytes, cur: var _PbCur): Result[PlanError, Int] { let t = _pb_get_vr(b, cur)?; let fnm = t >> 3; let wt = t & 7; if fnm <= 0 || wt == 3 || wt == 4 || wt > 5 { return Err(PlanError::Malformed(cur.pos)); } Ok(t) }
+fn _pb_get_len(b: borrow Bytes, cur: var _PbCur): Result[PlanError, _PbCur] { let n = _pb_get_vr(b, cur)?; if n < 0 || n > cur.end - cur.pos { return Err(PlanError::Malformed(cur.pos)); } let sub = _PbCur { pos: cur.pos, end: cur.pos + n }; cur.pos = cur.pos + n; Ok(sub) }
+fn _pb_get_str(b: borrow Bytes, cur: var _PbCur): Result[PlanError, Str] { let sub = _pb_get_len(b, cur)?; var tmp = bytes_with_cap(sub.end - sub.pos); bytes_push_copy(tmp, b, sub.pos, sub.end - sub.pos); match str_from_bytes(tmp) { Ok(s) => Ok(s), Err(_) => Err(PlanError::Malformed(sub.pos)) } }
+fn _pb_skip(b: borrow Bytes, cur: var _PbCur, wt: Int): Result[PlanError, Int] {
+    if wt == 0 { discard _pb_get_vr(b, cur)?; return Ok(0); }
+    if wt == 1 { if cur.pos + 8 > cur.end { return Err(PlanError::Malformed(cur.pos)); } cur.pos = cur.pos + 8; return Ok(0); }
+    if wt == 2 { discard _pb_get_len(b, cur)?; return Ok(0); }
+    if wt == 5 { if cur.pos + 4 > cur.end { return Err(PlanError::Malformed(cur.pos)); } cur.pos = cur.pos + 4; return Ok(0); }
+    Err(PlanError::Malformed(cur.pos))
+}
+fn _pb_get_u32_pool(b: borrow Bytes, cur: var _PbCur, wt: Int, pool: var Vec[Int]): Result[PlanError, Int] {
+    if wt == 0 { vec_push(pool, _pb_get_vr(b, cur)?); return Ok(1); }
+    if wt != 2 { return Err(PlanError::Malformed(cur.pos)); }
+    var sub = _pb_get_len(b, cur)?; var cnt = 0; while sub.pos < sub.end { vec_push(pool, _pb_get_vr(b, sub)?); cnt = cnt + 1; } Ok(cnt)
+}
+
+/// Encodes a CSPK wire frame: u32 length | u32 crc32c | u16 kind | u16 version | body.
+pub fn csp_frame_encode(kind: Int, ver: Int, body: borrow Bytes, w: var Bytes) {
+    let blen = bytes_len(body); let flen = 4 + blen; let at = bytes_len(w);
+    bytes_push_be(w, 4, flen); bytes_push_be(w, 4, 0); bytes_push_be(w, 2, kind); bytes_push_be(w, 2, ver);
+    bytes_push_copy(w, body, 0, blen); bytes_put_be(w, at + 4, 4, widen(crc32c(w, at + 8, flen)));
+}
+
+/// Decodes a CSPK wire frame starting at off, verifying CRC-32C and 16 MiB cap.
+pub fn csp_frame_decode(b: borrow Bytes, off: Int): Result[PlanError, CsparkFrame] {
+    let total = bytes_len(b); if off < 0 || off + 8 > total { return Err(PlanError::Malformed(off)); }
+    let flen = bytes_get_be(b, off, 4); if flen > 16777216 { return Err(PlanError::Budget); }
+    if flen < 4 || off + 8 + flen > total { return Err(PlanError::Malformed(off)); }
+    if bytes_get_be(b, off + 4, 4) != widen(crc32c(b, off + 8, flen)) { return Err(PlanError::Malformed(off + 4)); }
+    let kind = bytes_get_be(b, off + 8, 2); let ver = bytes_get_be(b, off + 10, 2);
+    if ver != 0 { return Err(PlanError::Unsupported(0, ver)); }
+    if kind < 1 || (kind > 5 && kind < 16) || kind > 23 { return Err(PlanError::Unsupported(kind, ver)); }
+    Ok(CsparkFrame { kind: kind, version: ver, body: bd_sub(b, off + 12, flen - 4), next_off: off + 8 + flen })
+}
+
+fn _ct_num(t: ColType): Int { match t { ColType::INT64 => 1, ColType::BOOL => 2, ColType::UTF8 => 3, ColType::DATE32 => 4, ColType::TIMESTAMP_MS => 5, ColType::DECIMAL64 => 6, ColType::FLOAT64 => 7 } }
+
+fn _enc_expr(p: borrow CsparkPlan, idx: Int, w: var Bytes) {
+    match p.expr_ops[idx] {
+        ExprOp::Col(c) => _pb_put_vi(w, 1, c),
+        ExprOp::Lit(lit) => {
+            var lw = bytes_with_cap(16);
+            match lit {
+                ExprLit::I64(v) => {
+                    discard vr_put(lw, 8);
+                    if v >= 0 { discard vr_put(lw, v); } else {
+                        var hi = (v >> 32) & 4294967295; var lo = v & 4294967295;
+                        while hi > 0 || lo >= 128 { bytes_push_be(lw, 1, (lo & 127) | 128); lo = ((lo >> 7) | ((hi & 127) << 25)) & 4294967295; hi = hi >> 7; }
+                        bytes_push_be(lw, 1, lo & 127);
+                    }
+                },
+                ExprLit::B(v) => _pb_put_vi(lw, 2, if v { 1 } else { 0 }),
+                ExprLit::Utf8(si) => _pb_put_bytes(lw, 3, bytes_from_str(p.str_pool[si])),
+                ExprLit::F64(v) => { discard vr_put(lw, 33); let bits = float_bits(v); var i = 0; while i < 8 { bytes_push_be(lw, 1, (bits >> (i * 8)) & 255); i = i + 1; } },
+            }
+            _pb_put_bytes(w, 2, lw);
+        },
+        ExprOp::Call(fid, aoff, alen) => {
+            var cw = bytes_with_cap(32); _pb_put_vi(cw, 1, fid); var i = 0;
+            while i < alen { var aw = bytes_with_cap(32); _enc_expr(p, p.expr_args[aoff + i], aw); _pb_put_bytes(cw, 2, aw); i = i + 1; }
+            _pb_put_bytes(w, 3, cw);
+        },
+    }
+}
+fn _enc_rel(p: borrow CsparkPlan, idx: Int, w: var Bytes) {
+    var nw = bytes_with_cap(128);
+    let tag_f = match p.nodes[idx] {
+        Node::Scan(sn) => {
+            var sw = bytes_with_cap(64);
+            match sn.source {
+                SourceKind::LocalPath(si) => _pb_put_bytes(sw, 1, bytes_from_str(p.str_pool[si])),
+                SourceKind::HttpRange(hr) => {
+                    var hw = bytes_with_cap(64); _pb_put_bytes(hw, 1, bytes_from_str(p.str_pool[hr.host_idx])); _pb_put_vi(hw, 2, hr.port);
+                    _pb_put_bytes(hw, 3, bytes_from_str(p.str_pool[hr.target_idx]));
+                    if hr.tls { _pb_put_vi(hw, 4, 1); } if hr.object_bytes > 0 { _pb_put_vi(hw, 5, hr.object_bytes); } _pb_put_bytes(sw, 2, hw);
+                },
+            }
+            _pb_put_bytes(nw, 1, sw);
+            var scw = bytes_with_cap(128); if sn.schema_ver != 0 { _pb_put_vi(scw, 1, sn.schema_ver); }
+            var i = 0;
+            while i < sn.field_len {
+                var fw = bytes_with_cap(64); let fd = p.fields[sn.field_off + i];
+                _pb_put_bytes(fw, 1, bytes_from_str(p.str_pool[fd.name_idx])); _pb_put_vi(fw, 2, _ct_num(fd.col_type));
+                if fd.nullable { _pb_put_vi(fw, 3, 1); } if fd.scale != 0 { _pb_put_vi(fw, 4, fd.scale); }
+                _pb_put_bytes(scw, 2, fw); i = i + 1;
+            }
+            _pb_put_bytes(nw, 2, scw); _pb_put_vi(nw, 3, match sn.format { DataFormat::CSV => 1, DataFormat::NDJSON => 2, DataFormat::CSPARK_BATCH => 3 });
+            var cw = bytes_with_cap(16); _pb_put_vi(cw, 1, sn.csv.delimiter);
+            if sn.csv.header { _pb_put_vi(cw, 2, 1); } _pb_put_vi(cw, 3, sn.csv.max_field); _pb_put_bytes(nw, 4, cw); 1
+        },
+        Node::Filter(fn1) => { var iw = bytes_with_cap(128); _enc_rel(p, fn1.input, iw); _pb_put_bytes(nw, 1, iw); var ew = bytes_with_cap(64); _enc_expr(p, fn1.pred_root, ew); _pb_put_bytes(nw, 2, ew); 2 },
+        Node::Project(pn) => {
+            var iw = bytes_with_cap(128); _enc_rel(p, pn.input, iw); _pb_put_bytes(nw, 1, iw); var i = 0;
+            while i < pn.expr_len { var ew = bytes_with_cap(32); _enc_expr(p, p.expr_roots[pn.expr_off + i], ew); _pb_put_bytes(nw, 2, ew); _pb_put_bytes(nw, 3, bytes_from_str(p.str_pool[pn.name_off + i])); i = i + 1; } 3
+        },
+        Node::Aggregate(an) => {
+            var iw = bytes_with_cap(128); _enc_rel(p, an.input, iw); _pb_put_bytes(nw, 1, iw); _pb_put_u32_span(nw, 2, p.int_pool, an.key_off, an.key_len); var i = 0;
+            while i < an.agg_len {
+                var aw = bytes_with_cap(12); let ag = p.agg_pool[an.agg_off + i];
+                _pb_put_vi(aw, 1, match ag.agg_fn { AggFn::COUNT => 1, AggFn::SUM => 2, AggFn::MIN => 3, AggFn::MAX => 4, AggFn::MEAN => 5 });
+                _pb_put_vi(aw, 2, ag.column); _pb_put_bytes(nw, 3, aw); i = i + 1;
+            }
+            _pb_put_vi(nw, 4, match an.phase { AggPhase::PARTIAL => 1, AggPhase::FINAL => 2, AggPhase::SINGLE => 3 }); 4
+        },
+        Node::Join(jn) => {
+            var bw = bytes_with_cap(128); _enc_rel(p, jn.build, bw); _pb_put_bytes(nw, 1, bw); var pw = bytes_with_cap(128); _enc_rel(p, jn.probe, pw); _pb_put_bytes(nw, 2, pw);
+            _pb_put_u32_span(nw, 3, p.int_pool, jn.bk_off, jn.bk_len); _pb_put_u32_span(nw, 4, p.int_pool, jn.pk_off, jn.pk_len);
+            _pb_put_vi(nw, 5, match jn.join_type { JoinType::INNER => 1, JoinType::LEFT_SEMI => 2, JoinType::LEFT_ANTI => 3 }); 5
+        },
+        Node::Exchange(en) => { var iw = bytes_with_cap(128); _enc_rel(p, en.input, iw); _pb_put_bytes(nw, 1, iw); _pb_put_u32_span(nw, 2, p.int_pool, en.key_off, en.key_len); _pb_put_vi(nw, 3, en.partition_bits); 6 },
+        Node::Sink(sk) => {
+            var iw = bytes_with_cap(128); _enc_rel(p, sk.input, iw); _pb_put_bytes(nw, 1, iw);
+            match sk.target { SinkTarget::LocalPath(si) => _pb_put_bytes(nw, 2, bytes_from_str(p.str_pool[si])), SinkTarget::Collect => _pb_put_vi(nw, 3, 1) }
+            _pb_put_vi(nw, 4, match sk.format { DataFormat::CSV => 1, DataFormat::NDJSON => 2, DataFormat::CSPARK_BATCH => 3 }); 7
+        },
+    };
+    _pb_put_bytes(w, tag_f, nw);
+}
+
+/// Encodes a CsparkPlan as proto3 Plan wire bytes into w.
+pub fn csp_plan_encode(p: borrow CsparkPlan, w: var Bytes) {
+    _pb_put_vi(w, 1, p.version);
+    if bytes_len(p.plan_digest) > 0 { _pb_put_bytes(w, 2, p.plan_digest); }
+    if p.root >= 0 && p.root < vec_len(p.nodes) { var rw = bytes_with_cap(256); _enc_rel(p, p.root, rw); _pb_put_bytes(w, 3, rw); }
+    var bw = bytes_with_cap(32);
+    _pb_put_vi(bw, 1, p.budget.memory_bytes); _pb_put_vi(bw, 2, p.budget.batch_rows);
+    _pb_put_vi(bw, 3, p.budget.fanout_bits); _pb_put_vi(bw, 4, p.budget.chunk_bytes);
+    _pb_put_bytes(w, 4, bw);
+    if p.deadline_ms > 0 { _pb_put_vi(w, 5, p.deadline_ms); }
+}
+
+fn _dec_schema_into(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan): Result[PlanError, Int] {
+    var sv = 0;
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 0 { sv = _pb_get_vr(b, cur)?; }
+        else if fnm == 2 && wt == 2 {
+            var sub = _pb_get_len(b, cur)?; var nm = ""; var cnum = 0; var nul = false; var sc = 0;
+            while sub.pos < sub.end {
+                let ft = _pb_get_tag(b, sub)?; let ff = ft >> 3; let fw = ft & 7;
+                if ff == 1 && fw == 2 { nm = _pb_get_str(b, sub)?; }
+                else if ff == 2 && fw == 0 { cnum = _pb_get_vr(b, sub)?; }
+                else if ff == 3 && fw == 0 { nul = _pb_get_vr(b, sub)? != 0; }
+                else if ff == 4 && fw == 0 { sc = _pb_get_vr(b, sub)?; }
+                else { discard _pb_skip(b, sub, fw)?; }
+            }
+            if cnum == 0 { return Err(PlanError::Unsupported(sub.pos, 2)); }
+            if cnum < 1 || cnum > 7 { return Err(PlanError::Unsupported(sub.pos, cnum)); }
+            let ct = if cnum == 1 { ColType::INT64 } else if cnum == 2 { ColType::BOOL } else if cnum == 3 { ColType::UTF8 } else if cnum == 4 { ColType::DATE32 } else if cnum == 5 { ColType::TIMESTAMP_MS } else if cnum == 6 { ColType::DECIMAL64 } else { ColType::FLOAT64 };
+            let nidx = csp_plan_str(p, nm);
+            vec_push(p.fields, FieldSpec { name_idx: nidx, col_type: ct, nullable: nul, scale: sc });
+        } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    Ok(sv)
+}
+fn _dec_expr(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan, depth: Int): Result[PlanError, Int] {
+    if depth > 64 { return Err(PlanError::Budget); }
+    var kind = 0; var col = 0; var lit = ExprLit::I64(0); var fid = 0; var local_args: Vec[Int] = [];
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 0 { kind = 1; col = _pb_get_vr(b, cur)?; }
+        else if fnm == 2 && wt == 2 {
+            kind = 2; var sub = _pb_get_len(b, cur)?; var lok = false;
+            while sub.pos < sub.end {
+                let lt = _pb_get_tag(b, sub)?; let lf = lt >> 3; let lw = lt & 7;
+                if lf == 1 && lw == 0 { lit = ExprLit::I64(_pb_get_vr(b, sub)?); lok = true; }
+                else if lf == 2 && lw == 0 { lit = ExprLit::B(_pb_get_vr(b, sub)? != 0); lok = true; }
+                else if lf == 3 && lw == 2 { lit = ExprLit::Utf8(csp_plan_str(p, _pb_get_str(b, sub)?)); lok = true; }
+                else if lf == 4 && lw == 1 && sub.pos + 8 <= sub.end {
+                    let q = sub.pos;
+                    let b0 = widen(bytes_get(b, q)) | (widen(bytes_get(b, q + 1)) << 8) | (widen(bytes_get(b, q + 2)) << 16) | (widen(bytes_get(b, q + 3)) << 24);
+                    let b1 = widen(bytes_get(b, q + 4)) | (widen(bytes_get(b, q + 5)) << 8) | (widen(bytes_get(b, q + 6)) << 16) | (widen(bytes_get(b, q + 7)) << 24);
+                    sub.pos = q + 8; lit = ExprLit::F64(float_from_bits(b0 | (b1 << 32))); lok = true;
+                } else if lf == 4 && lw == 1 { return Err(PlanError::Malformed(sub.pos)); }
+                else { discard _pb_skip(b, sub, lw)?; }
+            }
+            if !lok { return Err(PlanError::Malformed(sub.pos)); }
+        } else if fnm == 3 && wt == 2 {
+            kind = 3; var cw = _pb_get_len(b, cur)?;
+            while cw.pos < cw.end {
+                let ct = _pb_get_tag(b, cw)?; let cf = ct >> 3; let cwt = ct & 7;
+                if cf == 1 && cwt == 0 { fid = _pb_get_vr(b, cw)?; }
+                else if cf == 2 && cwt == 2 { var aw = _pb_get_len(b, cw)?; vec_push(local_args, _dec_expr(b, aw, p, depth + 1)?); }
+                else { discard _pb_skip(b, cw, cwt)?; }
+            }
+        } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    let idx = vec_len(p.expr_ops);
+    if kind == 1 { vec_push(p.expr_ops, ExprOp::Col(col)); return Ok(idx); }
+    if kind == 2 { vec_push(p.expr_ops, ExprOp::Lit(lit)); return Ok(idx); }
+    if kind == 3 {
+        let aoff = vec_len(p.expr_args); var i = 0; while i < vec_len(local_args) { let av = local_args[i]; vec_push(p.expr_args, av); i = i + 1; }
+        vec_push(p.expr_ops, ExprOp::Call(fid, aoff, vec_len(local_args))); return Ok(idx);
+    }
+    Err(PlanError::Malformed(cur.pos))
+}
+fn _dec_source(b: borrow Bytes, s: var _PbCur, p: var CsparkPlan): Result[PlanError, SourceKind] {
+    var src = SourceKind::LocalPath(0); var ok = false;
+    while s.pos < s.end {
+        let st = _pb_get_tag(b, s)?; let sf = st >> 3; let sw = st & 7;
+        if sf == 1 && sw == 2 { src = SourceKind::LocalPath(csp_plan_str(p, _pb_get_str(b, s)?)); ok = true; }
+        else if sf == 2 && sw == 2 {
+            var hc = _pb_get_len(b, s)?; var host = ""; var port = 80; var tg = "/"; var tls = false; var ob = 0;
+            while hc.pos < hc.end {
+                let ht = _pb_get_tag(b, hc)?; let hf = ht >> 3; let hw = ht & 7;
+                if hf == 1 && hw == 2 { host = _pb_get_str(b, hc)?; } else if hf == 2 && hw == 0 { port = _pb_get_vr(b, hc)?; }
+                else if hf == 3 && hw == 2 { tg = _pb_get_str(b, hc)?; } else if hf == 4 && hw == 0 { tls = _pb_get_vr(b, hc)? != 0; }
+                else if hf == 5 && hw == 0 { ob = _pb_get_vr(b, hc)?; } else { discard _pb_skip(b, hc, hw)?; }
+            }
+            let hi = csp_plan_str(p, host); let ti = csp_plan_str(p, tg);
+            src = SourceKind::HttpRange(HttpRangeRef { host_idx: hi, port: port, target_idx: ti, tls: tls, object_bytes: ob }); ok = true;
+        } else { discard _pb_skip(b, s, sw)?; }
+    }
+    if !ok { return Err(PlanError::Malformed(s.pos)); } Ok(src)
+}
+fn _dec_scan(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan): Result[PlanError, Int] {
+    var src = SourceKind::LocalPath(0); var has_src = false; var foff = vec_len(p.fields); var sv = 0; var has_sc = false;
+    var fmt = DataFormat::CSV; var has_fmt = false; var csv = CsvOptions { delimiter: 44, header: false, max_field: 4096 };
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 2 { var s = _pb_get_len(b, cur)?; src = _dec_source(b, s, p)?; has_src = true; }
+        else if fnm == 2 && wt == 2 { var s = _pb_get_len(b, cur)?; sv = _dec_schema_into(b, s, p)?; has_sc = true; }
+        else if fnm == 3 && wt == 0 {
+            let fv = _pb_get_vr(b, cur)?;
+            if fv < 1 || fv > 3 { return Err(PlanError::Unsupported(vec_len(p.nodes), 3)); }
+            fmt = if fv == 1 { DataFormat::CSV } else if fv == 2 { DataFormat::NDJSON } else { DataFormat::CSPARK_BATCH }; has_fmt = true;
+        }
+        else if fnm == 4 && wt == 2 {
+            var cc = _pb_get_len(b, cur)?;
+            while cc.pos < cc.end {
+                let ct = _pb_get_tag(b, cc)?; let cf = ct >> 3; let cwt = ct & 7;
+                if cf == 1 && cwt == 0 { csv.delimiter = _pb_get_vr(b, cc)?; } else if cf == 2 && cwt == 0 { csv.header = _pb_get_vr(b, cc)? != 0; }
+                else if cf == 3 && cwt == 0 { csv.max_field = _pb_get_vr(b, cc)?; } else { discard _pb_skip(b, cc, cwt)?; }
+            }
+        } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if !has_src || !has_sc { return Err(PlanError::Malformed(cur.pos)); } if !has_fmt { return Err(PlanError::Unsupported(vec_len(p.nodes), 3)); }
+    let flen = vec_len(p.fields) - foff; let idx = vec_len(p.nodes);
+    vec_push(p.nodes, Node::Scan(ScanNode { source: src, schema_ver: sv, field_off: foff, field_len: flen, format: fmt, csv: csv })); Ok(idx)
+}
+fn _dec_filter_proj(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan, depth: Int, is_proj: Bool): Result[PlanError, Int] {
+    var inp = -1; var pred_r = -1; var roots: Vec[Int] = []; var names: Vec[Str] = [];
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 2 { var s = _pb_get_len(b, cur)?; inp = _dec_rel(b, s, p, depth + 1)?; }
+        else if fnm == 2 && wt == 2 { var s = _pb_get_len(b, cur)?; let r = _dec_expr(b, s, p, 0)?; if is_proj { vec_push(roots, r); } else { pred_r = r; } }
+        else if is_proj && fnm == 3 && wt == 2 { vec_push(names, _pb_get_str(b, cur)?); }
+        else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if inp < 0 || (!is_proj && pred_r < 0) { return Err(PlanError::Malformed(cur.pos)); }
+    let idx = vec_len(p.nodes);
+    if is_proj {
+        let eoff = vec_len(p.expr_roots); var i = 0; while i < vec_len(roots) { let rv = roots[i]; vec_push(p.expr_roots, rv); i = i + 1; }
+        let noff = vec_len(p.str_pool); i = 0; while i < vec_len(names) { let nv = names[i]; vec_push(p.str_pool, nv); i = i + 1; }
+        vec_push(p.nodes, Node::Project(ProjectNode { input: inp, expr_off: eoff, expr_len: vec_len(roots), name_off: noff, name_len: vec_len(names) }));
+    } else { vec_push(p.nodes, Node::Filter(FilterNode { input: inp, pred_root: pred_r })); }
+    Ok(idx)
+}
+fn _dec_agg(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan, depth: Int): Result[PlanError, Int] {
+    var inp = -1; var ks: Vec[Int] = []; var ags: Vec[AggSpec] = []; var ph = AggPhase::SINGLE; var has_ph = false;
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 2 { var s = _pb_get_len(b, cur)?; inp = _dec_rel(b, s, p, depth + 1)?; }
+        else if fnm == 2 { discard _pb_get_u32_pool(b, cur, wt, ks)?; }
+        else if fnm == 3 && wt == 2 {
+            var ac = _pb_get_len(b, cur)?; var af = 0; var col = 0;
+            while ac.pos < ac.end { let at = _pb_get_tag(b, ac)?; let afn = at >> 3; let aw = at & 7; if afn == 1 && aw == 0 { af = _pb_get_vr(b, ac)?; } else if afn == 2 && aw == 0 { col = _pb_get_vr(b, ac)?; } else { discard _pb_skip(b, ac, aw)?; } }
+            if af < 1 || af > 5 { return Err(PlanError::Unsupported(vec_len(p.nodes), 3)); }
+            vec_push(ags, AggSpec { agg_fn: if af == 1 { AggFn::COUNT } else if af == 2 { AggFn::SUM } else if af == 3 { AggFn::MIN } else if af == 4 { AggFn::MAX } else { AggFn::MEAN }, column: col });
+        } else if fnm == 4 && wt == 0 {
+            let pv = _pb_get_vr(b, cur)?; if pv < 1 || pv > 3 { return Err(PlanError::Unsupported(vec_len(p.nodes), 4)); }
+            ph = if pv == 1 { AggPhase::PARTIAL } else if pv == 2 { AggPhase::FINAL } else { AggPhase::SINGLE }; has_ph = true;
+        } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if inp < 0 || !has_ph { return Err(PlanError::Malformed(cur.pos)); }
+    let koff = vec_len(p.int_pool); var i = 0; while i < vec_len(ks) { let kv = ks[i]; vec_push(p.int_pool, kv); i = i + 1; }
+    let aoff = vec_len(p.agg_pool); i = 0; while i < vec_len(ags) { let av = ags[i]; vec_push(p.agg_pool, av); i = i + 1; }
+    let idx = vec_len(p.nodes); vec_push(p.nodes, Node::Aggregate(AggNode { input: inp, key_off: koff, key_len: vec_len(ks), agg_off: aoff, agg_len: vec_len(ags), phase: ph })); Ok(idx)
+}
+fn _dec_join(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan, depth: Int): Result[PlanError, Int] {
+    var bld = -1; var prb = -1; var bks: Vec[Int] = []; var pks: Vec[Int] = []; var jt = JoinType::INNER; var has_jt = false;
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 2 { var s = _pb_get_len(b, cur)?; bld = _dec_rel(b, s, p, depth + 1)?; }
+        else if fnm == 2 && wt == 2 { var s = _pb_get_len(b, cur)?; prb = _dec_rel(b, s, p, depth + 1)?; }
+        else if fnm == 3 { discard _pb_get_u32_pool(b, cur, wt, bks)?; } else if fnm == 4 { discard _pb_get_u32_pool(b, cur, wt, pks)?; }
+        else if fnm == 5 && wt == 0 {
+            let jv = _pb_get_vr(b, cur)?; if jv < 1 || jv > 3 { return Err(PlanError::Unsupported(vec_len(p.nodes), 5)); }
+            jt = if jv == 1 { JoinType::INNER } else if jv == 2 { JoinType::LEFT_SEMI } else { JoinType::LEFT_ANTI }; has_jt = true;
+        } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if bld < 0 || prb < 0 || !has_jt { return Err(PlanError::Malformed(cur.pos)); }
+    let boff = vec_len(p.int_pool); var i = 0; while i < vec_len(bks) { let v = bks[i]; vec_push(p.int_pool, v); i = i + 1; }
+    let poff = vec_len(p.int_pool); i = 0; while i < vec_len(pks) { let v = pks[i]; vec_push(p.int_pool, v); i = i + 1; }
+    let idx = vec_len(p.nodes); vec_push(p.nodes, Node::Join(JoinNode { build: bld, probe: prb, bk_off: boff, bk_len: vec_len(bks), pk_off: poff, pk_len: vec_len(pks), join_type: jt })); Ok(idx)
+}
+fn _dec_exch_sink(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan, depth: Int, is_sink: Bool): Result[PlanError, Int] {
+    var inp = -1; var ks: Vec[Int] = []; var pbits = 0; var tgt = SinkTarget::Collect; var has_tgt = false; var fmt = DataFormat::CSPARK_BATCH; var has_fmt = false;
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 2 { var s = _pb_get_len(b, cur)?; inp = _dec_rel(b, s, p, depth + 1)?; }
+        else if !is_sink && fnm == 2 { discard _pb_get_u32_pool(b, cur, wt, ks)?; } else if !is_sink && fnm == 3 && wt == 0 { pbits = _pb_get_vr(b, cur)?; }
+        else if is_sink && fnm == 2 && wt == 2 { tgt = SinkTarget::LocalPath(csp_plan_str(p, _pb_get_str(b, cur)?)); has_tgt = true; }
+        else if is_sink && fnm == 3 && wt == 0 { discard _pb_get_vr(b, cur)?; tgt = SinkTarget::Collect; has_tgt = true; }
+        else if is_sink && fnm == 4 && wt == 0 {
+            let fv = _pb_get_vr(b, cur)?;
+            if fv < 1 || fv > 3 { return Err(PlanError::Unsupported(vec_len(p.nodes), 4)); }
+            fmt = if fv == 1 { DataFormat::CSV } else if fv == 2 { DataFormat::NDJSON } else { DataFormat::CSPARK_BATCH }; has_fmt = true;
+        }
+        else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if inp < 0 || (is_sink && (!has_tgt || !has_fmt)) { return Err(PlanError::Malformed(cur.pos)); }
+    let idx = vec_len(p.nodes);
+    if is_sink { vec_push(p.nodes, Node::Sink(SinkNode { input: inp, target: tgt, format: fmt })); }
+    else { let koff = vec_len(p.int_pool); var i = 0; while i < vec_len(ks) { let kv = ks[i]; vec_push(p.int_pool, kv); i = i + 1; } vec_push(p.nodes, Node::Exchange(ExchangeNode { input: inp, key_off: koff, key_len: vec_len(ks), partition_bits: pbits })); }
+    Ok(idx)
+}
+fn _dec_rel(b: borrow Bytes, cur: var _PbCur, p: var CsparkPlan, depth: Int): Result[PlanError, Int] {
+    if depth > 64 { return Err(PlanError::Budget); }
+    var out = -1;
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if wt == 2 && fnm >= 1 && fnm <= 7 {
+            var s = _pb_get_len(b, cur)?;
+            if fnm == 1 { out = _dec_scan(b, s, p)?; } else if fnm == 2 { out = _dec_filter_proj(b, s, p, depth, false)?; }
+            else if fnm == 3 { out = _dec_filter_proj(b, s, p, depth, true)?; } else if fnm == 4 { out = _dec_agg(b, s, p, depth)?; }
+            else if fnm == 5 { out = _dec_join(b, s, p, depth)?; } else if fnm == 6 { out = _dec_exch_sink(b, s, p, depth, false)?; }
+            else { out = _dec_exch_sink(b, s, p, depth, true)?; }
+        } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if out < 0 { return Err(PlanError::Malformed(cur.pos)); } Ok(out)
+}
+
+/// Decodes and validates a PlanProto v0 protobuf payload.
+pub fn csp_plan_decode(b: borrow Bytes): Result[PlanError, CsparkPlan] {
+    if bytes_len(b) == 0 { return Err(PlanError::Malformed(0)); }
+    var cur = _PbCur { pos: 0, end: bytes_len(b) };
+    var p = csp_plan_new(bytes_new(0), PlanBudget { memory_bytes: 0, batch_rows: 0, fanout_bits: 0, chunk_bytes: 0 }, 0);
+    var has_bdg = false;
+    while cur.pos < cur.end {
+        let t = _pb_get_tag(b, cur)?; let fnm = t >> 3; let wt = t & 7;
+        if fnm == 1 && wt == 0 { p.version = _pb_get_vr(b, cur)?; }
+        else if fnm == 2 && wt == 2 { let s = _pb_get_len(b, cur)?; p.plan_digest = bd_sub(b, s.pos, s.end - s.pos); }
+        else if fnm == 3 && wt == 2 { var s = _pb_get_len(b, cur)?; p.root = _dec_rel(b, s, p, 0)?; }
+        else if fnm == 4 && wt == 2 {
+            var s = _pb_get_len(b, cur)?; has_bdg = true;
+            while s.pos < s.end {
+                let bt = _pb_get_tag(b, s)?; let bf = bt >> 3; let bw = bt & 7;
+                if bf == 1 && bw == 0 { p.budget.memory_bytes = _pb_get_vr(b, s)?; } else if bf == 2 && bw == 0 { p.budget.batch_rows = _pb_get_vr(b, s)?; }
+                else if bf == 3 && bw == 0 { p.budget.fanout_bits = _pb_get_vr(b, s)?; } else if bf == 4 && bw == 0 { p.budget.chunk_bytes = _pb_get_vr(b, s)?; }
+                else { discard _pb_skip(b, s, bw)?; }
+            }
+        } else if fnm == 5 && wt == 0 { p.deadline_ms = _pb_get_vr(b, cur)?; } else { discard _pb_skip(b, cur, wt)?; }
+    }
+    if p.root < 0 { return Err(PlanError::Malformed(cur.pos)); } if p.version != 0 { return Err(PlanError::Unsupported(0, 1)); } if !has_bdg { return Err(PlanError::Budget); }
+    discard csp_plan_validate(p)?; Ok(p)
+}
+
+fn _val_expr(p: borrow CsparkPlan, idx: Int, sc: borrow Vec[FieldSpec], so: Int, sl: Int, nidx: Int): Result[PlanError, ColType] {
+    if idx < 0 || idx >= vec_len(p.expr_ops) { return Err(PlanError::Malformed(nidx)); }
+    match p.expr_ops[idx] {
+        ExprOp::Col(c) => { if c < 0 || c >= sl { return Err(PlanError::TypeMismatch(nidx)); } Ok(sc[so + c].col_type) },
+        ExprOp::Lit(l) => match l { ExprLit::I64(_) => Ok(ColType::INT64), ExprLit::B(_) => Ok(ColType::BOOL), ExprLit::Utf8(_) => Ok(ColType::UTF8), ExprLit::F64(_) => Ok(ColType::FLOAT64) },
+        ExprOp::Call(fid, aoff, alen) => {
+            if fid <= 0 || (fid >= 18 && fid <= 999) { return Err(PlanError::UnknownFunction(fid)); }
+            var ats: Vec[ColType] = []; var i = 0;
+            while i < alen { let ai = p.expr_args[aoff + i]; if ai < 0 || ai >= idx { return Err(PlanError::Cycle); } vec_push(ats, _val_expr(p, ai, sc, so, sl, nidx)?); i = i + 1; }
+            if fid >= 1000 { return Ok(if alen > 0 { ats[0] } else { ColType::INT64 }); }
+            if fid <= 6 { if alen != 2 || _ct_num(ats[0]) != _ct_num(ats[1]) { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ColType::BOOL); }
+            if fid <= 8 { if alen != 2 || _ct_num(ats[0]) != 2 || _ct_num(ats[1]) != 2 { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ColType::BOOL); }
+            if fid == 9 { if alen != 1 || _ct_num(ats[0]) != 2 { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ColType::BOOL); }
+            if fid <= 13 { let t0 = _ct_num(ats[0]); if alen != 2 || t0 != _ct_num(ats[1]) || (t0 != 1 && t0 != 6 && t0 != 7) { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ats[0]); }
+            if fid == 14 { if alen != 1 { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ColType::BOOL); }
+            if fid == 15 { if alen != 2 || _ct_num(ats[0]) != 3 || _ct_num(ats[1]) != 3 { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ColType::BOOL); }
+            if fid == 16 { if alen != 3 || _ct_num(ats[0]) != 3 || _ct_num(ats[1]) != 1 || _ct_num(ats[2]) != 1 { return Err(PlanError::TypeMismatch(nidx)); } return Ok(ColType::UTF8); }
+            if alen != 1 || _ct_num(ats[0]) != 5 { return Err(PlanError::TypeMismatch(nidx)); } Ok(ColType::TIMESTAMP_MS)
+        },
+    }
+}
+fn _val_dfs(p: borrow CsparkPlan, idx: Int, st: var Vec[Int], out_sc: var Vec[FieldSpec], span: var Vec[Int]): Result[PlanError, Int] {
+    if idx < 0 || idx >= vec_len(p.nodes) { return Err(PlanError::Malformed(idx)); }
+    if st[idx] == 1 { return Err(PlanError::Cycle); } if st[idx] == 2 { return Ok(0); }
+    st[idx] = 1; var o0 = vec_len(out_sc);
+    match p.nodes[idx] {
+        Node::Scan(sn) => { if sn.field_len <= 0 { return Err(PlanError::TypeMismatch(idx)); } var i = 0; while i < sn.field_len { let f = p.fields[sn.field_off + i]; vec_push(out_sc, f); i = i + 1; } },
+        Node::Filter(fn1) => {
+            discard _val_dfs(p, fn1.input, st, out_sc, span)?; let io = span[fn1.input * 2]; let il = span[fn1.input * 2 + 1];
+            if _ct_num(_val_expr(p, fn1.pred_root, out_sc, io, il, idx)?) != 2 { return Err(PlanError::TypeMismatch(idx)); }
+            o0 = vec_len(out_sc);
+            var i = 0; while i < il { let f = out_sc[io + i]; vec_push(out_sc, f); i = i + 1; }
+        },
+        Node::Project(pn) => {
+            discard _val_dfs(p, pn.input, st, out_sc, span)?; let io = span[pn.input * 2]; let il = span[pn.input * 2 + 1];
+            if pn.expr_len <= 0 || pn.expr_len != pn.name_len { return Err(PlanError::TypeMismatch(idx)); }
+            o0 = vec_len(out_sc);
+            var i = 0; while i < pn.expr_len { let ct = _val_expr(p, p.expr_roots[pn.expr_off + i], out_sc, io, il, idx)?; vec_push(out_sc, FieldSpec { name_idx: pn.name_off + i, col_type: ct, nullable: true, scale: 0 }); i = i + 1; }
+        },
+        Node::Aggregate(an) => {
+            discard _val_dfs(p, an.input, st, out_sc, span)?; let io = span[an.input * 2]; let il = span[an.input * 2 + 1]; var i = 0;
+            o0 = vec_len(out_sc);
+            while i < an.key_len { let k = p.int_pool[an.key_off + i]; if k < 0 || k >= il { return Err(PlanError::TypeMismatch(idx)); } let f = out_sc[io + k]; vec_push(out_sc, f); i = i + 1; }
+            i = 0;
+            while i < an.agg_len {
+                let ag = p.agg_pool[an.agg_off + i]; if ag.column < 0 || ag.column >= il { return Err(PlanError::TypeMismatch(idx)); }
+                let src_f = out_sc[io + ag.column]; let stn = _ct_num(src_f.col_type); let num = match ag.agg_fn { AggFn::SUM => true, AggFn::MEAN => true, _ => false };
+                if num && stn != 1 && stn != 6 && stn != 7 { return Err(PlanError::TypeMismatch(idx)); }
+                let rct = match ag.agg_fn { AggFn::COUNT => ColType::INT64, AggFn::MEAN => ColType::FLOAT64, _ => src_f.col_type };
+                vec_push(out_sc, FieldSpec { name_idx: src_f.name_idx, col_type: rct, nullable: false, scale: src_f.scale }); i = i + 1;
+            }
+        },
+        Node::Join(jn) => {
+            discard _val_dfs(p, jn.build, st, out_sc, span)?; discard _val_dfs(p, jn.probe, st, out_sc, span)?;
+            let bo = span[jn.build * 2]; let bl = span[jn.build * 2 + 1]; let po = span[jn.probe * 2]; let pl = span[jn.probe * 2 + 1];
+            if jn.bk_len <= 0 || jn.bk_len != jn.pk_len { return Err(PlanError::TypeMismatch(idx)); }
+            var i = 0; while i < jn.bk_len { let bk = p.int_pool[jn.bk_off + i]; let pk = p.int_pool[jn.pk_off + i]; if bk < 0 || bk >= bl || pk < 0 || pk >= pl || _ct_num(out_sc[bo + bk].col_type) != _ct_num(out_sc[po + pk].col_type) { return Err(PlanError::TypeMismatch(idx)); } i = i + 1; }
+            o0 = vec_len(out_sc);
+            i = 0; while i < pl { let f = out_sc[po + i]; vec_push(out_sc, f); i = i + 1; }
+            if match jn.join_type { JoinType::INNER => true, _ => false } { i = 0; while i < bl { let f = out_sc[bo + i]; vec_push(out_sc, f); i = i + 1; } }
+        },
+        Node::Exchange(en) => {
+            discard _val_dfs(p, en.input, st, out_sc, span)?; let io = span[en.input * 2]; let il = span[en.input * 2 + 1];
+            if en.partition_bits < 1 || en.partition_bits > 6 { return Err(PlanError::Budget); }
+            var i = 0; while i < en.key_len { let k = p.int_pool[en.key_off + i]; if k < 0 || k >= il { return Err(PlanError::TypeMismatch(idx)); } i = i + 1; }
+            o0 = vec_len(out_sc);
+            i = 0; while i < il { let f = out_sc[io + i]; vec_push(out_sc, f); i = i + 1; }
+        },
+        Node::Sink(sk) => { discard _val_dfs(p, sk.input, st, out_sc, span)?; let io = span[sk.input * 2]; let il = span[sk.input * 2 + 1]; o0 = vec_len(out_sc); var i = 0; while i < il { let f = out_sc[io + i]; vec_push(out_sc, f); i = i + 1; } },
+    }
+    span[idx * 2] = o0; span[idx * 2 + 1] = vec_len(out_sc) - o0; st[idx] = 2; Ok(0)
+}
+
+/// Validates version, budget, DAG acyclicity, operator schemas, and function ids.
+pub fn csp_plan_validate(p: borrow CsparkPlan): Result[PlanError, Int] {
+    if p.version != 0 { return Err(PlanError::Unsupported(0, p.version)); }
+    if p.budget.memory_bytes <= 0 || p.budget.batch_rows < 1 || p.budget.batch_rows > 1048576 || p.budget.fanout_bits < 1 || p.budget.fanout_bits > 6 || p.budget.chunk_bytes < 0 { return Err(PlanError::Budget); }
+    let n = vec_len(p.nodes); if p.root < 0 || p.root >= n { return Err(PlanError::Malformed(0)); }
+    var st: Vec[Int] = []; var span: Vec[Int] = []; var out_sc: Vec[FieldSpec] = []; var i = 0;
+    while i < n { vec_push(st, 0); vec_push(span, 0); vec_push(span, 0); i = i + 1; }
+    _val_dfs(p, p.root, st, out_sc, span)
+}
+
+/// Computes the output Schema of node idx in plan p (empty if invalid).
+pub fn csp_plan_node_schema(p: borrow CsparkPlan, idx: Int): Schema {
+    let n = vec_len(p.nodes); var st: Vec[Int] = []; var span: Vec[Int] = []; var out_sc: Vec[FieldSpec] = []; var i = 0;
+    while i < n { vec_push(st, 0); vec_push(span, 0); vec_push(span, 0); i = i + 1; }
+    var sc = csp_schema_new(1);
+    match _val_dfs(p, idx, st, out_sc, span) {
+        Ok(_) => { let o = span[idx * 2]; let l = span[idx * 2 + 1]; var j = 0; while j < l { let fs = out_sc[o + j]; csp_schema_add(sc, p.str_pool[fs.name_idx], fs.col_type, fs.nullable, fs.scale); j = j + 1; } sc },
+        Err(_) => csp_schema_new(0),
+    }
+}

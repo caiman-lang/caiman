@@ -1,0 +1,502 @@
+// broker/s1/snapshots.cm: CMSNAP01 compacted snapshot validation (snap.<event>),
+// hk_new(cap, 0) latest-per-key index, O(1) snapshot fetch, and copy-forward collector.
+import std.data;
+import std.io;
+import std.streamstore;
+import wal;
+
+static SNAP_ERR_INVALID: Int = 87;
+static SNAP_VAL_BYTES: Int = 32;
+static SNAP_CKPT_MAGIC: Int = 1397633073;
+static SNAP_WIN_BYTES: Int = 2097152;
+
+struct SnapLoc { seg: Int, pos: Int, base: Int, blen: Int }
+struct SnapQuery { cur_seg: Int, pid: Int }
+struct VarRes { ok: Bool, val: Int, next: Int }
+struct SnapRecSlice { key_off: Int, key_len: Int, val_off: Int, val_len: Int, next_pos: Int }
+
+fn _si32(b: borrow Bytes, off: Int): Int { widen(bytes_get_i32(b, off)) }
+fn _si64(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+
+pub fn snap_map_new(): Bytes { hk_new(64, 0) }
+pub fn snap_vals_new(): Bytes { bytes_with_cap(1024) }
+pub fn snap_count(sk_map: borrow Bytes): Int { hk_len(sk_map) }
+
+pub fn snap_is_snap_part(reg: borrow PartRegistry, pid: Int): Bool {
+    if pid < 0 || pid >= part_reg_count(reg) { return false; }
+    let eoff = bytes_get_be(reg.slot_buf, pid * 16, 4);
+    let tlen = bytes_get_be(reg.slot_buf, pid * 16 + 4, 2);
+    tlen >= 5 && bytes_eq(reg.meta_buf, eoff + 6, bytes_from_str("snap."), 0, 5)
+}
+
+fn _read_zvar(b: borrow Bytes, pos: Int, end: Int): VarRes {
+    let k = vr_len(b, pos);
+    if k < 0 || pos + k > end { return VarRes { ok: false, val: 0, next: pos }; }
+    let z = vr_get(b, pos);
+    if z < 0 { return VarRes { ok: false, val: 0, next: pos }; }
+    VarRes { ok: true, val: vr_unzigzag(z), next: pos + k }
+}
+
+fn _skip_zvar(b: borrow Bytes, pos: Int, end: Int): Int {
+    let k = vr_len(b, pos);
+    if k < 0 || pos + k > end { return -1; }
+    pos + k
+}
+
+fn _snap_decode_rec(b: borrow Bytes, pos: Int, end: Int): SnapRecSlice {
+    let bad = SnapRecSlice { key_off: 0, key_len: -1, val_off: 0, val_len: 0, next_pos: pos };
+    let rlen_r = _read_zvar(b, pos, end);
+    if !rlen_r.ok || rlen_r.val < 1 || rlen_r.next + rlen_r.val > end { return bad; }
+    let rec_end = rlen_r.next + rlen_r.val;
+    var p = rlen_r.next + 1;
+    p = _skip_zvar(b, p, rec_end);
+    if p < 0 { return bad; }
+    p = _skip_zvar(b, p, rec_end);
+    if p < 0 { return bad; }
+    let kr = _read_zvar(b, p, rec_end);
+    if !kr.ok || kr.val <= 0 || kr.next + kr.val > rec_end { return bad; }
+    let koff = kr.next;
+    let klen = kr.val;
+    let vr = _read_zvar(b, koff + klen, rec_end);
+    if !vr.ok || vr.val < 88 || vr.next + vr.val > rec_end { return bad; }
+    let voff = vr.next;
+    let vlen = vr.val;
+    let hr = _read_zvar(b, voff + vlen, rec_end);
+    if !hr.ok || hr.val < 0 { return bad; }
+    SnapRecSlice { key_off: koff, key_len: klen, val_off: voff, val_len: vlen, next_pos: rec_end }
+}
+
+fn _snap_val_valid(b: borrow Bytes, voff: Int, vlen: Int): Bool {
+    if vlen < 88 || voff < 0 || voff + vlen > bytes_len(b) { return false; }
+    let val = bd_sub(b, voff, vlen);
+    let cfg_digest = bytes_get_be(val, 56, 8);
+    match ss_snap_decode(val, cfg_digest) { Some(_) => true, None => false }
+}
+
+pub fn snap_validate_batch(b: borrow Bytes, off: Int, blen: Int): Bool {
+    if off < 0 || blen < 61 || off + blen > bytes_len(b) { return false; }
+    let rcnt = _si32(b, off + 57);
+    if rcnt < 1 { return false; }
+    let end = off + blen;
+    var p = off + 61;
+    var i = 0;
+    while i < rcnt {
+        let rs = _snap_decode_rec(b, p, end);
+        if rs.key_len <= 0 || !_snap_val_valid(b, rs.val_off, rs.val_len) { return false; }
+        p = rs.next_pos;
+        i = i + 1;
+    }
+    p == end
+}
+
+fn _snap_key(pid: Int, b: borrow Bytes, koff: Int, klen: Int): Bytes {
+    var k = bytes_with_cap(4 + klen);
+    bytes_push_be(k, 4, pid);
+    bytes_push_copy(k, b, koff, klen);
+    k
+}
+
+fn _snap_write_loc(sk_vals: var Bytes, slot: Int, loc: SnapLoc, pid: Int) {
+    let off = slot * SNAP_VAL_BYTES;
+    bytes_put_be(sk_vals, off, 8, loc.seg);
+    bytes_put_be(sk_vals, off + 8, 8, loc.pos);
+    bytes_put_be(sk_vals, off + 16, 8, loc.base);
+    bytes_put_be(sk_vals, off + 24, 4, loc.blen);
+    bytes_put_be(sk_vals, off + 28, 4, pid);
+}
+
+fn _snap_read_loc(sk_vals: borrow Bytes, slot: Int): SnapLoc {
+    let off = slot * SNAP_VAL_BYTES;
+    SnapLoc {
+        seg: _si64(sk_vals, off),
+        pos: _si64(sk_vals, off + 8),
+        base: _si64(sk_vals, off + 16),
+        blen: _si32(sk_vals, off + 24),
+    }
+}
+
+pub fn snap_put_key(sk_map: var Bytes, sk_vals: var Bytes, key: borrow Bytes, loc: SnapLoc, pid: Int) {
+    match hk_get(sk_map, key) {
+        Some(slot) => { _snap_write_loc(sk_vals, slot, loc, pid); },
+        None => {
+            let cnt = hk_len(sk_map);
+            let cap = bytes_get_be(sk_map, 16, 8);
+            if cnt >= cap {
+                let g = hk_grown(sk_map, cap * 2 + 64);
+                bytes_clear(sk_map);
+                bytes_push_copy(sk_map, g, 0, bytes_len(g));
+            }
+            let slot = bytes_len(sk_vals) / SNAP_VAL_BYTES;
+            bytes_push_be(sk_vals, 8, loc.seg);
+            bytes_push_be(sk_vals, 8, loc.pos);
+            bytes_push_be(sk_vals, 8, loc.base);
+            bytes_push_be(sk_vals, 4, loc.blen);
+            bytes_push_be(sk_vals, 4, pid);
+            discard hk_put(sk_map, key, slot);
+        },
+    }
+}
+
+pub fn snap_record_batch(sk_map: var Bytes, sk_vals: var Bytes, pid: Int, b: borrow Bytes, off: Int, loc: SnapLoc) {
+    if off >= 0 && off + 61 <= bytes_len(b) {
+        let blen = 12 + bytes_get_be(b, off + 8, 4);
+        let end = off + blen;
+        if end <= bytes_len(b) {
+            let rcnt = _si32(b, off + 57);
+            var p = off + 61;
+            var i = 0;
+            var ok = true;
+            while i < rcnt && p < end && ok {
+                let rs = _snap_decode_rec(b, p, end);
+                if rs.key_len <= 0 {
+                    ok = false;
+                } else {
+                    let k = _snap_key(pid, b, rs.key_off, rs.key_len);
+                    snap_put_key(sk_map, sk_vals, k, loc, pid);
+                    p = rs.next_pos;
+                    i = i + 1;
+                }
+            }
+        }
+    }
+}
+
+pub fn snap_get_loc(sk_map: borrow Bytes, sk_vals: borrow Bytes, pid: Int, key: borrow Bytes): Option[SnapLoc] {
+    let k = _snap_key(pid, key, 0, bytes_len(key));
+    match hk_get(sk_map, k) {
+        Some(slot) => Some(_snap_read_loc(sk_vals, slot)),
+        None => None,
+    }
+}
+
+fn _read_batch_from_fh(fh: borrow File, pos: Int, blen: Int): Option[Bytes] with Disk {
+    var b = bytes_new(blen);
+    var got = 0;
+    while got < blen {
+        match file_read_at(fh, pos + WAL_REC_HDR + got, b, got, blen - got) {
+            Ok(r) => { if r <= 0 { return None; } got = got + r; },
+            Err(_) => { return None; },
+        }
+    }
+    Some(b)
+}
+
+fn _extract_val_for_key(b: borrow Bytes, key: borrow Bytes): Option[Bytes] {
+    let n = bytes_len(b);
+    if n < 61 { return None; }
+    let rcnt = _si32(b, 57);
+    let klen = bytes_len(key);
+    var p = 61;
+    var i = 0;
+    while i < rcnt && p < n {
+        let rs = _snap_decode_rec(b, p, n);
+        if rs.key_len <= 0 { return None; }
+        if rs.key_len == klen && bytes_eq(b, rs.key_off, key, 0, klen) {
+            return Some(bd_sub(b, rs.val_off, rs.val_len));
+        }
+        p = rs.next_pos;
+        i = i + 1;
+    }
+    None
+}
+
+pub fn snap_fetch_latest(f: borrow File, data_dir: Str, q: SnapQuery, sk_map: borrow Bytes, sk_vals: borrow Bytes, key: borrow Bytes): Option[Bytes] with Disk {
+    let loc = match snap_get_loc(sk_map, sk_vals, q.pid, key) {
+        Some(l) => l,
+        None => { return None; },
+    };
+    let batch_opt = if loc.seg == q.cur_seg {
+        _read_batch_from_fh(f, loc.pos, loc.blen)
+    } else {
+        match file_open_read(wal_seg_path(data_dir, loc.seg)) {
+            Ok(fh) => {
+                let r = _read_batch_from_fh(fh, loc.pos, loc.blen);
+                discard fh.close();
+                r
+            },
+            Err(_) => None,
+        }
+    };
+    match batch_opt {
+        Some(b) => _extract_val_for_key(b, key),
+        None => None,
+    }
+}
+
+pub fn snap_export_all(sk_map: borrow Bytes, sk_vals: borrow Bytes, out: var Bytes) {
+    let n = hk_len(sk_map);
+    bytes_push_be(out, 4, SNAP_CKPT_MAGIC);
+    bytes_push_be(out, 4, n);
+    var e = 0;
+    while e < n {
+        let kb = hk_key_at(sk_map, e);
+        let slot = hk_value_at(sk_map, e);
+        bytes_push_be(out, 2, bytes_len(kb));
+        bytes_push_copy(out, kb, 0, bytes_len(kb));
+        bytes_push_copy(out, sk_vals, slot * SNAP_VAL_BYTES, SNAP_VAL_BYTES);
+        e = e + 1;
+    }
+}
+
+pub fn snap_import_all(sk_map: var Bytes, sk_vals: var Bytes, b: borrow Bytes, pos: Int, end: Int): Int {
+    if pos + 8 > end || bytes_get_be(b, pos, 4) != SNAP_CKPT_MAGIC { return -1; }
+    let n = bytes_get_be(b, pos + 4, 4);
+    var p = pos + 8;
+    var i = 0;
+    while i < n {
+        if p + 2 > end { return -1; }
+        let kl = bytes_get_be(b, p, 2);
+        p = p + 2;
+        if kl < 5 || p + kl + SNAP_VAL_BYTES > end { return -1; }
+        let kb = bd_sub(b, p, kl);
+        let voff = p + kl;
+        let loc = SnapLoc {
+            seg: _si64(b, voff), pos: _si64(b, voff + 8),
+            base: _si64(b, voff + 16), blen: _si32(b, voff + 24),
+        };
+        let pid = _si32(b, voff + 28);
+        snap_put_key(sk_map, sk_vals, kb, loc, pid);
+        p = voff + SNAP_VAL_BYTES;
+        i = i + 1;
+    }
+    p
+}
+
+pub fn snap_build_v2_batch(key: borrow Bytes, val: borrow Bytes): Bytes {
+    var rec = bytes_with_cap(16 + bytes_len(key) + bytes_len(val));
+    bytes_push_be(rec, 1, 0);
+    bytes_push_be(rec, 1, 0);
+    bytes_push_be(rec, 1, 0);
+    discard vr_put_signed(rec, bytes_len(key));
+    bytes_push_copy(rec, key, 0, bytes_len(key));
+    discard vr_put_signed(rec, bytes_len(val));
+    bytes_push_copy(rec, val, 0, bytes_len(val));
+    bytes_push_be(rec, 1, 0);
+    var recs = bytes_with_cap(8 + bytes_len(rec));
+    discard vr_put_signed(recs, bytes_len(rec));
+    bytes_push_copy(recs, rec, 0, bytes_len(rec));
+    let tail_len = 40 + bytes_len(recs);
+    var out = bytes_with_cap(21 + tail_len);
+    bytes_push_be(out, 8, 0);
+    bytes_push_be(out, 4, 9 + tail_len);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 1, 2);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, 0);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, -1);
+    bytes_push_be(out, 2, -1);
+    bytes_push_be(out, 4, -1);
+    bytes_push_be(out, 4, 1);
+    bytes_push_copy(out, recs, 0, bytes_len(recs));
+    bytes_put_be(out, 17, 4, widen(crc32c(out, 21, tail_len)));
+    out
+}
+
+fn _collect_batch_live(sk_map: borrow Bytes, sk_vals: borrow Bytes, pid: Int, b: borrow Bytes, loc: SnapLoc, out: var Bytes): Int {
+    let off = loc.base;
+    let end = off + loc.blen;
+    if off + 61 > end { return 0; }
+    let rcnt = _si32(b, off + 57);
+    var p = off + 61;
+    var i = 0;
+    var added = 0;
+    while i < rcnt && p < end {
+        let rs = _snap_decode_rec(b, p, end);
+        if rs.key_len <= 0 { return added; }
+        let raw_k = bd_sub(b, rs.key_off, rs.key_len);
+        match snap_get_loc(sk_map, sk_vals, pid, raw_k) {
+            Some(cur) => {
+                if cur.seg == loc.seg && cur.pos == loc.pos {
+                    let cb = snap_build_v2_batch(raw_k, bd_sub(b, rs.val_off, rs.val_len));
+                    bytes_push_be(out, 4, pid);
+                    bytes_push_be(out, 4, bytes_len(cb));
+                    bytes_push_copy(out, cb, 0, bytes_len(cb));
+                    added = added + 1;
+                }
+            },
+            None => {},
+        }
+        p = rs.next_pos;
+        i = i + 1;
+    }
+    added
+}
+
+fn _collect_from_fh(fh: borrow File, reg: borrow PartRegistry, sk_map: borrow Bytes, sk_vals: borrow Bytes, seg_seq: Int, out: var Bytes): Result[IoErr, Int] with Disk {
+    let fsize = file_size(fh)?;
+    var pos = 0;
+    var hdr = bytes_new(WAL_REC_HDR);
+    var live = 0;
+    while pos + WAL_REC_HDR <= fsize {
+        var got = 0;
+        while got < WAL_REC_HDR {
+            let r = file_read_at(fh, pos + got, hdr, got, WAL_REC_HDR - got)?;
+            if r <= 0 { return Ok(live); }
+            got = got + r;
+        }
+        let plen = wal_rec_hdr_ok(hdr, 0, WAL_REC_HDR);
+        if plen < 0 || pos + WAL_HDR_PREFIX + plen > fsize { return Ok(live); }
+        let pid = wal_rec_part(hdr, 0);
+        let blen = plen - 24;
+        if snap_is_snap_part(reg, pid) {
+            match _read_batch_from_fh(fh, pos, blen) {
+                Some(b) => {
+                    live = live + _collect_batch_live(sk_map, sk_vals, pid, b, SnapLoc { seg: seg_seq, pos: pos, base: 0, blen: blen }, out);
+                },
+                None => { return Err(IoErr::Failed); },
+            }
+        }
+        pos = pos + WAL_HDR_PREFIX + plen;
+    }
+    Ok(live)
+}
+
+// allow: too_many_params reason="passes registry, snapshot index, segment id, and output batch buffer"
+pub fn snap_collect_live_from_seg(reg: borrow PartRegistry, sk_map: borrow Bytes, sk_vals: borrow Bytes, data_dir: Str, seg_seq: Int, out: var Bytes): Result[IoErr, Int] with Disk {
+    let fh = file_open_read(wal_seg_path(data_dir, seg_seq))?;
+    let res = _collect_from_fh(fh, reg, sk_map, sk_vals, seg_seq, out);
+    discard fh.close();
+    res
+}
+
+fn _snap_read_exact_at(fh: borrow File, off: Int, dst: var Bytes, len: Int): Bool with Disk {
+    var got = 0;
+    while got < len {
+        match file_read_at(fh, off + got, dst, got, len - got) {
+            Ok(r) => { if r <= 0 { return false; } got = got + r; },
+            Err(_) => { return false; },
+        }
+    }
+    true
+}
+
+fn _can_unlink_fh(fh: borrow File, reg: borrow PartRegistry, retain_off: Int): Result[IoErr, Bool] with Disk {
+    let fsize = file_size(fh)?;
+    var pos = 0;
+    var hdr = bytes_new(64);
+    while pos + WAL_REC_HDR <= fsize {
+        var want = 64;
+        if pos + want > fsize { want = fsize - pos; }
+        if !_snap_read_exact_at(fh, pos, hdr, want) { return Ok(false); }
+        let plen = wal_rec_hdr_ok(hdr, 0, want);
+        if plen < 0 || pos + WAL_HDR_PREFIX + plen > fsize || want < 64 { return Ok(false); }
+        let pid = wal_rec_part(hdr, 0);
+        if !snap_is_snap_part(reg, pid) {
+            let base_off = wal_rec_base(hdr, 0);
+            let last_delta = _si32(hdr, WAL_REC_HDR + 23);
+            if base_off + last_delta >= retain_off { return Ok(false); }
+        }
+        pos = pos + WAL_HDR_PREFIX + plen;
+    }
+    Ok(pos == fsize)
+}
+
+pub fn snap_seg_can_unlink(reg: borrow PartRegistry, data_dir: Str, seg_seq: Int, retain_off: Int): Result[IoErr, Bool] with Disk {
+    let fh = file_open_read(wal_seg_path(data_dir, seg_seq))?;
+    let res = _can_unlink_fh(fh, reg, retain_off);
+    discard fh.close();
+    res
+}
+
+fn _collect_grp_fh(fh: borrow File, gid: Int, from_seq: Int, out: var Bytes, meta: var Bytes): Result[IoErr, Int] with Disk {
+    let fsize = file_size(fh)?;
+    var pos = 0;
+    var hdr = bytes_new(WAL_REC_HDR);
+    while pos + WAL_REC_HDR <= fsize {
+        if !_snap_read_exact_at(fh, pos, hdr, WAL_REC_HDR) { return Ok(0); }
+        let plen = wal_rec_hdr_ok(hdr, 0, WAL_REC_HDR);
+        if plen < 0 { return Ok(0); }
+        let rlen = WAL_HDR_PREFIX + plen;
+        if pos + rlen > fsize { return Ok(0); }
+        if wal_rec_part(hdr, 0) % 32 == gid {
+            let gs = wal_rec_seq(hdr, 0);
+            if gs == from_seq - 1 { bytes_put_be(meta, 0, 4, wal_rec_epoch(hdr, 0)); }
+            if gs >= from_seq {
+                if bytes_len(out) > 0 && bytes_len(out) + rlen > 262144 { return Ok(1); }
+                var rb = bytes_new(rlen);
+                if !_snap_read_exact_at(fh, pos, rb, rlen) { return Ok(0); }
+                bytes_push_be(out, 4, rlen);
+                bytes_push_copy(out, rb, 0, rlen);
+                let oldc = _si32(meta, 8);
+                bytes_put_be(meta, 8, 4, oldc + 1);
+            }
+        }
+        pos = pos + rlen;
+    }
+    Ok(0)
+}
+
+// allow: too_many_params reason="collects WAL records for one replication group across segments"
+pub fn snap_collect_group_recs(f: borrow File, data_dir: Str, cur_seg: Int, gid: Int, from_seq: Int, out: var Bytes, meta: var Bytes): Int with Disk {
+    bytes_put_be(meta, 0, 4, -1);
+    let segs = match wal_list_segments(data_dir) { Ok(s) => s, Err(_) => { return 0; } };
+    let n = bytes_len(segs) / 8;
+    var i = 0;
+    var stop = 0;
+    while i < n && stop == 0 {
+        let s = widen(bytes_get_i64(segs, i * 8));
+        if s == cur_seg { stop = match _collect_grp_fh(f, gid, from_seq, out, meta) { Ok(v) => v, Err(_) => 1 }; }
+        else {
+            match file_open_read(wal_seg_path(data_dir, s)) {
+                Ok(fh) => { stop = match _collect_grp_fh(fh, gid, from_seq, out, meta) { Ok(v) => v, Err(_) => 1 }; discard fh.close(); },
+                Err(_) => {},
+            }
+        }
+        i = i + 1;
+    }
+    _si32(meta, 8)
+}
+
+// ---------- module unit tests (dual engine: interp + c) ----------
+
+test "CMSNAP01 validation, key index update, batch builder, and export/import" {
+    var reg = part_reg_new();
+    match part_reg_ensure_spec(reg, "snap.ev1:1,tickets.ev1:1") {
+        Ok(r2) => {
+            check snap_is_snap_part(r2, 0);
+            check !snap_is_snap_part(r2, 1);
+
+            var st = bytes_with_cap(16);
+            bytes_push_be(st, 8, 123456);
+            var frame = bytes_with_cap(128);
+            ss_snap_encode(frame, st, 0, 3, 50, 0, 6002415001, 0, 2000);
+            let k = bytes_from_str("sec/0");
+            let batch = snap_build_v2_batch(k, frame);
+            check snap_validate_batch(batch, 0, bytes_len(batch));
+
+            // Corrupt frame CRC inside batch -> rejected
+            var bad = bytes_new(bytes_len(batch));
+            bytes_copy(bad, 0, batch, 0, bytes_len(batch));
+            let blen = bytes_len(bad);
+            bytes_put_be(bad, blen - 5, 1, 99);
+            check !snap_validate_batch(bad, 0, blen);
+
+            // Empty key -> rejected
+            let b_empty = snap_build_v2_batch(bytes_new(0), frame);
+            check !snap_validate_batch(b_empty, 0, bytes_len(b_empty));
+
+            // Key index update + export/import roundtrip
+            var smap = snap_map_new();
+            var svals = snap_vals_new();
+            snap_record_batch(smap, svals, 0, batch, 0, SnapLoc { seg: 2, pos: 64, base: 5, blen: blen });
+            check snap_count(smap) == 1;
+            match snap_get_loc(smap, svals, 0, k) {
+                Some(loc) => { check loc.seg == 2 && loc.pos == 64 && loc.base == 5; },
+                None => { check false; },
+            }
+            var ser = bytes_with_cap(128);
+            snap_export_all(smap, svals, ser);
+            var smap2 = snap_map_new();
+            var svals2 = snap_vals_new();
+            check snap_import_all(smap2, svals2, ser, 0, bytes_len(ser)) == bytes_len(ser);
+            match snap_get_loc(smap2, svals2, 0, k) {
+                Some(loc2) => { check loc2.seg == 2 && loc2.pos == 64 && loc2.base == 5; },
+                None => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+}

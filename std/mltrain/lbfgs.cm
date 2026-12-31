@@ -1,0 +1,405 @@
+// std/mltrain/lbfgs.cm: Internal L-BFGS optimizer (pointwise logistic, RankNet, ListNet with NULL slot).
+import std.num;
+import splits;
+
+struct _LbCfg { kind: Int, nf: Int, l2: Float, max_iters: Int, history: Int, list_k: Int }
+unique type _LbSet { x: Vec[Float], y: Vec[Float], qid: Vec[Int], ord: Vec[Int] }
+
+fn _lb_finite(x: Float): Bool { x - x == 0.0 }
+
+fn _lb_zeros(n: Int): Vec[Float] {
+    var v: Vec[Float] = [];
+    var i = 0;
+    while i < n { vec_push(v, 0.0); i = i + 1; }
+    v
+}
+
+fn _lb_copy_f(src: borrow Vec[Float]): Vec[Float] {
+    var out: Vec[Float] = [];
+    var i = 0;
+    while i < vec_len(src) { vec_push(out, src[i]); i = i + 1; }
+    out
+}
+
+fn _lb_copy_i(src: borrow Vec[Int]): Vec[Int] {
+    var out: Vec[Int] = [];
+    var i = 0;
+    while i < vec_len(src) { vec_push(out, src[i]); i = i + 1; }
+    out
+}
+
+fn _lb_extract_w(theta: borrow Vec[Float], nf: Int): Vec[Float] {
+    var w: Vec[Float] = [];
+    var f = 0;
+    while f < nf { vec_push(w, theta[f]); f = f + 1; }
+    w
+}
+
+fn _lb_shuffle(ord: var Vec[Int], rng_in: Int): Int {
+    var st = rng_in;
+    var i = vec_len(ord) - 1;
+    while i > 0 {
+        st = mlt_rng_next(st);
+        let j = st % (i + 1);
+        let tmp = ord[i];
+        ord[i] = ord[j];
+        ord[j] = tmp;
+        i = i - 1;
+    }
+    st
+}
+
+fn _lb_dot(a: borrow Vec[Float], b: borrow Vec[Float], n: Int): Float {
+    var s = 0.0;
+    var i = 0;
+    while i < n { s = s + a[i] * b[i]; i = i + 1; }
+    s
+}
+
+fn _lb_sort_by_qid(rows: borrow Vec[Int], qid: borrow Vec[Int]): Vec[Int] {
+    var out: Vec[Int] = [];
+    let n = vec_len(rows);
+    var i = 0;
+    while i < n { vec_push(out, rows[i]); i = i + 1; }
+    i = 1;
+    while i < n {
+        let key = out[i];
+        let kq = qid[key];
+        var j = i - 1;
+        while j >= 0 && (qid[out[j]] > kq || (qid[out[j]] == kq && out[j] > key)) {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        i = i + 1;
+    }
+    out
+}
+
+fn _lb_add_l2(theta: borrow Vec[Float], nf: Int, l2: Float, grad: var Vec[Float], loss: Float): Float {
+    var out_l = loss;
+    var f = 0;
+    while f < nf {
+        out_l = out_l + 0.5 * l2 * theta[f] * theta[f];
+        grad[f] = grad[f] + l2 * theta[f];
+        f = f + 1;
+    }
+    out_l
+}
+
+fn _lb_pt_eval(theta: borrow Vec[Float], ds: borrow _LbSet, cfg: _LbCfg, grad: var Vec[Float]): Float {
+    let n_tr = vec_len(ds.ord);
+    let nf = cfg.nf;
+    var i = 0;
+    while i < nf + 1 { grad[i] = 0.0; i = i + 1; }
+    var loss = 0.0;
+    var idx = 0;
+    while idx < n_tr {
+        let r = ds.ord[idx];
+        let off = r * nf;
+        var s = theta[nf];
+        var f = 0;
+        while f < nf { s = s + theta[f] * ds.x[off + f]; f = f + 1; }
+        let yt = ds.y[r];
+        let l_i = if s >= 0.0 { s * (1.0 - yt) + num_ln(1.0 + num_exp(-s)) } else { -s * yt + num_ln(1.0 + num_exp(s)) };
+        loss = loss + l_i;
+        let ds_i = (num_sigmoid(s) - yt) / float(n_tr);
+        grad[nf] = grad[nf] + ds_i;
+        f = 0;
+        while f < nf { grad[f] = grad[f] + ds_i * ds.x[off + f]; f = f + 1; }
+        idx = idx + 1;
+    }
+    _lb_add_l2(theta, nf, cfg.l2, grad, loss / float(n_tr))
+}
+
+fn _lb_rk_pair(theta: borrow Vec[Float], ds: borrow _LbSet, meta: borrow Vec[Int], grad: var Vec[Float], st: var Vec[Float]) {
+    let nf = meta[0];
+    let oi = meta[1] * nf;
+    let oj = meta[2] * nf;
+    var si = theta[nf];
+    var sj = theta[nf];
+    var f = 0;
+    while f < nf {
+        si = si + theta[f] * ds.x[oi + f];
+        sj = sj + theta[f] * ds.x[oj + f];
+        f = f + 1;
+    }
+    let diff = si - sj;
+    let l_ij = if diff >= 0.0 { num_ln(1.0 + num_exp(-diff)) } else { -diff + num_ln(1.0 + num_exp(diff)) };
+    st[0] = st[0] + l_ij;
+    st[1] = st[1] + 1.0;
+    let dd = -num_sigmoid(-diff);
+    f = 0;
+    while f < nf {
+        grad[f] = grad[f] + dd * (ds.x[oi + f] - ds.x[oj + f]);
+        f = f + 1;
+    }
+}
+
+fn _lb_rk_eval(theta: borrow Vec[Float], ds: borrow _LbSet, cfg: _LbCfg, grad: var Vec[Float]): Float {
+    let n = vec_len(ds.ord);
+    let nf = cfg.nf;
+    var f = 0;
+    while f < nf + 1 { grad[f] = 0.0; f = f + 1; }
+    var st: Vec[Float] = [0.0, 0.0];
+    var pm: Vec[Int] = [nf, 0, 0];
+    var g0 = 0;
+    while g0 < n {
+        let q = ds.qid[ds.ord[g0]];
+        var g1 = g0 + 1;
+        while g1 < n && ds.qid[ds.ord[g1]] == q { g1 = g1 + 1; }
+        var a = g0;
+        while a < g1 {
+            var b = g0;
+            while b < g1 {
+                if ds.y[ds.ord[a]] > ds.y[ds.ord[b]] {
+                    pm[1] = ds.ord[a];
+                    pm[2] = ds.ord[b];
+                    _lb_rk_pair(theta, ds, pm, grad, st);
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        g0 = g1;
+    }
+    var loss = 0.0;
+    if st[1] > 0.0 {
+        loss = st[0] / st[1];
+        f = 0;
+        while f < nf { grad[f] = grad[f] / st[1]; f = f + 1; }
+    }
+    _lb_add_l2(theta, nf, cfg.l2, grad, loss)
+}
+
+fn _lb_ln_scores(theta: borrow Vec[Float], ds: borrow _LbSet, g0: Int, g1: Int, nf: Int, sc: var Vec[Float]): Float {
+    vec_clear(sc);
+    var mx = theta[nf + 1];
+    var i = g0;
+    while i < g1 {
+        let off = ds.ord[i] * nf;
+        var s = theta[nf];
+        var f = 0;
+        while f < nf { s = s + theta[f] * ds.x[off + f]; f = f + 1; }
+        if s > mx { mx = s; }
+        vec_push(sc, s);
+        i = i + 1;
+    }
+    mx
+}
+
+fn _lb_ln_group(theta: borrow Vec[Float], ds: borrow _LbSet, bounds: borrow Vec[Int], nf: Int, grad: var Vec[Float], sc: var Vec[Float]): Float {
+    let g0 = bounds[0];
+    let g1 = bounds[1];
+    let mx = _lb_ln_scores(theta, ds, g0, g1, nf, sc);
+    let m = g1 - g0;
+    var denom = num_exp(theta[nf + 1] - mx);
+    var ysum = 0.0;
+    var k = 0;
+    while k < m {
+        denom = denom + num_exp(sc[k] - mx);
+        ysum = ysum + ds.y[ds.ord[g0 + k]];
+        k = k + 1;
+    }
+    let lse = mx + num_ln(denom);
+    var gloss = 0.0;
+    k = 0;
+    while k < m {
+        let qc = num_exp(sc[k] - mx) / denom;
+        let pc = if ysum > 0.0 { ds.y[ds.ord[g0 + k]] / ysum } else { 0.0 };
+        if ysum > 0.0 { gloss = gloss + pc * (lse - sc[k]); }
+        let ds_k = qc - pc;
+        grad[nf] = grad[nf] + ds_k;
+        let off = ds.ord[g0 + k] * nf;
+        var f = 0;
+        while f < nf { grad[f] = grad[f] + ds_k * ds.x[off + f]; f = f + 1; }
+        k = k + 1;
+    }
+    let qn = num_exp(theta[nf + 1] - mx) / denom;
+    let pn = if ysum > 0.0 { 0.0 } else { 1.0 };
+    if ysum <= 0.0 { gloss = lse - theta[nf + 1]; }
+    grad[nf + 1] = grad[nf + 1] + (qn - pn);
+    gloss
+}
+
+fn _lb_ln_eval(theta: borrow Vec[Float], ds: borrow _LbSet, cfg: _LbCfg, grad: var Vec[Float]): Float {
+    let n = vec_len(ds.ord);
+    let nf = cfg.nf;
+    var f = 0;
+    while f < nf + 2 { grad[f] = 0.0; f = f + 1; }
+    var sc: Vec[Float] = [];
+    var bounds: Vec[Int] = [0, 0];
+    var loss = 0.0;
+    var ng = 0;
+    var g0 = 0;
+    while g0 < n {
+        let q = ds.qid[ds.ord[g0]];
+        var g1 = g0 + 1;
+        while g1 < n && ds.qid[ds.ord[g1]] == q { g1 = g1 + 1; }
+        let eff_g1 = if cfg.list_k > 0 && g1 - g0 > cfg.list_k { g0 + cfg.list_k } else { g1 };
+        bounds[0] = g0;
+        bounds[1] = eff_g1;
+        loss = loss + _lb_ln_group(theta, ds, bounds, nf, grad, sc);
+        ng = ng + 1;
+        g0 = g1;
+    }
+    if ng > 0 {
+        let inv = 1.0 / float(ng);
+        loss = loss * inv;
+        f = 0;
+        while f < nf + 2 { grad[f] = grad[f] * inv; f = f + 1; }
+    }
+    _lb_add_l2(theta, nf, cfg.l2, grad, loss)
+}
+
+fn _lb_eval(theta: borrow Vec[Float], ds: borrow _LbSet, cfg: _LbCfg, grad: var Vec[Float]): Float {
+    if cfg.kind == 0 { return _lb_pt_eval(theta, ds, cfg, grad); }
+    if cfg.kind == 1 { return _lb_rk_eval(theta, ds, cfg, grad); }
+    _lb_ln_eval(theta, ds, cfg, grad)
+}
+
+fn _lb_gamma(hist: borrow Vec[Float], dim: Int, m_cap: Int, used: Int): Float {
+    if used <= 0 { return 1.0; }
+    let last = (used - 1) % m_cap;
+    let soff = last * dim;
+    let yoff = (m_cap + last) * dim;
+    var sy = 0.0;
+    var yy = 0.0;
+    var j = 0;
+    while j < dim {
+        sy = sy + hist[soff + j] * hist[yoff + j];
+        yy = yy + hist[yoff + j] * hist[yoff + j];
+        j = j + 1;
+    }
+    if yy <= 0.0 || sy <= 0.0 { return 1.0; }
+    var g = sy / yy;
+    if g < 1e-6 { g = 1e-6; }
+    if g > 1e6 { g = 1e6; }
+    g
+}
+
+fn _lb_two_loop(grad: borrow Vec[Float], hist: borrow Vec[Float], rho: borrow Vec[Float], meta: borrow Vec[Int], dir: var Vec[Float]) {
+    let dim = meta[0];
+    let m_cap = meta[1];
+    let used = meta[2];
+    let k = if used < m_cap { used } else { m_cap };
+    var q = _lb_zeros(dim);
+    var alpha = _lb_zeros(m_cap);
+    var j = 0;
+    while j < dim { q[j] = grad[j]; j = j + 1; }
+    var t = used - 1;
+    while t >= used - k {
+        let slot = t % m_cap;
+        let soff = slot * dim;
+        let yoff = (m_cap + slot) * dim;
+        var sq = 0.0;
+        j = 0;
+        while j < dim { sq = sq + hist[soff + j] * q[j]; j = j + 1; }
+        let a = rho[slot] * sq;
+        alpha[slot] = a;
+        j = 0;
+        while j < dim { q[j] = q[j] - a * hist[yoff + j]; j = j + 1; }
+        t = t - 1;
+    }
+    let gamma = _lb_gamma(hist, dim, m_cap, used);
+    j = 0;
+    while j < dim { dir[j] = gamma * q[j]; j = j + 1; }
+    t = used - k;
+    while t < used {
+        let slot = t % m_cap;
+        let soff = slot * dim;
+        let yoff = (m_cap + slot) * dim;
+        var yr = 0.0;
+        j = 0;
+        while j < dim { yr = yr + hist[yoff + j] * dir[j]; j = j + 1; }
+        let b = rho[slot] * yr;
+        j = 0;
+        while j < dim { dir[j] = dir[j] + hist[soff + j] * (alpha[slot] - b); j = j + 1; }
+        t = t + 1;
+    }
+    j = 0;
+    while j < dim { dir[j] = -dir[j]; j = j + 1; }
+}
+
+fn _lb_push_hist(hist: var Vec[Float], rho: var Vec[Float], s_vec: borrow Vec[Float], y_vec: borrow Vec[Float], meta: var Vec[Int]) {
+    let dim = meta[0];
+    let m_cap = meta[1];
+    let sy = _lb_dot(s_vec, y_vec, dim);
+    let ss = _lb_dot(s_vec, s_vec, dim);
+    let yy = _lb_dot(y_vec, y_vec, dim);
+    if sy > 1e-12 * sqrt(ss) * sqrt(yy) {
+        let slot = meta[2] % m_cap;
+        let soff = slot * dim;
+        let yoff = (m_cap + slot) * dim;
+        var j = 0;
+        while j < dim {
+            hist[soff + j] = s_vec[j];
+            hist[yoff + j] = y_vec[j];
+            j = j + 1;
+        }
+        rho[slot] = 1.0 / sy;
+        meta[2] = meta[2] + 1;
+    }
+}
+
+fn _lb_armijo(ds: borrow _LbSet, cfg: _LbCfg, state: borrow Vec[Float], theta: var Vec[Float], dir: borrow Vec[Float], gnew: var Vec[Float]): Float {
+    let dim = vec_len(theta);
+    var cand = _lb_zeros(dim);
+    var step = 1.0;
+    var k = 0;
+    while k < 20 {
+        var j = 0;
+        while j < dim { cand[j] = theta[j] + step * dir[j]; j = j + 1; }
+        let l1 = _lb_eval(cand, ds, cfg, gnew);
+        if _lb_finite(l1) && l1 <= state[0] + 1e-4 * step * state[1] {
+            j = 0;
+            while j < dim { theta[j] = cand[j]; j = j + 1; }
+            return step;
+        }
+        step = step * 0.5;
+        k = k + 1;
+    }
+    0.0
+}
+
+fn _lb_run(ds: borrow _LbSet, cfg: _LbCfg): Vec[Float] {
+    let dim = if cfg.kind == 2 { cfg.nf + 2 } else { cfg.nf + 1 };
+    var theta = _lb_zeros(dim);
+    var grad = _lb_zeros(dim);
+    var gnew = _lb_zeros(dim);
+    var dir = _lb_zeros(dim);
+    var s_vec = _lb_zeros(dim);
+    var y_vec = _lb_zeros(dim);
+    var hist = _lb_zeros(2 * cfg.history * dim);
+    var rho = _lb_zeros(cfg.history);
+    var meta: Vec[Int] = [dim, cfg.history, 0];
+    var state: Vec[Float] = [0.0, 0.0];
+    var loss = _lb_eval(theta, ds, cfg, grad);
+    var it = 0;
+    while it < cfg.max_iters {
+        if sqrt(_lb_dot(grad, grad, dim)) <= 1e-7 { break; }
+        _lb_two_loop(grad, hist, rho, meta, dir);
+        var dg = _lb_dot(dir, grad, dim);
+        if dg >= 0.0 {
+            var j = 0;
+            while j < dim { dir[j] = -grad[j]; j = j + 1; }
+            meta[2] = 0;
+            dg = -_lb_dot(grad, grad, dim);
+        }
+        state[0] = loss;
+        state[1] = dg;
+        let step = _lb_armijo(ds, cfg, state, theta, dir, gnew);
+        if step <= 0.0 { break; }
+        var j = 0;
+        while j < dim {
+            s_vec[j] = step * dir[j];
+            y_vec[j] = gnew[j] - grad[j];
+            grad[j] = gnew[j];
+            j = j + 1;
+        }
+        loss = _lb_eval(theta, ds, cfg, grad);
+        _lb_push_hist(hist, rho, s_vec, y_vec, meta);
+        it = it + 1;
+    }
+    theta
+}

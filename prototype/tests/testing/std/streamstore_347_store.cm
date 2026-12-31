@@ -1,0 +1,595 @@
+// Lane 347 (B-987 second part): the store operations of std/streamstore.cm on small files: the directory lock, the sink and its
+// cursor (ss_emit), the snapshot write (ss_snapshot), recovery on a hand-made state (ss_recover) and the input check on a file.
+// The interpreter uses in-memory files, C real files under /tmp/ss347_st_*; every test has its own directory.
+import std.streamstore;
+import std.stream;
+import std.data;
+import std.io;
+
+fn cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 8, sweep_every: 8, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5, cooldown_ms: 60000 }
+}
+
+fn put_file(path: Str, b: borrow Bytes) with Disk {
+    match file_create(path) {
+        Ok(f) => {
+            discard file_append(f, b, 0, bytes_len(b));
+            discard f.close();
+        },
+        Err(_) => print("put_file failed"),
+    }
+}
+
+fn get_file(path: Str): Bytes with Disk {
+    match io_file_size_path(path) {
+        Ok(n) => {
+            if n == 0 { return bytes_new(0); }
+            match io_file_read_path(path, n) { Ok(b) => b, Err(_) => bytes_new(0) }
+        },
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn fresh(dir: Str): SsDir with Disk {
+    let d = ss_dir(dir);
+    discard dir_create(dir);
+    discard file_unlink(d.slot0);
+    discard file_unlink(d.slot1);
+    // no `<slot>.tmp` unlink: a Str built here by `+` is never freed in C (B-700, DECISIONS 117.47 admits only Str values made by
+    // std code), and file_replace truncates and reuses a leftover temporary (R-IO-10)
+    discard file_unlink(d.sink);
+    d
+}
+
+fn rec(w: var Bytes, off: Int, digest: Int, kind: Int) {
+    bytes_clear(w);
+    ss_rec_put(w, kind, 0, off, digest, 7, 1000 + off, 500, 60, 1);
+}
+
+// Opens the sink, runs `body`-like steps through the pieces below; each test closes the file itself.
+
+test "ss_dir builds the four paths once" {
+    let d = ss_dir("/tmp/ss347_st_paths");
+    check d.dir == "/tmp/ss347_st_paths";
+    check d.slot0 == "/tmp/ss347_st_paths/snapshot.0";
+    check d.slot1 == "/tmp/ss347_st_paths/snapshot.1";
+    check d.sink == "/tmp/ss347_st_paths/sink.log";
+}
+
+test "the error codes are 2, 3, 4, 5, 6 and 7" {
+    check ss_err_code(SsErr::BadConfig) == 2;
+    check ss_err_code(SsErr::TailTooLarge) == 3;
+    check ss_err_code(SsErr::SinkCorrupt) == 4;
+    check ss_err_code(SsErr::Conflict) == 5;
+    check ss_err_code(SsErr::InputChanged) == 6;
+    check ss_err_code(SsErr::Io) == 7;
+}
+
+test "the directory lock is exclusive and is released by close" {
+    let d = fresh("/tmp/ss347_st_lock");
+    match ss_lock(d) {
+        Ok(a) => {
+            check lock_refused(d);
+            discard a.close();
+            check !lock_refused(d);
+        },
+        Err(_) => { check false; },
+    }
+}
+
+fn lock_refused(d: borrow SsDir): Bool with Disk {
+    match ss_lock(d) {
+        Ok(b) => {
+            discard b.close();
+            false
+        },
+        Err(e) => ss_err_code(e) == 7,
+    }
+}
+
+test "ss_sink_open creates the directory and the empty sink and ss_sink_sync answers Ok" {
+    let d = ss_dir("/tmp/ss347_st_open/deep");
+    discard file_unlink(d.sink);
+    match ss_sink_open(d) {
+        Ok(f) => {
+            match ss_sink_sync(f) {
+                Ok(_) => { check true; },
+                Err(_) => { check false; },
+            }
+            check sync_ok(f);
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+    check bytes_len(get_file(d.sink)) == 0;
+}
+
+fn sync_ok(f: borrow File): Bool with Disk {
+    match ss_sink_sync(f) { Ok(_) => true, Err(_) => false }
+}
+
+fn emit_one(d: borrow SsDir, ctl: var Bytes, tail: borrow Bytes, off: Int, digest: Int): Int with Disk {
+    var w = bytes_with_cap(80);
+    rec(w, off, digest, 1);
+    match ss_sink_open(d) {
+        Ok(f) => {
+            let r = ss_emit(f, ctl, tail, w);
+            discard f.close();
+            r
+        },
+        Err(_) => 0 - 9,
+    }
+}
+
+test "ss_emit appends when nothing is pending, skips an equal pending record, and stops on a different one" {
+    let d = fresh("/tmp/ss347_st_emit");
+    var ctl = ss_ctl_new();
+    let none = bytes_new(0);
+    check emit_one(d, ctl, none, 10, 5) == 1;
+    check emit_one(d, ctl, none, 20, 5) == 1;
+    check bytes_len(get_file(d.sink)) == 160;
+    check ss_count(ctl) == 2;
+    // a pending list of the two records already written: replaying them is skipped, a third is appended
+    var tail = bytes_with_cap(160);
+    ss_rec_put(tail, 1, 0, 10, 5, 7, 1010, 500, 60, 1);
+    ss_rec_put(tail, 1, 0, 20, 5, 7, 1020, 500, 60, 1);
+    var c2 = ss_ctl_new();
+    bytes_put_be(c2, 8, 8, 2);
+    check emit_one(d, c2, tail, 10, 5) == 0;
+    check emit_one(d, c2, tail, 20, 5) == 0;
+    check ss_ctl_get(c2, 4) == 2;
+    check emit_one(d, c2, tail, 30, 5) == 1;
+    check bytes_len(get_file(d.sink)) == 240;
+    check ss_count(c2) == 3;
+    // a different record where a pending one is expected is a conflict and changes nothing
+    var c3 = ss_ctl_new();
+    bytes_put_be(c3, 8, 8, 2);
+    let before = get_file(d.sink);
+    check emit_one(d, c3, tail, 11, 5) == 0 - 1;
+    check ss_ctl_get(c3, 2) == 0;
+    check get_file(d.sink) == before;
+}
+
+test "ss_emit passes over pending records of another rule-set digest and never changes them" {
+    let d = fresh("/tmp/ss347_st_digest");
+    var tail = bytes_with_cap(240);
+    ss_rec_put(tail, 1, 0, 10, 99, 7, 1010, 500, 60, 1);
+    ss_rec_put(tail, 1, 0, 10, 5, 7, 1010, 500, 60, 1);
+    ss_rec_put(tail, 1, 0, 20, 99, 7, 1020, 500, 60, 1);
+    var ctl = ss_ctl_new();
+    bytes_put_be(ctl, 8, 8, 3);
+    check emit_one(d, ctl, tail, 10, 5) == 0;
+    check ss_ctl_get(ctl, 2) == 2;
+    // nothing of digest 5 is left: the next record is appended and the pending record of digest 99 stays unmatched
+    check emit_one(d, ctl, tail, 20, 5) == 1;
+    check ss_ctl_get(ctl, 3) == 1;
+}
+
+test "ss_emit refuses a record that is not 80 bytes" {
+    let d = fresh("/tmp/ss347_st_short");
+    var ctl = ss_ctl_new();
+    var bad = bytes_new(79);
+    match ss_sink_open(d) {
+        Ok(f) => {
+            check ss_emit(f, ctl, bytes_new(0), bad) == 0 - 2;
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+}
+
+fn snap_to(d: borrow SsDir, ctl: var Bytes, st: borrow Bytes, resume: Int): Int with Disk {
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    match ss_sink_open(d) {
+        Ok(f) => {
+            let r = match ss_snapshot(d, f, ctl, frame, st, 0, resume, 77, 4242, 99) { Ok(g) => g, Err(_) => 0 - 1 };
+            discard f.close();
+            r
+        },
+        Err(_) => 0 - 2,
+    }
+}
+
+test "ss_snapshot writes the generations to the two slots alternately and counts the generation up" {
+    let d = fresh("/tmp/ss347_st_snap");
+    var ctl = ss_ctl_new();
+    var st = bytes_new(100);
+    bytes_put_be(st, 0, 8, 1);
+    check snap_to(d, ctl, st, 100) == 0;
+    check ss_ctl_get(ctl, 5) == 1;
+    bytes_put_be(st, 0, 8, 2);
+    check snap_to(d, ctl, st, 200) == 1;
+    bytes_put_be(st, 0, 8, 3);
+    check snap_to(d, ctl, st, 300) == 2;
+    match ss_snap_decode(get_file(d.slot0), 4242) {
+        Some(s) => { check s.gen == 2; check s.resume == 300; check s.input_chk == 77; check s.rule_digest == 99; check s.nrec == 0; },
+        None => { check false; },
+    }
+    match ss_snap_decode(get_file(d.slot1), 4242) {
+        Some(s) => { check s.gen == 1; check s.resume == 200; },
+        None => { check false; },
+    }
+}
+
+test "ss_snapshot refuses a frame buffer that is too small and writes nothing" {
+    let d = fresh("/tmp/ss347_st_small");
+    var ctl = ss_ctl_new();
+    var st = bytes_new(100);
+    var frame = bytes_with_cap(150);
+    match ss_sink_open(d) {
+        Ok(f) => {
+            match ss_snapshot(d, f, ctl, frame, st, 0, 1, 1, 1, 1) {
+                Ok(_) => { check false; },
+                Err(e) => { check ss_err_code(e) == 2; },
+            }
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+    check bytes_len(get_file(d.slot0)) == 0;
+}
+
+fn recover_on(d: borrow SsDir, inp: Str, st: var Bytes, tail: var Bytes, ctl: var Bytes, rule: Int): Int with Disk {
+    match ss_sink_open(d) {
+        Ok(f) => {
+            let cfgd = ss_cfg_digest(st);
+            let code = match ss_recover(d, f, inp, cfgd, rule, st, tail, ctl) {
+                Ok(r) => {
+                    if r.cold { 1000 + r.npend } else { 10 * r.slot + r.npend }
+                },
+                Err(e) => 100 + ss_err_code(e),
+            };
+            discard f.close();
+            code
+        },
+        Err(_) => 0 - 2,
+    }
+}
+
+test "ss_recover on an empty directory is a cold start with generation 0 and nothing pending" {
+    let d = fresh("/tmp/ss347_st_cold");
+    var st = se_new(cfg());
+    var tail = bytes_with_cap(800);
+    var ctl = ss_ctl_new();
+    check recover_on(d, "/tmp/ss347_st_cold.in", st, tail, ctl, 5) == 1000;
+    check ss_ctl_get(ctl, 5) == 0;
+    check ss_count(ctl) == 0;
+    // the same call written in the test body
+    var st2 = se_new(cfg());
+    var ctl2 = ss_ctl_new();
+    match ss_sink_open(d) {
+        Ok(f) => {
+            let cfgd = ss_cfg_digest(st2);
+            match ss_recover(d, f, "/tmp/ss347_st_cold.in", cfgd, 5, st2, tail, ctl2) {
+                Ok(r) => { check r.cold; check r.gen == 0; check r.resume == 0; check r.slot == 0; check r.npend == 0; check !r.torn; },
+                Err(_) => { check false; },
+            }
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+}
+
+test "ss_recover picks the newest slot, loads its state, reads the records after it and counts the generation on" {
+    let d = fresh("/tmp/ss347_st_pick");
+    put_file("/tmp/ss347_st_pick.in", bytes_from_str("1,1000,5\n2,1001,5\n3,1002,5\n"));
+    let c = cfg();
+    var st = se_new(c);
+    discard se_apply(c, st, Ev { key: 1, ts: 1000, amount: 5 }, 9);
+    let rule = 5;
+    // five records in the sink; a snapshot after the second one at resume 9, a newer one after the fourth at resume 9 as well
+    var w = bytes_with_cap(400);
+    var i = 0;
+    while i < 5 {
+        ss_rec_put(w, 1, 0, 10 * i, rule, 7, 1000 + i, 500, 60, 1);
+        i = i + 1;
+    }
+    put_file(d.sink, w);
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    var f0 = bytes_with_cap(bytes_len(st) + 96);
+    let chk = ss_input_check(bytes_from_str("1,1000,5\n2,1001,5\n3,1002,5\n"), 9);
+    ss_snap_encode(f0, st, 0, 4, 9, chk, ss_cfg_digest(st), rule, 2);
+    put_file(d.slot0, f0);
+    ss_snap_encode(frame, st, 0, 5, 9, chk, ss_cfg_digest(st), rule, 4);
+    put_file(d.slot1, frame);
+    var fresh_st = se_new(c);
+    var tail = bytes_with_cap(800);
+    var ctl = ss_ctl_new();
+    // slot 2 (snapshot.1, generation 5, 4 records) wins; one record is pending; the next generation is 6
+    check recover_on(d, "/tmp/ss347_st_pick.in", fresh_st, tail, ctl, rule) == 21;
+    check ss_ctl_get(ctl, 5) == 6;
+    check ss_ctl_get(ctl, 0) == 4;
+    check ss_ctl_get(ctl, 1) == 1;
+    check fresh_st == st;
+    check bytes_len(tail) == 80;
+    // a different rule-set digest ignores both slots: cold start, all five records pending
+    var s3 = se_new(c);
+    var t3 = bytes_with_cap(800);
+    var c3 = ss_ctl_new();
+    check recover_on(d, "/tmp/ss347_st_pick.in", s3, t3, c3, 6) == 1005;
+    check ss_ctl_get(c3, 5) == 6;
+    // fewer valid records than the newest snapshot counts: the older slot is used
+    truncate_sink(d, 3);
+    var s4 = se_new(c);
+    var t4 = bytes_with_cap(800);
+    var c4 = ss_ctl_new();
+    check recover_on(d, "/tmp/ss347_st_pick.in", s4, t4, c4, rule) == 11;
+}
+
+fn truncate_sink(d: borrow SsDir, records: Int) with Disk {
+    match file_open_append(d.sink) {
+        Ok(f) => {
+            discard file_truncate(f, records * 80);
+            discard f.close();
+        },
+        Err(_) => {},
+    }
+}
+
+test "ss_recover answers input changed when the window before the resume point differs, and a missing input is the same" {
+    let d = fresh("/tmp/ss347_st_input");
+    put_file("/tmp/ss347_st_input.in", bytes_from_str("1,1000,5\n2,1001,5\n"));
+    let c = cfg();
+    var st = se_new(c);
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    ss_snap_encode(frame, st, 0, 0, 9, ss_input_check(bytes_from_str("1,1000,5\n2,1001,5\n"), 9), ss_cfg_digest(st), 5, 0);
+    put_file(d.slot0, frame);
+    put_file(d.sink, bytes_new(0));
+    var s1 = se_new(c);
+    var t1 = bytes_with_cap(80);
+    var c1 = ss_ctl_new();
+    check recover_on(d, "/tmp/ss347_st_input.in", s1, t1, c1, 5) == 10;
+    put_file("/tmp/ss347_st_input.in", bytes_from_str("1,1000,6\n2,1001,5\n"));
+    var s2 = se_new(c);
+    var c2 = ss_ctl_new();
+    check recover_on(d, "/tmp/ss347_st_input.in", s2, t1, c2, 5) == 106;
+    var s3 = se_new(c);
+    var c3 = ss_ctl_new();
+    check recover_on(d, "/tmp/ss347_st_input_missing.in", s3, t1, c3, 5) == 106;
+}
+
+test "ss_recover refuses a state buffer that is too small for the snapshot (bad configuration) and a pending list that does not fit" {
+    let d = fresh("/tmp/ss347_st_fit");
+    put_file("/tmp/ss347_st_fit.in", bytes_from_str("1,1000,5\n"));
+    let c = cfg();
+    var st = se_new(c);
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    let chk = ss_input_check(bytes_from_str("1,1000,5\n"), 9);
+    ss_snap_encode(frame, st, 0, 0, 9, chk, ss_cfg_digest(st), 5, 0);
+    put_file(d.slot0, frame);
+    var w = bytes_with_cap(400);
+    var i = 0;
+    while i < 5 {
+        ss_rec_put(w, 1, 0, i, 5, 7, 1, 1, 1, 1);
+        i = i + 1;
+    }
+    put_file(d.sink, w);
+    var tail = bytes_with_cap(240);
+    var s1 = se_new(c);
+    var c1 = ss_ctl_new();
+    // 5 records after a snapshot that counts 0 do not fit 3 records of room
+    check recover_on(d, "/tmp/ss347_st_fit.in", s1, tail, c1, 5) == 103;
+    var big = bytes_with_cap(800);
+    var small_state = bytes_new(300);
+    var c2 = ss_ctl_new();
+    // a state buffer smaller than the snapshot's state: the configuration digest of a 300-byte buffer is -1, so the slot is not even a candidate
+    check recover_on(d, "/tmp/ss347_st_fit.in", small_state, big, c2, 5) == 1005;
+}
+
+test "ss_input_check_file equals ss_input_check over the same bytes and answers -1 beyond the end of the file" {
+    var b = bytes_with_cap(2000);
+    var i = 0;
+    while i < 1000 {
+        bytes_push_be(b, 1, 48 + (i * 7) % 10);
+        i = i + 1;
+    }
+    put_file("/tmp/ss347_st_chk.in", b);
+    var scr = bytes_with_cap(256);
+    check chk(scr, 1000) == ss_input_check(b, 1000);
+    check chk(scr, 700) == ss_input_check(b, 700);
+    check chk(scr, 100) == ss_input_check(b, 100);
+    check chk(scr, 0) == ss_input_check(b, 0);
+    check chk(scr, 1001) == 0 - 1;
+    var small = bytes_with_cap(10);
+    check chk_code(small, 5) == 7;
+    match ss_input_check_file("/tmp/ss347_st_chk.in", 700, scr) {
+        Ok(v) => { check v == ss_input_check(b, 700); },
+        Err(_) => { check false; },
+    }
+}
+
+fn chk(scr: var Bytes, pos: Int): Int with Disk {
+    match ss_input_check_file("/tmp/ss347_st_chk.in", pos, scr) { Ok(v) => v, Err(_) => 0 - 5 }
+}
+
+fn chk_code(scr: var Bytes, pos: Int): Int with Disk {
+    match ss_input_check_file("/tmp/ss347_st_chk.in", pos, scr) { Ok(_) => 0, Err(e) => ss_err_code(e) }
+}
+
+// A second snapshot after a recovery stores base + matched + appended (validator note 1). Returns the count the snapshot stored.
+fn second_snapshot_count(d: borrow SsDir, inp: Str): Int with Disk {
+    let c = cfg();
+    var st = se_new(c);
+    var tail = bytes_with_cap(800);
+    var ctl = ss_ctl_new();
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    var w = bytes_with_cap(80);
+    match ss_sink_open(d) {
+        Err(_) => 0 - 1,
+        Ok(f) => {
+            let cfgd = ss_cfg_digest(st);
+            var out = 0 - 2;
+            match ss_recover(d, f, inp, cfgd, 5, st, tail, ctl) {
+                Err(_) => { out = 0 - 3; },
+                Ok(r) => {
+                    // the first three pending records come again (skipped), then one new record is appended
+                    var i = 0;
+                    while i < 4 {
+                        bytes_clear(w);
+                        ss_rec_put(w, 1, 0, 10 * (2 + i), 5, 7, 1000 + 2 + i, 500, 60, 1);
+                        discard ss_emit(f, ctl, tail, w);
+                        i = i + 1;
+                    }
+                    match ss_snapshot(d, f, ctl, frame, st, 0, 9, ss_input_check(bytes_from_str("1,1000,5\n"), 9), cfgd, 5) {
+                        Ok(_) => { out = ss_count(ctl); },
+                        Err(_) => { out = 0 - 4; },
+                    }
+                },
+            }
+            discard f.close();
+            out
+        },
+    }
+}
+
+test "a snapshot taken after a recovery stores the base plus the matched and the appended records" {
+    let d = fresh("/tmp/ss347_st_second");
+    put_file("/tmp/ss347_st_second.in", bytes_from_str("1,1000,5\n"));
+    let c = cfg();
+    var st = se_new(c);
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    ss_snap_encode(frame, st, 0, 0, 9, ss_input_check(bytes_from_str("1,1000,5\n"), 9), ss_cfg_digest(st), 5, 2);
+    put_file(d.slot0, frame);
+    var w = bytes_with_cap(400);
+    var i = 0;
+    while i < 5 {
+        ss_rec_put(w, 1, 0, 10 * i, 5, 7, 1000 + i, 500, 60, 1);
+        i = i + 1;
+    }
+    put_file(d.sink, w);
+    // base 2, three pending (offsets 20, 30, 40), the loop emits offsets 20, 30, 40 (skipped) and 50 (appended): 2 + 3 + 1 = 6
+    check second_snapshot_count(d, "/tmp/ss347_st_second.in") == 6;
+    check bytes_len(get_file(d.sink)) == 6 * 80;
+    match ss_snap_decode(get_file(d.slot1), ss_cfg_digest(se_new(c))) {
+        Some(s) => { check s.nrec == 6; check s.gen == 1; },
+        None => { check false; },
+    }
+}
+
+test "a complete bad last frame is truncated at recovery, the snapshot that counted it is not used, the older slot is" {
+    let d = fresh("/tmp/ss347_st_badlast");
+    put_file("/tmp/ss347_st_badlast.in", bytes_from_str("1,1000,5\n"));
+    let c = cfg();
+    var st = se_new(c);
+    let chk = ss_input_check(bytes_from_str("1,1000,5\n"), 9);
+    var f0 = bytes_with_cap(bytes_len(st) + 96);
+    ss_snap_encode(f0, st, 0, 1, 9, chk, ss_cfg_digest(st), 5, 4);
+    put_file(d.slot0, f0);
+    var f1 = bytes_with_cap(bytes_len(st) + 96);
+    ss_snap_encode(f1, st, 0, 2, 9, chk, ss_cfg_digest(st), 5, 10);
+    put_file(d.slot1, f1);
+    var w = bytes_with_cap(800);
+    var i = 0;
+    while i < 10 {
+        ss_rec_put(w, 1, 0, 10 * i, 5, 7, 1000 + i, 500, 60, 1);
+        i = i + 1;
+    }
+    bytes_put_be(w, 80 * 9 + 30, 1, widen(bytes_get(w, 80 * 9 + 30)) ^ 1);
+    put_file(d.sink, w);
+    var fresh_st = se_new(c);
+    var tail = bytes_with_cap(800);
+    var ctl = ss_ctl_new();
+    // slot 1 means snapshot.0 (generation 1, 4 records); 9 valid records, so 5 are pending
+    check recover_on(d, "/tmp/ss347_st_badlast.in", fresh_st, tail, ctl, 5) == 15;
+    check bytes_len(get_file(d.sink)) == 9 * 80;
+    check ss_ctl_get(ctl, 5) == 3;
+}
+
+test "B-2323: ss_emit rejects malformed 80-byte frames without bricking sink.log and ss_snap_state/load validate bounds" {
+    let d = fresh("/tmp/ss2323_emit_bounds");
+    var ctl = ss_ctl_new();
+    let empty_tail = bytes_new(0);
+    let bad80 = bytes_new(80);
+    var good = bytes_with_cap(80);
+    ss_rec_put(good, 1, 0, 10, 5, 7, 1000, 50, 60, 1);
+    match ss_sink_open(d) {
+        Ok(f) => {
+            check ss_emit(f, ctl, empty_tail, bad80) == 0 - 2;
+            check bytes_len(get_file(d.sink)) == 0;
+            check ss_emit(f, ctl, empty_tail, good) == 1;
+            check bytes_len(get_file(d.sink)) == 80;
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+    let oob = SsSnap { gen: 0, partition: 0, resume: 0, input_chk: 0, cfg_digest: 0, rule_digest: 0, nrec: 0, state_off: 10, state_len: 10 };
+    check bytes_len(ss_snap_state(bytes_new(0), oob)) == 0;
+    let neg = SsSnap { gen: 0, partition: 0, resume: 0, input_chk: 0, cfg_digest: 0, rule_digest: 0, nrec: 0, state_off: 0 - 1, state_len: 4 };
+    check bytes_len(ss_snap_state(bytes_new(8), neg)) == 0;
+    var dst = bytes_with_cap(64);
+    bytes_push_be(dst, 8, 999);
+    check !ss_snap_load(bytes_new(0), oob, dst);
+    check bytes_len(dst) == 8 && bytes_get_be(dst, 0, 8) == 999;
+}
+
+test "B-2322: ss_cfg_digest binds keyed engines, ss_snapshot omits plaintext key, and ss_recover prevents unkeyed downgrade" {
+    let c = cfg();
+    let k1 = SeKey { a1: 123456789, a2: 987654321, b: 55555555 };
+    let k2 = SeKey { a1: 1500000007, a2: 31337, b: 2000000011 };
+    let u = se_new(c);
+    var st1 = se_new_keyed(c, k1);
+    let st2 = se_new_keyed(c, k2);
+    check ss_cfg_digest(u) != ss_cfg_digest(st1);
+    check ss_cfg_digest(st1) != ss_cfg_digest(st2);
+
+    let inp = "/tmp/ss2322_keyed.in";
+    let in_bytes = bytes_from_str("1,1000,5\n");
+    put_file(inp, in_bytes);
+    let chk = ss_input_check(in_bytes, 9);
+    let rule = ss_rule_digest(c);
+
+    // 1. Keyed snapshot writes 0s in slots 29..31 on disk and recovers cleanly with the same key
+    let d1 = fresh("/tmp/ss2322_k1");
+    discard se_apply(c, st1, Ev { key: 1, ts: 1000, amount: 5 }, 9);
+    var ctl1 = ss_ctl_new();
+    var frame1 = bytes_with_cap(bytes_len(st1) + 128);
+    match ss_sink_open(d1) {
+        Ok(f) => {
+            match ss_snapshot(d1, f, ctl1, frame1, st1, 0, 9, chk, ss_cfg_digest(st1), rule) {
+                Ok(_) => { check true; },
+                Err(_) => { check false; },
+            }
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+    let disk1 = get_file(d1.slot0);
+    check bytes_len(disk1) >= 344;
+    check bytes_get_be(disk1, 320, 8) == 0;
+    check bytes_get_be(disk1, 328, 8) == 0;
+    check bytes_get_be(disk1, 336, 8) == 0;
+
+    var st1_rec = se_new_keyed(c, k1);
+    var tail1 = bytes_with_cap(800);
+    var ctl1_rec = ss_ctl_new();
+    check recover_on(d1, inp, st1_rec, tail1, ctl1_rec, rule) == 10;
+    check st1_rec == st1;
+    check se_state_check(st1_rec) == 0;
+
+    // Different key cannot load k1's snapshot (stays cold, keeps k2)
+    var st2_rec = se_new_keyed(c, k2);
+    var tail2 = bytes_with_cap(800);
+    var ctl2_rec = ss_ctl_new();
+    check recover_on(d1, inp, st2_rec, tail2, ctl2_rec, rule) == 1000;
+    check bytes_get_be(st2_rec, 232, 8) == k2.a1;
+
+    // 2. Unkeyed snapshot cannot downgrade a keyed engine on recovery
+    let d2 = fresh("/tmp/ss2322_unkeyed");
+    var ctl_u = ss_ctl_new();
+    var frame_u = bytes_with_cap(bytes_len(u) + 128);
+    match ss_sink_open(d2) {
+        Ok(f) => {
+            discard ss_snapshot(d2, f, ctl_u, frame_u, u, 0, 9, chk, ss_cfg_digest(u), rule);
+            discard f.close();
+        },
+        Err(_) => { check false; },
+    }
+    var st_keyed_restart = se_new_keyed(c, k1);
+    var tail_u = bytes_with_cap(800);
+    var ctl_r = ss_ctl_new();
+    check recover_on(d2, inp, st_keyed_restart, tail_u, ctl_r, rule) == 1000;
+    check bytes_get_be(st_keyed_restart, 232, 8) == k1.a1;
+    check bytes_get_be(st_keyed_restart, 240, 8) == k1.a2;
+    check bytes_get_be(st_keyed_restart, 248, 8) == k1.b;
+}

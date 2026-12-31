@@ -1,0 +1,69 @@
+// RT2-05: Contained worker failure (`longjmp(rt_fail_jb, 1)`) inside a plain helper skips C stack cleanup,
+// permanently wedging an exclusive `dir_lock` flock and leaking arenas, Cell boxes, and Bytes buffers.
+
+struct CellHolder { c: Cell[Int], x: Int }
+
+fn plain_lock_and_crash(d: Str, zero: Int): Result[IoError, Int] with Disk {
+    with lk = dir_lock(d)? {
+        arena a budget 4096 {
+            let p = CellHolder.new_in(a, c: 123, x: 1);
+            let b = bytes_new_in(a, 128);
+            let boom = 10 / zero;
+            Ok(boom + p.c.get() + bytes_len(b) + (if true { 0 } else { 0 }))
+        }
+    }
+}
+
+fn plain_arena_crash(zero: Int): Int {
+    arena a budget 4096 {
+        let p = CellHolder.new_in(a, c: 77, x: 2);
+        let b = bytes_new_in(a, 128);
+        let boom = 10 / zero;
+        boom + p.c.get() + bytes_len(b)
+    }
+}
+
+fn lock_worker(d: Str, zero: Int): Int with Disk, Suspend {
+    yield();
+    match plain_lock_and_crash(d, zero) {
+        Ok(v) => v,
+        Err(_) => 0 - 1,
+    }
+}
+
+fn arena_worker(zero: Int): Int with Suspend {
+    yield();
+    plain_arena_crash(zero)
+}
+
+pub fn main() with Disk, Spawn, Suspend {
+    let lock_dir = arg(0);
+    let n = match parse_int(arg(1)) {
+        Ok(v) => v,
+        Err(_) => 50,
+    };
+    discard dir_create(lock_dir);
+    let hw = spawn lock_worker(lock_dir, 0);
+    yield();
+    yield();
+    discard hw;
+    // Attempt to acquire `dir_lock` in surviving `main` after the worker failed inside `with lk = dir_lock(...)`:
+    match dir_lock(lock_dir) {
+        Ok(lk2) => {
+            print("relock_after_worker_crash", "ACQUIRED");
+            discard lk2.close();
+        }
+        Err(_) => {
+            print("relock_after_worker_crash", "WEDGED_ERR");
+        }
+    }
+    var i = 0;
+    while i < n {
+        let ha = spawn arena_worker(0);
+        yield();
+        yield();
+        discard ha;
+        i = i + 1;
+    }
+    print("arena_crash_rounds", n);
+}

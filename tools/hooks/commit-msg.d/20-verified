@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""commit-msg check 20-verified (lane 804, item V5): is a Verified: trailer there?
+Observe mode: writes one log line when the trailer is missing or not in a known form, and exits 0 for every message.
+Usage: 20-verified <message file>      (git gives the path)     20-verified --self-test
+Forms (docs/spec/COMMIT_TRAILERS.md): none | verify <host> <toolchain> rules@<sha> <verdict> | pre-push <host> <verdict>, each with an optional "; note".
+Log: $CAIMAN_HOOK_LOG, else <shared git directory>/caiman/commit-msg.20-verified.log (never a tracked file)."""
+import os, re, subprocess, sys, time
+
+NAME = "20-verified"
+MODE = "observe"
+VALUE_RE = re.compile(
+    r"(?:none"
+    r"|verify [a-z0-9][a-z0-9_-]* [A-Za-z0-9][A-Za-z0-9._+-]* rules@[0-9a-f]{7,40} (?:pass|fail|not-runnable|needs-own-goal)"
+    r"|pre-push [a-z0-9][a-z0-9_-]* (?:pass|fail|not-runnable))"
+    r"(?:; .+)?")
+
+def git(*args, stdin=None):
+    p = subprocess.run(("git",) + args, input=stdin, capture_output=True, timeout=20)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+def verified_values(message):
+    """Values of the Verified trailers, located by git itself (the parser behind `git log --format=%(trailers)`)."""
+    rc, out = git("interpret-trailers", "--parse", "--no-divider", stdin=message)
+    if rc != 0:
+        raise RuntimeError("git interpret-trailers exited %d" % rc)
+    vals = []
+    for line in out.splitlines():
+        key, sep, val = line.partition(":")
+        if sep and key.strip().lower() == "verified":
+            vals.append(val.strip())
+    return vals
+
+def classify(values):
+    if not values:
+        return "missing"
+    return "ok" if any(VALUE_RE.fullmatch(v) for v in values) else "unrecognized"
+
+def merge_in_progress(git_dir):
+    return bool(git_dir) and os.path.exists(os.path.join(git_dir, "MERGE_HEAD"))
+
+def one_line(text, limit):
+    return " ".join(text.split())[:limit]
+
+def log_path():
+    p = os.environ.get("CAIMAN_HOOK_LOG")
+    if p:
+        return p
+    rc, out = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    return os.path.join(out.strip(), "caiman", "commit-msg.20-verified.log") if rc == 0 and out.strip() else None
+
+def write_log(result, subject, extra=""):
+    rc, branch = git("symbolic-ref", "--short", "-q", "HEAD")
+    branch = branch.strip() if rc == 0 and branch.strip() else "detached"
+    rc, parent = git("rev-parse", "--short=12", "-q", "--verify", "HEAD")
+    parent = parent.strip() if rc == 0 and parent.strip() else "none"
+    fields = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), NAME, MODE, result,
+              "branch=" + one_line(branch, 120), "parent=" + parent, "subject=" + one_line(subject, 100)]
+    if extra:
+        fields.append(extra)
+    line = "\t".join(fields) + "\n"
+    path = log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line.encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+    except Exception:
+        sys.stderr.write(NAME + ": could not write the log; the line was: " + line)
+    sys.stderr.write("%s (%s): Verified: trailer %s; logged, not blocked\n" % (NAME, MODE, result))
+
+def check(msg_file):
+    with open(msg_file, "rb") as f:
+        message = f.read()
+    rc, git_dir = git("rev-parse", "--path-format=absolute", "--git-dir")
+    if rc == 0 and merge_in_progress(git_dir.strip()):
+        return "merge"
+    values = verified_values(message)
+    result = classify(values)
+    if result != "ok":
+        text = message.decode("utf-8", "replace")
+        subject = next((l for l in text.splitlines() if l.strip() and not l.startswith("#")), "")
+        write_log(result, subject, "value=" + one_line(values[0], 80) if values else "")
+    return result
+
+def self_test():
+    import tempfile
+    d = tempfile.mkdtemp(prefix="verified-hook-")
+    log = os.path.join(d, "hook.log")
+    tail = "Seeded-By: the 20-verified self-test\n"
+    cases = [  # name, message, expected log lines added, expected result word in the new line
+        ("with_trailer", "docs: seeded\n\nBody.\n\nVerified: verify mac-arm64 clang rules@0123abc pass\n" + tail, 0, None),
+        ("pre_push", "docs: seeded\n\nVerified: pre-push linux-arm64-vm pass\n" + tail, 0, None),
+        ("verify_x86_64", "docs: seeded\n\nVerified: verify linux-x86_64 gcc rules@0123abc pass\n" + tail, 0, None),
+        ("pre_push_x86_64", "docs: seeded\n\nVerified: pre-push windows-x86_64 pass\n" + tail, 0, None),
+        ("none", "docs: seeded\n\nBody.\n\nVerified: none\n" + tail, 0, None),
+        ("none_with_note", "docs: seeded\n\nVerified: none; the base has no verify rules\n" + tail, 0, None),
+        ("without", "docs: seeded message without the trailer\n\nBody.\n\n" + tail, 1, "missing"),
+        ("subject_only", "docs: seeded\n", 1, "missing"),
+        ("not_last_paragraph", "docs: seeded\n\nVerified: none\n\nMore body.\n\n" + tail, 1, "missing"),
+        ("unknown_form", "docs: seeded\n\nVerified: looks fine to me\n" + tail, 1, "unrecognized"),
+        ("in_comment_only", "docs: seeded\n\nBody.\n\n# Verified: none\n", 1, "missing"),
+        ("above_comments", "docs: seeded\n\nVerified: none\n" + tail + "\n# Please enter the commit message\n# ------------------------ >8 ------------------------\ndiff --git a/x b/x\n+Verified: fake\n", 0, None),
+        ("empty", "", 1, "missing"),
+    ]
+    env = dict(os.environ, CAIMAN_HOOK_LOG=log)
+    bad = 0
+    for name, msg, want_lines, want_word in cases:
+        path = os.path.join(d, name + ".msg")
+        with open(path, "w") as f:
+            f.write(msg)
+        before = open(log).read().splitlines() if os.path.exists(log) else []
+        p = subprocess.run([sys.executable, os.path.abspath(__file__), path], env=env, capture_output=True, timeout=60)
+        after = open(log).read().splitlines() if os.path.exists(log) else []
+        new = after[len(before):]
+        ok = p.returncode == 0 and len(new) == want_lines and (want_word is None or new[0].split("\t")[3] == want_word)
+        print("%s %s (exit %d, %d log line%s)" % ("ok  " if ok else "FAIL", name, p.returncode, len(new), "" if len(new) == 1 else "s"))
+        bad += not ok
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), os.path.join(d, "no-such-file")], env=env, capture_output=True, timeout=60)
+    ok = p.returncode == 0
+    print("%s missing_message_file (exit %d)" % ("ok  " if ok else "FAIL", p.returncode)); bad += not ok
+    p = subprocess.run([sys.executable, os.path.abspath(__file__)], env=env, capture_output=True, timeout=60)
+    ok = p.returncode == 0
+    print("%s no_argument (exit %d)" % ("ok  " if ok else "FAIL", p.returncode)); bad += not ok
+    md = os.path.join(d, "gitdir"); os.makedirs(md); open(os.path.join(md, "MERGE_HEAD"), "w").close()
+    ok = merge_in_progress(md) and not merge_in_progress(d)
+    print("%s merge_in_progress" % ("ok  " if ok else "FAIL")); bad += not ok
+    print("log lines kept in %s" % log)
+    print("20-verified self-test: %s" % ("PASS" if not bad else "FAIL (%d)" % bad))
+    return 1 if bad else 0
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(self_test())
+    try:
+        if len(sys.argv) != 2:
+            write_log("error", "", "value=usage: 20-verified <message file>")
+        else:
+            check(sys.argv[1])
+    except BaseException as e:  # observe mode: nothing may block a commit
+        try:
+            write_log("error", "", "value=" + one_line(repr(e), 120))
+        except BaseException:
+            pass
+    sys.exit(0)

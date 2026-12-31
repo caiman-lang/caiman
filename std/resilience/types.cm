@@ -1,0 +1,145 @@
+// std/resilience/types.cm: Shared error types, opaque idempotency witness, and zero-alloc HTTP mapping (B-2476).
+
+enum ResilienceErr {
+    RateLimited(Int),
+    BreakerOpen(Int),
+    HalfOpenFull,
+    Overloaded(Int),
+    BulkheadFull(Int),
+    TableFull,
+    HedgeAborted,
+    InvalidConfig,
+    ClockOverflow,
+}
+
+impl Error for ResilienceErr {
+    code: "E_RESILIENCE",
+    retryable: true,
+    personal: false,
+}
+
+enum BreakerErr {
+    AlreadyClosed,
+    Unwound,
+}
+
+impl Error for BreakerErr {
+    code: "E_BREAKER",
+    retryable: true,
+    personal: false,
+}
+
+impl Convert[BreakerErr, ResilienceErr] for BreakerErr {
+    fn convert(self): ResilienceErr {
+        match self {
+            BreakerErr::AlreadyClosed => ResilienceErr::InvalidConfig,
+            BreakerErr::Unwound => ResilienceErr::HalfOpenFull,
+        }
+    }
+}
+
+struct IdempotentReadWitness {
+    digest: Int,
+}
+
+fn _ceil_div_min1(val: Int, unit: Int): Int {
+    if val <= 0 {
+        return 1;
+    }
+    let q = val / unit;
+    let r = val % unit;
+    let s = if r > 0 { q + 1 } else { q };
+    if s < 1 { 1 } else { s }
+}
+
+/// core: id=std.resilience.hedge_read_witness cost=O1 alloc=no syscalls=0 hot=none tune=deterministic 64-bit request digest
+idempotent pub fn hedge_read_witness(req: borrow Bytes): IdempotentReadWitness {
+    IdempotentReadWitness { digest: bytes_hash64(req, 0, bytes_len(req)) }
+}
+
+/// core: id=std.resilience.hedge_witness_digest cost=O1 alloc=no syscalls=0 hot=none tune=reads opaque IdempotentReadWitness digest
+pub fn hedge_witness_digest(w: borrow IdempotentReadWitness): Int {
+    w.digest
+}
+
+/// core: id=std.resilience.resilience_http_status cost=O1 alloc=no syscalls=0 hot=none tune=zero-alloc HTTP status mapping
+pub fn resilience_http_status(err: ResilienceErr): Int {
+    match err {
+        ResilienceErr::RateLimited(_) => 429,
+        ResilienceErr::Overloaded(_) => 503,
+        ResilienceErr::BulkheadFull(_) => 503,
+        ResilienceErr::BreakerOpen(_) => 503,
+        ResilienceErr::HalfOpenFull => 503,
+        ResilienceErr::TableFull => 503,
+        ResilienceErr::InvalidConfig => 400,
+        ResilienceErr::HedgeAborted => 500,
+        ResilienceErr::ClockOverflow => 500,
+    }
+}
+
+/// core: id=std.resilience.resilience_retry_after_sec cost=O1 alloc=no syscalls=0 hot=none tune=overflow-safe ceil seconds mapping
+pub fn resilience_retry_after_sec(err: ResilienceErr): Int {
+    match err {
+        ResilienceErr::RateLimited(ns) => _ceil_div_min1(ns, 1000000000),
+        ResilienceErr::BreakerOpen(ns) => _ceil_div_min1(ns, 1000000000),
+        ResilienceErr::Overloaded(ms) => _ceil_div_min1(ms, 1000),
+        ResilienceErr::BulkheadFull(ms) => _ceil_div_min1(ms, 1000),
+        ResilienceErr::HalfOpenFull => 1,
+        ResilienceErr::TableFull => 1,
+        ResilienceErr::HedgeAborted => 1,
+        ResilienceErr::InvalidConfig => 1,
+        ResilienceErr::ClockOverflow => 1,
+    }
+}
+
+examples resilience_http_status {
+    (ResilienceErr::RateLimited(100)) => 429;
+    (ResilienceErr::Overloaded(50)) => 503;
+    (ResilienceErr::BulkheadFull(25)) => 503;
+    (ResilienceErr::BreakerOpen(1000)) => 503;
+    (ResilienceErr::HalfOpenFull) => 503;
+    (ResilienceErr::TableFull) => 503;
+    (ResilienceErr::InvalidConfig) => 400;
+    (ResilienceErr::HedgeAborted) => 500;
+    (ResilienceErr::ClockOverflow) => 500;
+}
+
+examples resilience_retry_after_sec {
+    (ResilienceErr::RateLimited(0)) => 1;
+    (ResilienceErr::RateLimited(1)) => 1;
+    (ResilienceErr::RateLimited(1000000000)) => 1;
+    (ResilienceErr::RateLimited(1000000001)) => 2;
+    (ResilienceErr::BreakerOpen(2500000000)) => 3;
+    (ResilienceErr::Overloaded(0)) => 1;
+    (ResilienceErr::Overloaded(1000)) => 1;
+    (ResilienceErr::Overloaded(1001)) => 2;
+    (ResilienceErr::BulkheadFull(-5)) => 1;
+    (ResilienceErr::TableFull) => 1;
+}
+
+fn _try_convert_breaker(e: BreakerErr): Result[ResilienceErr, Int] {
+    let r: Result[BreakerErr, Int] = Err(e);
+    let x = r?;
+    Ok(x)
+}
+
+test "types convert BreakerErr, witness digest determinism, and INT64_MAX retry_after" {
+    check _try_convert_breaker(BreakerErr::AlreadyClosed) is Err(InvalidConfig);
+    check _try_convert_breaker(BreakerErr::Unwound) is Err(HalfOpenFull);
+
+    let req = bytes_from_str("GET /orders/42");
+    let w1 = hedge_read_witness(req);
+    let w2 = hedge_read_witness(req);
+    check w1.digest == w2.digest;
+    check w1.digest == bytes_hash64(req, 0, bytes_len(req));
+
+    let empty = bytes_new(0);
+    let we = hedge_read_witness(empty);
+    check we.digest == bytes_hash64(empty, 0, 0);
+
+    let max_i64 = 9223372036854775807;
+    check resilience_retry_after_sec(ResilienceErr::RateLimited(max_i64)) == 9223372037;
+    check resilience_retry_after_sec(ResilienceErr::BreakerOpen(max_i64)) == 9223372037;
+    check resilience_retry_after_sec(ResilienceErr::Overloaded(max_i64)) == 9223372036854776;
+    check resilience_retry_after_sec(ResilienceErr::BulkheadFull(max_i64)) == 9223372036854776;
+}

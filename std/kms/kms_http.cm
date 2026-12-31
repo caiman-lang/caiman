@@ -1,0 +1,436 @@
+// std/kms/kms_http.cm: Internal sibling helpers for std/kms (base64, HTTPS/TLS POST, JSON,
+// pure-Caiman TestEnvelopeStore byte-slab codec). Not imported directly by callers; kms.cm
+// exposes the public API.
+import std.data;
+import std.io;
+import std.http;
+import std.json;
+import std.time;
+import std.crypto.crypto;
+import std.tls.tls;
+
+struct _KmsUrl {
+    host: Str,
+    dial_ip: Str,
+    port: Int,
+    path: Str,
+    host_hdr: Str,
+    ok: Bool,
+}
+
+@foreign(lib: Kms, reason: "looks up cached std.tls client context id for ca_path", symbol: "cm_kms_tls_ctx_lookup")
+fn _kms_tls_ctx_lookup_raw(ca: borrow Str): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "stores std.tls client context id for ca_path", symbol: "cm_kms_tls_ctx_store")
+fn _kms_tls_ctx_store_raw(ca: borrow Str, ctx_id: Int): Int with Foreign[Kms];
+
+fn _kms_b64_ch(v: Int): Int {
+    if v < 26 { 65 + v }
+    else if v < 52 { 97 + (v - 26) }
+    else if v < 62 { 48 + (v - 52) }
+    else if v == 62 { 43 }
+    else { 47 }
+}
+
+fn _kms_b64_val(c: Int): Int {
+    if c >= 65 && c <= 90 { c - 65 }
+    else if c >= 97 && c <= 122 { c - 97 + 26 }
+    else if c >= 48 && c <= 57 { c - 48 + 52 }
+    else if c == 43 { 62 }
+    else if c == 47 { 63 }
+    else { -1 }
+}
+
+fn _kms_b64_enc_into(src: borrow Bytes, out: var Bytes) {
+    let n = bytes_len(src);
+    var i = 0;
+    while i + 3 <= n {
+        let b0 = widen(bytes_get(src, i));
+        let b1 = widen(bytes_get(src, i + 1));
+        let b2 = widen(bytes_get(src, i + 2));
+        bytes_push_be(out, 1, _kms_b64_ch(b0 >> 2));
+        bytes_push_be(out, 1, _kms_b64_ch(((b0 & 3) << 4) | (b1 >> 4)));
+        bytes_push_be(out, 1, _kms_b64_ch(((b1 & 15) << 2) | (b2 >> 6)));
+        bytes_push_be(out, 1, _kms_b64_ch(b2 & 63));
+        i = i + 3;
+    }
+    let rem = n - i;
+    if rem == 1 {
+        let b0 = widen(bytes_get(src, i));
+        bytes_push_be(out, 1, _kms_b64_ch(b0 >> 2));
+        bytes_push_be(out, 1, _kms_b64_ch((b0 & 3) << 4));
+        bytes_push_be(out, 1, 61);
+        bytes_push_be(out, 1, 61);
+    } else if rem == 2 {
+        let b0 = widen(bytes_get(src, i));
+        let b1 = widen(bytes_get(src, i + 1));
+        bytes_push_be(out, 1, _kms_b64_ch(b0 >> 2));
+        bytes_push_be(out, 1, _kms_b64_ch(((b0 & 3) << 4) | (b1 >> 4)));
+        bytes_push_be(out, 1, _kms_b64_ch((b1 & 15) << 2));
+        bytes_push_be(out, 1, 61);
+    }
+}
+
+fn _kms_b64_enc(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    let out_len = ((n + 2) / 3) * 4;
+    var out = bytes_with_cap(if out_len > 0 { out_len } else { 1 });
+    _kms_b64_enc_into(src, out);
+    out
+}
+
+fn _kms_b64_enc_secret(src: borrow Bytes): Option[Bytes] with Foreign[Crypto] {
+    let n = bytes_len(src);
+    let out_len = ((n + 2) / 3) * 4;
+    var out = match secret_new(if out_len > 0 { out_len } else { 1 }) {
+        Ok(b) => b,
+        Err(_) => { return None; },
+    };
+    _kms_b64_enc_into(src, out);
+    Some(out)
+}
+
+fn _kms_b64_dec_into(src: borrow Bytes, out: var Bytes): Bool {
+    let n = bytes_len(src);
+    if n % 4 != 0 { return false; }
+    var i = 0;
+    while i < n {
+        let c0 = widen(bytes_get(src, i));
+        let c1 = widen(bytes_get(src, i + 1));
+        let c2 = widen(bytes_get(src, i + 2));
+        let c3 = widen(bytes_get(src, i + 3));
+        let v0 = _kms_b64_val(c0);
+        let v1 = _kms_b64_val(c1);
+        if v0 < 0 || v1 < 0 { return false; }
+        let last = (i + 4 == n);
+        if c2 == 61 {
+            if !last || c3 != 61 || (v1 & 15) != 0 { return false; }
+            bytes_push_be(out, 1, (v0 << 2) | (v1 >> 4));
+        } else if c3 == 61 {
+            let v2 = _kms_b64_val(c2);
+            if !last || v2 < 0 || (v2 & 3) != 0 { return false; }
+            bytes_push_be(out, 1, (v0 << 2) | (v1 >> 4));
+            bytes_push_be(out, 1, ((v1 & 15) << 4) | (v2 >> 2));
+        } else {
+            let v2 = _kms_b64_val(c2);
+            let v3 = _kms_b64_val(c3);
+            if v2 < 0 || v3 < 0 { return false; }
+            bytes_push_be(out, 1, (v0 << 2) | (v1 >> 4));
+            bytes_push_be(out, 1, ((v1 & 15) << 4) | (v2 >> 2));
+            bytes_push_be(out, 1, ((v2 & 3) << 6) | v3);
+        }
+        i = i + 4;
+    }
+    true
+}
+
+fn _kms_b64_dec(src: borrow Bytes): Option[Bytes] {
+    let n = bytes_len(src);
+    if n == 0 { return Some(bytes_new(0)); }
+    if n % 4 != 0 { return None; }
+    var out = bytes_with_cap((n / 4) * 3);
+    if !_kms_b64_dec_into(src, out) { return None; }
+    Some(out)
+}
+
+fn _kms_b64_dec_secret(src: borrow Bytes): Option[Bytes] with Foreign[Crypto] {
+    let n = bytes_len(src);
+    if n == 0 { return Some(bytes_new(0)); }
+    if n % 4 != 0 { return None; }
+    let cap = (n / 4) * 3;
+    var out = match secret_new(if cap > 0 { cap } else { 1 }) {
+        Ok(b) => b,
+        Err(_) => { return None; },
+    };
+    if !_kms_b64_dec_into(src, out) {
+        wipe(out);
+        return None;
+    }
+    Some(out)
+}
+
+fn _kms_hex_str(b: borrow Bytes): Str {
+    var w = bytes_with_cap(bytes_len(b) * 2);
+    tx_hex_put(w, b, 0, bytes_len(b));
+    match str_from_bytes(w) { Ok(s) => s, Err(_) => "" }
+}
+
+fn _kms_amz_date_str(ms: Int): Str {
+    match time_civil(ms, 0) {
+        Some(c) => {
+            var w = io_w_new(16);
+            io_w_int_zpad(w, c.year, 4);
+            io_w_int_zpad(w, c.month, 2);
+            io_w_int_zpad(w, c.day, 2);
+            io_w_text(w, "T");
+            io_w_int_zpad(w, c.hour, 2);
+            io_w_int_zpad(w, c.minute, 2);
+            io_w_int_zpad(w, c.second, 2);
+            io_w_text(w, "Z");
+            match str_from_bytes(w) { Ok(s) => s, Err(_) => "20260101T000000Z" }
+        },
+        None => "20260101T000000Z",
+    }
+}
+
+fn _kms_has_ctrl(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 33 || c > 126 { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn _kms_parse_url(url: Str): _KmsUrl {
+    let bad = _KmsUrl { host: "", dial_ip: "", port: 443, path: "/", host_hdr: "", ok: false };
+    let b = bytes_from_str(url);
+    let n = bytes_len(b);
+    if n < 9 || n > 2048 || _kms_has_ctrl(b) || !bytes_eq(b, 0, bytes_from_str("https://"), 0, 8) {
+        return bad;
+    }
+    var i = 8;
+    while i < n && widen(bytes_get(b, i)) != 47 && widen(bytes_get(b, i)) != 58 { i = i + 1; }
+    if i == 8 { return bad; }
+    let host = match str_from_bytes(bd_sub(b, 8, i - 8)) { Ok(s) => s, Err(_) => { return bad; } };
+    var port = 443;
+    var has_port = false;
+    if i < n && widen(bytes_get(b, i)) == 58 {
+        has_port = true;
+        i = i + 1;
+        var p = 0;
+        var digs = 0;
+        while i < n && widen(bytes_get(b, i)) != 47 {
+            let c = widen(bytes_get(b, i));
+            if c < 48 || c > 57 || digs >= 5 { return bad; }
+            p = p * 10 + (c - 48);
+            digs = digs + 1;
+            i = i + 1;
+        }
+        if digs == 0 || p < 1 || p > 65535 { return bad; }
+        port = p;
+    }
+    let path = if i < n {
+        match str_from_bytes(bd_sub(b, i, n - i)) { Ok(s) => s, Err(_) => { return bad; } }
+    } else { "/" };
+    let dial = if host == "localhost" { "127.0.0.1" } else { host };
+    let hhdr = if has_port { host + ":" + int_str(port) } else { host };
+    _KmsUrl { host: host, dial_ip: dial, port: port, path: path, host_hdr: hhdr, ok: true }
+}
+
+fn _kms_tls_send_all(c: borrow Conn, s: borrow TlsSession, buf: borrow Bytes, dl: Int): Bool with Foreign[Tls], Net, Suspend, Clock {
+    let n = bytes_len(buf);
+    var off = 0;
+    while off < n {
+        match tls_send(c, s, buf, off, n - off, dl) {
+            Ok(k) => { if k <= 0 { return false; } off = off + k; },
+            Err(_) => { return false; },
+        }
+    }
+    true
+}
+
+fn _kms_tls_read_http(c: borrow Conn, s: borrow TlsSession, dl: Int, resp_out: var Bytes): Int with Foreign[Tls], Foreign[Crypto], Net, Suspend, Clock {
+    var st = http_new(1, 32768, 8192, 64, 65536, 0);
+    var rb = match secret_new(8192) {
+        Ok(b) => b,
+        Err(_) => { wipe(st); return -4; },
+    };
+    while bytes_len(rb) < 8192 { bytes_push_be(rb, 8, 0); }
+    var have = 0;
+    var pos = 0;
+    var ended = false;
+    var code = 9999;
+    while code == 9999 {
+        let ev = http_next(st);
+        if ev == 0 {
+            if pos < have {
+                pos = pos + http_feed(st, rb, pos, have - pos);
+            } else if ended {
+                code = -1;
+            } else {
+                match tls_recv(c, s, rb, dl) {
+                    Ok(n) => {
+                        if n > 0 { have = n; pos = http_feed(st, rb, 0, n); }
+                        else { http_end(st); ended = true; }
+                    },
+                    Err(TlsError::Closed) => { http_end(st); ended = true; },
+                    Err(_) => { code = -1; },
+                }
+            }
+        } else if ev == 4 {
+            discard http_body_into(st, resp_out);
+            if bytes_len(resp_out) > 65536 { code = -4; }
+        } else if ev == 5 {
+            code = http_status(st);
+        } else if ev < 0 {
+            code = -3;
+        }
+    }
+    wipe(rb);
+    wipe(st);
+    code
+}
+
+fn _kms_get_tls_ctx(ca_cert_path: Str): Int with Foreign[Kms], Foreign[Tls] {
+    let cached = _kms_tls_ctx_lookup_raw(ca_cert_path);
+    if cached >= 0 { return cached; }
+    match tls_ctx_client(ca_cert_path) {
+        Ok(id) => {
+            discard _kms_tls_ctx_store_raw(ca_cert_path, id);
+            id
+        },
+        Err(_) => -1,
+    }
+}
+
+// Returns HTTP status (>= 100), or -5 InvalidInput, -4 BackendUnavailable.
+fn _kms_post_json_code(
+    url: Str,
+    ca_cert_path: Str,
+    extra_headers: borrow Bytes,
+    body: borrow Bytes,
+    timeout_ms: Int,
+    resp_out: var Bytes
+): Int with Foreign[Kms], Foreign[Tls], Foreign[Crypto], Net, Clock, Suspend {
+    let u = _kms_parse_url(url);
+    if !u.ok { return -5; }
+    let dl = if timeout_ms < 100 { 5000 } else if timeout_ms > 60000 { 60000 } else { timeout_ms };
+    let ctx = _kms_get_tls_ctx(ca_cert_path);
+    if ctx < 0 { return -4; }
+    let cap = 256 + len(u.path) + len(u.host_hdr) + bytes_len(extra_headers) + bytes_len(body);
+    if cap > 1048576 { return -5; }
+    var req = match secret_new(cap) { Ok(b) => b, Err(_) => { return -5; } };
+    let head = "POST " + u.path + " HTTP/1.1\r\nHost: " + u.host_hdr + "\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: " + int_str(bytes_len(body)) + "\r\n";
+    discard secret_append(req, bytes_from_str(head));
+    discard secret_append(req, extra_headers);
+    discard secret_append(req, bytes_from_str("\r\n"));
+    discard secret_append(req, body);
+    net_deadline(dl);
+    let cr = tcp_connect_to(u.dial_ip, u.port);
+    net_deadline(0);
+    let c = match cr {
+        Ok(conn) => conn,
+        Err(_) => { wipe(req); return -4; },
+    };
+    bytes_clear(resp_out);
+    var status = -4;
+    match tls_session_new(ctx, u.host) {
+        Some(s) => {
+            match tls_connect(c, s, dl) {
+                Ok(_) => {
+                    if _kms_tls_send_all(c, s, req, dl) {
+                        status = _kms_tls_read_http(c, s, dl, resp_out);
+                    }
+                    discard tls_shutdown_send(c, s, 1000);
+                },
+                Err(_) => { status = -4; },
+            }
+            discard s.close();
+        },
+        None => { status = -4; },
+    }
+    wipe(req);
+    discard c.close();
+    if status < 100 || (status >= 300 && status < 400) {
+        wipe(resp_out);
+        bytes_clear(resp_out);
+        return -4;
+    }
+    status
+}
+
+fn _kms_contains_ci(hay: borrow Bytes, needle: Str): Bool {
+    let nb = bytes_from_str(needle);
+    let hn = bytes_len(hay);
+    let nn = bytes_len(nb);
+    if nn == 0 || nn > hn { return false; }
+    var i = 0;
+    while i + nn <= hn {
+        var j = 0;
+        var matched = true;
+        while j < nn && matched {
+            var a = widen(bytes_get(hay, i + j));
+            var b = widen(bytes_get(nb, j));
+            if a >= 65 && a <= 90 { a = a + 32; }
+            if b >= 65 && b <= 90 { b = b + 32; }
+            if a != b { matched = false; }
+            j = j + 1;
+        }
+        if matched { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Returns error code 1..7 matching _kms_err_from_code.
+fn _kms_http_err_code(status: Int, body: borrow Bytes): Int {
+    if status == 429 { return 6; }
+    if status == 401 || status == 403 { return 3; }
+    if status >= 500 || (status >= 300 && status < 400) { return 4; }
+    if _kms_contains_ci(body, "shredded") || _kms_contains_ci(body, "destroyed")
+        || _kms_contains_ci(body, "disabled") || _kms_contains_ci(body, "notfound")
+        || _kms_contains_ci(body, "failed_precondition") {
+        return 1;
+    }
+    if _kms_contains_ci(body, "invalidciphertext") || _kms_contains_ci(body, "decryption failed")
+        || _kms_contains_ci(body, "integrity") || _kms_contains_ci(body, "additionalauthenticateddata")
+        || _kms_contains_ci(body, "invalid_argument") || _kms_contains_ci(body, "bad aad") {
+        return 2;
+    }
+    5
+}
+
+fn _kms_json_secret_str(body: borrow Bytes, key: Str): Option[Bytes] with Foreign[Crypto] {
+    let root = js_skip_ws(body, 0);
+    let vpos = js_obj_get(body, root, bytes_from_str(key));
+    if vpos < 0 { return None; }
+    var out = match secret_new(bytes_len(body) + 1) { Ok(b) => b, Err(_) => { return None; } };
+    if !js_str_into(body, vpos, out) { wipe(out); return None; }
+    Some(out)
+}
+
+fn _kms_json_nested_secret_str(body: borrow Bytes, outer: Str, inner: Str): Option[Bytes] with Foreign[Crypto] {
+    let root = js_skip_ws(body, 0);
+    let opos = js_obj_get(body, root, bytes_from_str(outer));
+    if opos < 0 { return None; }
+    let vpos = js_obj_get(body, opos, bytes_from_str(inner));
+    if vpos < 0 { return None; }
+    var out = match secret_new(bytes_len(body) + 1) { Ok(b) => b, Err(_) => { return None; } };
+    if !js_str_into(body, vpos, out) { wipe(out); return None; }
+    Some(out)
+}
+
+// ---------- Pure-Caiman TestEnvelopeStore helpers (zero Foreign effects) ----------
+
+fn _tkms_tag32(key: borrow Bytes, k_off: Int, aad: borrow Bytes, body: borrow Bytes, domain: Str): Bytes {
+    var out = bytes_new(32);
+    let dom = bytes_from_str(domain);
+    var w = 0;
+    while w < 8 {
+        var c = crc32c(key, k_off, 32);
+        c = crc32c_update(c, dom, 0, bytes_len(dom));
+        c = crc32c_update(c, bytes_from_str(int_str(w)), 0, 1);
+        c = crc32c_update(c, aad, 0, bytes_len(aad));
+        c = crc32c_update(c, body, 0, bytes_len(body));
+        bytes_put_be(out, w * 4, 4, widen(c));
+        w = w + 1;
+    }
+    out
+}
+
+fn _tkms_xor_stream(key: borrow Bytes, k_off: Int, salt: borrow Bytes, src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    var out = bytes_new(n);
+    var i = 0;
+    while i < n {
+        let kb = widen(bytes_get(key, k_off + (i % 32)));
+        let sb = widen(bytes_get(salt, i % 32));
+        let mask = (kb ^ sb ^ ((i * 73 + 19) & 255)) & 255;
+        bytes_put_be(out, i, 1, widen(bytes_get(src, i)) ^ mask);
+        i = i + 1;
+    }
+    out
+}

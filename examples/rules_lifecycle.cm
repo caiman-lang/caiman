@@ -1,0 +1,296 @@
+// Example (lane 348): one fraud-rule change walked through its whole lifecycle with std/rules.cm. Three people (Ana the
+// author, Ben the approver, Cleo the night operator) and four permissions (ProposeRule, ApproveRule, ActivateRule,
+// RollbackRule) are this program's own; the rule sets are TEXT, compiled to a canonical table with a digest. The baseline set
+// is proposed, shadowed over the first 200 events of a generated stream, approved by a second person and activated at an
+// effective offset. A stricter set is proposed and run in SHADOW over the next 200 events while the baseline decides (the
+// diff lines are what the active set did differently), the author is refused as approver of their own change, a second person
+// approves it, it is activated at offset 400, and Cleo rolls it back at offset 500. The log is then read: the digest active at
+// offsets before and after each effective offset, the checker, and acl_sod_check over the projection. Events come from lane
+// 346's engine (std/stream.cm) in memory. The digest is a CRC-32C PLACEHOLDER (docs/spec/STD_RULES.md). Runs in the
+// interpreter and in C and prints the same text.
+import std.stream;
+import std.acl;
+import std.rules;
+import std.io;
+
+enum Perm { ProposeRule, ApproveRule, ActivateRule, RollbackRule }
+
+impl Permission for Perm {
+    fn bit(self): Int {
+        match self {
+            Perm::ProposeRule => 0,
+            Perm::ApproveRule => 1,
+            Perm::ActivateRule => 2,
+            Perm::RollbackRule => 3,
+        }
+    }
+}
+
+// roles: 0 Author (propose), 1 Approver (approve), 2 Releaser (activate), 3 NightOps (rollback)
+fn policy(): Bytes {
+    var p = acl_policy_new();
+    discard acl_policy_allow(p, 0, 0);
+    discard acl_policy_allow(p, 1, 1);
+    discard acl_policy_allow(p, 2, 2);
+    discard acl_policy_allow(p, 3, 3);
+    p
+}
+
+fn pr(id: Int, roles: Int): Principal {
+    var t = acl_tab_new();
+    let s = bytes_from_str("p");
+    discard acl_tab_add(t, s, id, roles);
+    match acl_tab_find(t, s) {
+        Some(p) => p,
+        None => pr(id, roles),
+    }
+}
+
+fn ana(): Principal { pr(11, 3) }
+fn ben(): Principal { pr(12, 2) }
+fn cleo(): Principal { pr(13, 12) }
+
+fn who(id: Int): Str {
+    if id == 11 { "ana" } else if id == 12 { "ben" } else if id == 13 { "cleo" } else { "someone" }
+}
+
+fn baseline_text(): Str {
+    "# the baseline: the two fixed rules of the fraud example\nruleset version=1 name=baseline threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n"
+}
+
+fn stricter_text(): Str {
+    "# the proposal: velocity needs 7 events instead of 5\nruleset version=2 name=stricter threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 7\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n"
+}
+
+fn table_of(text: Str): Bytes {
+    let b = bytes_from_str(text);
+    var t = bytes_new(0);
+    let r = rl_parse(b, 0, bytes_len(b), t);
+    if r != 0 {
+        print("rule text does not parse:", rl_err_text(rl_err_code(r)), "line", rl_err_line(r));
+    }
+    t
+}
+
+fn res(r: Result[RlErr, Int]): Str {
+    match r {
+        Ok(_) => "accepted",
+        Err(e) => match e {
+            RlErr::NoPermission => "refused: no permission",
+            RlErr::NoSuchRole => "refused: no role",
+            RlErr::BadPolicy => "refused: bad policy",
+            RlErr::SameDuty => "refused: same person as author",
+            RlErr::BadPrincipal => "refused: bad principal",
+            RlErr::BadTable => "refused: bad table",
+            RlErr::BadLog => "refused: damaged log",
+            RlErr::BadOffset => "refused: offset goes back",
+            RlErr::BadCount => "refused: bad counts",
+            RlErr::NotProposed => "refused: not proposed",
+            RlErr::ShadowRunning => "refused: a shadow run is open",
+            RlErr::NoShadow => "refused: no finished shadow run",
+            RlErr::ShadowTooShort => "refused: shadow run too short",
+            RlErr::NotApproved => "refused: not approved",
+            RlErr::NothingToRollBack => "refused: nothing to roll back to",
+            RlErr::AlreadyActive => "refused: that set is already active",
+        },
+    }
+}
+
+fn lcg(s: Int): Int {
+    (s * 1103515245 + 12345) % 2147483648
+}
+
+fn cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 256, sweep_every: 256, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+// The generated stream: event i (the input offset i) of a seeded LCG, kept in `g` (slots: seed, time base).
+fn next_event(g: var Bytes): Ev {
+    var s = lcg(bytes_get_be(g, 0, 8));
+    let r1 = s / 8;
+    s = lcg(s);
+    let r2 = s / 8;
+    s = lcg(s);
+    let r3 = s / 8;
+    bytes_put_be(g, 0, 8, s);
+    let base = bytes_get_be(g, 8, 8) + r1 % 2500;
+    bytes_put_be(g, 8, 8, base);
+    var amt = 1000 + r3 % 9000;
+    if r1 % 40 == 0 {
+        amt = 20000 + r3 % 70000;
+    }
+    var ts = base;
+    if r2 % 100 < 15 {
+        ts = base - r1 % 40000;
+    }
+    Ev { key: 1 + r3 % 9, ts: ts, amount: amt }
+}
+
+// What a phase did: slot 0 events, 1 active alerts, 2 shadow alerts, 3 differing decisions.
+fn tally(c: borrow Bytes, slot: Int): Int {
+    bytes_get_be(c, slot * 8, 8)
+}
+
+fn bump(c: var Bytes, slot: Int) {
+    bytes_put_be(c, slot * 8, 8, bytes_get_be(c, slot * 8, 8) + 1);
+}
+
+// One event: the active table decides (and marks slot A); the shadow table, when there is one, is evaluated with its own
+// slot S and its differing decisions are written as diff lines (the first `show` of the phase are printed).
+// allow: too_many_params reason="one event needs the engine, the generator, the tally, both tables and the offset"
+fn step(c: borrow SeCfg, st: var Bytes, g: var Bytes, tally_b: var Bytes, active: borrow Bytes, shadow: borrow Bytes, has_shadow: Bool, offset: Int, show: Int) {
+    let ev = next_event(g);
+    let o = se_apply(c, st, ev, offset + 1);
+    if o.cls == 1 {
+        bump(tally_b, 0);
+        let f = o.feat;
+        let a = rl_eval(active, f, f.since_a);
+        if a.alert {
+            se_mark_alert(st, ev.key, 0, ev.ts);
+            bump(tally_b, 1);
+        }
+        if has_shadow {
+            let d = rl_shadow_step(active, shadow, f, f.since_a, f.since_s);
+            if d.s.alert {
+                se_mark_alert(st, ev.key, 1, ev.ts);
+                bump(tally_b, 2);
+            }
+            if d.differ {
+                bump(tally_b, 3);
+                if tally(tally_b, 3) <= show {
+                    var w = bytes_new(0);
+                    rl_w_diff(w, offset, ev.key, d);
+                    bytes_truncate(w, bytes_len(w) - 1);
+                    raw_line(w);
+                }
+            }
+        }
+    }
+}
+
+pub fn main() {
+    print("lifecycle of a fraud-rule change (std/rules.cm; digests are a CRC-32C placeholder)");
+    let p = policy();
+    let pf = rl_perms(Perm::ProposeRule, Perm::ApproveRule, Perm::ActivateRule, Perm::RollbackRule);
+    let base = table_of(baseline_text());
+    let strict = table_of(stricter_text());
+    let d_base = rl_digest(base);
+    let d_strict = rl_digest(strict);
+    print("baseline: version", rl_version(base), "rules", rl_count(base), "digest", d_base);
+    print("stricter: version", rl_version(strict), "rules", rl_count(strict), "digest", d_strict);
+    print("the same text spelled differently parses to the same table:", d_base == rl_digest(table_of("ruleset version=1 name=other threshold=50 cooldown_ms=60000\nRULE velocity WEIGHT=60 WHEN wcount>=5\nrule outlier weight=50 when pcount>=5 and amount>=20000 and amount*pcount>5*psum\nend\n")));
+    var bad = bytes_from_str("ruleset version=1 name=x threshold=50 cooldown_ms=0\nrule r weight=5 when wcount = 5\nend\n");
+    var junk = bytes_new(0);
+    let r = rl_parse(bad, 0, bytes_len(bad), junk);
+    print("a bad text is an error with a line, never a stop:", rl_err_text(rl_err_code(r)), "on line", rl_err_line(r));
+
+    var log = bytes_new(0);
+    let c = cfg();
+    var st = se_new(c);
+    var g = bytes_new(16);
+    bytes_put_be(g, 0, 8, 348);
+    bytes_put_be(g, 8, 8, 1000000);
+    var none = bytes_new(0);
+
+    print("== bootstrap: ana proposes the baseline, a shadow run of 200 events, ben approves, cleo activates at 200");
+    print("propose", who(acl_principal_id(ana())), res(rl_propose(p, ana(), pf, base, 0, log)));
+    print("shadow start", res(rl_shadow_start(p, ana(), pf, d_base, 0, log)));
+    var t0 = bytes_new(40);
+    var i = 0;
+    while i < 200 {
+        step(c, st, g, t0, none, base, true, i, 0);
+        i = i + 1;
+    }
+    print("phase 0: events", tally(t0, 0), "baseline would alert", tally(t0, 2), "(no set is active yet)");
+    print("shadow stop", res(rl_shadow_stop(p, ana(), pf, d_base, 200, tally(t0, 0), tally(t0, 3), log)));
+    print("approve by ben", res(rl_approve(p, ben(), pf, d_base, 200, 100, log)));
+    print("activate by cleo at 200", res(rl_activate(p, cleo(), pf, d_base, 200, log)));
+
+    print("== a stricter set is proposed and shadowed over events 200 to 399 while the baseline decides");
+    print("propose", res(rl_propose(p, ana(), pf, strict, 200, log)));
+    print("shadow start", res(rl_shadow_start(p, ana(), pf, d_strict, 200, log)));
+    var t1 = bytes_new(40);
+    while i < 400 {
+        step(c, st, g, t1, base, strict, true, i, 6);
+        i = i + 1;
+    }
+    print("phase 1: events", tally(t1, 0), "active alerts", tally(t1, 1), "shadow alerts", tally(t1, 2), "differing decisions", tally(t1, 3));
+    print("approve before the shadow run stopped:", res(rl_approve(p, ben(), pf, d_strict, 400, 100, log)));
+    print("shadow stop", res(rl_shadow_stop(p, ana(), pf, d_strict, 400, tally(t1, 0), tally(t1, 3), log)));
+    print("approve by ana, the author:", res(rl_approve(p, ana(), pf, d_strict, 400, 100, log)));
+    print("activate before any approval:", res(rl_activate(p, cleo(), pf, d_strict, 400, log)));
+    print("approve by ben", res(rl_approve(p, ben(), pf, d_strict, 400, 100, log)));
+    print("activate by cleo at 400", res(rl_activate(p, cleo(), pf, d_strict, 400, log)));
+    print("rollback by ben (approve is not rollback):", res(rl_rollback(p, ben(), pf, 450, log)));
+
+    print("== the stricter set decides events 400 to 499, then cleo rolls it back at 500");
+    var t2 = bytes_new(40);
+    while i < 500 {
+        step(c, st, g, t2, strict, none, false, i, 0);
+        i = i + 1;
+    }
+    print("phase 2: events", tally(t2, 0), "alerts under the stricter set", tally(t2, 1));
+    print("rollback by cleo at 500", res(rl_rollback(p, cleo(), pf, 500, log)));
+    print("activate the baseline again:", res(rl_activate(p, cleo(), pf, d_base, 500, log)));
+
+    print("== reading the log");
+    let s = rl_log_state(log);
+    print("records", s.records, "bytes", bytes_len(log), "scan", rl_log_scan(log));
+    print("active is baseline:", s.active == d_base, "previous is stricter:", s.previous == d_strict, "shadow open:", s.shadow != 0);
+    var k = 0;
+    while k < 6 {
+        var at = 199;
+        if k == 1 { at = 200; }
+        if k == 2 { at = 399; }
+        if k == 3 { at = 400; }
+        if k == 4 { at = 499; }
+        if k == 5 { at = 500; }
+        let a = rl_active_at(log, at);
+        var name = "none";
+        if a == d_base { name = "baseline"; }
+        if a == d_strict { name = "stricter"; }
+        print("active for an event at offset", at, "->", name);
+        k = k + 1;
+    }
+    print("rl_log_check (first violating seq, -1 none):", rl_log_check(log, 100));
+    var acl = bytes_new(0);
+    rl_log_to_acl(log, acl);
+    print("acl_sod_check over", bytes_len(acl) / 40, "acl records:", acl_sod_check(acl));
+    var cut = bytes_new(0);
+    bytes_push_copy(cut, log, 0, bytes_len(log) - 30);
+    print("a log cut inside its last record: scan", rl_log_scan(cut), "valid length", rl_log_valid_len(cut), "of", bytes_len(cut));
+    print("a transition on it is refused:", res(rl_rollback(p, cleo(), pf, 600, cut)));
+
+    print("== replay: each event is judged by the set that was active for it");
+    var g2 = bytes_new(16);
+    bytes_put_be(g2, 0, 8, 348);
+    bytes_put_be(g2, 8, 8, 1000000);
+    var st2 = se_new(c);
+    var j = 0;
+    var by_base = 0;
+    var by_strict = 0;
+    var alerts = 0;
+    while j < 600 {
+        let ev = next_event(g2);
+        let o = se_apply(c, st2, ev, j + 1);
+        if o.cls == 1 {
+            let dig = rl_active_at(log, j);
+            if dig == d_base { by_base = by_base + 1; }
+            if dig == d_strict { by_strict = by_strict + 1; }
+            var a = rl_eval(none, o.feat, o.feat.since_a);
+            if dig == d_base {
+                a = rl_eval(base, o.feat, o.feat.since_a);
+            } else if dig == d_strict {
+                a = rl_eval(strict, o.feat, o.feat.since_a);
+            }
+            if a.alert {
+                se_mark_alert(st2, ev.key, 0, ev.ts);
+                alerts = alerts + 1;
+            }
+        }
+        j = j + 1;
+    }
+    print("600 events replayed: judged by baseline", by_base, "by stricter", by_strict, "alerts", alerts);
+}

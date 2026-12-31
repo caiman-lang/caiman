@@ -1,0 +1,93 @@
+// Example (lane 345, B-989): the Kafka wire codecs of std/kafka.cm, pure, the same text in the interpreter and in C. It builds a Produce v3
+// request for a batch of three records (one with a key), a Fetch v4 request, builds a Fetch v4 response the way a broker lays it out
+// (the batch is rebased to offset 40, as the broker does), parses it, and iterates the records with the CRC check on. The frames are
+// printed as hex. To talk to a broker over a socket, std/kafkanet.cm makes the calls (C backend only; docs/spec/STD_KAFKA.md).
+import std.data;
+import std.io;
+import std.kafka;
+
+fn hex_line(label: Str, b: borrow Bytes) {
+    var w = io_w_new(64);
+    tx_hex_put(w, b, 0, bytes_len(b));
+    match str_from_bytes(w) {
+        Ok(s) => print(label, bytes_len(b), "bytes", s),
+        Err(_) => print(label, "not text"),
+    }
+}
+
+fn opt_text(has: Bool, b: borrow Bytes): Str {
+    if !has {
+        return "(none)";
+    }
+    match str_from_bytes(b) {
+        Ok(s) => s,
+        Err(_) => "(not text)",
+    }
+}
+
+// Three records: a keyed one, a keyless one and a keyless one with a later timestamp.
+fn make_batch(): Bytes {
+    var b = kf_batch_new(1700000000000);
+    discard kf_batch_add(b, bytes_from_str("user-7"), true, bytes_from_str("login"), 0);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_from_str("heartbeat"), 15);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_from_str("logout"), 250);
+    discard kf_batch_finish(b);
+    b
+}
+
+// A Fetch v4 response in the layout of broker/broker.cm: correlation id, throttle, one topic, one partition, the record bytes.
+fn fetch_response(corr: Int, records: borrow Bytes): Bytes {
+    var r = bytes_with_cap(256);
+    bytes_push_be(r, 4, corr);
+    bytes_push_be(r, 4, 0);
+    bytes_push_be(r, 4, 1);
+    bytes_push_be(r, 2, 6);
+    bytes_push_copy(r, bytes_from_str("events"), 0, 6);
+    bytes_push_be(r, 4, 1);
+    bytes_push_be(r, 4, 0);
+    bytes_push_be(r, 2, 0);
+    bytes_push_be(r, 8, 43);
+    bytes_push_be(r, 8, 43);
+    bytes_push_be(r, 4, -1);
+    bytes_push_be(r, 4, bytes_len(records));
+    bytes_push_copy(r, records, 0, bytes_len(records));
+    r
+}
+
+fn show_records(resp: borrow Bytes, at: Int, len: Int) {
+    var s = kf_rec_new(resp, at, len, true);
+    var key = bytes_with_cap(16);
+    var val = bytes_with_cap(16);
+    var n = 0;
+    while kf_rec_next(s) == 1 {
+        discard kf_rec_key_into(s, key);
+        discard kf_rec_value_into(s, val);
+        print("record offset", kf_rec_offset(s), "timestamp", kf_rec_timestamp(s), "key", opt_text(kf_rec_has_key(s), key), "value", opt_text(kf_rec_has_value(s), val));
+        n = n + 1;
+    }
+    print("records", n, "error", kf_rec_err(s), "ends inside a batch", kf_rec_partial(s));
+}
+
+pub fn main() {
+    var batch = make_batch();
+    print("batch of", kf_batch_finish(batch), "records");
+    hex_line("batch", batch);
+    var req = bytes_with_cap(256);
+    discard kf_req_produce(req, 7, bytes_from_str("caiman-demo"), -1, 5000, bytes_from_str("events"), 0, batch, 0, bytes_len(batch));
+    hex_line("produce request", req);
+    var freq = bytes_with_cap(64);
+    discard kf_req_fetch(freq, 8, bytes_from_str("caiman-demo"), bytes_from_str("events"), 0, 40, 1048576, 0);
+    hex_line("fetch request", freq);
+    bytes_put_be(batch, 0, 8, 40);
+    let resp = fetch_response(8, batch);
+    hex_line("fetch response", resp);
+    var r = kf_res_new();
+    if kf_fetch_parse(r, resp, 0, bytes_len(resp)) == 0 {
+        print("fetch response: correlation id", kf_corr(r), "error", kf_ft_error(r), "high watermark", kf_ft_hw(r), "record bytes", kf_ft_data_len(r));
+        show_records(resp, kf_ft_data_at(r), kf_ft_data_len(r));
+    } else {
+        print("fetch response refused with code", kf_err(r), "at", kf_err_offset(r));
+    }
+    var cut = kf_res_new();
+    print("the same response cut after 30 bytes:", kf_fetch_parse(cut, resp, 0, 30), "code", kf_err(cut), "at", kf_err_offset(cut));
+}

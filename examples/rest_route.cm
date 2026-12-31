@@ -1,0 +1,241 @@
+// Example (lane 334, B-966, router half): a REST service without a socket. Raw request bytes go in, are parsed by std/http.cm in
+// chunks of 9 bytes, routed by this program's own `route` function (built from the matcher of std/rest.cm) into this program's
+// own sealed `Route` enum, handled by ONE exhaustive `match` (a route without its arm is E1407), and answered with complete
+// response bytes written by the helpers of std/rest.cm: JSON bodies are decoded through std/jsondecode.cm, and every failure is
+// the same small JSON error body that names the field and the byte offset and never echoes a value. The clock is a fixed value
+// the program passes, so the Date header is the same on every run. The same program runs in the interpreter and in the C backend
+// and prints the same bytes; the server over real sockets is prototype/tests/host/rest_334_users.cm (C backend only).
+import std.rest;
+import std.http;
+import std.jsondecode;
+import std.json;
+import std.data;
+import std.io;
+import std.text;
+
+enum Route { Health, UserGet(Int), UserCreate, UserDelete(Int), NotFound, NotAllowed(Int), Options(Int) }
+
+// The route of a request: each template that matches the path adds its methods to `known`; the first whose methods hold the
+// request method answers its variant. HEAD is routed as GET. At the end an empty `known` is NotFound, an OPTIONS request is
+// answered with the methods the path allows, and anything else is NotAllowed(known), which becomes 405 with an Allow header.
+fn route(method: Int, path: borrow Bytes): Route {
+    var caps = rest_caps();
+    var known = 0;
+    let m = rest_route_method(method);
+    if rest_match(path, "/health", caps) {
+        known = known + rest_bit(1);
+        if m == 1 {
+            return Route::Health;
+        }
+    }
+    if rest_match(path, "/users", caps) {
+        known = known + rest_bit(3);
+        if m == 3 {
+            return Route::UserCreate;
+        }
+    }
+    if rest_match(path, "/users/:id", caps) {
+        match rest_cap_int(path, caps, 0) {
+            Some(id) => {
+                known = known + rest_bit(1) + rest_bit(5);
+                if m == 1 {
+                    return Route::UserGet(id);
+                }
+                if m == 5 {
+                    return Route::UserDelete(id);
+                }
+            },
+            None => {},
+        }
+    }
+    if known == 0 {
+        Route::NotFound
+    } else if method == 7 {
+        Route::Options(rest_allow_full(known))
+    } else {
+        Route::NotAllowed(known)
+    }
+}
+
+// name: required Str of at most 16 bytes, age: required Int from 0 to 150, email: optional Str of at most 32 bytes.
+fn user_schema(): Bytes {
+    var sc = jd_schema(4);
+    discard jd_add_str(sc, -1, "name", 0, 16);
+    discard jd_add_int_range(sc, -1, "age", 0, 0, 150);
+    discard jd_add_str(sc, -1, "email", 1, 32);
+    sc
+}
+
+// A complete response: a JSON body (or none for a 204), the Date from the fixed clock, an Allow header when allow is not 0,
+// a Location header when the program gives one. head_only drops the body, as hn_respond does for HEAD.
+fn respond(w: var Bytes, status: Int, body: borrow Bytes, allow: Int, location: Str, head_only: Bool) {
+    discard rest_open(w, status, now());
+    if allow != 0 {
+        var al = bytes_with_cap(48);
+        rest_allow_into(al, allow);
+        discard http_w_header(w, bytes_from_str("Allow"), al);
+    }
+    if location != "" {
+        discard http_w_header(w, bytes_from_str("Location"), bytes_from_str(location));
+    }
+    if status == 204 {
+        http_w_head_end(w);
+    } else {
+        discard rest_json_close(w, bytes_len(body));
+        if !head_only {
+            io_w_bytes(w, body);
+        }
+    }
+}
+
+fn failure(w: var Bytes, status: Int, head_only: Bool) {
+    var b = bytes_with_cap(128);
+    rest_error_plain(b, status, rest_code_of_status(status));
+    respond(w, status, b, 0, "", head_only);
+}
+
+// The new user as a JSON body. The id of the new user is 8 in this example.
+fn created_body(o: borrow Bytes): Bytes {
+    var b = bytes_with_cap(160);
+    js_w_open_obj(b);
+    js_w_member_int(b, bytes_from_str("id"), 8);
+    js_w_member_str(b, bytes_from_str("name"), bytes_from_str(jd_get_str(o, 0)));
+    js_w_member_int(b, bytes_from_str("age"), jd_get_int(o, 1));
+    js_w_close_obj(b);
+    b
+}
+
+// POST /users: the content type (a JSON endpoint needs one even for an empty body), then the decode, then the new user.
+fn create(w: var Bytes, st: borrow Bytes, body: borrow Bytes) {
+    let ct = rest_body_status(st, true);
+    if ct != 0 {
+        failure(w, ct, false);
+    } else {
+        let sc = user_schema();
+        let o = rest_decode(body, sc, 1);
+        if jd_ok(o) {
+            respond(w, 201, created_body(o), 0, "/users/8", false);
+        } else {
+            var b = bytes_with_cap(160);
+            let status = rest_status_of(o);
+            rest_error_json(b, status, rest_code_of(jd_err(o)), o, sc);
+            print("  error body:", status);
+            raw_line(bd_sub(b, 0, bytes_len(b)));
+            respond(w, status, b, 0, "", false);
+        }
+    }
+}
+
+// The whole service for one request. Answers the response bytes.
+fn serve(request: borrow Bytes): Bytes {
+    var st = http_new(0, 4096, 8192, 32, 64, 0);
+    var pos = 0;
+    var target = bytes_with_cap(64);
+    var body = bytes_with_cap(64);
+    var done = false;
+    while !done {
+        let ev = http_next(st);
+        if ev == 0 {
+            if pos >= bytes_len(request) {
+                done = true;
+            } else {
+                var take = 9;
+                if take > bytes_len(request) - pos {
+                    take = bytes_len(request) - pos;
+                }
+                pos = pos + http_feed(st, request, pos, take);
+            }
+        } else if ev == 1 {
+            http_target_into(st, target);
+        } else if ev == 4 {
+            discard http_body_into(st, body);
+        } else if ev == 5 || ev < 0 {
+            done = true;
+        }
+    }
+    var w = bytes_with_cap(512);
+    if http_err(st) != 0 {
+        failure(w, http_err_status(st), false);
+        return w;
+    }
+    var path = bytes_with_cap(64);
+    rest_path_into(target, path);
+    let head_only = http_method(st) == 2;
+    match route(http_method(st), path) {
+        Route::Health => {
+            var b = bytes_with_cap(32);
+            io_w_text(b, "{\"status\":\"ok\"}");
+            respond(w, 200, b, 0, "", head_only);
+        },
+        Route::UserGet(id) => {
+            if id == 7 {
+                var b = bytes_with_cap(64);
+                io_w_text(b, "{\"id\":7,\"name\":\"grace\",\"age\":36}");
+                respond(w, 200, b, 0, "", head_only);
+            } else {
+                failure(w, 404, head_only);
+            }
+        },
+        Route::UserCreate => create(w, st, body),
+        Route::UserDelete(id) => respond(w, 204, bytes_new(0), 0, "", false),
+        Route::NotFound => failure(w, 404, head_only),
+        Route::NotAllowed(known) => {
+            var b = bytes_with_cap(96);
+            rest_error_plain(b, 405, rest_code_of_status(405));
+            var al = bytes_with_cap(48);
+            rest_allow_into(al, rest_allow_full(known));
+            var line = bytes_with_cap(64);
+            io_w_text(line, "  allow: ");
+            io_w_bytes(line, al);
+            raw_line(line);
+            respond(w, 405, b, rest_allow_full(known), "", head_only);
+        },
+        Route::Options(mask) => respond(w, 204, bytes_new(0), mask, "", false),
+    }
+    w
+}
+
+// The fixed clock of the example: Sun, 06 Nov 1994 08:49:37 GMT.
+fn now(): Int {
+    784111777000
+}
+
+// A request text from its parts; the Content-Length is the length of the body.
+fn request(line: Str, headers: Str, body: Str): Bytes {
+    var r = bytes_with_cap(256);
+    io_w_text(r, line);
+    io_w_text(r, " HTTP/1.1\r\nHost: example.com\r\n");
+    io_w_text(r, headers);
+    if body != "" {
+        io_w_text(r, "Content-Length: ");
+        io_w_int(r, bytes_len(bytes_from_str(body)));
+        io_w_text(r, "\r\n");
+    }
+    io_w_text(r, "\r\n");
+    io_w_text(r, body);
+    r
+}
+
+fn exchange(label: Str, req: borrow Bytes) {
+    print("==", label);
+    let resp = serve(req);
+    let shown = text_replace_all(resp, bytes_from_str("\r\n"), bytes_from_str("\\r\\n\n"));
+    raw_line(shown);
+}
+
+pub fn main() {
+    let json = "Content-Type: application/json\r\n";
+    exchange("GET /health", request("GET /health", "", ""));
+    exchange("GET /users/7", request("GET /users/7", "", ""));
+    exchange("GET /users/9, a user that does not exist", request("GET /users/9", "", ""));
+    exchange("POST /users with valid JSON", request("POST /users", json, "{\"name\":\"ann\",\"age\":30}"));
+    exchange("POST /users with JSON of the wrong type", request("POST /users", json, "{\"name\":1,\"age\":30}"));
+    exchange("POST /users with truncated JSON", request("POST /users", "Content-Type: application/json; charset=utf-8\r\n", "{\"name\":\"ann\","));
+    exchange("POST /users with the wrong content type", request("POST /users", "Content-Type: text/plain\r\n", "{\"name\":\"ann\",\"age\":30}"));
+    exchange("a body over the limit of 64 bytes", request("POST /users", json, "{\"name\":\"ann\",\"age\":30,\"email\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"x\":1}"));
+    exchange("GET /nowhere", request("GET /nowhere", "", ""));
+    exchange("DELETE /health, a known path with another method", request("DELETE /health", "", ""));
+    exchange("OPTIONS /users/7", request("OPTIONS /users/7", "", ""));
+    exchange("HEAD /health", request("HEAD /health", "", ""));
+    exchange("DELETE /users/7", request("DELETE /users/7", "", ""));
+}

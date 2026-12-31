@@ -1,0 +1,452 @@
+// std/mltrees/tree_fmt.cm: Shared tree types, exact Float formatting, overflow-safe PRNG,
+// preorder tree-ensemble scoring, sorting/partitioning, and caiman-model 1 export.
+import std.num;
+
+enum TreeError { InvalidShape, InvalidParam, NonFinite, LimitExceeded, Serialize }
+impl Error for TreeError { code: "E_MLTREES", retryable: false, personal: false }
+
+unique type TreeData { x: Vec[Float], y: Vec[Float], n_rows: Int, n_features: Int }
+unique type RankTreeData { x: Vec[Float], rel: Vec[Float], qid: Vec[Int], n_rows: Int, n_features: Int }
+
+unique type TreeEnsemble {
+    n_features: Int, n_outputs: Int, link: Int, base: Vec[Float],
+    tree_out: Vec[Int], tree_off: Vec[Int], feat: Vec[Int],
+    thresh: Vec[Float], left: Vec[Int], right: Vec[Int], miss_dir: Vec[Int],
+}
+
+struct TfSplitSpec { nf: Int, f: Int, thresh: Float, miss_dir: Int }
+
+// core: id=std.tree_fmt.tf_is_finite cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn tf_is_finite(x: Float): Bool { x - x == 0.0 }
+
+// core: id=std.tree_fmt.tf_rng_seed cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn tf_rng_seed(seed: Int): Int {
+    let s = (seed & 2147483647) ^ ((seed >> 31) & 2147483647);
+    if s == 0 { return 2463534242; }
+    s
+}
+
+// core: id=std.tree_fmt.tf_rng_next cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn tf_rng_next(state: Int): Int {
+    var x = state & 4294967295;
+    if x == 0 { x = 2463534242; }
+    x = x ^ ((x << 13) & 4294967295);
+    x = x ^ (x >> 17);
+    x = x ^ ((x << 5) & 4294967295);
+    if x == 0 { return 2463534242; }
+    x
+}
+
+// core: id=std.tree_fmt.tf_rng_float01 cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn tf_rng_float01(state: Int): Float { float(state & 4294967295) / 4294967296.0 }
+
+fn _tf_pow10(k: Int): Float {
+    var r = 1.0;
+    var i = 0;
+    while i < k { r = r * 10.0; i = i + 1; }
+    r
+}
+
+fn _tf_scale_ax(ax_in: Float, e10_box: var Vec[Int]): Float {
+    var ax = ax_in;
+    var e10 = 0;
+    while ax >= 1.0e39 { ax = ax / 1.0e22; e10 = e10 + 22; }
+    while ax < 1.0e-6 { ax = ax * 1.0e22; e10 = e10 - 22; }
+    var scaled = ax;
+    if ax >= 1.0e17 {
+        var k = to_int(floor(num_log10(ax))) - 16;
+        if k < 0 { k = 0; }
+        if k > 22 { k = 22; }
+        scaled = ax / _tf_pow10(k);
+        e10 = e10 + k;
+    } else if ax < 1.0e16 {
+        var k = 16 - to_int(floor(num_log10(ax)));
+        if k < 0 { k = 0; }
+        if k > 22 { k = 22; }
+        scaled = ax * _tf_pow10(k);
+        e10 = e10 - k;
+    }
+    while scaled >= 1.0e17 { scaled = scaled / 10.0; e10 = e10 + 1; }
+    while scaled < 1.0e16 { scaled = scaled * 10.0; e10 = e10 - 1; }
+    e10_box[0] = e10;
+    scaled
+}
+
+fn _tf_put_int_push(w: var Bytes, n: Int) {
+    let at = bytes_len(w);
+    var i = 0;
+    while i < 22 { bytes_push_be(w, 1, 0); i = i + 1; }
+    let end = bytes_put_text_int(w, at, n);
+    bytes_truncate(w, end);
+}
+
+fn _tf_fmt_sci(buf: var Bytes, m: Int, exp_out: Int) {
+    bytes_clear(buf);
+    let d0 = m / 10000000000000000;
+    var frac = m - d0 * 10000000000000000;
+    bytes_push_be(buf, 1, 48 + d0);
+    bytes_push_be(buf, 1, 46);
+    var digs = bytes_new(16);
+    var p = 15;
+    while p >= 0 {
+        let q = frac / 10;
+        bytes_put_be(digs, p, 1, 48 + (frac - q * 10));
+        frac = q;
+        p = p - 1;
+    }
+    bytes_push_copy(buf, digs, 0, 16);
+    bytes_push_be(buf, 1, 101);
+    _tf_put_int_push(buf, exp_out);
+}
+
+fn _tf_try_delta(buf: var Bytes, me: borrow Vec[Int], delta: Int, ax: Float): Bool {
+    var m = me[0] + delta;
+    var exp_out = me[1];
+    while m >= 100000000000000000 { m = m / 10; exp_out = exp_out + 1; }
+    while m < 10000000000000000 { m = m * 10; exp_out = exp_out - 1; }
+    _tf_fmt_sci(buf, m, exp_out);
+    match bytes_parse_float(buf, 0, bytes_len(buf)) { Some(v) => v == ax, None => false }
+}
+
+// core: id=std.tree_fmt.tf_write_float cost=O1 alloc=bounded syscalls=0 hot=none tune=exact round-trip via bytes_parse_float
+pub fn tf_write_float(w: var Bytes, x: Float): Bool {
+    if !tf_is_finite(x) { return false; }
+    if x == 0.0 {
+        if 1.0 / x < 0.0 { bytes_push_copy(w, bytes_from_str("-0.0"), 0, 4); }
+        else { bytes_push_copy(w, bytes_from_str("0.0"), 0, 3); }
+        return true;
+    }
+    if abs(x) < 4503599627370496.0 && x == float(to_int(x)) {
+        _tf_put_int_push(w, to_int(x));
+        bytes_push_copy(w, bytes_from_str(".0"), 0, 2);
+        return true;
+    }
+    let ax = abs(x);
+    var e10_box: Vec[Int] = [0];
+    let scaled = _tf_scale_ax(ax, e10_box);
+    var m = to_int(floor(scaled + 0.5));
+    var e10 = e10_box[0];
+    if m >= 100000000000000000 { m = 10000000000000000; e10 = e10 + 1; }
+    let me: Vec[Int] = [m, e10 + 16];
+    var buf = bytes_new(0);
+    var ok = _tf_try_delta(buf, me, 0, ax);
+    var step = 1;
+    while !ok && step <= 64 {
+        ok = _tf_try_delta(buf, me, step, ax);
+        if !ok { ok = _tf_try_delta(buf, me, 0 - step, ax); }
+        step = step + 1;
+    }
+    if !ok { _tf_fmt_sci(buf, me[0], me[1]); }
+    if x < 0.0 { bytes_push_be(w, 1, 45); }
+    bytes_push_copy(w, buf, 0, bytes_len(buf));
+    true
+}
+
+fn _tf_ens_valid(ens: borrow TreeEnsemble): Bool {
+    if ens.n_features < 1 || ens.n_outputs < 1 || vec_len(ens.base) != ens.n_outputs { return false; }
+    if ens.link < 0 || ens.link > 2 { return false; }
+    if (ens.link == 1 && ens.n_outputs != 1) || (ens.link == 2 && ens.n_outputs < 2) { return false; }
+    let nt = vec_len(ens.tree_out);
+    if vec_len(ens.tree_off) != nt + 1 { return false; }
+    let nn = vec_len(ens.feat);
+    if vec_len(ens.thresh) != nn || vec_len(ens.left) != nn || vec_len(ens.right) != nn || vec_len(ens.miss_dir) != nn { return false; }
+    var t = 0;
+    while t < nt {
+        if ens.tree_out[t] < 0 || ens.tree_out[t] >= ens.n_outputs { return false; }
+        let s = ens.tree_off[t];
+        let e = ens.tree_off[t + 1];
+        if s < 0 || e <= s || e > nn { return false; }
+        t = t + 1;
+    }
+    true
+}
+
+fn _tf_walk_tree(ens: borrow TreeEnsemble, t: Int, x: borrow Vec[Float], off: Int): Float {
+    let base_n = ens.tree_off[t];
+    let limit = ens.tree_off[t + 1] - base_n;
+    var n = 0;
+    var steps = 0;
+    while steps < limit {
+        let f = ens.feat[base_n + n];
+        if f < 0 { return ens.thresh[base_n + n]; }
+        if f >= ens.n_features || !tf_is_finite(ens.thresh[base_n + n]) { return 0.0 / 0.0; }
+        let xv = x[off + f];
+        let go_left = if xv != xv { ens.miss_dir[base_n + n] == 0 } else { xv < ens.thresh[base_n + n] };
+        let nxt = if go_left { ens.left[base_n + n] } else { ens.right[base_n + n] };
+        if nxt < 0 || nxt >= limit { return 0.0 / 0.0; }
+        n = nxt;
+        steps = steps + 1;
+    }
+    0.0 / 0.0
+}
+
+// core: id=std.tree_fmt.tf_score_row cost=On alloc=no syscalls=0 hot=hot tune=matches std/mlscore evaluation order
+pub fn tf_score_row(ens: borrow TreeEnsemble, x: borrow Vec[Float], off: Int, out: var Vec[Float]): Int {
+    vec_clear(out);
+    if !_tf_ens_valid(ens) || off < 0 || off + ens.n_features > vec_len(x) { return 1; }
+    let k = ens.n_outputs;
+    var o = 0;
+    while o < k { vec_push(out, ens.base[o]); o = o + 1; }
+    let nt = vec_len(ens.tree_out);
+    var t = 0;
+    while t < nt {
+        let oi = ens.tree_out[t];
+        out[oi] = out[oi] + _tf_walk_tree(ens, t, x, off);
+        t = t + 1;
+    }
+    o = 0;
+    while o < k {
+        if !tf_is_finite(out[o]) { vec_clear(out); return 4; }
+        o = o + 1;
+    }
+    if ens.link == 1 { out[0] = num_sigmoid(out[0]); }
+    else if ens.link == 2 { nv_softmax(out); }
+    0
+}
+
+fn _tf_push_str(w: var Bytes, s: Str) {
+    let b = bytes_from_str(s);
+    bytes_push_copy(w, b, 0, bytes_len(b));
+}
+
+fn _tf_write_header(ens: borrow TreeEnsemble, w: var Bytes): Bool {
+    _tf_push_str(w, "caiman-model 1\nkind trees\nfeatures ");
+    _tf_put_int_push(w, ens.n_features);
+    _tf_push_str(w, "\noutputs ");
+    _tf_put_int_push(w, ens.n_outputs);
+    _tf_push_str(w, "\nlink ");
+    if ens.link == 0 { _tf_push_str(w, "identity"); }
+    else if ens.link == 1 { _tf_push_str(w, "sigmoid"); }
+    else if ens.link == 2 { _tf_push_str(w, "softmax"); }
+    else { return false; }
+    _tf_push_str(w, "\ncompare f64\nbase");
+    var o = 0;
+    while o < ens.n_outputs {
+        bytes_push_be(w, 1, 32);
+        if !tf_write_float(w, ens.base[o]) { return false; }
+        o = o + 1;
+    }
+    _tf_push_str(w, "\ntrees ");
+    _tf_put_int_push(w, vec_len(ens.tree_out));
+    bytes_push_be(w, 1, 10);
+    true
+}
+
+fn _tf_write_node(ens: borrow TreeEnsemble, base_n: Int, id: Int, n_nodes: Int, w: var Bytes): Bool {
+    let g = base_n + id;
+    let f = ens.feat[g];
+    _tf_push_str(w, "n ");
+    _tf_put_int_push(w, id);
+    if f < 0 {
+        _tf_push_str(w, " leaf ");
+        if !tf_write_float(w, ens.thresh[g]) { return false; }
+        bytes_push_be(w, 1, 10);
+        return true;
+    }
+    let l = ens.left[g];
+    let r = ens.right[g];
+    if f >= ens.n_features || l <= id || l >= n_nodes || r <= id || r >= n_nodes { return false; }
+    _tf_push_str(w, " split ");
+    _tf_put_int_push(w, f);
+    _tf_push_str(w, " lt ");
+    if !tf_write_float(w, ens.thresh[g]) { return false; }
+    bytes_push_be(w, 1, 32);
+    _tf_put_int_push(w, l);
+    bytes_push_be(w, 1, 32);
+    _tf_put_int_push(w, r);
+    if ens.miss_dir[g] == 0 { _tf_push_str(w, " l\n"); } else { _tf_push_str(w, " r\n"); }
+    true
+}
+
+fn _tf_write_tree(ens: borrow TreeEnsemble, t: Int, w: var Bytes): Bool {
+    let base_n = ens.tree_off[t];
+    let n_nodes = ens.tree_off[t + 1] - base_n;
+    if n_nodes < 1 || ens.tree_out[t] < 0 || ens.tree_out[t] >= ens.n_outputs { return false; }
+    _tf_push_str(w, "tree ");
+    _tf_put_int_push(w, ens.tree_out[t]);
+    _tf_push_str(w, " nodes ");
+    _tf_put_int_push(w, n_nodes);
+    bytes_push_be(w, 1, 10);
+    var id = 0;
+    while id < n_nodes {
+        if !_tf_write_node(ens, base_n, id, n_nodes, w) { return false; }
+        id = id + 1;
+    }
+    true
+}
+
+// core: id=std.tree_fmt.tf_to_caiman_model cost=On alloc=yes syscalls=0 hot=none tune=exact caiman-model 1 serialization
+pub fn tf_to_caiman_model(ens: borrow TreeEnsemble): Result[TreeError, Bytes] {
+    let nt = vec_len(ens.tree_out);
+    if nt > 65536 { return Err(TreeError::LimitExceeded); }
+    if !_tf_ens_valid(ens) { return Err(TreeError::Serialize); }
+    var w = bytes_with_cap(512);
+    if !_tf_write_header(ens, w) { return Err(TreeError::Serialize); }
+    var t = 0;
+    while t < nt {
+        if !_tf_write_tree(ens, t, w) { return Err(TreeError::Serialize); }
+        t = t + 1;
+    }
+    _tf_push_str(w, "end\n");
+    Ok(w)
+}
+
+fn _tf_sift_down(vals: var Vec[Float], idxs: var Vec[Int], root_in: Int, n: Int) {
+    var root = root_in;
+    while 2 * root + 1 < n {
+        var child = 2 * root + 1;
+        if child + 1 < n && (vals[child + 1] > vals[child] || (vals[child + 1] == vals[child] && idxs[child + 1] > idxs[child])) {
+            child = child + 1;
+        }
+        if !(vals[root] < vals[child] || (vals[root] == vals[child] && idxs[root] < idxs[child])) { break; }
+        let tv = vals[root];
+        vals[root] = vals[child];
+        vals[child] = tv;
+        vec_swap(idxs, root, child);
+        root = child;
+    }
+}
+
+// core: id=std.tree_fmt.tf_heapsort_pairs cost=On alloc=no syscalls=0 hot=hot tune=deterministic ascending sort of (val, idx)
+pub fn tf_heapsort_pairs(vals: var Vec[Float], idxs: var Vec[Int]) {
+    let n = vec_len(vals);
+    if n > 1 {
+        var i = n / 2 - 1;
+        while i >= 0 { _tf_sift_down(vals, idxs, i, n); i = i - 1; }
+        var end = n - 1;
+        while end > 0 {
+            let tv = vals[0];
+            vals[0] = vals[end];
+            vals[end] = tv;
+            vec_swap(idxs, 0, end);
+            _tf_sift_down(vals, idxs, 0, end);
+            end = end - 1;
+        }
+    }
+}
+
+fn _tf_sift_int(keys: var Vec[Int], idxs: var Vec[Int], root_in: Int, n: Int) {
+    var root = root_in;
+    while 2 * root + 1 < n {
+        var child = 2 * root + 1;
+        if child + 1 < n && (keys[child + 1] > keys[child] || (keys[child + 1] == keys[child] && idxs[child + 1] > idxs[child])) {
+            child = child + 1;
+        }
+        if !(keys[root] < keys[child] || (keys[root] == keys[child] && idxs[root] < idxs[child])) { break; }
+        vec_swap(keys, root, child);
+        vec_swap(idxs, root, child);
+        root = child;
+    }
+}
+
+// core: id=std.tree_fmt.tf_sort_int_pairs cost=On alloc=no syscalls=0 hot=hot tune=deterministic ascending sort of (int_key, idx)
+pub fn tf_sort_int_pairs(keys: var Vec[Int], idxs: var Vec[Int]) {
+    let n = vec_len(keys);
+    if n > 1 {
+        var i = n / 2 - 1;
+        while i >= 0 { _tf_sift_int(keys, idxs, i, n); i = i - 1; }
+        var end = n - 1;
+        while end > 0 {
+            vec_swap(keys, 0, end);
+            vec_swap(idxs, 0, end);
+            _tf_sift_int(keys, idxs, 0, end);
+            end = end - 1;
+        }
+    }
+}
+
+// core: id=std.tree_fmt.tf_partition_rows cost=On alloc=no syscalls=0 hot=hot tune=in-place split partition matching ml_score
+pub fn tf_partition_rows(x: borrow Vec[Float], sp: TfSplitSpec, rows: var Vec[Int], lo_hi: borrow Vec[Int]): Int {
+    var i = lo_hi[0];
+    var j = lo_hi[1] - 1;
+    while i <= j {
+        let xv = x[rows[i] * sp.nf + sp.f];
+        let go_left = if xv != xv { sp.miss_dir == 0 } else { xv < sp.thresh };
+        if go_left { i = i + 1; } else { vec_swap(rows, i, j); j = j - 1; }
+    }
+    i
+}
+
+// core: id=std.tree_fmt.tf_mid_thresh cost=O1 alloc=no syscalls=0 hot=hot tune=overflow-safe split threshold ensuring a < t <= b
+pub fn tf_mid_thresh(a: Float, b: Float): Float {
+    let t = 0.5 * a + 0.5 * b;
+    if t <= a || t > b { return b; }
+    t
+}
+
+// core: id=std.tree_fmt.tf_above_max_thresh cost=O1 alloc=no syscalls=0 hot=none tune=finite threshold strictly above max finite value
+pub fn tf_above_max_thresh(mx: Float): Float {
+    if mx >= 1.0e307 { return 1.7976931348623157e308; }
+    let cand = mx + (abs(mx) * 0.5 + 1.0);
+    if cand > mx && tf_is_finite(cand) { return cand; }
+    mx
+}
+
+// core: id=std.tree_fmt.tf_append_tree_ints cost=On alloc=yes syscalls=0 hot=none tune=copies packed node ints into ensemble
+pub fn tf_append_tree_ints(ens_feat: var Vec[Int], ens_left: var Vec[Int], ens_right: var Vec[Int], ens_miss: var Vec[Int], tree_pack: borrow Vec[Int]) {
+    let n = vec_len(tree_pack) / 4;
+    var i = 0;
+    while i < n {
+        vec_push(ens_feat, tree_pack[4 * i]);
+        vec_push(ens_left, tree_pack[4 * i + 1]);
+        vec_push(ens_right, tree_pack[4 * i + 2]);
+        vec_push(ens_miss, tree_pack[4 * i + 3]);
+        i = i + 1;
+    }
+}
+
+// core: id=std.tree_fmt.tf_append_tree_vals cost=On alloc=yes syscalls=0 hot=none tune=copies node thresholds or leaves into ensemble
+pub fn tf_append_tree_vals(ens_thresh: var Vec[Float], tree_vals: borrow Vec[Float]) {
+    let n = vec_len(tree_vals);
+    var i = 0;
+    while i < n { vec_push(ens_thresh, tree_vals[i]); i = i + 1; }
+}
+
+fn _bench_tf_score_once(iters: Int): Int {
+    let ens = TreeEnsemble { n_features: 2, n_outputs: 1, link: 1, base: [0.0], tree_out: [0], tree_off: [0, 3], feat: [0, -1, -1], thresh: [0.5, -1.0, 1.0], left: [1, -1, -1], right: [2, -1, -1], miss_dir: [0, 0, 0] };
+    var out: Vec[Float] = [0.0];
+    var i = 0;
+    var st = 0;
+    while i < iters { st = tf_score_row(ens, [0.8, 0.2], 0, out); i = i + 1; }
+    st
+}
+
+bench _bench_tf_score_once { (50) => 0; }
+
+test "tf_write_float exact round-trip and special values" {
+    var w = bytes_new(0);
+    check !tf_write_float(w, 0.0 / 0.0);
+    check !tf_write_float(w, 1.0 / 0.0);
+    check !tf_write_float(w, -1.0 / 0.0);
+    let vals: Vec[Float] = [
+        0.0, -0.0, 1.0, -42.0, 0.1, 0.3, 0.12345678901234567,
+        -1.2345678901234567e-45, 5.0e-324, 2.2250738585072014e-308,
+        1.7976931348623157e308, -1.0e200, 3.141592653589793
+    ];
+    var i = 0;
+    while i < vec_len(vals) {
+        var b = bytes_new(0);
+        check tf_write_float(b, vals[i]);
+        check bytes_parse_float(b, 0, bytes_len(b)) == Some(vals[i]);
+        i = i + 1;
+    }
+}
+
+test "tf_rng overflow-safe and sorting" {
+    var s = tf_rng_seed(-9223372036854775807 - 1);
+    var i = 0;
+    while i < 50 {
+        s = tf_rng_next(s);
+        let u = tf_rng_float01(s);
+        check u >= 0.0 && u < 1.0;
+        i = i + 1;
+    }
+    var vs: Vec[Float] = [3.0, 1.0, 2.0, 1.0, -5.0];
+    var ix: Vec[Int] = [0, 1, 2, 3, 4];
+    tf_heapsort_pairs(vs, ix);
+    check vs[0] == -5.0 && vs[1] == 1.0 && vs[2] == 1.0 && ix[1] == 1 && ix[2] == 3;
+    var ks: Vec[Int] = [20, 10, 20, 5];
+    var kix: Vec[Int] = [0, 1, 2, 3];
+    tf_sort_int_pairs(ks, kix);
+    check ks[0] == 5 && ks[1] == 10 && ks[2] == 20 && kix[2] == 0 && kix[3] == 2;
+}

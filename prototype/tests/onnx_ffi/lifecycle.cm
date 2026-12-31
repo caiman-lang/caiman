@@ -1,0 +1,175 @@
+import std.onnx.onnx;
+
+fn expect(what: Str, ok: Bool) {
+    if ok { print("ok", what); } else { print("FAIL", what); }
+}
+
+fn make_f32_input(a: Float, b: Float, c: Float, d: Float): Bytes with Foreign[Onnx] {
+    var buf = bytes_new(16);
+    discard onnx_f32_set(buf, 0, a);
+    discard onnx_f32_set(buf, 1, b);
+    discard onnx_f32_set(buf, 2, c);
+    discard onnx_f32_set(buf, 3, d);
+    buf
+}
+
+fn one_cycle(): Int with Foreign[Onnx] {
+    match onnx_session_open("f32_primary.onnx") {
+        Ok(sess) => {
+            let inp = make_f32_input(1.0, 2.0, 4.0, 0.0);
+            var bad = 0;
+            match onnx_run_f32(sess, inp, 1, 4) {
+                Ok(out) => {
+                    if bytes_len(out) != 16 { bad = 1; }
+                },
+                Err(_) => { bad = 1; },
+            }
+            discard sess.close();
+            bad
+        },
+        Err(_) => 1,
+    }
+}
+
+fn with_block_test(): Result[OnnxError, Int] with Foreign[Onnx] {
+    with sess = onnx_session_open("f32_primary.onnx")? {
+        let inp = make_f32_input(3.0, 5.0, 6.0, 0.0);
+        let out = onnx_run_f32(sess, inp, 1, 4)?;
+        Ok(bytes_len(out))
+    }
+}
+
+fn held_cancel(): Int with Foreign[Onnx], Suspend {
+    match onnx_session_open("f32_primary.onnx") {
+        Ok(sess) => {
+            let inp = make_f32_input(1.0, 1.0, 1.0, 0.0);
+            discard onnx_run_f32(sess, inp, 1, 4);
+            yield();
+            print("FAIL unreachable after cancel");
+            discard sess.close();
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+fn closed_then_cancel(): Int with Foreign[Onnx], Suspend {
+    match onnx_session_open("f32_primary.onnx") {
+        Ok(sess) => {
+            discard sess.close();
+            yield();
+            print("FAIL unreachable after cancel");
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+fn is_model_load(r: Result[OnnxError, OrtSession]): Bool {
+    match r {
+        Ok(s) => { discard s.close(); false },
+        Err(e) => match e {
+            OnnxError::ModelLoad => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_invalid_open(r: Result[OnnxError, OrtSession]): Bool {
+    match r {
+        Ok(s) => { discard s.close(); false },
+        Err(e) => match e {
+            OnnxError::InvalidInput => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape_mismatch(r: Result[OnnxError, Bytes]): Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            OnnxError::ShapeMismatch => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape_mismatch_int(r: Result[OnnxError, Int]): Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            OnnxError::ShapeMismatch => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_run_failed(r: Result[OnnxError, Bytes]): Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            OnnxError::RunFailed => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn main() with Foreign[Onnx], Spawn, Suspend {
+    var i = 0;
+    var bad = 0;
+    while i < 200 {
+        bad = bad + one_cycle();
+        i = i + 1;
+    }
+    print("cycles 200 bad", bad, "live", onnx_live(), "closed", onnx_closed());
+
+    match with_block_test() {
+        Ok(n) => expect("with block closed cleanly", n == 16 && onnx_live() == 0),
+        Err(_) => print("FAIL with block"),
+    }
+
+    let c_before = onnx_closed();
+    let f1 = spawn held_cancel();
+    yield();
+    cancel(f1);
+    yield();
+    print("cancel unwind closed", onnx_closed() - c_before, "live", onnx_live());
+
+    let c_early = onnx_closed();
+    let f2 = spawn closed_then_cancel();
+    yield();
+    cancel(f2);
+    yield();
+    print("close then cancel closed", onnx_closed() - c_early, "live", onnx_live());
+
+    expect("bad_model.onnx is ModelLoad", is_model_load(onnx_session_open("bad_model.onnx")));
+    expect("empty_io_model.onnx is ModelLoad", is_model_load(onnx_session_open("empty_io_model.onnx")));
+    expect("empty path is InvalidInput", is_invalid_open(onnx_session_open("")));
+
+    match onnx_session_open("f32_primary.onnx") {
+        Ok(s) => {
+            let short_buf = bytes_new(8);
+            expect("wrong input bytes len is ShapeMismatch", is_shape_mismatch(onnx_run_f32(s, short_buf, 1, 4)));
+            let good_in = make_f32_input(1.0, 2.0, 3.0, 0.0);
+            var tiny_out = bytes_new(4);
+            expect("small out buf is ShapeMismatch", is_shape_mismatch_int(onnx_run_f32_into(s, good_in, 1, 4, tiny_out)));
+            let fail_in = make_f32_input(1.0, 2.0, 3.0, -999.0);
+            expect("run failure is RunFailed", is_run_failed(onnx_run_f32(s, fail_in, 1, 4)));
+            expect("last error populated", len(onnx_last_error(s)) > 0);
+            discard s.close();
+        },
+        Err(_) => print("FAIL open f32_primary"),
+    }
+
+    match onnx_session_open("type_mismatch.onnx") {
+        Ok(tm) => {
+            let good_in = make_f32_input(1.0, 2.0, 3.0, 0.0);
+            expect("u8 output for f32 run is ShapeMismatch", is_shape_mismatch(onnx_run_f32(tm, good_in, 1, 4)));
+            discard tm.close();
+        },
+        Err(_) => print("FAIL open type_mismatch"),
+    }
+
+    print("live end", onnx_live());
+}

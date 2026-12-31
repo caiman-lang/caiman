@@ -1,0 +1,254 @@
+// Lane 418 (C1, C2): B-1141 the multi flag accessor jsr_multi of std/jsonstream.cm, and B-1143 no stale unknown-key name after a fatal rows error; the answers and names are written by hand.
+import std.data;
+import std.io;
+import std.jsondecode;
+import std.jsonstream;
+
+// ---------- helpers (each lane 332 and 418 file carries its own copy; they return Bytes, not Str: B-700) ----------
+
+fn tx(b: borrow Bytes): Str {
+    match str_from_bytes(b) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+// Bytes of a text where ' stands for a double quote (the corpus is plain ASCII).
+fn body_of(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var out = bytes_with_cap(bytes_len(b) + 1);
+    var i = 0;
+    while i < bytes_len(b) {
+        let c = widen(bytes_get(b, i));
+        bytes_push_be(out, 1, if c == 39 { 34 } else { c });
+        i = i + 1;
+    }
+    out
+}
+
+// Counters: word 0 checks, word 1 mismatches.
+fn ct_new(): Bytes {
+    bytes_new(16)
+}
+
+fn ct_add(ct: var Bytes, k: Int, d: Int) {
+    bytes_put_be(ct, k * 8, 8, bytes_get_be(ct, k * 8, 8) + d);
+}
+
+fn ct_get(ct: borrow Bytes, k: Int): Int {
+    bytes_get_be(ct, k * 8, 8)
+}
+
+fn miss(ct: var Bytes, label: Str, text: Str, want: borrow Bytes, got: borrow Bytes) {
+    ct_add(ct, 1, 1);
+    print("MISMATCH", label, "doc", text, "want", tx(want), "got", tx(got));
+}
+
+// ---------- B-1141: jsr_multi ----------
+
+// "1" or "0" for the flag of the reader.
+fn flag_of(r: borrow Bytes): Bytes {
+    var w = io_w_new(2);
+    io_w_text(w, if jsr_multi(r) { "1" } else { "0" });
+    w
+}
+
+fn check_flag(ct: var Bytes, label: Str, r: borrow Bytes, want: Str) {
+    ct_add(ct, 0, 1);
+    let w = body_of(want);
+    let g = flag_of(r);
+    if !same(w, g) {
+        miss(ct, label, "", w, g);
+    }
+}
+
+fn run_multi(ct: var Bytes) {
+    check_flag(ct, "jsr_new true", jsr_new(64, 16, true), "1");
+    check_flag(ct, "jsr_new false", jsr_new(64, 16, false), "0");
+    // a bad argument gives a reader in error 9 that still reports the flag it was given
+    let bt = jsr_new(10, 5, true);
+    check_flag(ct, "bad window true", bt, "1");
+    ct_add(ct, 0, 1);
+    if jsr_err(bt) != 9 {
+        ct_add(ct, 1, 1);
+        print("MISMATCH bad reader is not in error 9");
+    }
+    check_flag(ct, "bad window false", jsr_new(10, 5, false), "0");
+    check_flag(ct, "bad token true", jsr_new(64, 0, true), "1");
+    check_flag(ct, "bad token false", jsr_new(64, 65, false), "0");
+    // the flag does not change while the reader is fed, read, ended or fails
+    var m = jsr_new(64, 16, true);
+    let doc = body_of("{'a':1} {'b':2} x");
+    discard jsr_feed(m, doc, 0, bytes_len(doc));
+    check_flag(ct, "fed true", m, "1");
+    jsr_end(m);
+    var n = 0;
+    while n < 20 && jsr_next(m) >= 0 {
+        n = n + 1;
+    }
+    ct_add(ct, 0, 1);
+    if jsr_err(m) != 1 {
+        ct_add(ct, 1, 1);
+        print("MISMATCH multi reader did not fail on x", jsr_err(m));
+    }
+    check_flag(ct, "after error true", m, "1");
+    var s = jsr_new(64, 16, false);
+    let d2 = body_of("{'a':1}x");
+    discard jsr_feed(s, d2, 0, bytes_len(d2));
+    jsr_end(s);
+    n = 0;
+    while n < 20 && jsr_next(s) >= 0 {
+        n = n + 1;
+    }
+    check_flag(ct, "after error false", s, "0");
+    // the rows readers of std/jsondecode.cm are readers: the flag is the one given
+    check_flag(ct, "rows_open true", jd_rows_open(body_of("[]"), true), "1");
+    check_flag(ct, "rows_open false", jd_rows_open(body_of("[]"), false), "0");
+    check_flag(ct, "rows_new true", jd_rows_new(64, true), "1");
+    check_flag(ct, "rows_new false", jd_rows_new(64, false), "0");
+}
+
+// ---------- B-1143: the name after a fatal rows error ----------
+
+// kinds: a Int (id 0)
+fn sch_a(): Bytes {
+    var sc = jd_schema(2);
+    discard jd_add_int(sc, -1, "a", 0);
+    sc
+}
+
+// The name part of the status as text: the name, or - when jd_err_name_into gives none.
+fn name_of(sc: borrow Bytes, o: borrow Bytes): Bytes {
+    var t = bytes_with_cap(8);
+    if jd_err_name_into(sc, o, t) {
+        t
+    } else {
+        body_of("-")
+    }
+}
+
+// The answers of jd_rows_next as text, one per call until the end or the first -1, then one more call:
+// R a row, X<code>/<field>:<name> a rejected row, !<code>:<name> the reader failed, . the end (calls are separated by ;).
+fn rows_names(sc: borrow Bytes, body: borrow Bytes, flags: Int): Bytes {
+    var r = jd_rows_open(body, false);
+    var o = bytes_new(0);
+    var w = io_w_new(64);
+    var n = 0;
+    while n < 8 {
+        let c = jd_rows_next(r, sc, o, flags);
+        if n > 0 {
+            io_w_text(w, ";");
+        }
+        if c == 1 {
+            io_w_text(w, "R");
+        } else if c == 2 {
+            io_w_text(w, "X");
+            io_w_int(w, jd_err(o));
+            io_w_text(w, "/");
+            io_w_int(w, jd_err_field(o));
+            io_w_text(w, ":");
+            io_w_bytes(w, name_of(sc, o));
+        } else if c == 0 {
+            io_w_text(w, ".");
+            return w;
+        } else {
+            io_w_text(w, "!");
+            io_w_int(w, jd_err(o));
+            io_w_text(w, ":");
+            io_w_bytes(w, name_of(sc, o));
+            // sticky: the next call is -1 again, with the same status and no name
+            if jd_rows_next(r, sc, o, flags) != -1 {
+                io_w_text(w, "?not-sticky");
+            }
+            io_w_text(w, ";!");
+            io_w_int(w, jd_err(o));
+            io_w_text(w, ":");
+            io_w_bytes(w, name_of(sc, o));
+            return w;
+        }
+        n = n + 1;
+    }
+    io_w_text(w, "?no-end");
+    w
+}
+
+fn names_case(ct: var Bytes, sc: borrow Bytes, text: Str, flags: Int, want: Str) {
+    ct_add(ct, 0, 1);
+    let body = body_of(text);
+    let w = body_of(want);
+    let g = rows_names(sc, body, flags);
+    if !same(w, g) {
+        miss(ct, "names", text, w, g);
+    }
+}
+
+// The same through jd_decode (no rows): the name of an unknown key, and none for another error.
+fn decode_name_case(ct: var Bytes, sc: borrow Bytes, text: Str, want: Str) {
+    ct_add(ct, 0, 1);
+    let o = jd_decode(sc, body_of(text), 1);
+    let w = body_of(want);
+    var g = io_w_new(16);
+    io_w_int(g, jd_err(o));
+    io_w_text(g, ":");
+    io_w_bytes(g, name_of(sc, o));
+    if !same(w, g) {
+        miss(ct, "decode", text, w, g);
+    }
+}
+
+fn run_names(ct: var Bytes) {
+    let sc = sch_a();
+    // the F3 repro: the unknown key zz rejects the row, the skip then fails the reader on x (Syntax): no name
+    names_case(ct, sc, "[{'zz':1,'a':x}]", 1, "!1:-;!1:-");
+    // two unknown keys before the same error: the first one rejects the row, the second is skipped with the object
+    names_case(ct, sc, "[{'zz':1,'yy':2,'a':x}]", 1, "!1:-;!1:-");
+    // an unknown key in a row of its own, then a row that fails the reader: the name of the first row is gone
+    names_case(ct, sc, "[{'zz':1},{'yy':2,'a':x}]", 1, "X6/-1:zz;!1:-;!1:-");
+    names_case(ct, sc, "[{'zz':1},{'a':x}]", 1, "X6/-1:zz;!1:-;!1:-");
+    // the rejection itself still has code 6 and the key; the call after it (a good row, then the end) gives no name
+    names_case(ct, sc, "[{'zz':1},{'a':2}]", 1, "X6/-1:zz;R;.");
+    names_case(ct, sc, "[{'a':2},{'qq':1,'a':2},{'a':3}]", 1, "R;X6/-1:qq;R;.");
+    // the key is kept whole: a long unknown key and a key of one byte
+    names_case(ct, sc, "[{'k':1}]", 1, "X6/-1:k;.");
+    names_case(ct, sc, "[{'abcdefghijklmnopqrstuvwxyz0123456789':1}]", 1, "X6/-1:abcdefghijklmnopqrstuvwxyz0123456789;.");
+    // flag 0 skips the unknown key: the fatal error has no name either
+    names_case(ct, sc, "[{'zz':1,'a':x}]", 0, "!1:-;!1:-");
+    // a rule error of a known field keeps the key of the field (from the schema), a Missing too
+    names_case(ct, sc, "[{'zz':1},{'a':'s'}]", 1, "X6/-1:zz;X2/0:a;.");
+    names_case(ct, sc, "[{'zz':1},{}]", 1, "X6/-1:zz;X3/0:a;.");
+    // jd_decode: the unknown key (code 6 and its text), the other errors have no name part
+    decode_name_case(ct, sc, "{'a':1,'zz':2}", "6:zz");
+    decode_name_case(ct, sc, "{'a':1,'zz':x}", "6:zz");
+    decode_name_case(ct, sc, "{'a':x}", "1:-");
+    decode_name_case(ct, sc, "{'a':1", "1:-");
+}
+
+fn run_all(): Int {
+    var ct = ct_new();
+    run_multi(ct);
+    run_names(ct);
+    print("418 multi and name checks", ct_get(ct, 0), "mismatches", ct_get(ct, 1));
+    ct_get(ct, 1) + if ct_get(ct, 0) >= 30 { 0 } else { 1 }
+}
+
+test "jsr_multi answers the flag the reader was made with, in every state" {
+    var ct = ct_new();
+    run_multi(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 15;
+}
+
+test "no unknown-key name survives a later error of the same rows call" {
+    var ct = ct_new();
+    run_names(ct);
+    check ct_get(ct, 1) == 0;
+    check ct_get(ct, 0) >= 14;
+}
+
+pub fn main() {
+    print("mismatch total", run_all());
+}

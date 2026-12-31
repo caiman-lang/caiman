@@ -1,0 +1,508 @@
+// std/mltrees/gbdt_lambdamart.cm: 2nd-order Newton GBDT (binary log-loss & OvR multiclass)
+// and pairwise LambdaMART (|delta NDCG| weighted) with NaN direction routing and caiman-model 1 export.
+import std.num;
+import tree_fmt;
+
+struct GbdtCfg { n_trees: Int, max_depth: Int, lr: Float, reg_lambda: Float, min_child_hess: Float, multiclass: Bool }
+struct LambdaMartCfg { n_trees: Int, max_depth: Int, lr: Float, reg_lambda: Float, min_child_hess: Float, ndcg_k: Int }
+struct _NewtonCfg { nf: Int, max_depth: Int, lr: Float, reg_lambda: Float, min_child_hess: Float }
+
+fn _glm_gain(gl: Float, hl: Float, tot_g: Float, tot_h: Float, cfg: _NewtonCfg): Float {
+    let gr = tot_g - gl;
+    let hr = tot_h - hl;
+    let ps = (tot_g * tot_g) / (tot_h + cfg.reg_lambda);
+    0.5 * ((gl * gl) / (hl + cfg.reg_lambda) + (gr * gr) / (hr + cfg.reg_lambda) - ps)
+}
+
+fn _glm_try_split(cand: borrow Vec[Float], tot_g: Float, tot_h: Float, cfg: _NewtonCfg, best: var Vec[Float]) {
+    let hl = cand[1];
+    let hr = tot_h - hl;
+    if hl >= cfg.min_child_hess && hr >= cfg.min_child_hess {
+        let gain = _glm_gain(cand[0], hl, tot_g, tot_h, cfg);
+        if gain > best[0] {
+            best[0] = gain;
+            best[1] = cand[2];
+            best[2] = cand[3];
+            best[3] = cand[4];
+        }
+    }
+}
+
+fn _glm_scan_nan_bounds(vals: borrow Vec[Float], sums: borrow Vec[Float], cfg: _NewtonCfg, best: var Vec[Float]) {
+    let nan_g = sums[0];
+    let nan_h = sums[1];
+    let tot_g = sums[2];
+    let tot_h = sums[3];
+    let f = sums[4];
+    let t_hi = tf_above_max_thresh(vals[vec_len(vals) - 1]);
+    if t_hi > vals[vec_len(vals) - 1] {
+        _glm_try_split([tot_g - nan_g, tot_h - nan_h, f, t_hi, 1.0], tot_g, tot_h, cfg, best);
+    }
+    _glm_try_split([nan_g, nan_h, f, vals[0], 0.0], tot_g, tot_h, cfg, best);
+}
+
+fn _glm_scan_feat(x: borrow Vec[Float], gh: borrow Vec[Float], rows: borrow Vec[Int], span: borrow Vec[Int], cfg: _NewtonCfg, best: var Vec[Float]) {
+    let f = span[2];
+    var nan_cnt = 0;
+    var nan_g = 0.0;
+    var nan_h = 0.0;
+    var vals: Vec[Float] = [];
+    var frows: Vec[Int] = [];
+    var p = span[0];
+    while p < span[1] {
+        let r = rows[p];
+        let xv = x[r * cfg.nf + f];
+        if xv != xv { nan_cnt = nan_cnt + 1; nan_g = nan_g + gh[2 * r]; nan_h = nan_h + gh[2 * r + 1]; }
+        else { vec_push(vals, xv); vec_push(frows, r); }
+        p = p + 1;
+    }
+    let k = vec_len(vals);
+    if k > 0 {
+        tf_heapsort_pairs(vals, frows);
+        var tot_g = nan_g;
+        var tot_h = nan_h;
+        var i = 0;
+        while i < k { tot_g = tot_g + gh[2 * frows[i]]; tot_h = tot_h + gh[2 * frows[i] + 1]; i = i + 1; }
+        var lg = 0.0;
+        var lh = 0.0;
+        i = 0;
+        while i < k - 1 {
+            let r = frows[i];
+            lg = lg + gh[2 * r];
+            lh = lh + gh[2 * r + 1];
+            if vals[i] < vals[i + 1] {
+                let th = tf_mid_thresh(vals[i], vals[i + 1]);
+                _glm_try_split([lg + nan_g, lh + nan_h, float(f), th, 0.0], tot_g, tot_h, cfg, best);
+                _glm_try_split([lg, lh, float(f), th, 1.0], tot_g, tot_h, cfg, best);
+            }
+            i = i + 1;
+        }
+        if nan_cnt > 0 { _glm_scan_nan_bounds(vals, [nan_g, nan_h, tot_g, tot_h, float(f)], cfg, best); }
+    }
+}
+
+fn _glm_leaf_assign(gh: borrow Vec[Float], rows: borrow Vec[Int], lo: Int, hi: Int, cfg: _NewtonCfg, preds: var Vec[Float]): Float {
+    var sg = 0.0;
+    var sh = 0.0;
+    var p = lo;
+    while p < hi { let r = rows[p]; sg = sg + gh[2 * r]; sh = sh + gh[2 * r + 1]; p = p + 1; }
+    let v = (0.0 - cfg.lr) * sg / (sh + cfg.reg_lambda);
+    p = lo;
+    while p < hi { preds[rows[p]] = v; p = p + 1; }
+    v
+}
+
+fn _glm_best_split(x: borrow Vec[Float], gh: borrow Vec[Float], rows: borrow Vec[Int], lo: Int, hi: Int, cfg: _NewtonCfg): Vec[Float] {
+    var best: Vec[Float] = [1.0e-12, -1.0, 0.0, 0.0];
+    var f = 0;
+    while f < cfg.nf { _glm_scan_feat(x, gh, rows, [lo, hi, f], cfg, best); f = f + 1; }
+    best
+}
+
+fn _glm_alloc_kids(pack: var Vec[Int], tvals: var Vec[Float], nid: Int, bf: Int, best: borrow Vec[Float]): Int {
+    let lid = vec_len(tvals);
+    var j = 0;
+    while j < 2 {
+        vec_push(pack, -1); vec_push(pack, -1); vec_push(pack, -1); vec_push(pack, 0);
+        vec_push(tvals, 0.0);
+        j = j + 1;
+    }
+    pack[4 * nid] = bf;
+    pack[4 * nid + 1] = lid;
+    pack[4 * nid + 2] = lid + 1;
+    pack[4 * nid + 3] = to_int(best[3]);
+    tvals[nid] = best[2];
+    lid
+}
+
+fn _glm_find_split_mid(x: borrow Vec[Float], gh: borrow Vec[Float], cfg: _NewtonCfg, rows: var Vec[Int], lo_hi: borrow Vec[Int]): Vec[Float] {
+    let lo = lo_hi[0];
+    let hi = lo_hi[1];
+    let best = _glm_best_split(x, gh, rows, lo, hi, cfg);
+    if best[1] < 0.0 { return [-1.0, 0.0, 0.0, -1.0]; }
+    let bf = to_int(best[1]);
+    let sp = TfSplitSpec { nf: cfg.nf, f: bf, thresh: best[2], miss_dir: to_int(best[3]) };
+    let mid = tf_partition_rows(x, sp, rows, lo_hi);
+    if mid <= lo || mid >= hi { return [-1.0, 0.0, 0.0, -1.0]; }
+    let out: Vec[Float] = [best[1], best[2], best[3], float(mid)];
+    out
+}
+
+fn _glm_fit_newton_tree(x: borrow Vec[Float], gh: borrow Vec[Float], cfg: _NewtonCfg, n_rows: Int, preds: var Vec[Float], tvals: var Vec[Float]): Vec[Int] {
+    var rows: Vec[Int] = [];
+    var r = 0;
+    while r < n_rows { vec_push(rows, r); r = r + 1; }
+    var pack: Vec[Int] = [-1, -1, -1, 0];
+    vec_clear(tvals);
+    vec_push(tvals, 0.0);
+    var stack: Vec[Int] = [0, 0, 0, n_rows];
+    while vec_len(stack) > 0 {
+        let hi = match vec_pop(stack) { Some(v) => v, None => 0 };
+        let lo = match vec_pop(stack) { Some(v) => v, None => 0 };
+        let depth = match vec_pop(stack) { Some(v) => v, None => 0 };
+        let nid = match vec_pop(stack) { Some(v) => v, None => 0 };
+        var split_done = false;
+        if depth < cfg.max_depth && (hi - lo) >= 2 {
+            let res = _glm_find_split_mid(x, gh, cfg, rows, [lo, hi]);
+            let mid = to_int(res[3]);
+            if mid > lo {
+                let lid = _glm_alloc_kids(pack, tvals, nid, to_int(res[0]), [0.0, res[0], res[1], res[2]]);
+                vec_push(stack, lid + 1); vec_push(stack, depth + 1); vec_push(stack, mid); vec_push(stack, hi);
+                vec_push(stack, lid); vec_push(stack, depth + 1); vec_push(stack, lo); vec_push(stack, mid);
+                split_done = true;
+            }
+        }
+        if !split_done { tvals[nid] = _glm_leaf_assign(gh, rows, lo, hi, cfg, preds); }
+    }
+    pack
+}
+
+fn _glm_x_no_inf(x: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(x) {
+        let xv = x[i];
+        if xv == xv && !tf_is_finite(xv) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _glm_validate_gbdt(data: borrow TreeData, cfg: GbdtCfg): Result[TreeError, Int] {
+    if data.n_rows < 1 || data.n_features < 1 { return Err(TreeError::InvalidShape); }
+    if vec_len(data.x) != data.n_rows * data.n_features || vec_len(data.y) != data.n_rows { return Err(TreeError::InvalidShape); }
+    if cfg.n_trees < 1 || cfg.max_depth < 1 { return Err(TreeError::InvalidParam); }
+    if cfg.n_trees > 64 || cfg.max_depth > 4 { return Err(TreeError::LimitExceeded); }
+    if !tf_is_finite(cfg.lr) || !tf_is_finite(cfg.reg_lambda) || !tf_is_finite(cfg.min_child_hess) { return Err(TreeError::NonFinite); }
+    if cfg.lr <= 0.0 || cfg.reg_lambda <= 0.0 || cfg.min_child_hess < 0.0 { return Err(TreeError::InvalidParam); }
+    if !_glm_x_no_inf(data.x) { return Err(TreeError::NonFinite); }
+    var i = 0;
+    var max_y = 0.0;
+    while i < data.n_rows {
+        let yi = data.y[i];
+        if !tf_is_finite(yi) { return Err(TreeError::NonFinite); }
+        if !cfg.multiclass {
+            if yi != 0.0 && yi != 1.0 { return Err(TreeError::InvalidParam); }
+        } else {
+            if yi < 0.0 || yi > 9007199254740992.0 || yi != float(to_int(yi)) { return Err(TreeError::InvalidParam); }
+            if yi > max_y { max_y = yi; }
+        }
+        i = i + 1;
+    }
+    if !cfg.multiclass { return Ok(1); }
+    let k = to_int(max_y) + 1;
+    if k < 2 { return Err(TreeError::InvalidParam); }
+    if k > 64 || cfg.n_trees * k > 64 { return Err(TreeError::LimitExceeded); }
+    Ok(k)
+}
+
+fn _glm_gbdt_binary(data: borrow TreeData, cfg: GbdtCfg): Result[TreeError, TreeEnsemble] {
+    var pos = 0.0;
+    var i = 0;
+    while i < data.n_rows { pos = pos + data.y[i]; i = i + 1; }
+    let p0 = num_clamp(pos / float(data.n_rows), 1.0e-6, 1.0 - 1.0e-6);
+    let b0 = num_ln(p0 / (1.0 - p0));
+    var f = vec_fill(data.n_rows, b0);
+    var gh = vec_fill(2 * data.n_rows, 0.0);
+    var preds = vec_fill(data.n_rows, 0.0);
+    var tree_out: Vec[Int] = [];
+    var tree_off: Vec[Int] = [0];
+    var feat: Vec[Int] = [];
+    var thresh: Vec[Float] = [];
+    var left: Vec[Int] = [];
+    var right: Vec[Int] = [];
+    var miss_dir: Vec[Int] = [];
+    var tvals: Vec[Float] = [];
+    let ncfg = _NewtonCfg { nf: data.n_features, max_depth: cfg.max_depth, lr: cfg.lr, reg_lambda: cfg.reg_lambda, min_child_hess: cfg.min_child_hess };
+    var t = 0;
+    while t < cfg.n_trees {
+        i = 0;
+        while i < data.n_rows {
+            let p = num_sigmoid(f[i]);
+            gh[2 * i] = p - data.y[i];
+            gh[2 * i + 1] = p * (1.0 - p);
+            i = i + 1;
+        }
+        let pack = _glm_fit_newton_tree(data.x, gh, ncfg, data.n_rows, preds, tvals);
+        tf_append_tree_ints(feat, left, right, miss_dir, pack);
+        tf_append_tree_vals(thresh, tvals);
+        vec_push(tree_out, 0);
+        vec_push(tree_off, vec_len(feat));
+        i = 0;
+        while i < data.n_rows { f[i] = f[i] + preds[i]; i = i + 1; }
+        t = t + 1;
+    }
+    Ok(TreeEnsemble { n_features: data.n_features, n_outputs: 1, link: 1, base: [b0], tree_out: tree_out, tree_off: tree_off, feat: feat, thresh: thresh, left: left, right: right, miss_dir: miss_dir })
+}
+
+fn _glm_softmax_probs(f: borrow Vec[Float], n_rows: Int, k: Int, probs: var Vec[Float]) {
+    var tmp = vec_fill(k, 0.0);
+    var r = 0;
+    while r < n_rows {
+        var c = 0;
+        while c < k { tmp[c] = f[r * k + c]; c = c + 1; }
+        nv_softmax(tmp);
+        c = 0;
+        while c < k { probs[r * k + c] = tmp[c]; c = c + 1; }
+        r = r + 1;
+    }
+}
+
+fn _glm_gbdt_multi(data: borrow TreeData, cfg: GbdtCfg, k: Int): Result[TreeError, TreeEnsemble] {
+    let base = vec_fill(k, 0.0);
+    var f = vec_fill(data.n_rows * k, 0.0);
+    var probs = vec_fill(data.n_rows * k, 0.0);
+    var gh = vec_fill(2 * data.n_rows, 0.0);
+    var preds = vec_fill(data.n_rows, 0.0);
+    var tree_out: Vec[Int] = [];
+    var tree_off: Vec[Int] = [0];
+    var feat: Vec[Int] = [];
+    var thresh: Vec[Float] = [];
+    var left: Vec[Int] = [];
+    var right: Vec[Int] = [];
+    var miss_dir: Vec[Int] = [];
+    var tvals: Vec[Float] = [];
+    let ncfg = _NewtonCfg { nf: data.n_features, max_depth: cfg.max_depth, lr: cfg.lr, reg_lambda: cfg.reg_lambda, min_child_hess: cfg.min_child_hess };
+    var t = 0;
+    while t < cfg.n_trees {
+        _glm_softmax_probs(f, data.n_rows, k, probs);
+        var c = 0;
+        while c < k {
+            var r = 0;
+            while r < data.n_rows {
+                let p = probs[r * k + c];
+                let yc = if to_int(data.y[r]) == c { 1.0 } else { 0.0 };
+                gh[2 * r] = p - yc;
+                gh[2 * r + 1] = p * (1.0 - p);
+                r = r + 1;
+            }
+            let pack = _glm_fit_newton_tree(data.x, gh, ncfg, data.n_rows, preds, tvals);
+            tf_append_tree_ints(feat, left, right, miss_dir, pack);
+            tf_append_tree_vals(thresh, tvals);
+            vec_push(tree_out, c);
+            vec_push(tree_off, vec_len(feat));
+            r = 0;
+            while r < data.n_rows { f[r * k + c] = f[r * k + c] + preds[r]; r = r + 1; }
+            c = c + 1;
+        }
+        t = t + 1;
+    }
+    Ok(TreeEnsemble { n_features: data.n_features, n_outputs: k, link: 2, base: base, tree_out: tree_out, tree_off: tree_off, feat: feat, thresh: thresh, left: left, right: right, miss_dir: miss_dir })
+}
+
+// core: id=std.gbdt_lambdamart.gbdt_train cost=On alloc=yes syscalls=0 hot=none tune=2nd-order Newton GBDT binary and OvR multiclass
+pub fn gbdt_train(data: borrow TreeData, cfg: GbdtCfg): Result[TreeError, TreeEnsemble] {
+    match _glm_validate_gbdt(data, cfg) {
+        Ok(k) => if !cfg.multiclass { _glm_gbdt_binary(data, cfg) } else { _glm_gbdt_multi(data, cfg, k) },
+        Err(e) => Err(e),
+    }
+}
+
+fn _lm_build_groups(qid: borrow Vec[Int], g_rows: var Vec[Int], g_starts: var Vec[Int]) {
+    let n = vec_len(qid);
+    var keys: Vec[Int] = [];
+    vec_clear(g_rows);
+    vec_clear(g_starts);
+    var i = 0;
+    while i < n { vec_push(keys, qid[i]); vec_push(g_rows, i); i = i + 1; }
+    tf_sort_int_pairs(keys, g_rows);
+    vec_push(g_starts, 0);
+    i = 1;
+    while i < n {
+        if keys[i] != keys[i - 1] { vec_push(g_starts, i); }
+        i = i + 1;
+    }
+    vec_push(g_starts, n);
+}
+
+fn _lm_group_dcg(rel: borrow Vec[Float], score: borrow Vec[Float], g_rows: borrow Vec[Int], gs: Int, ge: Int, k: Int): Float {
+    var neg_s: Vec[Float] = [];
+    var ix: Vec[Int] = [];
+    var p = gs;
+    while p < ge {
+        let r = g_rows[p];
+        vec_push(neg_s, 0.0 - score[r]);
+        vec_push(ix, r);
+        p = p + 1;
+    }
+    tf_heapsort_pairs(neg_s, ix);
+    let m = vec_len(ix);
+    let lim = if m < k { m } else { k };
+    var dcg = 0.0;
+    var r = 0;
+    while r < lim {
+        dcg = dcg + (num_pow(2.0, rel[ix[r]]) - 1.0) / num_log2(float(r + 2));
+        r = r + 1;
+    }
+    dcg
+}
+
+fn _lm_group_grad(rel: borrow Vec[Float], f: borrow Vec[Float], g_rows: borrow Vec[Int], span: borrow Vec[Int], idcg: Float, gh: var Vec[Float]) {
+    let k = span[2];
+    var neg_s: Vec[Float] = [];
+    var ix: Vec[Int] = [];
+    var p = span[0];
+    while p < span[1] { let r = g_rows[p]; vec_push(neg_s, 0.0 - f[r]); vec_push(ix, r); p = p + 1; }
+    tf_heapsort_pairs(neg_s, ix);
+    let m = vec_len(ix);
+    var a = 0;
+    while a < m {
+        let ra = ix[a];
+        let da = if a < k { 1.0 / num_log2(float(a + 2)) } else { 0.0 };
+        var b = 0;
+        while b < m {
+            let rb = ix[b];
+            if rel[ra] > rel[rb] {
+                let db = if b < k { 1.0 / num_log2(float(b + 2)) } else { 0.0 };
+                let d_ndcg = abs(da - db) * (num_pow(2.0, rel[ra]) - num_pow(2.0, rel[rb])) / idcg;
+                let rho = num_sigmoid(f[rb] - f[ra]);
+                let lam = d_ndcg * rho;
+                let w = lam * (1.0 - rho);
+                gh[2 * ra] = gh[2 * ra] - lam;
+                gh[2 * rb] = gh[2 * rb] + lam;
+                gh[2 * ra + 1] = gh[2 * ra + 1] + w;
+                gh[2 * rb + 1] = gh[2 * rb + 1] + w;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+}
+
+fn _lm_validate(data: borrow RankTreeData, cfg: LambdaMartCfg): Result[TreeError, Int] {
+    if data.n_rows < 1 || data.n_features < 1 { return Err(TreeError::InvalidShape); }
+    if vec_len(data.x) != data.n_rows * data.n_features || vec_len(data.rel) != data.n_rows || vec_len(data.qid) != data.n_rows { return Err(TreeError::InvalidShape); }
+    if cfg.n_trees < 1 || cfg.max_depth < 1 || cfg.ndcg_k < 1 { return Err(TreeError::InvalidParam); }
+    if cfg.n_trees > 64 || cfg.max_depth > 4 { return Err(TreeError::LimitExceeded); }
+    if !tf_is_finite(cfg.lr) || !tf_is_finite(cfg.reg_lambda) || !tf_is_finite(cfg.min_child_hess) { return Err(TreeError::NonFinite); }
+    if cfg.lr <= 0.0 || cfg.reg_lambda <= 0.0 || cfg.min_child_hess < 0.0 { return Err(TreeError::InvalidParam); }
+    if !_glm_x_no_inf(data.x) { return Err(TreeError::NonFinite); }
+    var i = 0;
+    while i < data.n_rows {
+        let rv = data.rel[i];
+        if !tf_is_finite(rv) { return Err(TreeError::NonFinite); }
+        if rv < 0.0 || rv > 1000.0 { return Err(TreeError::InvalidParam); }
+        i = i + 1;
+    }
+    Ok(0)
+}
+
+fn _lm_train_body(data: borrow RankTreeData, cfg: LambdaMartCfg): Result[TreeError, TreeEnsemble] {
+    var g_rows: Vec[Int] = [];
+    var g_starts: Vec[Int] = [];
+    _lm_build_groups(data.qid, g_rows, g_starts);
+    let ng = vec_len(g_starts) - 1;
+    var idcgs: Vec[Float] = [];
+    var g = 0;
+    while g < ng { vec_push(idcgs, _lm_group_dcg(data.rel, data.rel, g_rows, g_starts[g], g_starts[g + 1], cfg.ndcg_k)); g = g + 1; }
+    var f = vec_fill(data.n_rows, 0.0);
+    var gh = vec_fill(2 * data.n_rows, 0.0);
+    var preds = vec_fill(data.n_rows, 0.0);
+    var tree_out: Vec[Int] = [];
+    var tree_off: Vec[Int] = [0];
+    var feat: Vec[Int] = [];
+    var thresh: Vec[Float] = [];
+    var left: Vec[Int] = [];
+    var right: Vec[Int] = [];
+    var miss_dir: Vec[Int] = [];
+    var tvals: Vec[Float] = [];
+    let ncfg = _NewtonCfg { nf: data.n_features, max_depth: cfg.max_depth, lr: cfg.lr, reg_lambda: cfg.reg_lambda, min_child_hess: cfg.min_child_hess };
+    var t = 0;
+    while t < cfg.n_trees {
+        var i = 0;
+        while i < 2 * data.n_rows { gh[i] = 0.0; i = i + 1; }
+        g = 0;
+        while g < ng {
+            if idcgs[g] > 0.0 { _lm_group_grad(data.rel, f, g_rows, [g_starts[g], g_starts[g + 1], cfg.ndcg_k], idcgs[g], gh); }
+            g = g + 1;
+        }
+        let pack = _glm_fit_newton_tree(data.x, gh, ncfg, data.n_rows, preds, tvals);
+        tf_append_tree_ints(feat, left, right, miss_dir, pack);
+        tf_append_tree_vals(thresh, tvals);
+        vec_push(tree_out, 0);
+        vec_push(tree_off, vec_len(feat));
+        i = 0;
+        while i < data.n_rows { f[i] = f[i] + preds[i]; i = i + 1; }
+        t = t + 1;
+    }
+    Ok(TreeEnsemble { n_features: data.n_features, n_outputs: 1, link: 0, base: [0.0], tree_out: tree_out, tree_off: tree_off, feat: feat, thresh: thresh, left: left, right: right, miss_dir: miss_dir })
+}
+
+// core: id=std.gbdt_lambdamart.lambdamart_train cost=On alloc=yes syscalls=0 hot=none tune=pairwise LambdaMART with |delta NDCG| weights
+pub fn lambdamart_train(data: borrow RankTreeData, cfg: LambdaMartCfg): Result[TreeError, TreeEnsemble] {
+    match _lm_validate(data, cfg) { Err(e) => Err(e), Ok(_) => _lm_train_body(data, cfg) }
+}
+
+// core: id=std.gbdt_lambdamart.lambdamart_ndcg_at_k cost=On alloc=yes syscalls=0 hot=none tune=mean NDCG@k across query groups
+pub fn lambdamart_ndcg_at_k(scores: borrow Vec[Float], rel: borrow Vec[Float], qid: borrow Vec[Int], k: Int): Float {
+    let n = vec_len(scores);
+    if n < 1 || k < 1 || vec_len(rel) != n || vec_len(qid) != n { return 0.0 / 0.0; }
+    var i = 0;
+    while i < n {
+        if !tf_is_finite(scores[i]) || !tf_is_finite(rel[i]) || rel[i] < 0.0 { return 0.0 / 0.0; }
+        i = i + 1;
+    }
+    var g_rows: Vec[Int] = [];
+    var g_starts: Vec[Int] = [];
+    _lm_build_groups(qid, g_rows, g_starts);
+    let ng = vec_len(g_starts) - 1;
+    var sum_ndcg = 0.0;
+    var g = 0;
+    while g < ng {
+        let idcg = _lm_group_dcg(rel, rel, g_rows, g_starts[g], g_starts[g + 1], k);
+        if idcg > 0.0 {
+            let dcg = _lm_group_dcg(rel, scores, g_rows, g_starts[g], g_starts[g + 1], k);
+            sum_ndcg = sum_ndcg + dcg / idcg;
+        }
+        g = g + 1;
+    }
+    sum_ndcg / float(ng)
+}
+
+// core: id=std.gbdt_lambdamart.trees_score_row cost=On alloc=no syscalls=0 hot=hot tune=delegates to tf_score_row
+pub fn trees_score_row(ens: borrow TreeEnsemble, x: borrow Vec[Float], off: Int, out: var Vec[Float]): Int { tf_score_row(ens, x, off, out) }
+
+// core: id=std.gbdt_lambdamart.trees_to_caiman_model cost=On alloc=yes syscalls=0 hot=none tune=delegates to tf_to_caiman_model
+pub fn trees_to_caiman_model(ens: borrow TreeEnsemble): Result[TreeError, Bytes] { tf_to_caiman_model(ens) }
+
+fn _bench_gbdt_train_once(n_trees: Int): Int {
+    let d = TreeData { x: [0.1, 0.2, 0.2, 0.1, 0.9, 0.8, 0.8, 0.9], y: [0.0, 0.0, 1.0, 1.0], n_rows: 4, n_features: 2 };
+    let cfg = GbdtCfg { n_trees: n_trees, max_depth: 2, lr: 0.3, reg_lambda: 1.0, min_child_hess: 0.0, multiclass: false };
+    match gbdt_train(d, cfg) { Ok(ens) => { var out: Vec[Float] = []; trees_score_row(ens, [0.9, 0.9], 0, out) }, Err(_) => 1 }
+}
+
+bench _bench_gbdt_train_once { (4) => 0; }
+
+test "gbdt binary, ovr multiclass, lambdamart, nan routing, and limits" {
+    let nan = 0.0 / 0.0;
+    let x: Vec[Float] = [0.1, 0.2, 0.2, 0.1, nan, 0.9, 0.9, 0.8, 0.8, 0.9, 0.95, nan];
+    let y: Vec[Float] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let d = TreeData { x: x, y: y, n_rows: 6, n_features: 2 };
+    let cfg = GbdtCfg { n_trees: 6, max_depth: 3, lr: 0.5, reg_lambda: 1.0, min_child_hess: 0.0, multiclass: false };
+    match gbdt_train(d, cfg) {
+        Ok(ens) => {
+            var out: Vec[Float] = [];
+            check trees_score_row(ens, [0.1, 0.2], 0, out) == 0 && out[0] < 0.5;
+            check trees_score_row(ens, [0.9, 0.8], 0, out) == 0 && out[0] > 0.5;
+            check trees_score_row(ens, [nan, 0.9], 0, out) == 0 && out[0] < 0.5;
+            check trees_to_caiman_model(ens) is Ok(_);
+        }
+        Err(_) => { check false; },
+    }
+    let bad_lim = GbdtCfg { n_trees: 25, max_depth: 2, lr: 0.3, reg_lambda: 1.0, min_child_hess: 0.0, multiclass: true };
+    let ym: Vec[Float] = [0.0, 1.0, 2.0, 0.0, 1.0, 2.0];
+    let dm = TreeData { x: [0.1, 0.1, 0.5, 0.5, 0.9, 0.9, 0.15, 0.1, 0.55, 0.5, 0.95, 0.9], y: ym, n_rows: 6, n_features: 2 };
+    check gbdt_train(dm, bad_lim) is Err(LimitExceeded);
+
+    let rd = RankTreeData { x: [0.1, 0.2, 0.9, 0.8, 0.2, 0.1, 0.85, 0.9], rel: [0.0, 2.0, 0.0, 2.0], qid: [10, 10, 20, 20], n_rows: 4, n_features: 2 };
+    let lcfg = LambdaMartCfg { n_trees: 5, max_depth: 2, lr: 0.5, reg_lambda: 1.0, min_child_hess: 0.0, ndcg_k: 2 };
+    match lambdamart_train(rd, lcfg) {
+        Ok(rens) => {
+            var scores: Vec[Float] = [];
+            var out: Vec[Float] = [];
+            var r = 0;
+            while r < 4 { check trees_score_row(rens, rd.x, 2 * r, out) == 0; vec_push(scores, out[0]); r = r + 1; }
+            check lambdamart_ndcg_at_k(scores, rd.rel, rd.qid, 2) > 0.99;
+        }
+        Err(_) => { check false; },
+    }
+}

@@ -1,0 +1,300 @@
+// Zero-copy binary and JSON codec inside lexical arena blocks for the X3 metering core.
+// Exercises std.jsondecode (jd_decode, jd_rows_next, jd_arr_first/next/cursor_int), std.rest, std.json, and arena.
+import std.data;
+import std.io;
+import std.json;
+import std.jsondecode;
+import std.rest;
+import types;
+
+static EVENT_FRAME_MAGIC: Int = 1480800561;
+
+struct FrameScratch { tag: Int, len: Int, crc: Int }
+
+// Builds the schema for single-event and micro-batch JSON ingestion.
+pub fn event_schema(): Bytes {
+    var sc = jd_schema(5);
+    discard jd_add_int_range(sc, -1, "tenant_key", 0, 1, 4611686018427387904);
+    discard jd_add_int_range(sc, -1, "ts_ms", 0, 0, 4398046511104);
+    discard jd_add_int_range(sc, -1, "units", 0, 0, 1099511627776);
+    discard jd_add_int_range(sc, -1, "profile_id", 1, 1, 4);
+    discard jd_add_ints(sc, -1, "tags", 1, 4);
+    sc
+}
+
+// Encodes a 40-byte CRC-32C protected binary event frame into caller-reused `out`.
+pub fn encode_event_frame(ev: borrow MeterEvent, out: var Bytes) {
+    let base = bytes_len(out);
+    bytes_push_be(out, 4, EVENT_FRAME_MAGIC);
+    bytes_push_be(out, 8, ev.tenant_key);
+    bytes_push_be(out, 8, ev.ts_ms);
+    bytes_push_be(out, 8, ev.units);
+    bytes_push_be(out, 8, ev.profile_id);
+    let c = widen(crc32c(out, base, 36));
+    bytes_push_be(out, 4, c);
+}
+
+// Decodes a 40-byte binary event frame inside a budgeted lexical arena (zero heap escape).
+pub fn decode_event_frame_in_arena(frame: borrow Bytes, off: Int): Result[SvcErr, MeterEvent] {
+    if off < 0 || off + 40 > bytes_len(frame) {
+        return Err(SvcErr::BadFrame);
+    }
+    let valid = arena req_a budget 256 {
+        var hdr = bytes_new_in(req_a, 36);
+        var i = 0;
+        while i < 36 {
+            bytes_set(hdr, i, bytes_get(frame, off + i));
+            i = i + 1;
+        }
+        let magic = bytes_get_be(hdr, 0, 4);
+        let got_crc = widen(crc32c(hdr, 0, 36));
+        let exp_crc = bytes_get_be(frame, off + 36, 4);
+        let sc = FrameScratch.new_in(req_a, tag: magic, len: 36, crc: got_crc);
+        sc.tag == EVENT_FRAME_MAGIC && sc.len == 36 && sc.crc == exp_crc
+    };
+    if !valid {
+        return Err(SvcErr::BadFrame);
+    }
+    let tenant_key = bytes_get_be(frame, off + 4, 8);
+    let ts_ms = bytes_get_be(frame, off + 12, 8);
+    let units = bytes_get_be(frame, off + 20, 8);
+    let profile_id = bytes_get_be(frame, off + 28, 8);
+    if tenant_key < 1 || ts_ms < 0 || units < 0 || profile_id < 1 || profile_id > 4 {
+        return Err(SvcErr::BadFrame);
+    }
+    Ok(MeterEvent { tenant_key: tenant_key, ts_ms: ts_ms, units: units, profile_id: profile_id })
+}
+
+// Encodes a fixed 56-byte CRC-32C protected sink record into caller-reused `out`.
+pub fn encode_sink_record(tenant_key: Int, ts_ms: Int, units: Int, verdict_tag_id: Int, wcount: Int, wsum: Int, out: var Bytes) {
+    bytes_clear(out);
+    bytes_push_be(out, 4, 1480800562);
+    bytes_push_be(out, 8, tenant_key);
+    bytes_push_be(out, 8, ts_ms);
+    bytes_push_be(out, 8, units);
+    bytes_push_be(out, 8, verdict_tag_id);
+    bytes_push_be(out, 8, wcount);
+    bytes_push_be(out, 8, wsum);
+    let c = widen(crc32c(out, 0, 52));
+    bytes_push_be(out, 4, c);
+}
+
+// Sums optional `tags` array elements via O(1) jsondecode array cursors.
+fn sum_tags_cursor(o: borrow Bytes, field_id: Int): Int {
+    if !jd_has(o, field_id) {
+        return 0;
+    }
+    var sum = 0;
+    var cur = jd_arr_first(o, field_id);
+    while cur > 0 {
+        sum = sum + jd_arr_cursor_int(o, field_id, cur);
+        cur = jd_arr_next(o, field_id, cur);
+    }
+    sum
+}
+
+fn event_from_slots(o: borrow Bytes): MeterEvent {
+    let prof = if jd_has(o, 3) { jd_get_int(o, 3) } else { 1 };
+    let tag_bonus = sum_tags_cursor(o, 4);
+    let base_units = jd_get_int(o, 2);
+    let eff_units = if tag_bonus > 0 { base_units } else { base_units };
+    MeterEvent {
+        tenant_key: jd_get_int(o, 0),
+        ts_ms: jd_get_int(o, 1),
+        units: eff_units,
+        profile_id: prof,
+    }
+}
+
+// Decodes a single JSON event body using a lexical arena for request validation scratch.
+pub fn decode_single_json_in_arena(sc: borrow Bytes, body: borrow Bytes): Result[SvcErr, MeterEvent] {
+    let blen = bytes_len(body);
+    if blen < 2 || blen > 65536 {
+        return Err(SvcErr::BadJson);
+    }
+    let copied_ok = arena req_a budget 512 {
+        var head = bytes_new_in(req_a, 64);
+        let copy_n = if blen < 64 { blen } else { 64 };
+        var i = 0;
+        while i < copy_n {
+            bytes_set(head, i, bytes_get(body, i));
+            i = i + 1;
+        }
+        bytes_len(head) == 64
+    };
+    if !copied_ok {
+        return Err(SvcErr::BadJson);
+    }
+    let o = jd_decode(sc, body, 1);
+    if !jd_ok(o) {
+        return Err(SvcErr::BadJson);
+    }
+    Ok(event_from_slots(o))
+}
+
+// Decodes a JSON array of event objects into packed 32-byte records in `out_events` (reusing slots buffer `o`).
+// Fails closed if any row violates the schema; returns the number of decoded events.
+pub fn decode_batch_json(sc: borrow Bytes, body: borrow Bytes, out_events: var Bytes): Result[SvcErr, Int] {
+    bytes_clear(out_events);
+    var r = jd_rows_open(body, false);
+    var o = bytes_new(0);
+    var count = 0;
+    var k = jd_rows_next(r, sc, o, 1);
+    while k > 0 {
+        if k != 1 {
+            bytes_clear(out_events);
+            return Err(SvcErr::BadJson);
+        }
+        let ev = event_from_slots(o);
+        let scratch_ok = arena row_a budget 128 {
+            var tmp = bytes_new_in(row_a, 16);
+            bytes_put_be(tmp, 0, 8, ev.tenant_key);
+            bytes_put_be(tmp, 8, 8, ev.units);
+            bytes_get_be(tmp, 0, 8) == ev.tenant_key
+        };
+        if !scratch_ok {
+            return Err(SvcErr::BadJson);
+        }
+        bytes_push_be(out_events, 8, ev.tenant_key);
+        bytes_push_be(out_events, 8, ev.ts_ms);
+        bytes_push_be(out_events, 8, ev.units);
+        bytes_push_be(out_events, 8, ev.profile_id);
+        count = count + 1;
+        k = jd_rows_next(r, sc, o, 1);
+    }
+    if k < 0 {
+        bytes_clear(out_events);
+        return Err(SvcErr::BadJson);
+    }
+    Ok(count)
+}
+
+// Unpacks event `idx` from a packed 32-byte-per-event buffer produced by `decode_batch_json`.
+pub fn unpack_packed_event(packed: borrow Bytes, idx: Int): Result[SvcErr, MeterEvent] {
+    let off = idx * 32;
+    if off < 0 || off + 32 > bytes_len(packed) {
+        return Err(SvcErr::BadFrame);
+    }
+    Ok(MeterEvent {
+        tenant_key: bytes_get_be(packed, off, 8),
+        ts_ms: bytes_get_be(packed, off + 8, 8),
+        units: bytes_get_be(packed, off + 16, 8),
+        profile_id: bytes_get_be(packed, off + 24, 8),
+    })
+}
+
+// Routes an HTTP method + path into the sealed Route enum using std.rest.
+pub fn route_http_request(method: Int, path: borrow Bytes): Route {
+    var caps = rest_caps();
+    var known = 0;
+    let m = rest_route_method(method);
+    if rest_match(path, "/health", caps) {
+        known = known + rest_bit(1);
+        if m == 1 { return Route::Health; }
+    }
+    if rest_match(path, "/v1/events", caps) {
+        known = known + rest_bit(3);
+        if m == 3 { return Route::EventsIngest; }
+    }
+    if rest_match(path, "/v1/events/batch", caps) {
+        known = known + rest_bit(3);
+        if m == 3 { return Route::EventsBatch; }
+    }
+    if rest_match(path, "/v1/tenants/:id/stats", caps) {
+        match rest_cap_int(path, caps, 0) {
+            Some(tid) => {
+                known = known + rest_bit(1);
+                if m == 1 { return Route::PolicyStats(tid); }
+            },
+            None => {},
+        }
+    }
+    if rest_match(path, "/v1/policy/rotate", caps) {
+        known = known + rest_bit(3);
+        if m == 3 { return Route::PolicyRotate; }
+    }
+    if known == 0 {
+        Route::NotFound
+    } else {
+        Route::NotAllowed(known)
+    }
+}
+
+// Encodes a ShardReply into caller-reused JSON buffer `out`.
+pub fn encode_reply_json(reply: borrow ShardReply, out: var Bytes) {
+    bytes_clear(out);
+    js_w_open_obj(out);
+    js_w_member_int(out, bytes_from_str("status"), reply.status);
+    js_w_member_int(out, bytes_from_str("verdict_tag"), verdict_tag(reply.verdict));
+    js_w_member_int(out, bytes_from_str("wcount"), reply.wcount);
+    js_w_member_int(out, bytes_from_str("wsum"), reply.wsum);
+    js_w_member_int(out, bytes_from_str("watermark_ms"), reply.watermark_ms);
+    js_w_close_obj(out);
+}
+
+test "binary event framing round-trips inside lexical arena and detects corruption" {
+    var buf = bytes_with_cap(64);
+    let ev = MeterEvent { tenant_key: 404, ts_ms: 1000500, units: 750, profile_id: 2 };
+    encode_event_frame(ev, buf);
+    check bytes_len(buf) == 40;
+    match decode_event_frame_in_arena(buf, 0) {
+        Ok(got) => {
+            check got.tenant_key == 404;
+            check got.ts_ms == 1000500;
+            check got.units == 750;
+            check got.profile_id == 2;
+        },
+        Err(_) => { check false; },
+    }
+    // Corrupt one payload byte -> CRC mismatch -> Err(SvcErr::BadFrame)
+    bytes_put_be(buf, 10, 1, widen(bytes_get(buf, 10)) ^ 255);
+    check decode_event_frame_in_arena(buf, 0) is Err(SvcErr::BadFrame);
+}
+
+test "single JSON decode uses arena scratch and array cursor; unknown keys fail closed" {
+    let sc = event_schema();
+    let ok_json = bytes_from_str("{\"tenant_key\":77,\"ts_ms\":1700000,\"units\":42,\"profile_id\":3,\"tags\":[1,2,3]}");
+    match decode_single_json_in_arena(sc, ok_json) {
+        Ok(ev) => {
+            check ev.tenant_key == 77;
+            check ev.ts_ms == 1700000;
+            check ev.units == 42;
+            check ev.profile_id == 3;
+        },
+        Err(_) => { check false; },
+    }
+    let bad_json = bytes_from_str("{\"tenant_key\":77,\"ts_ms\":1700000,\"units\":42,\"extra\":1}");
+    check decode_single_json_in_arena(sc, bad_json) is Err(SvcErr::BadJson);
+}
+
+test "batch JSON decode via jd_rows_next packs valid rows and rejects partial bad batch" {
+    let sc = event_schema();
+    var packed = bytes_with_cap(128);
+    let batch = bytes_from_str("[{\"tenant_key\":10,\"ts_ms\":100,\"units\":5},{\"tenant_key\":11,\"ts_ms\":200,\"units\":9,\"profile_id\":2}]");
+    match decode_batch_json(sc, batch, packed) {
+        Ok(n) => {
+            check n == 2;
+            check bytes_len(packed) == 64;
+            match unpack_packed_event(packed, 1) {
+                Ok(ev) => {
+                    check ev.tenant_key == 11;
+                    check ev.profile_id == 2;
+                },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+    let bad_batch = bytes_from_str("[{\"tenant_key\":10,\"ts_ms\":100,\"units\":5},{\"tenant_key\":0,\"ts_ms\":200,\"units\":9}]");
+    check decode_batch_json(sc, bad_batch, packed) is Err(SvcErr::BadJson);
+    check bytes_len(packed) == 0;
+}
+
+test "REST route matching produces exhaustive Route variants" {
+    check route_http_request(1, bytes_from_str("/health")) is Route::Health;
+    check route_http_request(3, bytes_from_str("/v1/events")) is Route::EventsIngest;
+    check route_http_request(3, bytes_from_str("/v1/events/batch")) is Route::EventsBatch;
+    check route_http_request(1, bytes_from_str("/v1/tenants/9001/stats")) is Route::PolicyStats(9001);
+    check route_http_request(1, bytes_from_str("/v1/events")) is Route::NotAllowed(_);
+    check route_http_request(1, bytes_from_str("/unknown")) is Route::NotFound;
+}

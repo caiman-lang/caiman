@@ -1,0 +1,292 @@
+// std/imgprep/phash.cm: Pure-Caiman 64-bit 2D-DCT perceptual hash and Hamming distance helpers.
+import prep_math;
+import binarize;
+
+fn _phash_fill_cos(ws: var Vec[Float]) {
+    let base = 1408;
+    var k = 0;
+    while k < 8 {
+        var x = 0;
+        while x < 32 {
+            let angle = PREP_PI * float(2 * x + 1) * float(k) / 64.0;
+            ws[base + k * 32 + x] = prep_cos(angle);
+            x = x + 1;
+        }
+        k = k + 1;
+    }
+}
+
+fn _phash_downsample_area(src: borrow Bytes, dims: ImgDims, ws: var Vec[Float]) {
+    var dy = 0;
+    while dy < 32 {
+        let y0 = (dy * dims.h) / 32;
+        let y1 = ((dy + 1) * dims.h) / 32;
+        var dx = 0;
+        while dx < 32 {
+            let x0 = (dx * dims.w) / 32;
+            let x1 = ((dx + 1) * dims.w) / 32;
+            ws[dy * 32 + dx] = _phash_box_avg(src, dims.stride, x0, x1, y0, y1);
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+
+fn _phash_box_avg(src: borrow Bytes, stride: Int, x0: Int, x1: Int, y0: Int, y1: Int): Float {
+    var sum = 0;
+    var cnt = 0;
+    var y = y0;
+    while y < y1 {
+        var x = x0;
+        while x < x1 {
+            sum = sum + widen(bytes_get(src, y * stride + x));
+            cnt = cnt + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if cnt == 0 { return 0.0; }
+    float(sum) / float(cnt)
+}
+
+fn _phash_downsample_bilinear(src: borrow Bytes, dims: ImgDims, ws: var Vec[Float]) {
+    var dy = 0;
+    while dy < 32 {
+        let fy = (float(dy) + 0.5) * float(dims.h) / 32.0 - 0.5;
+        var dx = 0;
+        while dx < 32 {
+            let fx = (float(dx) + 0.5) * float(dims.w) / 32.0 - 0.5;
+            ws[dy * 32 + dx] = prep_sample_bilinear(src, dims.w, dims.h, dims.stride, fx, fy);
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+
+fn _phash_row_dct(ws: var Vec[Float]) {
+    let cos_base = 1408;
+    let tmp_base = 1024;
+    var y = 0;
+    while y < 32 {
+        var v = 0;
+        while v < 8 {
+            var acc = 0.0;
+            var x = 0;
+            while x < 32 {
+                acc = acc + ws[y * 32 + x] * ws[cos_base + v * 32 + x];
+                x = x + 1;
+            }
+            ws[tmp_base + y * 8 + v] = acc;
+            v = v + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn _phash_col_dct(ws: var Vec[Float]) {
+    let cos_base = 1408;
+    let tmp_base = 1024;
+    let dct_base = 1280;
+    let inv_s2 = 0.7071067811865475;
+    var u = 0;
+    while u < 8 {
+        let au = if u == 0 { inv_s2 } else { 1.0 };
+        var v = 0;
+        while v < 8 {
+            let av = if v == 0 { inv_s2 } else { 1.0 };
+            var acc = 0.0;
+            var y = 0;
+            while y < 32 {
+                acc = acc + ws[tmp_base + y * 8 + v] * ws[cos_base + u * 32 + y];
+                y = y + 1;
+            }
+            ws[dct_base + u * 8 + v] = acc * au * av * 0.0625;
+            v = v + 1;
+        }
+        u = u + 1;
+    }
+}
+
+fn _phash_pack_bits(ws: var Vec[Float]): UInt64 {
+    let dct_base = 1280;
+    let sort_base = 1344;
+    var i = 1;
+    while i < 64 {
+        ws[sort_base + (i - 1)] = ws[dct_base + i];
+        i = i + 1;
+    }
+    prep_sort_floats(ws, sort_base, 63);
+    let med = ws[sort_base + 31];
+    var h: UInt64 = 0;
+    i = 0;
+    while i < 64 {
+        let bit: UInt64 = if i > 0 && ws[dct_base + i] > med { 1 } else { 0 };
+        h = (h << 1) | bit;
+        i = i + 1;
+    }
+    h
+}
+
+/// Computes a 64-bit 2D-DCT perceptual hash over grayscale src using caller ws (0 steady-state allocs).
+pub fn img_phash64_dct(src: borrow Bytes, dims: ImgDims, ws: var Vec[Float]): Result[ImgPrepError, UInt64] {
+    discard img_validate_src(src, dims)?;
+    prep_zero_vec_float(ws, 1664);
+    _phash_fill_cos(ws);
+    if dims.w >= 32 && dims.h >= 32 {
+        _phash_downsample_area(src, dims, ws);
+    } else {
+        _phash_downsample_bilinear(src, dims, ws);
+    }
+    _phash_row_dct(ws);
+    _phash_col_dct(ws);
+    Ok(_phash_pack_bits(ws))
+}
+
+/// Returns the Hamming distance (0..64) between two 64-bit perceptual hashes.
+pub fn img_hamming64(a: UInt64, b: UInt64): Int {
+    var x: UInt64 = a ^ b;
+    let zero: UInt64 = 0;
+    let one: UInt64 = 1;
+    var dist = 0;
+    while x != zero {
+        x = x & (x - one);
+        dist = dist + 1;
+    }
+    dist
+}
+
+/// Returns true when Hamming distance between a and b is at most max_dist (standard threshold <= 5).
+pub fn img_is_duplicate(a: UInt64, b: UInt64, max_dist: Int): Bool {
+    if max_dist < 0 { return false; }
+    img_hamming64(a, b) <= max_dist
+}
+
+fn _ptest_hbars(w: Int, h: Int, shift: Int): Bytes {
+    var b = bytes_new(w * h);
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            let fx = float(x);
+            let fy = float(y);
+            let wave = prep_sin(fx * 0.11 + fy * 0.07) * 45.0 + prep_cos(fx * 0.06 - fy * 0.14) * 35.0;
+            let box = if x >= 10 && x <= 38 && y >= 14 && y <= 44 { 30.0 } else { 0.0 };
+            let noise = if ((x * 5 + y * 3) % 11) == 0 { float(shift) * 0.25 } else { 0.0 };
+            let v = prep_clamp_byte(to_int(round(120.0 + wave + box + float(shift) + noise)));
+            bytes_put_be(b, y * w + x, 1, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    b
+}
+
+fn _ptest_vbars(w: Int, h: Int): Bytes {
+    var b = bytes_new(w * h);
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            let v = if ((x / 4) % 2) == 0 { 230 } else { 20 };
+            bytes_put_be(b, y * w + x, 1, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    b
+}
+
+fn _ptest_diag(w: Int, h: Int): Bytes {
+    var b = bytes_new(w * h);
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            let v = if (((x + y) / 6) % 2) == 0 { 240 } else { 15 };
+            bytes_put_be(b, y * w + x, 1, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    b
+}
+
+fn _ptest_unwrap(r: Result[ImgPrepError, UInt64]): UInt64 {
+    match r {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+test "phash validation and hamming64 bit counts" {
+    let empty = bytes_new(0);
+    var ws: Vec[Float] = vec_new();
+    check img_phash64_dct(empty, img_dims(32, 32, 32), ws) is Err(BufferTooShort);
+    check img_phash64_dct(bytes_new(16), img_dims(0, 32, 32), ws) is Err(InvalidDims);
+    check img_phash64_dct(bytes_new(16), img_dims(4, 4, 2), ws) is Err(InvalidStride);
+    let a: UInt64 = 0;
+    let b: UInt64 = 255;
+    let c: UInt64 = 170;
+    check img_hamming64(a, a) == 0;
+    check img_hamming64(a, b) == 8;
+    check img_hamming64(a, c) == 4;
+    check img_is_duplicate(a, c, 5);
+    check !img_is_duplicate(a, b, 5);
+    check !img_is_duplicate(a, a, -1);
+}
+
+test "phash detects brightness-shifted duplicate and rejects distinct patterns" {
+    let img1 = _ptest_hbars(64, 64, 0);
+    let img2 = _ptest_hbars(64, 64, 15);
+    let img3 = _ptest_vbars(64, 64);
+    let img4 = _ptest_diag(64, 64);
+    var ws: Vec[Float] = vec_new();
+    let h1 = _ptest_unwrap(img_phash64_dct(img1, img_dims(64, 64, 64), ws));
+    let h2 = _ptest_unwrap(img_phash64_dct(img2, img_dims(64, 64, 64), ws));
+    let h3 = _ptest_unwrap(img_phash64_dct(img3, img_dims(64, 64, 64), ws));
+    let h4 = _ptest_unwrap(img_phash64_dct(img4, img_dims(64, 64, 64), ws));
+    check img_hamming64(h1, h1) == 0;
+    check img_hamming64(h1, h2) <= 5;
+    check img_is_duplicate(h1, h2, 5);
+    check img_hamming64(h1, h3) > 5;
+    check img_hamming64(h1, h4) > 5;
+    check img_hamming64(h3, h4) > 5;
+    check !img_is_duplicate(h1, h3, 5);
+}
+
+fn _bench_phash_loop(src: borrow Bytes, n: Int): Int {
+    var ws = vec_fill(1664, 0.0);
+    let dims = img_dims(32, 32, 32);
+    var i = 0;
+    var ok_cnt = 0;
+    while i < n {
+        match img_phash64_dct(src, dims, ws) {
+            Ok(_) => { ok_cnt = ok_cnt + 1; },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    ok_cnt
+}
+
+fn _bench_hamming_loop(n: Int): Int {
+    let a: UInt64 = 123456789;
+    let b: UInt64 = 987654321;
+    var i = 0;
+    var s = 0;
+    while i < n {
+        s = s + img_hamming64(a, b);
+        i = i + 1;
+    }
+    s
+}
+
+bench _bench_phash_loop {
+    (_ptest_hbars(32, 32, 0), 1) => 1;
+    (_ptest_hbars(32, 32, 0), 4) => 4;
+}
+
+bench _bench_hamming_loop {
+    (1) => 15;
+    (10) => 150;
+}

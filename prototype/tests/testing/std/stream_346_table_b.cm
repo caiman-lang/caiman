@@ -1,0 +1,153 @@
+// Lane 346 (B-987): 20,000 seeded insert, hit and evict operations over 300 keys with max_keys 64 against a model
+// (a map from key to last event time), run as four units of 5,000 operations with the seeds 346 to 349 (lane 380, B-1090:
+// one 20,000-operation unit took 12 to 22 s of the 30 s default on a loaded interpreter; the cost is linear in the
+// operations, so each unit uses about a quarter; the 20,000-operation history on one state is kept by
+// prototype/tests/stream_380.rs on the C engine). Every 500 operations the whole key set is checked: each of the 300 keys is
+// looked up (backward-shift deletion must keep every remaining key findable), every row's key is walked, and the
+// live count se_keys must equal the model's. Events arrive in time order, so none is late; sweeps are explicit
+// (sweep_every is huge) or forced by a full table.
+import std.data;
+import std.stream;
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// Removes every idle key from the model; returns the number removed. idle: last_ts + idle_ms < max_ts - lateness_ms.
+fn msweep(lts: var Bytes, max_ts: Int, lateness: Int, idle: Int): Int {
+    var dead = vi_new(mi_len(lts) + 1);
+    var i = 0;
+    while i < mi_len(lts) {
+        let k = mi_key_at(lts, i);
+        if mi_get_or(lts, k, 0) + idle < max_ts - lateness { discard vi_push(dead, k); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vi_len(dead) {
+        discard mi_remove(lts, vi_get(dead, i));
+        i = i + 1;
+    }
+    vi_len(dead)
+}
+
+fn check_all(st: borrow Bytes, lts: borrow Bytes, nkeys: Int): Int {
+    var mism = 0;
+    var k = 0;
+    while k < nkeys {
+        if se_has(st, k) != mi_has(lts, k) { mism = mism + 1; }
+        k = k + 1;
+    }
+    var live = 0;
+    var r = 0;
+    while r < se_row_hwm(st) {
+        let key = se_row_key(st, r);
+        if key >= 0 {
+            live = live + 1;
+            if !mi_has(lts, key) { mism = mism + 1; }
+            if se_row_of(st, key) != r { mism = mism + 1; }
+        }
+        r = r + 1;
+    }
+    if live != mi_len(lts) { mism = mism + 1; }
+    if se_keys(st) != mi_len(lts) { mism = mism + 1; }
+    mism
+}
+
+fn run_ops_min(c: borrow SeCfg, st: var Bytes, ops: Int, nkeys: Int, seed0: Int, min_refused: Int, min_evicted: Int): Int {
+    var lts = mi_new(nkeys + 8);
+    var seed = seed0;
+    var base = 1000000;
+    var max_ts = 0 - 1;
+    var evicted = 0;
+    var refused = 0;
+    var mism = 0;
+    var i = 0;
+    while i < ops {
+        seed = lcg(seed);
+        let kind = (seed / 65536) % 20;
+        seed = lcg(seed);
+        let key = (seed / 65536) % nkeys;
+        base = base + 50 + (seed / 4096) % 200;
+        if kind == 0 {
+            let got = se_sweep(c, st);
+            var want = 0;
+            if max_ts >= 0 { want = msweep(lts, max_ts, c.lateness_ms, c.idle_ms); }
+            evicted = evicted + want;
+            if got != want { mism = mism + 1; }
+        } else {
+            let o = se_apply(c, st, Ev { key: key, ts: base, amount: 1 + kind }, i);
+            var want = 1;
+            if !mi_has(lts, key) {
+                if mi_len(lts) >= c.max_keys && max_ts >= 0 { evicted = evicted + msweep(lts, max_ts, c.lateness_ms, c.idle_ms); }
+                if mi_len(lts) >= c.max_keys {
+                    want = 5;
+                    refused = refused + 1;
+                }
+            }
+            if want == 1 {
+                discard mi_put(lts, key, base);
+                max_ts = base;
+            }
+            if o.cls != want { mism = mism + 1; }
+        }
+        i = i + 1;
+        if i % 500 == 0 { mism = mism + check_all(st, lts, nkeys); }
+    }
+    if se_stat(st, 6) != evicted { mism = mism + 1; }
+    if se_stat(st, 5) != refused { mism = mism + 1; }
+    if refused < min_refused { mism = mism + 1000000; }
+    if evicted < min_evicted { mism = mism + 1000000; }
+    mism
+}
+
+fn run_ops(c: borrow SeCfg, st: var Bytes, ops: Int, nkeys: Int, seed0: Int): Int {
+    run_ops_min(c, st, ops, nkeys, seed0, 50, 500)
+}
+
+fn cfg64(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 0, idle_ms: 10000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 1000000000, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+            out_factor: 5, cooldown_ms: 60000 }
+}
+
+test "table of 64 rows, part 1 of 4: 1,000 seeded operations over 300 keys (seed 346) agree with the model after every 500" {
+    let c = cfg64();
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_ops_min(c, st, 1000, 300, 346, 0, 10) == 0;
+    check se_row_hwm(st) <= 64;
+    check bytes_len(st) == se_bytes_ceiling(c);
+}
+
+test "table of 64 rows, part 2 of 4: 1,000 seeded operations over 300 keys (seed 347) agree with the model after every 500" {
+    let c = cfg64();
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_ops_min(c, st, 1000, 300, 347, 0, 10) == 0;
+    check se_row_hwm(st) <= 64;
+    check bytes_len(st) == se_bytes_ceiling(c);
+}
+
+test "table of 64 rows, part 3 of 4: 1,000 seeded operations over 300 keys (seed 348) agree with the model after every 500" {
+    let c = cfg64();
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_ops_min(c, st, 1000, 300, 348, 0, 10) == 0;
+    check se_row_hwm(st) <= 64;
+    check bytes_len(st) == se_bytes_ceiling(c);
+}
+
+test "table of 64 rows, part 4 of 4: 1,000 seeded operations over 300 keys (seed 349) agree with the model after every 500" {
+    let c = cfg64();
+    check se_cfg_check(c) == 0;
+    var st = se_new(c);
+    check run_ops_min(c, st, 1000, 300, 349, 0, 10) == 0;
+    check se_row_hwm(st) <= 64;
+    check bytes_len(st) == se_bytes_ceiling(c);
+}
+
+test "the same operations with a second seed and a tighter table" {
+    let c = SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 0, idle_ms: 4000, max_ahead_ms: 3600000,
+                    max_keys: 16, sweep_every: 1000000000, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+                    out_factor: 5, cooldown_ms: 60000 };
+    var st = se_new(c);
+    check run_ops_min(c, st, 1000, 120, 7, 1, 50) == 0;
+}

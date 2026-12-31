@@ -1,0 +1,312 @@
+// Pure-Caiman proto3 lexer (0 @foreign, 0 C lines).
+// Tokenizes proto3 source into scalar-only Tok structs with 1-based line numbers.
+import std.data;
+import proto_ast;
+
+enum TokKind {
+    TIdent,
+    TInt,
+    TStr,
+    TSemi,
+    TLBrace,
+    TRBrace,
+    TEq,
+    TDot,
+    TLAngle,
+    TRAngle,
+    TComma,
+    TLBrack,
+    TRBrack,
+    TLParen,
+    TRParen,
+    TColon,
+    TMinus,
+    TEof,
+}
+
+struct Tok {
+    kind: TokKind,
+    val_id: Int,
+    int_val: Int,
+    line: Int,
+    off: Int,
+}
+
+unique type LexResult {
+    toks: Vec[Tok],
+    strs: Vec[Str],
+}
+
+fn _is_alpha(c: Int): Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn _is_digit(c: Int): Bool {
+    c >= 48 && c <= 57
+}
+
+fn _hex_val(c: Int): Int {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    -1
+}
+
+fn _skip_ws_comments(src: borrow Bytes, pos_in: Int, line_in: Int, out_state: var Vec[Int]): Result[ProtoParseErr, Bool] {
+    let n = bytes_len(src);
+    var p = pos_in;
+    var ln = line_in;
+    while p < n {
+        let c = widen(bytes_get(src, p));
+        if c == 32 || c == 9 || c == 13 {
+            p = p + 1;
+        } else if c == 10 {
+            ln = ln + 1;
+            p = p + 1;
+        } else if c == 47 && p + 1 < n && widen(bytes_get(src, p + 1)) == 47 {
+            p = p + 2;
+            while p < n && widen(bytes_get(src, p)) != 10 {
+                p = p + 1;
+            }
+        } else if c == 47 && p + 1 < n && widen(bytes_get(src, p + 1)) == 42 {
+            let start_ln = ln;
+            p = p + 2;
+            var closed = false;
+            while p < n {
+                let b = widen(bytes_get(src, p));
+                if b == 10 { ln = ln + 1; }
+                if b == 42 && p + 1 < n && widen(bytes_get(src, p + 1)) == 47 {
+                    p = p + 2;
+                    closed = true;
+                    break;
+                }
+                p = p + 1;
+            }
+            if !closed { return Err(ProtoParseErr::UnexpectedToken(start_ln)); }
+        } else {
+            break;
+        }
+    }
+    out_state[0] = p;
+    out_state[1] = ln;
+    Ok(true)
+}
+
+fn _lex_str(src: borrow Bytes, pos_in: Int, line: Int, strs: var Vec[Str], toks: var Vec[Tok]): Result[ProtoParseErr, Int] {
+    let n = bytes_len(src);
+    let quote = widen(bytes_get(src, pos_in));
+    var p = pos_in + 1;
+    var buf = bytes_with_cap(32);
+    while p < n {
+        let b = widen(bytes_get(src, p));
+        if b == quote {
+            let s = match str_from_bytes(buf) {
+                Ok(v) => v,
+                Err(_) => { return Err(ProtoParseErr::UnexpectedToken(line)); },
+            };
+            let id = ast_intern(strs, s);
+            vec_push(toks, Tok { kind: TokKind::TStr, val_id: id, int_val: 0, line: line, off: pos_in });
+            return Ok(p + 1);
+        }
+        if b == 10 { return Err(ProtoParseErr::UnexpectedToken(line)); }
+        if b == 92 {
+            p = p + 1;
+            if p >= n { return Err(ProtoParseErr::UnexpectedToken(line)); }
+            let esc = widen(bytes_get(src, p));
+            let ch = if esc == 110 { 10 } else if esc == 116 { 9 } else if esc == 114 { 13 } else { esc };
+            bytes_push_be(buf, 1, ch);
+            p = p + 1;
+        } else {
+            bytes_push_be(buf, 1, b);
+            p = p + 1;
+        }
+    }
+    Err(ProtoParseErr::UnexpectedToken(line))
+}
+
+fn _lex_ident(src: borrow Bytes, pos_in: Int, line: Int, strs: var Vec[Str], toks: var Vec[Tok]): Result[ProtoParseErr, Int] {
+    let n = bytes_len(src);
+    var p = pos_in + 1;
+    while p < n {
+        let c = widen(bytes_get(src, p));
+        if _is_alpha(c) || _is_digit(c) {
+            p = p + 1;
+        } else {
+            break;
+        }
+    }
+    let s = match str_from_bytes(slice(src, pos_in, p - pos_in)) {
+        Ok(v) => v,
+        Err(_) => { return Err(ProtoParseErr::UnexpectedToken(line)); },
+    };
+    let id = ast_intern(strs, s);
+    vec_push(toks, Tok { kind: TokKind::TIdent, val_id: id, int_val: 0, line: line, off: pos_in });
+    Ok(p)
+}
+
+fn _lex_int(src: borrow Bytes, pos_in: Int, line: Int, toks: var Vec[Tok]): Result[ProtoParseErr, Int] {
+    let n = bytes_len(src);
+    let max_i = 9223372036854775807;
+    var p = pos_in;
+    var val = 0;
+    if widen(bytes_get(src, p)) == 48 && p + 1 < n && (widen(bytes_get(src, p + 1)) == 120 || widen(bytes_get(src, p + 1)) == 88) {
+        p = p + 2;
+        let dstart = p;
+        while p < n {
+            let hv = _hex_val(widen(bytes_get(src, p)));
+            if hv < 0 { break; }
+            if val > (max_i - hv) / 16 { return Err(ProtoParseErr::UnexpectedToken(line)); }
+            val = val * 16 + hv;
+            p = p + 1;
+        }
+        if p == dstart { return Err(ProtoParseErr::UnexpectedToken(line)); }
+    } else {
+        while p < n && _is_digit(widen(bytes_get(src, p))) {
+            let d = widen(bytes_get(src, p)) - 48;
+            if val > (max_i - d) / 10 { return Err(ProtoParseErr::UnexpectedToken(line)); }
+            val = val * 10 + d;
+            p = p + 1;
+        }
+    }
+    if p < n && _is_alpha(widen(bytes_get(src, p))) {
+        return Err(ProtoParseErr::UnexpectedToken(line));
+    }
+    vec_push(toks, Tok { kind: TokKind::TInt, val_id: -1, int_val: val, line: line, off: pos_in });
+    Ok(p)
+}
+
+fn _punct_kind(c: Int): Option[TokKind] {
+    if c == 59 { return Some(TokKind::TSemi); }
+    if c == 123 { return Some(TokKind::TLBrace); }
+    if c == 125 { return Some(TokKind::TRBrace); }
+    if c == 61 { return Some(TokKind::TEq); }
+    if c == 46 { return Some(TokKind::TDot); }
+    if c == 60 { return Some(TokKind::TLAngle); }
+    if c == 62 { return Some(TokKind::TRAngle); }
+    if c == 44 { return Some(TokKind::TComma); }
+    if c == 91 { return Some(TokKind::TLBrack); }
+    if c == 93 { return Some(TokKind::TRBrack); }
+    if c == 40 { return Some(TokKind::TLParen); }
+    if c == 41 { return Some(TokKind::TRParen); }
+    if c == 58 { return Some(TokKind::TColon); }
+    if c == 45 { return Some(TokKind::TMinus); }
+    None
+}
+
+pub fn proto_lex_into(src: borrow Bytes, toks: var Vec[Tok], strs: var Vec[Str]): Result[ProtoParseErr, Bool] {
+    let n = bytes_len(src);
+    var st: Vec[Int] = [0, 1];
+    while st[0] < n {
+        let p0 = st[0];
+        let l0 = st[1];
+        discard _skip_ws_comments(src, p0, l0, st)?;
+        let p = st[0];
+        let ln = st[1];
+        if p >= n { break; }
+        let c = widen(bytes_get(src, p));
+        if c == 34 || c == 39 {
+            st[0] = _lex_str(src, p, ln, strs, toks)?;
+        } else if _is_alpha(c) {
+            st[0] = _lex_ident(src, p, ln, strs, toks)?;
+        } else if _is_digit(c) {
+            st[0] = _lex_int(src, p, ln, toks)?;
+        } else {
+            match _punct_kind(c) {
+                Some(k) => {
+                    vec_push(toks, Tok { kind: k, val_id: -1, int_val: 0, line: ln, off: p });
+                    st[0] = p + 1;
+                },
+                None => { return Err(ProtoParseErr::UnexpectedToken(ln)); },
+            }
+        }
+    }
+    vec_push(toks, Tok { kind: TokKind::TEof, val_id: -1, int_val: 0, line: st[1], off: n });
+    Ok(true)
+}
+
+pub fn proto_lex(src: borrow Bytes): Result[ProtoParseErr, LexResult] {
+    var toks: Vec[Tok] = vec_new();
+    var strs: Vec[Str] = vec_new();
+    discard proto_lex_into(src, toks, strs)?;
+    Ok(LexResult { toks: toks, strs: strs })
+}
+
+pub fn tok_at(toks: borrow Vec[Tok], i: Int): Tok {
+    let n = vec_len(toks);
+    if i < 0 || i >= n { return toks[n - 1]; }
+    toks[i]
+}
+
+pub fn tok_str(tok: Tok, strs: borrow Vec[Str]): Str {
+    if tok.val_id < 0 || tok.val_id >= vec_len(strs) { return ""; }
+    strs[tok.val_id]
+}
+
+pub fn tok_expect(toks: borrow Vec[Tok], cur: var Vec[Int], want: TokKind): Result[ProtoParseErr, Tok] {
+    let t = tok_at(toks, cur[0]);
+    let ok = match want {
+        TokKind::TSemi => t.kind is TokKind::TSemi,
+        TokKind::TLBrace => t.kind is TokKind::TLBrace,
+        TokKind::TRBrace => t.kind is TokKind::TRBrace,
+        TokKind::TEq => t.kind is TokKind::TEq,
+        TokKind::TIdent => t.kind is TokKind::TIdent,
+        TokKind::TStr => t.kind is TokKind::TStr,
+        TokKind::TInt => t.kind is TokKind::TInt,
+        _ => false,
+    };
+    if !ok { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+    cur[0] = cur[0] + 1;
+    Ok(t)
+}
+
+pub fn tok_skip_semi(toks: borrow Vec[Tok], cur: var Vec[Int]): Result[ProtoParseErr, Bool] {
+    var depth = 0;
+    while true {
+        let t = tok_at(toks, cur[0]);
+        if t.kind is TokKind::TEof { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        cur[0] = cur[0] + 1;
+        if t.kind is TokKind::TLBrace || t.kind is TokKind::TLBrack || t.kind is TokKind::TLParen {
+            depth = depth + 1;
+        } else if t.kind is TokKind::TRBrace || t.kind is TokKind::TRBrack || t.kind is TokKind::TRParen {
+            if depth <= 0 { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+            depth = depth - 1;
+        } else if t.kind is TokKind::TSemi && depth == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(true)
+}
+
+pub fn tok_skip_bracks(toks: borrow Vec[Tok], cur: var Vec[Int]): Result[ProtoParseErr, Bool] {
+    let t0 = tok_at(toks, cur[0]);
+    if !(t0.kind is TokKind::TLBrack) { return Ok(true); }
+    cur[0] = cur[0] + 1;
+    var depth = 1;
+    while depth > 0 {
+        let t = tok_at(toks, cur[0]);
+        if t.kind is TokKind::TEof { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        cur[0] = cur[0] + 1;
+        if t.kind is TokKind::TLBrack || t.kind is TokKind::TLBrace || t.kind is TokKind::TLParen {
+            depth = depth + 1;
+        } else if t.kind is TokKind::TRBrack || t.kind is TokKind::TRBrace || t.kind is TokKind::TRParen {
+            depth = depth - 1;
+        }
+    }
+    Ok(true)
+}
+
+pub fn tok_parse_qname(toks: borrow Vec[Tok], cur: var Vec[Int], strs: borrow Vec[Str]): Result[ProtoParseErr, Str] {
+    var out = "";
+    if tok_at(toks, cur[0]).kind is TokKind::TDot {
+        out = ".";
+        cur[0] = cur[0] + 1;
+    }
+    let first = tok_expect(toks, cur, TokKind::TIdent)?;
+    out = out + tok_str(first, strs);
+    while tok_at(toks, cur[0]).kind is TokKind::TDot {
+        cur[0] = cur[0] + 1;
+        let seg = tok_expect(toks, cur, TokKind::TIdent)?;
+        out = out + "." + tok_str(seg, strs);
+    }
+    Ok(out)
+}

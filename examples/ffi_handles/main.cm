@@ -1,0 +1,102 @@
+// Package `ffi_handles`: a C object (a line reader over a FILE) bound as a foreign handle, with no raw pointer in Caiman.
+// Only `--run-c` runs it: no Caiman code can build a handle, so the interpreter stops at the first call with the stand-in message.
+// Run: caiman-proto --run-c main.cm   (from this directory, which holds lines.txt)
+
+enum AppError { Closing }
+impl Error for AppError { code: "E_CLOSE", retryable: false, personal: false }
+
+// The handle: the attribute names the C function that closes it. The braces stay empty; Caiman closes it exactly once, with
+// `close()`, in a `with` block, or when the riverflow that holds it is cancelled. A handle is never Send.
+@foreign(lib: Handles, reason: "frees the reader and closes its file; takes the one pointer the open function returned", closes: cm_lines_close)
+resource type Lines closes AppError { }
+
+// The open function lives in a C file of this package (cm_handles.c) because `getline` takes a FILE * and out-parameters.
+// NULL (a missing file) is None.
+@foreign(lib: Handles, reason: "returns NULL when the file cannot be opened; reads path inside its length only", symbol: "cm_lines_open")
+fn lines_open(path: borrow Str): Option[Lines] with Foreign[Handles];
+
+// A C-owned string: the text lives in the handle until the next call, so Caiman copies it. NULL at the end is None.
+@foreign(lib: Handles, reason: "returns NULL at the end of the file; the text is valid until the next call on this handle", symbol: "cm_lines_next")
+fn lines_next(reader: borrow Lines): Option[Str] with Foreign[Handles];
+
+@foreign(lib: Handles, reason: "reads two counters of the C file", symbol: "cm_handles_live")
+fn handles_live(): Int with Foreign[Handles];
+
+@foreign(lib: Handles, reason: "reads a counter of the C file", symbol: "cm_handles_closed")
+fn handles_closed(): Int with Foreign[Handles];
+
+fn read_all(reader: borrow Lines): Int with Foreign[Handles] {
+    var count = 0;
+    var more = true;
+    while more {
+        match lines_next(reader) {
+            Some(line) => {
+                count = count + 1;
+                print("line", count, line, len(line));
+            },
+            None => {
+                more = false;
+            },
+        }
+    }
+    count
+}
+
+// Holds a second handle across a yield; main cancels it there and the unwind closes the handle.
+fn held(): Int with Foreign[Handles], Suspend {
+    match lines_open("lines.txt") {
+        Some(reader) => {
+            yield();
+            print("not reached");
+            discard reader.close();
+            1
+        },
+        None => 0,
+    }
+}
+
+// Closes its handle itself, then waits to be cancelled: the unwind must not close it again.
+fn closed_early(): Int with Foreign[Handles], Suspend {
+    match lines_open("lines.txt") {
+        Some(reader) => {
+            discard reader.close();
+            yield();
+            print("not reached");
+            1
+        },
+        None => 0,
+    }
+}
+
+fn main() with Foreign[Handles], Spawn, Suspend {
+    match lines_open("lines.txt") {
+        Some(reader) => {
+            print("lines read", read_all(reader));
+            match reader.close() {
+                Ok(_) => print("close returned Ok"),
+                Err(_) => print("close returned Err"),
+            }
+        },
+        None => print("lines.txt is None"),
+    }
+    match lines_open("missing.txt") {
+        Some(reader) => {
+            discard reader.close();
+            print("missing.txt opened");
+        },
+        None => print("missing.txt is None"),
+    }
+    let before = handles_closed();
+    let a = spawn held();
+    yield();
+    cancel(a);
+    yield();
+    print("closes by the unwind of a cancelled riverflow", handles_closed() - before);
+    let before_early = handles_closed();
+    let b = spawn closed_early();
+    yield();
+    cancel(b);
+    yield();
+    print("closes by close() then a cancel", handles_closed() - before_early);
+    print("handles still open", handles_live())
+}

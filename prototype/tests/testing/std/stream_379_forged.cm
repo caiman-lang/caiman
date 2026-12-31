@@ -1,0 +1,551 @@
+// Lane 379 (B-1091): forged states against std/stream.cm (docs/spec/STD_STREAM.md section 10). A state is a Bytes a
+// loader may have read from a file, so a header number, a counter, a table entry or a free-list link can be anything.
+// The entry points refuse a state whose header numbers are out of range (class 5, neutral accessors) and their counters
+// saturate at 2^62; se_state_check(st) is the full walk a loader calls before it trusts the bytes: 0 sound, 1 not a
+// state or a header number out of range, 2 a table problem, 3 a free-list problem, 4 a row problem. A forged ring or
+// a forged lifetime total of a row is NOT checked (a FINDING of the lane). Every forged state is made here with
+// bytes_put_be on a state from se_new; a unit that ends is a unit that did not stop on the forged state.
+import std.stream;
+
+fn c0(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 120000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+// c0 with one field changed, as a caller that repeats a forged echo would pass it.
+fn cfgv(late: Int, ahead: Int, idle: Int, bucket: Int): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: bucket, lateness_ms: late, idle_ms: idle, max_ahead_ms: ahead,
+            max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn big(): Int { 9223372036854775807 }
+fn lim(): Int { 4611686018427387904 }
+
+fn ap(c: borrow SeCfg, st: var Bytes, key: Int, ts: Int): SeOut {
+    se_apply(c, st, Ev { key: key, ts: ts, amount: 5 }, 0)
+}
+
+fn put(st: var Bytes, slot: Int, v: Int) {
+    bytes_put_be(st, 8 * slot, 8, v);
+}
+
+fn hv(st: borrow Bytes, slot: Int): Int {
+    widen(bytes_get_i64(st, 8 * slot))
+}
+
+fn clone(st: borrow Bytes): Bytes {
+    var b = bytes_new(bytes_len(st));
+    bytes_copy(b, 0, st, 0, bytes_len(st));
+    b
+}
+
+// n events of an LCG over 200 keys six seconds apart: the 64 rows churn, idle keys are evicted, the free list is not
+// empty at the end and the table has had deletions.
+fn seeded_n(c: borrow SeCfg, n: Int): Bytes {
+    var st = se_new(c);
+    var s = 346;
+    var i = 0;
+    while i < n {
+        s = (s * 1103515245 + 12345) % 2147483648;
+        discard ap(c, st, 1 + (s / 8) % 200, 1000000 + 6000 * i + (s / 4096) % 2000);
+        i = i + 1;
+    }
+    st
+}
+
+fn seeded(c: borrow SeCfg): Bytes {
+    seeded_n(c, 90)
+}
+
+// The table slot of the n-th non-empty entry.
+fn tab_nth(st: borrow Bytes, n: Int): Int {
+    let cap = hv(st, 8);
+    var i = 0;
+    var seen = 0;
+    while i < cap {
+        if hv(st, 32 + i) != 0 {
+            if seen == n {
+                return i;
+            }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+fn tab_get(st: borrow Bytes, i: Int): Int { hv(st, 32 + i) }
+
+fn tab_put(st: var Bytes, i: Int, v: Int) { put(st, 32 + i, v); }
+
+fn free_row(st: borrow Bytes): Int { hv(st, 14) - 1 }
+
+// Every accessor and every entry point that reads the header, on whatever the bytes are.
+fn touch(c: borrow SeCfg, st: var Bytes): Int {
+    var n = 0;
+    var w = 0;
+    while w <= 10 {
+        n = n + (if se_stat(st, w) == 0 { 1 } else { 0 });
+        w = w + 1;
+    }
+    n = n + se_keys(st) + se_row_hwm(st) + se_resume(st) % 7 + se_row_key(st, 0) % 7 + se_row_off(st, 0) % 7;
+    n = n + se_max_ts(st) % 7 + se_watermark(st) % 7 + (if se_sweep_due(st) { 1 } else { 0 });
+    n = n + se_sweep(c, st);
+    n = n + ap(c, st, 7001, 9000000).cls + ap(c, st, 7002, 1).cls + ap(c, st, 0 - 5, 1).cls;
+    se_note_bad(st, 3);
+    n
+}
+
+// The five kinds of event and the writers, on a live state: applied, late, future, bad, refused, a sweep that evicts and
+// both alerts.
+fn traffic(c: borrow SeCfg, st: var Bytes) {
+    let m = se_max_ts(st);
+    discard ap(c, st, 7001, m + 500000);
+    discard ap(c, st, 7002, 1);
+    discard ap(c, st, 7003, m + 500000 + 3600001);
+    discard ap(c, st, 0 - 5, 1);
+    discard ap(cfgv(1, 3600000, 120000, 10000), st, 7004, m + 500001);
+    discard se_sweep(c, st);
+    se_mark_alert(st, 7001, 0, m + 500000);
+    se_mark_alert(st, 7001, 1, m + 500000);
+}
+
+fn pat_hdr(base: borrow Bytes, slot: Int, v: Int): Int {
+    var st = clone(base);
+    put(st, slot, v);
+    se_state_check(st)
+}
+
+test "a sound state after 2,000 seeded events with evictions answers 0 and the engine really churned" {
+    let c = c0();
+    let st = seeded_n(c, 2000);
+    check se_stat(st, 6) > 0;
+    check se_stat(st, 7) > 0;
+    check free_row(st) >= 0;
+    check se_keys(st) > 10;
+    check se_row_key(st, free_row(st)) == 0 - 1;
+    check se_state_check(st) == 0;
+    check se_state_check(st) == 0;
+}
+
+test "se_new of a good and of a bad configuration answers 0 and 1, and bytes that are not a state answer 1" {
+    let c = c0();
+    var good = se_new(c);
+    check se_state_check(good) == 0;
+    var bad = se_new(cfgv(60000, 3600000, 120000, 7000));
+    check bytes_len(bad) == 256;
+    check se_state_check(bad) == 1;
+    check se_state_check(bytes_new(0)) == 1;
+    check se_state_check(bytes_new(255)) == 1;
+    check se_state_check(bytes_new(256)) == 1;
+    check se_state_check(bytes_new(25344)) == 1;
+    let st = seeded(c);
+    var cut = bytes_new(bytes_len(st) - 1);
+    bytes_copy(cut, 0, st, 0, bytes_len(st) - 1);
+    check se_state_check(cut) == 1;
+    var longer = bytes_new(bytes_len(st) + 1);
+    bytes_copy(longer, 0, st, 0, bytes_len(st));
+    check se_state_check(longer) == 1;
+}
+
+test "max_ts at 2^63 - 1 is refused, nothing stops, and the check answers 1" {
+    let c = c0();
+    var st = seeded(c);
+    put(st, 11, big());
+    check se_state_check(st) == 1;
+    check ap(c, st, 5, 9000000).cls == 5;
+    check se_sweep(c, st) == 0;
+    check se_watermark(st) == 0 - lim();
+    check se_max_ts(st) == big();
+    check touch(c, st) > 0 - 100000000;
+}
+
+test "a negative lateness and a huge max_ahead_ms, repeated by the caller's configuration, are refused" {
+    let c = c0();
+    let base = seeded(c);
+    var a = clone(base);
+    put(a, 3, 0 - 1);
+    check se_state_check(a) == 1;
+    check ap(cfgv(0 - 1, 3600000, 120000, 10000), a, 5, 9000000).cls == 5;
+    check touch(cfgv(0 - 1, 3600000, 120000, 10000), a) > 0 - 100000000;
+    var b = clone(base);
+    put(b, 3, 0 - lim());
+    check se_state_check(b) == 1;
+    check ap(cfgv(0 - lim(), 3600000, 120000, 10000), b, 5, 9000000).cls == 5;
+    var d = clone(base);
+    put(d, 5, big());
+    check se_state_check(d) == 1;
+    check ap(cfgv(60000, big(), 120000, 10000), d, 5, 9000000).cls == 5;
+    check touch(cfgv(60000, big(), 120000, 10000), d) > 0 - 100000000;
+}
+
+test "idle_ms at 2^63 - 1 and bucket_ms 0 are refused and the sweep does not stop" {
+    let c = c0();
+    let base = seeded(c);
+    var a = clone(base);
+    put(a, 4, big());
+    check se_state_check(a) == 1;
+    check se_sweep(cfgv(60000, 3600000, big(), 10000), a) == 0;
+    check ap(cfgv(60000, 3600000, big(), 10000), a, 5, 9000000).cls == 5;
+    var b = clone(base);
+    put(b, 2, 0);
+    check se_state_check(b) == 1;
+    check ap(cfgv(60000, 3600000, 120000, 0), b, 5, 9000000).cls == 5;
+    check touch(cfgv(60000, 3600000, 120000, 0), b) > 0 - 100000000;
+}
+
+test "the other header numbers: window, bucket, ring length, sweep_every, resume point, events since the sweep" {
+    let c = c0();
+    let base = seeded(c);
+    check pat_hdr(base, 1, 0) == 1;
+    check pat_hdr(base, 1, 4398046511105) == 1;
+    check pat_hdr(base, 2, 7000) == 1;
+    check pat_hdr(base, 2, 120000) == 1;
+    check pat_hdr(base, 4, 0 - 1) == 1;
+    check pat_hdr(base, 5, 4398046511105) == 1;
+    check pat_hdr(base, 7, 14) == 1;
+    check pat_hdr(base, 8, 192) == 1;
+    check pat_hdr(base, 10, 0) == 1;
+    check pat_hdr(base, 10, 1099511627777) == 1;
+    check pat_hdr(base, 11, 4398046511104) == 1;
+    check pat_hdr(base, 11, 0 - 2) == 1;
+    check pat_hdr(base, 12, 0 - 1) == 1;
+    check pat_hdr(base, 12, lim() + 1) == 1;
+    check pat_hdr(base, 12, lim()) == 0;
+    check pat_hdr(base, 16, 0 - 1) == 1;
+    check pat_hdr(base, 16, big()) == 1;
+    check pat_hdr(base, 28, 1) == 1;
+    check pat_hdr(base, 0, 1) == 1;
+}
+
+test "a resume point of -1 or 2^63 - 1 is stored as given, the check answers 1 and the next resume point repairs it" {
+    let c = c0();
+    var st = seeded(c);
+    put(st, 12, 0 - 1);
+    check se_state_check(st) == 1;
+    check se_resume(st) == 0 - 1;
+    let m = se_max_ts(st);
+    check ap(c, st, 5, m + 1000).cls == 1;
+    check se_resume(st) == 0;
+    check se_state_check(st) == 0;
+    put(st, 12, big());
+    check se_state_check(st) == 1;
+    check ap(c, st, 5, m + 2000).cls == 1;
+    se_note_bad(st, big());
+    check se_resume(st) == big();
+    check se_state_check(st) == 1;
+    check touch(c, st) > 0 - 100000000;
+}
+
+test "a counter at 2^63 - 1 does not stop the program and stays at or above 2^62" {
+    let c = c0();
+    let base = seeded(c);
+    var fails = 0;
+    var s = 17;
+    while s <= 27 {
+        var st = clone(base);
+        put(st, s, big());
+        if se_state_check(st) != 1 {
+            fails = fails + 1;
+        }
+        traffic(c, st);
+        if hv(st, s) < lim() {
+            fails = fails + 1;
+        }
+        if se_stat(st, s - 17) < lim() {
+            fails = fails + 1;
+        }
+        s = s + 1;
+    }
+    check fails == 0;
+}
+
+test "a counter at -1 or above 2^62 is refused by the check, and the entry points do not stop" {
+    let c = c0();
+    let base = seeded(c);
+    var fails = 0;
+    var s = 17;
+    while s <= 27 {
+        var st = clone(base);
+        put(st, s, 0 - 1);
+        if se_state_check(st) != 1 {
+            fails = fails + 1;
+        }
+        traffic(c, st);
+        var up = clone(base);
+        put(up, s, lim() + 1);
+        if se_state_check(up) != 1 {
+            fails = fails + 1;
+        }
+        traffic(c, up);
+        var at = clone(base);
+        put(at, s, lim());
+        if se_state_check(at) != 0 {
+            fails = fails + 1;
+        }
+        s = s + 1;
+    }
+    check fails == 0;
+}
+
+test "the evicted counter at 2^63 - 1 followed by a sweep that evicts does not stop" {
+    let c = c0();
+    var st = seeded(c);
+    put(st, 23, big());
+    let m = se_max_ts(st);
+    discard ap(c, st, 7001, m + 500000);
+    check se_sweep(c, st) > 0;
+    check se_stat(st, 6) == big();
+    var near = seeded(c);
+    put(near, 23, lim() - 1);
+    let m2 = se_max_ts(near);
+    discard ap(c, near, 7001, m2 + 500000);
+    check se_sweep(c, near) > 1;
+    check se_stat(near, 6) == lim();
+    check se_state_check(near) == 0;
+}
+
+test "counters saturate at 2^62 exactly" {
+    let c = c0();
+    var st = seeded(c);
+    put(st, 17, lim() - 1);
+    let m = se_max_ts(st);
+    discard ap(c, st, 7001, m + 10);
+    check se_stat(st, 0) == lim();
+    discard ap(c, st, 7001, m + 11);
+    check se_stat(st, 0) == lim();
+    check se_state_check(st) == 0;
+}
+
+test "table entries: above the high-water mark, naming a free row, twice, removed, and every slot set to 1" {
+    let c = c0();
+    let base = seeded(c);
+    let hwm = se_row_hwm(base);
+    check tab_nth(base, 0) >= 0;
+    let n0 = tab_nth(base, 0);
+    let n1 = tab_nth(base, 1);
+    let n2 = tab_nth(base, 2);
+    var a = clone(base);
+    tab_put(a, n0, hwm + 1);
+    check se_state_check(a) == 2;
+    var a2 = clone(base);
+    tab_put(a2, n0, 0 - 3);
+    check se_state_check(a2) == 2;
+    var a3 = clone(base);
+    tab_put(a3, n0, 100000000);
+    check se_state_check(a3) == 2;
+    var b = clone(base);
+    tab_put(b, n0, free_row(base) + 1);
+    check se_state_check(b) == 2;
+    var d = clone(base);
+    tab_put(d, n1, tab_get(base, n0));
+    check se_state_check(d) == 2;
+    var e = clone(base);
+    tab_put(e, n2, 0);
+    check se_state_check(e) == 2;
+    var f = clone(base);
+    var i = 0;
+    while i < hv(f, 8) {
+        tab_put(f, i, 1);
+        i = i + 1;
+    }
+    check se_state_check(f) == 2;
+    var g = clone(base);
+    put(g, 15, hv(base, 15) - 1);
+    check se_state_check(g) == 2;
+}
+
+test "free list: a link to itself, a link to a row at or above the high-water mark, a live row on the list" {
+    let c = c0();
+    let base = seeded(c);
+    let hwm = se_row_hwm(base);
+    let f = free_row(base);
+    check f >= 0;
+    var a = clone(base);
+    bytes_put_be(a, se_row_off(base, f) + 56, 8, f + 1);
+    check se_state_check(a) == 3;
+    var b = clone(base);
+    bytes_put_be(b, se_row_off(base, f) + 56, 8, hwm + 1);
+    check se_state_check(b) == 3;
+    var d = clone(base);
+    let live = tab_get(base, tab_nth(base, 0));
+    put(d, 14, live);
+    check se_state_check(d) == 3;
+    var e = clone(base);
+    put(e, 14, 0);
+    check se_state_check(e) == 3;
+}
+
+test "free list: an out-of-range free-list head answers 1 from se_state_check via _se_live" {
+    let c = c0();
+    let base = seeded(c);
+    let hwm = se_row_hwm(base);
+    var neg = clone(base);
+    put(neg, 14, 0 - 1);
+    check se_state_check(neg) == 1;
+    var over = clone(base);
+    put(over, 14, hwm + 1);
+    check se_state_check(over) == 1;
+}
+
+test "rows: a key above 2^62, a negative key and a last event time of 2^42 answer 4" {
+    let c = c0();
+    let base = seeded(c);
+    let live = tab_get(base, tab_nth(base, 0)) - 1;
+    check live >= 0;
+    var a = clone(base);
+    bytes_put_be(a, se_row_off(base, live), 8, lim() + 1);
+    check se_state_check(a) == 4;
+    var b = clone(base);
+    bytes_put_be(b, se_row_off(base, live), 8, 0 - 5);
+    check se_state_check(b) == 4;
+    var d = clone(base);
+    bytes_put_be(d, se_row_off(base, live) + 8, 8, 4398046511104);
+    check se_state_check(d) == 4;
+    var e = clone(base);
+    bytes_put_be(e, se_row_off(base, live) + 8, 8, 0 - 1);
+    check se_state_check(e) == 4;
+    check se_state_check(base) == 0;
+}
+
+test "free row (key -1): a last event time outside 0 to 2^42 - 1 answers 4, boundaries 0 and 2^42 - 1 answer 0" {
+    let c = c0();
+    let base = seeded(c);
+    let f = free_row(base);
+    check f >= 0;
+    check se_row_key(base, f) == 0 - 1;
+    var neg = clone(base);
+    bytes_put_be(neg, se_row_off(base, f) + 8, 8, 0 - 1);
+    check se_state_check(neg) == 4;
+    var hi = clone(base);
+    bytes_put_be(hi, se_row_off(base, f) + 8, 8, 4398046511104);
+    check se_state_check(hi) == 4;
+    var z = clone(base);
+    bytes_put_be(z, se_row_off(base, f) + 8, 8, 0);
+    check se_state_check(z) == 0;
+    var top = clone(base);
+    bytes_put_be(top, se_row_off(base, f) + 8, 8, 4398046511103);
+    check se_state_check(top) == 0;
+}
+
+test "a sound state stays sound after events, ticks and sweeps" {
+    let c = c0();
+    var st = seeded(c);
+    traffic(c, st);
+    check se_state_check(st) == 0;
+    check se_advance(c, st, se_max_ts(st) + 900000, 5) > 0;
+    check se_state_check(st) == 0;
+}
+
+test "a forged table capacity that matches the length, too small or not a power of two, is refused and the table cannot fill up" {
+    let c = SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 120000, max_ahead_ms: 3600000,
+                    max_keys: 4, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+                    cooldown_ms: 60000 };
+    let base = se_new(c);
+    check hv(base, 8) == 8;
+    check se_state_check(base) == 0;
+    let rb = hv(base, 9);
+    let small_len = 256 + 8 * 4 + 4 * rb;
+    var small = bytes_new(small_len);
+    bytes_copy(small, 0, base, 0, 256);
+    bytes_copy(small, 256 + 8 * 4, base, 256 + 8 * 8, 4 * rb);
+    put(small, 8, 4);
+    check bytes_len(small) == small_len;
+    check se_state_check(small) == 1;
+    check ap(c, small, 1, 1000000).cls == 5;
+    check ap(c, small, 2, 1000001).cls == 5;
+    check se_row_of(small, 1) == 0 - 1;
+    var odd = bytes_new(256 + 8 * 6 + 4 * rb);
+    bytes_copy(odd, 0, base, 0, 256);
+    bytes_copy(odd, 256 + 8 * 6, base, 256 + 8 * 8, 4 * rb);
+    put(odd, 8, 6);
+    check se_state_check(odd) == 1;
+    check ap(c, odd, 1, 1000000).cls == 5;
+}
+
+test "B-1435: forged row alert timestamps, lifetime totals and ring buckets answer 4 and valid boundaries saturate" {
+    let c = c0();
+    var base = se_new(c);
+    discard ap(c, base, 7, 100000);
+    check se_state_check(base) == 0;
+    let roff = se_row_off(base, 0);
+    let ring = hv(base, 7);
+    let bslot = roff + 64 + 24 * (10 % ring);
+    check bytes_get_be(base, bslot, 8) == 10;
+
+    // Alert timestamps la, ls outside -1..SE_TS_LIM
+    var a16 = clone(base);
+    bytes_put_be(a16, roff + 16, 8, 0 - 2);
+    check se_state_check(a16) == 4;
+    var b16 = clone(base);
+    bytes_put_be(b16, roff + 16, 8, 4398046511104);
+    check se_state_check(b16) == 4;
+    var a24 = clone(base);
+    bytes_put_be(a24, roff + 24, 8, 0 - 2);
+    check se_state_check(a24) == 4;
+    var b24 = clone(base);
+    bytes_put_be(b24, roff + 24, 8, 4398046511104);
+    check se_state_check(b24) == 4;
+
+    // Lifetime totals pc, ps, lc outside 0..=SE_LIM
+    var n32 = clone(base);
+    bytes_put_be(n32, roff + 32, 8, 0 - 1);
+    check se_state_check(n32) == 4;
+    var h32 = clone(base);
+    bytes_put_be(h32, roff + 32, 8, big());
+    check se_state_check(h32) == 4;
+    var n40 = clone(base);
+    bytes_put_be(n40, roff + 40, 8, 0 - 1);
+    check se_state_check(n40) == 4;
+    var h40 = clone(base);
+    bytes_put_be(h40, roff + 40, 8, big());
+    check se_state_check(h40) == 4;
+    var n48 = clone(base);
+    bytes_put_be(n48, roff + 48, 8, 0 - 1);
+    check se_state_check(n48) == 4;
+    var h48 = clone(base);
+    bytes_put_be(h48, roff + 48, 8, big());
+    check se_state_check(h48) == 4;
+
+    // Ring bucket count or sum forged (e.g. INT64_MAX or negative)
+    var r_cnt_max = clone(base);
+    bytes_put_be(r_cnt_max, bslot + 8, 8, big());
+    check se_state_check(r_cnt_max) == 4;
+    var r_cnt_neg = clone(base);
+    bytes_put_be(r_cnt_neg, bslot + 8, 8, 0 - 1);
+    check se_state_check(r_cnt_neg) == 4;
+    var r_sum_max = clone(base);
+    bytes_put_be(r_sum_max, bslot + 16, 8, big());
+    check se_state_check(r_sum_max) == 4;
+    var r_sum_neg = clone(base);
+    bytes_put_be(r_sum_neg, bslot + 16, 8, 0 - 1);
+    check se_state_check(r_sum_neg) == 4;
+
+    // Forged ring bucket id: negative, >= SE_TS_LIM, or wrong slot for bucket_id % ring
+    var r_id_neg = clone(base);
+    bytes_put_be(r_id_neg, bslot, 8, 0 - 1);
+    check se_state_check(r_id_neg) == 4;
+    var r_id_hi = clone(base);
+    bytes_put_be(r_id_hi, bslot, 8, 4398046511104);
+    check se_state_check(r_id_hi) == 4;
+    var r_id_wrong = clone(base);
+    bytes_put_be(r_id_wrong, bslot, 8, 11);
+    check se_state_check(r_id_wrong) == 4;
+
+    // Valid SE_LIM boundary in ring count, sum and lifetime totals passes check and saturates on se_apply
+    var sat = clone(base);
+    bytes_put_be(sat, bslot + 8, 8, lim());
+    bytes_put_be(sat, bslot + 16, 8, lim());
+    bytes_put_be(sat, roff + 32, 8, lim());
+    bytes_put_be(sat, roff + 40, 8, lim());
+    bytes_put_be(sat, roff + 48, 8, lim());
+    check se_state_check(sat) == 0;
+    let out = ap(c, sat, 7, 100001);
+    check out.cls == 1;
+    check out.feat.wcount == lim();
+    check out.feat.wsum == lim();
+    check bytes_get_be(sat, bslot + 8, 8) == lim();
+    check bytes_get_be(sat, roff + 32, 8) == lim();
+}

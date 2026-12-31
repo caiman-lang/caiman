@@ -1,0 +1,261 @@
+// Lane 346 (B-995, B-987): the late-event policy, the watermark, the bad forms, the line parser and the
+// configuration check of std/stream.cm (docs/design/STREAM_CORE_DESIGN.md sections 3 and 6). Classes: 1 applied,
+// 2 late, 3 future, 4 bad, 5 refused. The expected values are worked out on paper from the note.
+import std.stream;
+
+fn c0(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn ap(c: borrow SeCfg, st: var Bytes, key: Int, ts: Int, amt: Int): SeOut {
+    se_apply(c, st, Ev { key: key, ts: ts, amount: amt }, 0)
+}
+
+test "an event exactly at the watermark is applied and one millisecond before it is late" {
+    let c = c0();
+    var st = se_new(c);
+    check se_max_ts(st) == 0 - 1;
+    check ap(c, st, 1, 100000, 5).cls == 1;
+    check se_max_ts(st) == 100000;
+    check se_watermark(st) == 40000;
+    check ap(c, st, 2, 40000, 5).cls == 1;
+    let o = ap(c, st, 3, 39999, 5);
+    check o.cls == 2;
+    check o.behind_ms == 1;
+    let p = ap(c, st, 3, 0, 5);
+    check p.cls == 2;
+    check p.behind_ms == 40000;
+    check se_stat(st, 2) == 2;
+    check se_max_ts(st) == 100000;
+}
+
+test "a late event creates no key and raises the late count of an existing key" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    check se_keys(st) == 1;
+    check ap(c, st, 9, 10000, 5).cls == 2;
+    check se_keys(st) == 1;
+    check !se_has(st, 9);
+    check se_key_stat(st, 1, 3) == 0;
+    check ap(c, st, 1, 10000, 5).cls == 2;
+    check se_key_stat(st, 1, 3) == 1;
+    check ap(c, st, 1, 39999, 5).cls == 2;
+    check se_key_stat(st, 1, 3) == 2;
+    check se_keys(st) == 1;
+    check se_key_stat(st, 1, 1) == 1;
+}
+
+test "a far-future event is FUTURE, does not move the watermark, and the next normal event is applied" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    let w = se_watermark(st);
+    check ap(c, st, 2, 100000 + 3600001, 5).cls == 3;
+    check se_max_ts(st) == 100000;
+    check se_watermark(st) == w;
+    check !se_has(st, 2);
+    check ap(c, st, 1, 100001, 5).cls == 1;
+    check se_max_ts(st) == 100001;
+    check se_stat(st, 3) == 1;
+    check ap(c, st, 3, 100001 + 3600000, 5).cls == 1;
+    check se_max_ts(st) == 100001 + 3600000;
+}
+
+test "the first applied event is never future and a huge first time is applied" {
+    let c = c0();
+    var st = se_new(c);
+    check ap(c, st, 1, 4398046511103, 5).cls == 1;
+    check se_max_ts(st) == 4398046511103;
+}
+
+test "a bad field in each of the five forms is BAD and changes no state" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    check ap(c, st, 0 - 1, 100000, 5).cls == 4;
+    check ap(c, st, 2, 0 - 1, 5).cls == 4;
+    check ap(c, st, 2, 4398046511104, 5).cls == 4;
+    check ap(c, st, 2, 100000, 0 - 1).cls == 4;
+    check ap(c, st, 2, 100000, 1099511627777).cls == 4;
+    check se_stat(st, 4) == 5;
+    check se_keys(st) == 1;
+    check se_max_ts(st) == 100000;
+    check se_stat(st, 1) == 1;
+}
+
+test "the edges of the good range are applied" {
+    let c = c0();
+    var st = se_new(c);
+    check ap(c, st, 0, 0, 0).cls == 1;
+    check ap(c, st, 4611686018427387904, 1000, 1099511627776).cls == 1;
+    check ap(c, st, 4611686018427387903, 4398046511103, 1).cls == 3;
+    check ap(c, st, 4611686018427387905, 1000, 1).cls == 4;
+    check se_keys(st) == 2;
+}
+
+test "BAD is decided before FUTURE" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    check ap(c, st, 2, 4398046511104, 5).cls == 4;
+    check ap(c, st, 2, 4398046511103, 5).cls == 3;
+}
+
+test "counters add up: read equals applied, late, future, bad and refused" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    discard ap(c, st, 1, 1, 5);
+    discard ap(c, st, 1, 100000 + 4000000, 5);
+    discard ap(c, st, 0 - 5, 1, 1);
+    discard ap(c, st, 1, 100010, 5);
+    check se_stat(st, 0) == 5;
+    check se_stat(st, 1) == 2;
+    check se_stat(st, 2) == 1;
+    check se_stat(st, 3) == 1;
+    check se_stat(st, 4) == 1;
+    check se_stat(st, 5) == 0;
+    check se_stat(st, 0) == se_stat(st, 1) + se_stat(st, 2) + se_stat(st, 3) + se_stat(st, 4) + se_stat(st, 5);
+}
+
+test "se_apply stores the resume point of every class" {
+    let c = c0();
+    var st = se_new(c);
+    discard se_apply(c, st, Ev { key: 1, ts: 100000, amount: 5 }, 17);
+    check se_resume(st) == 17;
+    discard se_apply(c, st, Ev { key: 1, ts: 5, amount: 5 }, 40);
+    check se_resume(st) == 40;
+    se_note_bad(st, 55);
+    check se_resume(st) == 55;
+    check se_stat(st, 4) == 1;
+    check se_stat(st, 0) == 3;
+}
+
+fn pk(s: Str): Int {
+    let b = bytes_from_str(s);
+    match se_line_parse(b, 0, bytes_len(b)) { Some(e) => e.key * 1000000 + e.ts * 1000 + e.amount, None => 0 - 1 }
+}
+
+test "the line parser reads key,ts,amount in decimal" {
+    check pk("1,2,3") == 1002003;
+    check pk("12,345,678") == 12345678;
+    check pk("0,0,0") == 0;
+    check pk("007,008,009") == 7008009;
+    check pk("1,2,3\r") == 1002003;
+}
+
+test "the line parser refuses every other shape" {
+    check pk("") == 0 - 1;
+    check pk("abc") == 0 - 1;
+    check pk("1,2") == 0 - 1;
+    check pk("1,2,3,4") == 0 - 1;
+    check pk("-1,2,3") == 0 - 1;
+    check pk("1,-2,3") == 0 - 1;
+    check pk("1,2,-3") == 0 - 1;
+    check pk(" 1,2,3") == 0 - 1;
+    check pk("1,2,3 ") == 0 - 1;
+    check pk("1,,3") == 0 - 1;
+    check pk(",2,3") == 0 - 1;
+    check pk("1,2,") == 0 - 1;
+    check pk("1e3,2,3") == 0 - 1;
+    check pk("1,2,3\r\r") == 0 - 1;
+    check pk("\r") == 0 - 1;
+    check pk("1\r,2,3") == 0 - 1;
+    check pk("+1,2,3") == 0 - 1;
+    check pk("1.5,2,3") == 0 - 1;
+}
+
+test "the line parser takes 18 digits per field and refuses 19, and never overflows" {
+    let b18 = bytes_from_str("999999999999999999,999999999999999999,999999999999999999");
+    check match se_line_parse(b18, 0, bytes_len(b18)) { Some(e) => e.key == 999999999999999999 && e.ts == e.key && e.amount == e.key, None => false };
+    check pk("9999999999999999999,0,0") == 0 - 1;
+    check pk("9223372036854775807,0,0") == 0 - 1;
+    check pk("9223372036854775808,0,0") == 0 - 1;
+    check pk("18446744073709551616,0,0") == 0 - 1;
+    check pk("1,2,9223372036854775808") == 0 - 1;
+}
+
+test "the line parser reads inside a larger buffer and refuses lines over 256 bytes" {
+    let b = bytes_from_str("xx7,8,9yy");
+    check match se_line_parse(b, 2, 5) { Some(e) => e.key == 7 && e.ts == 8 && e.amount == 9, None => false };
+    check match se_line_parse(b, 0, 5) { Some(e) => false, None => true };
+    var l = bytes_new(300);
+    var q = 0;
+    while q < 300 { bytes_put_be(l, q, 1, 120); q = q + 1; }
+    bytes_put_be(l, 0, 5, 211194883123);
+    check match se_line_parse(l, 0, 5) { Some(e) => e.key == 1 && e.ts == 2 && e.amount == 3, None => false };
+    check match se_line_parse(l, 0, 256) { Some(e) => false, None => true };
+    check match se_line_parse(l, 0, 257) { Some(e) => false, None => true };
+    check match se_line_parse(l, 0, 300) { Some(e) => false, None => true };
+    check match se_line_parse(l, 0, 0 - 1) { Some(e) => false, None => true };
+    check match se_line_parse(l, 290, 20) { Some(e) => false, None => true };
+}
+
+fn cfgx(window: Int, bucket: Int, late: Int, idle: Int, keys: Int, sweep: Int, vel: Int): SeCfg {
+    SeCfg { window_ms: window, bucket_ms: bucket, lateness_ms: late, idle_ms: idle, max_ahead_ms: 3600000,
+            max_keys: keys, sweep_every: sweep, vel_n: vel, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+test "a bad configuration is refused by se_cfg_check with its code" {
+    check se_cfg_check(c0()) == 0;
+    check se_cfg_check(cfgx(60000, 7000, 60000, 600000, 64, 64, 5)) == 1;
+    check se_cfg_check(cfgx(0, 1, 60000, 600000, 64, 64, 5)) == 1;
+    check se_cfg_check(cfgx(60000, 0, 60000, 600000, 64, 64, 5)) == 1;
+    check se_cfg_check(cfgx(10000, 60000, 60000, 600000, 64, 64, 5)) == 1;
+    check se_cfg_check(cfgx(60000, 10000, 0 - 1, 600000, 64, 64, 5)) == 2;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 4398046511105, 64, 64, 5)) == 2;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 600000, 0, 64, 5)) == 3;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 600000, 1048577, 64, 5)) == 3;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 600000, 64, 0, 5)) == 4;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 600000, 64, 64, 0)) == 5;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 600000, 1048576, 64, 5)) == 6;
+    check se_bytes_ceiling(cfgx(60000, 10000, 60000, 600000, 1048576, 64, 5)) > 268435456;
+    check se_cfg_check(cfgx(4398046511104, 1, 60000, 600000, 64, 64, 5)) == 6;
+    check se_cfg_check(cfgx(60000, 10000, 60000, 600000, 524288, 64, 5)) == 0;
+    check se_bytes_ceiling(cfgx(60000, 10000, 60000, 600000, 524288, 64, 5)) <= 268435456;
+    check se_cfg_check(cfgx(7, 1, 0, 600000, 983039, 64, 5)) == 0;
+    check se_bytes_ceiling(cfgx(7, 1, 0, 600000, 983039, 64, 5)) == 268435456;
+    check se_cfg_check(cfgx(7, 1, 0, 600000, 983040, 64, 5)) == 6;
+    check se_cfg_check(cfgx(1, 1, 0, 0, 1, 1, 1)) == 0;
+}
+
+test "se_new on a bad configuration returns a state that refuses every event and does not stop the program" {
+    let bad = SeCfg { window_ms: 60000, bucket_ms: 7000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+                      max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+                      out_factor: 5, cooldown_ms: 60000 };
+    var st = se_new(bad);
+    check ap(bad, st, 1, 100000, 5).cls == 5;
+    check ap(bad, st, 1, 100001, 5).cls == 5;
+    check se_stat(st, 5) == 2;
+    check se_stat(st, 1) == 0;
+    check se_keys(st) == 0;
+    check se_sweep(bad, st) == 0;
+    var s2 = se_new(SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000,
+                           max_ahead_ms: 3600000, max_keys: 0, sweep_every: 64, vel_n: 5, out_min_events: 5,
+                           out_min_amount: 20000, out_factor: 5, cooldown_ms: 60000 });
+    check ap(bad, s2, 1, 100000, 5).cls == 5;
+}
+
+test "a state made by one configuration refuses events under another" {
+    let c = c0();
+    var st = se_new(c);
+    let d = SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 30000, idle_ms: 600000, max_ahead_ms: 3600000,
+                    max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+                    out_factor: 5, cooldown_ms: 60000 };
+    check ap(d, st, 1, 100000, 5).cls == 5;
+    check ap(c, st, 1, 100000, 5).cls == 1;
+}
+
+test "the memory ceiling of se_bytes_ceiling is the length of the state and nothing grows" {
+    let c = c0();
+    var st = se_new(c);
+    check bytes_len(st) == se_bytes_ceiling(c);
+    var i = 0;
+    while i < 500 { discard ap(c, st, i % 70, 100000 + i, 5); i = i + 1; }
+    check bytes_len(st) == se_bytes_ceiling(c);
+    check bytes_cap(st) == se_bytes_ceiling(c);
+}

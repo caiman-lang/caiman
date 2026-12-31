@@ -1,0 +1,608 @@
+// std/rest.cm: the REST layer between std/http.cm and std/jsondecode.cm, in Caiman (lane 334; B-966, router half;
+// docs/design/HTTP_REST_DESIGN.md section 7, docs/spec/STD_REST.md). Pure code, run by both engines; nothing here opens a socket.
+// There are no function values, so the library takes no handler and keeps no registry: the application writes its own sealed
+// `enum Route`, one `route(method, path)` function built from the matcher below, and one `match` on the enum (a route without
+// its arm is E1407 at compile time).
+// Parts: (1) the path matcher with typed captures, (2) method bits and the Allow text, (3) the JSON body rules (content type,
+// decode, the fixed mapping of decode errors to HTTP statuses), (4) the error body, (5) response writers, (6) rows over HTTP.
+// A capture table is one Bytes of 17 words of 8 bytes made by rest_caps: word 0 the capture count, then offset and length of
+// each capture (at most 8) in the path that was matched. Method codes are those of http_method (1 GET, 2 HEAD, 3 POST, 4 PUT,
+// 5 DELETE, 6 PATCH, 7 OPTIONS, 0 another token); a mask is the bitwise OR (| or rest_union) of rest_bit(code).
+import std.http;
+import std.jsondecode;
+import std.json;
+import std.text;
+import std.data;
+import std.io;
+
+// ---------- (1) the matcher ----------
+
+fn _rest_g(b: borrow Bytes, k: Int): Int {
+    bytes_get_be(b, k * 8, 8)
+}
+
+fn _rest_p(b: var Bytes, k: Int, v: Int) {
+    bytes_put_be(b, k * 8, 8, v);
+}
+
+// A capture table: no captures. 17 words of 8 bytes, zeroed.
+// core: id=std.rest.rest_caps cost=O1 alloc=yes syscalls=0 hot=none
+fn rest_caps(): Bytes {
+    bytes_new(136)
+}
+
+// The number of captures the last successful rest_match left in the table (0 for a table that was not filled).
+// core: id=std.rest.rest_cap_count cost=O1 alloc=no syscalls=0 hot=none
+fn rest_cap_count(caps: borrow Bytes): Int {
+    if bytes_len(caps) < 136 {
+        return 0;
+    }
+    let n = _rest_g(caps, 0);
+    if n < 0 || n > 8 {
+        return 0;
+    }
+    n
+}
+
+// The end of the segment that starts at from: the index of the next '/', or the length.
+fn _rest_seg_end(b: borrow Bytes, from: Int): Int {
+    let n = bytes_len(b);
+    var i = from;
+    while i < n && widen(bytes_get(b, i)) != 47 {
+        i = i + 1;
+    }
+    i
+}
+
+// True when the n bytes at off are a segment that may match: every percent escape is whole, nothing decodes to NUL, and the
+// decoded segment is not "." or "..". Nothing is decoded into memory and nothing is normalised.
+fn _rest_seg_ok(b: borrow Bytes, off: Int, n: Int): Bool {
+    let e = off + n;
+    var i = off;
+    var dl = 0;
+    var other = false;
+    while i < e {
+        var v = widen(bytes_get(b, i));
+        if v == 37 {
+            if i + 2 >= e {
+                return false;
+            }
+            let h = tx_hex_val(widen(bytes_get(b, i + 1)));
+            let l = tx_hex_val(widen(bytes_get(b, i + 2)));
+            if h < 0 || l < 0 {
+                return false;
+            }
+            v = h * 16 + l;
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+        if v == 0 {
+            return false;
+        }
+        if v != 46 {
+            other = true;
+        }
+        dl = dl + 1;
+    }
+    other || dl > 2
+}
+
+// True when the path matches the template. A template is literal segments and `:name` segments written after a leading '/':
+// "/users/:id/orders". The path is split on '/' before any percent decoding (so %2F stays inside a segment); a literal
+// segment must equal the path segment byte for byte (the raw bytes, never decoded), a `:name` segment matches one non-empty
+// segment and records its offset and length in caps (read it with rest_cap_into or rest_cap_int). Never a match: a path that
+// does not start with '/', is over 2,048 bytes or has an empty segment ("//", or a trailing '/' that the template lacks;
+// a template that ends in '/' matches a path that ends in '/'), a "." or ".." segment (also percent-encoded), a segment with
+// a bad percent escape or one that decodes to NUL, a template with more than 8 captures, a different number of segments.
+// caps holds the captures only after a true answer.
+// core: id=std.rest.rest_match cost=On alloc=yes syscalls=0 hot=none
+fn rest_match(path: borrow Bytes, tmpl: Str, caps: var Bytes): Bool {
+    if bytes_len(caps) < 136 {
+        return false;
+    }
+    _rest_p(caps, 0, 0);
+    let pl = bytes_len(path);
+    let t = bytes_from_str(tmpl);
+    let tl = bytes_len(t);
+    if pl < 1 || pl > 2048 || widen(bytes_get(path, 0)) != 47 || tl < 1 || widen(bytes_get(t, 0)) != 47 {
+        return false;
+    }
+    var pi = 1;
+    var ti = 1;
+    var n = 0;
+    while true {
+        let pe = _rest_seg_end(path, pi);
+        let te = _rest_seg_end(t, ti);
+        let plast = pe >= pl;
+        if plast != (te >= tl) {
+            return false;
+        }
+        let plen = pe - pi;
+        let tlen = te - ti;
+        if plen == 0 {
+            if !plast || tlen != 0 {
+                return false;
+            }
+        } else if !_rest_seg_ok(path, pi, plen) {
+            return false;
+        } else if tlen > 0 && widen(bytes_get(t, ti)) == 58 {
+            if n >= 8 {
+                return false;
+            }
+            _rest_p(caps, 1 + 2 * n, pi);
+            _rest_p(caps, 2 + 2 * n, plen);
+            n = n + 1;
+        } else if plen != tlen || !bytes_eq(path, pi, t, ti, tlen) {
+            return false;
+        }
+        if plast {
+            break;
+        }
+        pi = pe + 1;
+        ti = te + 1;
+    }
+    _rest_p(caps, 0, n);
+    true
+}
+
+// Appends the percent-decoded capture i (0 based) of the path to out and answers true. False, with nothing written, for an
+// index outside the captures, a range outside the path, a bad escape or a decoded NUL.
+// core: id=std.rest.rest_cap_into cost=On alloc=bounded syscalls=0 hot=none
+fn rest_cap_into(path: borrow Bytes, caps: borrow Bytes, i: Int, out: var Bytes): Bool {
+    if i < 0 || i >= rest_cap_count(caps) {
+        return false;
+    }
+    let off = _rest_g(caps, 1 + 2 * i);
+    let n = _rest_g(caps, 2 + 2 * i);
+    if off < 0 || n < 0 || off > bytes_len(path) || n > bytes_len(path) - off {
+        return false;
+    }
+    http_pct_decode(path, off, n, out)
+}
+
+// The value of 1 to 18 ASCII decimal digits (leading zeros allowed), else None: no sign, no space, no other byte.
+fn _rest_digits(b: borrow Bytes): Option[Int] {
+    let n = bytes_len(b);
+    if n < 1 || n > 18 {
+        return None;
+    }
+    var v = 0;
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 {
+            return None;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    Some(v)
+}
+
+// Capture i read as a decimal Int: the decoded capture is 1 to 18 digits and nothing else (so "007" is 7, "+7", "-7", "7a",
+// "1.5" and a 19 digit number are None), and None for a capture that does not decode.
+// core: id=std.rest.rest_cap_int cost=On alloc=yes syscalls=0 hot=none
+fn rest_cap_int(path: borrow Bytes, caps: borrow Bytes, i: Int): Option[Int] {
+    var tmp = bytes_with_cap(32);
+    if !rest_cap_into(path, caps, i, tmp) {
+        return None;
+    }
+    _rest_digits(tmp)
+}
+
+// The value of the query parameter name of the request target (see http_query_get) read as a decimal Int of 1 to 18 digits,
+// else None (absent, empty, a sign, a letter, a bad escape).
+// core: id=std.rest.rest_query_int cost=On alloc=yes syscalls=0 hot=none
+fn rest_query_int(target: borrow Bytes, name: borrow Bytes): Option[Int] {
+    var tmp = bytes_with_cap(32);
+    if !http_query_get(target, name, tmp) {
+        return None;
+    }
+    _rest_digits(tmp)
+}
+
+// Appends the origin path of the target up to its '?' (stripping http:// or https:// scheme and authority if present, and
+// defaulting an empty authority path to "/"): the path to give to rest_match.
+// core: id=std.rest.rest_path_into cost=On alloc=bounded syscalls=0 hot=none
+fn rest_path_into(target: borrow Bytes, out: var Bytes) {
+    let n = bytes_len(target);
+    var q = 0;
+    while q < n && widen(bytes_get(target, q)) != 63 {
+        q = q + 1;
+    }
+    var scheme_len = 0;
+    if q > 7 && text_eq_ignore_case(bd_sub(target, 0, 7), bytes_from_str("http://")) {
+        scheme_len = 7;
+    } else if q > 8 && text_eq_ignore_case(bd_sub(target, 0, 8), bytes_from_str("https://")) {
+        scheme_len = 8;
+    }
+    if scheme_len > 0 {
+        var p = scheme_len;
+        while p < q && widen(bytes_get(target, p)) != 47 {
+            p = p + 1;
+        }
+        if p < q {
+            io_w_bytes(out, bd_sub(target, p, q - p));
+        } else {
+            io_w_text(out, "/");
+        }
+    } else {
+        io_w_bytes(out, bd_sub(target, 0, q));
+    }
+}
+
+// ---------- (2) methods and the Allow text ----------
+
+// The bit of method code m (1 shifted left by the code); 0 for a code outside 0 to 7.
+// core: id=std.rest.rest_bit cost=O1 alloc=no syscalls=0 hot=none
+fn rest_bit(m: Int): Int {
+    if m < 0 || m > 7 {
+        return 0;
+    }
+    1 << m
+}
+
+// Combines two method masks with bitwise OR (without carrying when both hold the same method bit).
+// core: id=std.rest.rest_union cost=O1 alloc=no syscalls=0 hot=none
+fn rest_union(a: Int, b: Int): Int {
+    a | b
+}
+
+// True when the mask holds method code m.
+// core: id=std.rest.rest_has cost=O1 alloc=no syscalls=0 hot=none
+fn rest_has(mask: Int, m: Int): Bool {
+    (mask & rest_bit(m)) != 0
+}
+
+// The method code to route on: HEAD (2) is answered by the GET arm (1), the body being dropped when the response is sent
+// (hn_respond does that), every other code stays.
+// core: id=std.rest.rest_route_method cost=O1 alloc=no syscalls=0 hot=none
+fn rest_route_method(m: Int): Int {
+    if m == 2 {
+        1
+    } else {
+        m
+    }
+}
+
+// The mask to put in an Allow header for a path whose templates allowed `known`: GET brings HEAD, and a known path always
+// allows OPTIONS. 0 for a mask that holds no method of 1 to 7.
+// core: id=std.rest.rest_allow_full cost=O1 alloc=no syscalls=0 hot=none
+fn rest_allow_full(known: Int): Int {
+    let m = known & 254;
+    if known < 0 || m == 0 {
+        return 0;
+    }
+    var r = m | rest_bit(7);
+    if rest_has(m, 1) {
+        r = r | rest_bit(2);
+    }
+    r
+}
+
+fn _rest_method_name(m: Int): Str {
+    if m == 1 {
+        "GET"
+    } else if m == 2 {
+        "HEAD"
+    } else if m == 3 {
+        "POST"
+    } else if m == 4 {
+        "PUT"
+    } else if m == 5 {
+        "DELETE"
+    } else if m == 6 {
+        "PATCH"
+    } else {
+        "OPTIONS"
+    }
+}
+
+// Appends the value of an Allow header for the mask: the method names in the order GET, HEAD, POST, PUT, DELETE, PATCH,
+// OPTIONS, separated by ", ". Bit 0 (another method) and the bits above 7 name nothing; a negative mask writes nothing.
+// core: id=std.rest.rest_allow_into cost=O1 alloc=bounded syscalls=0 hot=none
+fn rest_allow_into(w: var Bytes, mask: Int) {
+    var first = true;
+    var m = 1;
+    while m <= 7 && mask >= 0 {
+        if rest_has(mask, m) {
+            if !first {
+                io_w_text(w, ", ");
+            }
+            first = false;
+            io_w_text(w, _rest_method_name(m));
+        }
+        m = m + 1;
+    }
+}
+
+// ---------- (3) JSON bodies ----------
+
+// True when the request has a body: a Content-Length above 0 or a chunked body (read from the parser state; false for a
+// buffer that is not an http_new state).
+// core: id=std.rest.rest_body_present cost=O1 alloc=no syscalls=0 hot=none
+fn rest_body_present(st: borrow Bytes): Bool {
+    http_content_length(st) > 0 || http_chunked(st)
+}
+
+// A parameter text "name=value" (trimmed): false only when it is a charset parameter whose value is not utf-8.
+fn _rest_param_ok(p: borrow Bytes): Bool {
+    var q = 0;
+    while q < bytes_len(p) && widen(bytes_get(p, q)) != 61 {
+        q = q + 1;
+    }
+    let name = text_trim(bd_sub(p, 0, q));
+    if !text_eq_ignore_case(name, bytes_from_str("charset")) {
+        return true;
+    }
+    if q >= bytes_len(p) {
+        return false;
+    }
+    var v = text_trim(bd_sub(p, q + 1, bytes_len(p) - q - 1));
+    let n = bytes_len(v);
+    if n >= 2 && widen(bytes_get(v, 0)) == 34 && widen(bytes_get(v, n - 1)) == 34 {
+        v = bd_sub(v, 1, n - 2);
+    }
+    text_eq_ignore_case(v, bytes_from_str("utf-8"))
+}
+
+// The content-type rule of a JSON request: 0 when the body is acceptable, 415 when the media type or charset is not
+// acceptable, 500 when st is not an http_new parser state (or is in error 15). With no body (body_present false) there is
+// nothing to check on a valid parser state and the answer is 0. A body needs a Content-Type whose media type is application/json
+// (case-insensitive, white space around it allowed), and every `charset` parameter must be utf-8 (case-insensitive, quotes
+// allowed); other parameters are ignored. Only the first Content-Type field is read (http_header_get). A ';' inside a quoted
+// parameter value ends the parameter there: such a header is refused if the part after the ';' names another charset, which is
+// the safe side.
+// core: id=std.rest.rest_body_status cost=On alloc=yes syscalls=0 hot=none
+fn rest_body_status(st: borrow Bytes, body_present: Bool): Int {
+    if http_err(st) == 15 {
+        return 500;
+    }
+    if !body_present {
+        return 0;
+    }
+    var v = bytes_with_cap(64);
+    if !http_header_get(st, bytes_from_str("Content-Type"), v) {
+        return 415;
+    }
+    let n = bytes_len(v);
+    var semi = 0;
+    while semi < n && widen(bytes_get(v, semi)) != 59 {
+        semi = semi + 1;
+    }
+    if !text_eq_ignore_case(text_trim(bd_sub(v, 0, semi)), bytes_from_str("application/json")) {
+        return 415;
+    }
+    var pos = semi + 1;
+    while pos < n {
+        var e = pos;
+        while e < n && widen(bytes_get(v, e)) != 59 {
+            e = e + 1;
+        }
+        if !_rest_param_ok(text_trim(bd_sub(v, pos, e - pos))) {
+            return 415;
+        }
+        pos = e + 1;
+    }
+    0
+}
+
+// Decodes a JSON object body with the schema (jd_decode of std/jsondecode.cm): the slots, never a stop. flags 1 refuses an
+// unknown key. Read the status with rest_status_of and the fields with the jd_get_* getters.
+// core: id=std.rest.rest_decode cost=On alloc=yes syscalls=0 hot=none
+fn rest_decode(body: borrow Bytes, sc: borrow Bytes, flags: Int): Bytes {
+    jd_decode(sc, body, flags)
+}
+
+// The HTTP status for a decode result: 0 when it is ok; syntax 400; type, missing, duplicate, range and unknown key 422;
+// limit 413; a bad argument (and anything that is not a slots buffer) 500.
+// core: id=std.rest.rest_status_of cost=O1 alloc=no syscalls=0 hot=none
+fn rest_status_of(o: borrow Bytes): Int {
+    if jd_ok(o) {
+        return 0;
+    }
+    let e = jd_err(o);
+    if e == 1 {
+        400
+    } else if e >= 2 && e <= 6 {
+        422
+    } else if e == 7 {
+        413
+    } else {
+        500
+    }
+}
+
+// The stable machine code of a decode code (jd_err): none, syntax, type, missing, duplicate, range, unknown_key, limit,
+// bad_argument; "internal" for anything else.
+// core: id=std.rest.rest_code_of cost=O1 alloc=no syscalls=0 hot=none
+fn rest_code_of(e: Int): Str {
+    if e == 0 {
+        "none"
+    } else if e == 1 {
+        "syntax"
+    } else if e == 2 {
+        "type"
+    } else if e == 3 {
+        "missing"
+    } else if e == 4 {
+        "duplicate"
+    } else if e == 5 {
+        "range"
+    } else if e == 6 {
+        "unknown_key"
+    } else if e == 7 {
+        "limit"
+    } else if e == 8 {
+        "bad_argument"
+    } else {
+        "internal"
+    }
+}
+
+// The stable machine code the error body carries for a failure that is not a decode, by its HTTP status: 400 bad_request,
+// 404 not_found, 405 method_not_allowed, 408 request_timeout, 413 body_too_large, 414 uri_too_long, 415 unsupported_media_type,
+// 422 unprocessable, 431 header_too_large, 500 internal, 501 not_implemented, 505 version_not_supported; "error" for any other.
+// core: id=std.rest.rest_code_of_status cost=O1 alloc=no syscalls=0 hot=none
+fn rest_code_of_status(status: Int): Str {
+    if status == 400 {
+        "bad_request"
+    } else if status == 404 {
+        "not_found"
+    } else if status == 405 {
+        "method_not_allowed"
+    } else if status == 408 {
+        "request_timeout"
+    } else if status == 413 {
+        "body_too_large"
+    } else if status == 414 {
+        "uri_too_long"
+    } else if status == 415 {
+        "unsupported_media_type"
+    } else if status == 422 {
+        "unprocessable"
+    } else if status == 431 {
+        "header_too_large"
+    } else if status == 500 {
+        "internal"
+    } else if status == 501 {
+        "not_implemented"
+    } else if status == 505 {
+        "version_not_supported"
+    } else {
+        "error"
+    }
+}
+
+// ---------- (4) the error body ----------
+
+// Appends {"error":{"status":N,"code":"..",["row":R,]"field":"..","offset":K}} to w. The members are built apart and appended,
+// so w may hold anything. The field and the code are written escaped; nothing of the input is written.
+fn _rest_err(w: var Bytes, status: Int, code: Str, row: Int, field: borrow Bytes, offset: Int) {
+    var t = bytes_with_cap(160);
+    js_w_open_obj(t);
+    js_w_key(t, bytes_from_str("error"));
+    js_w_open_obj(t);
+    js_w_member_int(t, bytes_from_str("status"), status);
+    js_w_member_str(t, bytes_from_str("code"), bytes_from_str(code));
+    if row >= 0 {
+        js_w_member_int(t, bytes_from_str("row"), row);
+    }
+    js_w_member_str(t, bytes_from_str("field"), field);
+    js_w_member_int(t, bytes_from_str("offset"), offset);
+    js_w_close_obj(t);
+    js_w_close_obj(t);
+    io_w_bytes(w, t);
+}
+
+// The field name of a decode error for the body: the schema's name of the field, empty when the error names none. The key of an
+// unknown key (code 6) is input text and is never written.
+fn _rest_field(o: borrow Bytes, sc: borrow Bytes): Bytes {
+    var f = bytes_with_cap(64);
+    if jd_err(o) != 6 {
+        discard jd_err_name_into(sc, o, f);
+    }
+    f
+}
+
+// Appends the error body of a failed decode: the status, the stable code (rest_code_of), the field name from the schema and the
+// absolute byte offset in the body (-1 when there is none). It holds no value, no input text and no key the input named.
+// core: id=std.rest.rest_error_json cost=On alloc=yes syscalls=0 hot=none
+fn rest_error_json(w: var Bytes, status: Int, code: Str, o: borrow Bytes, sc: borrow Bytes) {
+    _rest_err(w, status, code, -1, _rest_field(o, sc), jd_err_offset(o));
+}
+
+// The same body for a rejected row of a rows-mode request: adds "row":R before the field.
+// core: id=std.rest.rest_error_row_json cost=On alloc=yes syscalls=0 hot=none
+fn rest_error_row_json(w: var Bytes, status: Int, code: Str, row: Int, o: borrow Bytes, sc: borrow Bytes) {
+    _rest_err(w, status, code, row, _rest_field(o, sc), jd_err_offset(o));
+}
+
+// The error body for a failure that is not a decode (404, 405, 415 and so on): the same four members, field "" and offset -1.
+// core: id=std.rest.rest_error_plain cost=O1 alloc=yes syscalls=0 hot=none
+fn rest_error_plain(w: var Bytes, status: Int, code: Str) {
+    _rest_err(w, status, code, -1, bytes_new(0), -1);
+}
+
+// ---------- (5) response writers ----------
+
+// Appends the status line (HTTP/1.1) and, when date_ms is above 0, the Date header (IMF-fixdate of that clock value in
+// milliseconds since 1970). False, with nothing written, for a status outside 100 to 599. Add the headers of the response
+// (http_w_header), then close with rest_json_close.
+// core: id=std.rest.rest_open cost=O1 alloc=yes syscalls=0 hot=none
+fn rest_open(w: var Bytes, status: Int, date_ms: Int): Bool {
+    if !http_w_status(w, 11, status) {
+        return false;
+    }
+    if date_ms > 0 {
+        var d = bytes_with_cap(40);
+        if http_w_date(d, date_ms) {
+            discard http_w_header(w, bytes_from_str("Date"), d);
+        }
+    }
+    true
+}
+
+// Appends Content-Type: application/json, Content-Length: n and the blank line. False, with nothing written, when n is negative.
+// core: id=std.rest.rest_json_close cost=O1 alloc=yes syscalls=0 hot=none
+fn rest_json_close(w: var Bytes, n: Int): Bool {
+    if n < 0 {
+        return false;
+    }
+    discard http_w_header(w, bytes_from_str("Content-Type"), bytes_from_str("application/json"));
+    discard http_w_content_length(w, n);
+    http_w_head_end(w);
+    true
+}
+
+// Appends the head of a JSON response: status line, Date (when date_ms is above 0), Content-Type: application/json,
+// Content-Length: body_len and the blank line. False, with nothing written, for a bad status or a negative length.
+// core: id=std.rest.rest_json_head cost=O1 alloc=yes syscalls=0 hot=none
+fn rest_json_head(w: var Bytes, status: Int, body_len: Int, date_ms: Int): Bool {
+    if body_len < 0 || !rest_open(w, status, date_ms) {
+        return false;
+    }
+    rest_json_close(w, body_len)
+}
+
+// Appends a complete JSON response: rest_json_head and the body.
+// core: id=std.rest.rest_json cost=On alloc=bounded syscalls=0 hot=none
+fn rest_json(w: var Bytes, status: Int, body: borrow Bytes, date_ms: Int): Bool {
+    if !rest_json_head(w, status, bytes_len(body), date_ms) {
+        return false;
+    }
+    io_w_bytes(w, body);
+    true
+}
+
+// Appends the one header line Content-Type: application/json, for the headers argument of hn_respond (which writes Date and
+// Content-Length itself and drops the body of an answer to HEAD, a 204 and a 304).
+// core: id=std.rest.rest_json_headers cost=O1 alloc=yes syscalls=0 hot=none
+fn rest_json_headers(h: var Bytes) {
+    discard http_w_header(h, bytes_from_str("Content-Type"), bytes_from_str("application/json"));
+}
+
+// ---------- (6) rows over HTTP ----------
+
+// Reads a request body that is a JSON array of objects through the rows mode of std/jsondecode.cm without applying anything.
+// Answers the number of rows (0 or more) when every row is accepted. When a row is rejected, or the array fails at JSON
+// syntax (including trailing bytes after ']' or an unterminated array) after n accepted rows, answers -(n + 1) (minus the
+// 1-based row number: -1 when n is 0, -2 after 1 accepted row, -58 for the row at index 57) and leaves the cause in o
+// (rest_status_of(o), jd_err_field, jd_err_offset). The application then applies nothing, or reads the rows again to apply them.
+// core: id=std.rest.rest_rows_scan cost=On alloc=bounded syscalls=0 hot=none
+fn rest_rows_scan(body: borrow Bytes, sc: borrow Bytes, flags: Int, o: var Bytes): Int {
+    var r = jd_rows_open(body, false);
+    var n = 0;
+    while true {
+        let k = jd_rows_next(r, sc, o, flags);
+        if k == 1 {
+            n = n + 1;
+        } else if k == 0 {
+            return n;
+        } else {
+            return 0 - n - 1;
+        }
+    }
+    n
+}

@@ -1,0 +1,614 @@
+// std/h2_server/conn_driver.cm: Pure-Caiman HTTP/2 connection driver FSM, Rapid Reset coalescer/bucket, and 2-phase GOAWAY+PING drain.
+import std.data;
+import std.io;
+import std.h2.frame;
+import std.h2.fsm;
+import std.h2.hpack;
+import stream_io;
+
+unique type H2Conn {
+    cfg: H2ServerCfg,
+    fsm_v: Vec[UInt8],
+    hdec_v: Vec[UInt8],
+    reset_bucket: H2ResetBucket,
+    max_streams: Int,
+    open_stream_count: Int,
+    stream_write_stall_ms: Int,
+    goaway_phase: Int,
+    last_peer_sid: Int,
+    ping_v: Vec[UInt8],
+    caiman_h2_rapid_reset_goaway_total: Int,
+    rapid_resets_dropped: Int,
+    stalled_evicted: Int,
+    goaway_sent: Bool,
+    preface_done: Bool,
+    server_preface_sent: Bool,
+    conn_unacked_credit: Int,
+    cur_ms: Int,
+    rx_v: Vec[UInt8],
+    hbuf_v: Vec[UInt8],
+    hbuf_sid: Int,
+    spiffe_v: Vec[UInt8],
+    stream_sids: Vec[Int],
+    stream_opened_ms: Vec[Int],
+    stream_stall_ms: Vec[Int],
+    batch_rst_sids: Vec[Int],
+    batch_coal_sids: Vec[Int],
+    pending_req_sids: Vec[Int],
+    preq_hdr_v: Vec[UInt8],
+    rx_chunk_sids: Vec[Int],
+    rx_chunk_offs: Vec[Int],
+    rx_chunk_lens: Vec[Int],
+    slab_v: Vec[UInt8],
+}
+
+fn _h2_find_sid(conn: borrow H2Conn, sid: Int): Int {
+    let n = vec_len(conn.stream_sids);
+    var i = 0;
+    while i < n { if conn.stream_sids[i] == sid { return i; } i = i + 1; }
+    -1
+}
+
+fn _h2_remove_stream_slot(conn: var H2Conn, idx: Int) {
+    let sid = conn.stream_sids[idx];
+    let last = vec_len(conn.stream_sids) - 1;
+    if idx != last {
+        conn.stream_sids[idx] = conn.stream_sids[last];
+        conn.stream_opened_ms[idx] = conn.stream_opened_ms[last];
+        conn.stream_stall_ms[idx] = conn.stream_stall_ms[last];
+    }
+    discard vec_pop(conn.stream_sids); discard vec_pop(conn.stream_opened_ms); discard vec_pop(conn.stream_stall_ms);
+    if conn.open_stream_count > 0 { conn.open_stream_count = conn.open_stream_count - 1; }
+    _h2_drop_rx_for_sid(conn, sid);
+}
+
+fn _h2_sync_fsm(conn: var H2Conn, fsm: borrow Bytes) {
+    vec_clear(conn.fsm_v);
+    var i = 0; while i < bytes_len(fsm) { vec_push(conn.fsm_v, bytes_get(fsm, i)); i = i + 1; }
+}
+
+/// Allocates a pure-Caiman `H2Conn` connection driver initialized from `cfg`.
+pub fn h2_conn_driver_new(cfg: H2ServerCfg, now_ms: Int): Result[H2ServerErr, H2Conn] {
+    if !h2_server_cfg_valid(cfg) { return Err(H2ServerErr::BadCfg); }
+    let ms = cv_clamp(cfg.max_concurrent_streams, 1, 4096);
+    var fsm_v: Vec[UInt8] = []; h2_b2v(h2_conn_new(false, ms, cfg.init_stream_window), fsm_v);
+    var hdec_v: Vec[UInt8] = []; h2_b2v(hpack_table_new(cfg.max_dyn_table_bytes, cfg.max_header_list_bytes), hdec_v);
+    var preq_hdr_v: Vec[UInt8] = []; h2_b2v(vb_new(64), preq_hdr_v);
+    Ok(H2Conn {
+        cfg: cfg, fsm_v: fsm_v, hdec_v: hdec_v,
+        reset_bucket: h2_reset_bucket_new(cfg.rapid_reset_capacity, cfg.rapid_reset_refill_per_s, now_ms),
+        max_streams: ms, open_stream_count: 0, stream_write_stall_ms: cfg.stream_write_stall_ms,
+        goaway_phase: 0, last_peer_sid: 0, ping_v: [],
+        caiman_h2_rapid_reset_goaway_total: 0, rapid_resets_dropped: 0, stalled_evicted: 0,
+        goaway_sent: false, preface_done: false, server_preface_sent: false, conn_unacked_credit: 0,
+        cur_ms: now_ms, rx_v: [], hbuf_v: [], hbuf_sid: 0, spiffe_v: [],
+        stream_sids: [], stream_opened_ms: [], stream_stall_ms: [],
+        batch_rst_sids: [], batch_coal_sids: [], pending_req_sids: [], preq_hdr_v: preq_hdr_v,
+        rx_chunk_sids: [], rx_chunk_offs: [], rx_chunk_lens: [], slab_v: [],
+    })
+}
+
+/// Returns current stream state for `stream_id` in `conn`.
+pub fn h2_conn_stream_state(conn: borrow H2Conn, stream_id: Int): H2StreamState { h2_stream_state(h2_v2b(conn.fsm_v), stream_id) }
+
+/// Returns current send window for `stream_id` (`0` for connection window).
+pub fn h2_conn_send_win(conn: borrow H2Conn, stream_id: Int): Int { h2_stream_send_win(h2_v2b(conn.fsm_v), stream_id) }
+
+/// Returns current receive window for `stream_id` (`0` for connection window).
+pub fn h2_conn_recv_win(conn: borrow H2Conn, stream_id: Int): Int { h2_stream_recv_win(h2_v2b(conn.fsm_v), stream_id) }
+
+/// Emits server initial `SETTINGS` and `1 MiB` stream-`0` `WINDOW_UPDATE` into `out_wire` if not yet sent.
+pub fn h2_conn_emit_initial_settings(conn: var H2Conn, out_wire: var Bytes) {
+    if conn.server_preface_sent { return {}; }
+    var sp = bytes_with_cap(24);
+    bytes_push_be(sp, 2, H2_SET_ENABLE_PUSH); bytes_push_be(sp, 4, 0);
+    bytes_push_be(sp, 2, H2_SET_MAX_CONCURRENT_STREAMS); bytes_push_be(sp, 4, conn.max_streams);
+    bytes_push_be(sp, 2, H2_SET_INITIAL_WINDOW_SIZE); bytes_push_be(sp, 4, conn.cfg.init_stream_window);
+    bytes_push_be(sp, 2, H2_SET_MAX_FRAME_SIZE); bytes_push_be(sp, 4, conn.cfg.max_frame_size);
+    discard h2_encode_frame(out_wire, H2_SETTINGS, 0, 0, sp);
+    let win_delta = conn.cfg.init_conn_window - H2_DEFAULT_INIT_WINDOW;
+    if win_delta > 0 {
+        var fsm = h2_v2b(conn.fsm_v);
+        discard h2_recv_window_replenish(fsm, 0, win_delta);
+        _h2_sync_fsm(conn, fsm);
+        discard h2_encode_window_update(out_wire, 0, win_delta);
+    }
+    conn.server_preface_sent = true;
+}
+
+/// Pops the next admitted `H2StreamReq` from `conn`, attaching `tx_out_ch` for outbound frames.
+pub fn h2_conn_take_req(conn: var H2Conn, tx_out_ch: Channel[Bytes]): Option[H2StreamReq] with Suspend {
+    if vec_len(conn.pending_req_sids) == 0 { return None; }
+    let sid = conn.pending_req_sids[0];
+    let n = vec_len(conn.pending_req_sids);
+    var i = 1;
+    while i < n { conn.pending_req_sids[i - 1] = conn.pending_req_sids[i]; i = i + 1; }
+    discard vec_pop(conn.pending_req_sids);
+    let hdr_vb = h2_v2b(conn.preq_hdr_v);
+    let hdr_raw = vb_get(hdr_vb, 0);
+    let cnt = vb_len(hdr_vb);
+    var rem = vb_new(bytes_len(hdr_vb) + 8);
+    var j = 1;
+    while j < cnt { discard vb_push(rem, vb_get(hdr_vb, j)); j = j + 1; }
+    vec_clear(conn.preq_hdr_v);
+    var k = 0; while k < bytes_len(rem) { vec_push(conn.preq_hdr_v, bytes_get(rem, k)); k = k + 1; }
+    let pid = h2_v2b(conn.spiffe_v);
+    let is_sse = h2_headers_want_sse(hdr_raw);
+    let rx = h2_stream_rx_new(sid, 64, conn.cfg.init_stream_window);
+    let tx = h2_stream_tx_new(sid, tx_out_ch);
+    Some(H2StreamReq { stream_id: sid, headers_vb: hdr_raw, rx: rx, tx: tx, is_sse: is_sse, peer_spiffe_id: pid })
+}
+
+fn _h2_maybe_compact_slab(conn: var H2Conn) {
+    let n = vec_len(conn.rx_chunk_sids);
+    if n == 0 { vec_clear(conn.slab_v); return {}; }
+    let slen = vec_len(conn.slab_v);
+    if slen <= 8192 { return {}; }
+    var live = 0; var i = 0;
+    while i < n { live = live + conn.rx_chunk_lens[i]; i = i + 1; }
+    if live * 2 >= slen { return {}; }
+    var ns: Vec[UInt8] = [];
+    i = 0;
+    while i < n {
+        let off = conn.rx_chunk_offs[i]; let clen = conn.rx_chunk_lens[i];
+        conn.rx_chunk_offs[i] = vec_len(ns);
+        var k = 0; while k < clen { vec_push(ns, conn.slab_v[off + k]); k = k + 1; }
+        i = i + 1;
+    }
+    vec_clear(conn.slab_v);
+    var m = 0; while m < vec_len(ns) { vec_push(conn.slab_v, ns[m]); m = m + 1; }
+}
+
+/// Drops the buffered inbound chunk at `i` from `conn` and compacts `slab_v` when needed.
+pub fn h2_conn_drop_rx_at(conn: var H2Conn, i: Int) {
+    let n = vec_len(conn.rx_chunk_sids);
+    var j = i + 1;
+    while j < n {
+        conn.rx_chunk_sids[j - 1] = conn.rx_chunk_sids[j]; conn.rx_chunk_offs[j - 1] = conn.rx_chunk_offs[j]; conn.rx_chunk_lens[j - 1] = conn.rx_chunk_lens[j];
+        j = j + 1;
+    }
+    discard vec_pop(conn.rx_chunk_sids); discard vec_pop(conn.rx_chunk_offs); discard vec_pop(conn.rx_chunk_lens);
+    _h2_maybe_compact_slab(conn);
+}
+
+fn _h2_drop_rx_for_sid(conn: var H2Conn, sid: Int) {
+    var i = 0;
+    while i < vec_len(conn.rx_chunk_sids) {
+        if conn.rx_chunk_sids[i] == sid { h2_conn_drop_rx_at(conn, i); }
+        else { i = i + 1; }
+    }
+}
+
+/// Returns the number of buffered inbound `DATA`/EOF chunks pending delivery in `conn`.
+pub fn h2_conn_rx_count(conn: borrow H2Conn): Int { vec_len(conn.rx_chunk_sids) }
+
+/// Returns the stream ID of the buffered inbound chunk at `idx`.
+pub fn h2_conn_rx_sid_at(conn: borrow H2Conn, idx: Int): Int { conn.rx_chunk_sids[idx] }
+
+/// Copies the buffered inbound chunk at `idx` without removing it from `conn`.
+pub fn h2_conn_peek_rx_at(conn: borrow H2Conn, idx: Int): Bytes {
+    let off = conn.rx_chunk_offs[idx];
+    let clen = conn.rx_chunk_lens[idx];
+    var out = bytes_with_cap(if clen > 0 { clen } else { 1 });
+    var k = 0; while k < clen { bytes_push_be(out, 1, widen(conn.slab_v[off + k])); k = k + 1; }
+    out
+}
+
+/// Pops the next queued inbound `DATA` chunk (or empty EOF sentinel) for `sid` from `conn`.
+pub fn h2_conn_pop_rx_chunk(conn: var H2Conn, sid: Int): Option[Bytes] {
+    let n = vec_len(conn.rx_chunk_sids);
+    var i = 0;
+    while i < n {
+        if conn.rx_chunk_sids[i] == sid {
+            let out = h2_conn_peek_rx_at(conn, i);
+            h2_conn_drop_rx_at(conn, i);
+            return Some(out);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+/// Pops the next queued inbound `DATA` chunk for any stream, returning its `stream_id` and `data_out`.
+pub fn h2_conn_pop_any_rx(conn: var H2Conn, data_out: var Bytes): Int {
+    if vec_len(conn.rx_chunk_sids) == 0 { return 0; }
+    let sid = conn.rx_chunk_sids[0];
+    match h2_conn_pop_rx_chunk(conn, sid) {
+        None => 0,
+        Some(b) => { bytes_clear(data_out); if bytes_len(b) > 0 { bytes_push_copy(data_out, b, 0, bytes_len(b)); } sid },
+    }
+}
+
+/// Returns a snapshot of connection telemetry and `caiman_h2_rapid_reset_goaway_total`.
+pub fn h2_conn_telemetry(conn: borrow H2Conn): H2ConnTelemetry {
+    H2ConnTelemetry {
+        open_streams: conn.open_stream_count, rapid_resets_dropped: conn.rapid_resets_dropped,
+        stalled_evicted: conn.stalled_evicted, goaway_sent: conn.goaway_sent,
+        last_peer_sid: conn.last_peer_sid, caiman_h2_rapid_reset_goaway_total: conn.caiman_h2_rapid_reset_goaway_total,
+    }
+}
+
+/// Closes a locally completed stream (`sid`) and releases its slot in `conn`.
+pub fn h2_conn_close_stream_local(conn: var H2Conn, sid: Int) {
+    let idx = _h2_find_sid(conn, sid);
+    if idx >= 0 {
+        var fsm = h2_v2b(conn.fsm_v);
+        h2_abort_fsm_stream(fsm, sid);
+        _h2_sync_fsm(conn, fsm);
+        _h2_remove_stream_slot(conn, idx);
+    }
+}
+
+/// Records `now_ms` if `stream_id`'s send window is `<= 0` so stall eviction can track it.
+pub fn h2_conn_mark_stream_send_stall(conn: var H2Conn, stream_id: Int, now_ms: Int) {
+    let idx = _h2_find_sid(conn, stream_id);
+    if idx < 0 { return {}; }
+    if h2_conn_send_win(conn, stream_id) <= 0 {
+        if conn.stream_stall_ms[idx] < 0 { conn.stream_stall_ms[idx] = now_ms; }
+    } else { conn.stream_stall_ms[idx] = -1; }
+}
+
+/// Consumes `n` send-window bytes on `stream_id` and starts the stall clock if `send_window` hits `0`.
+pub fn h2_conn_consume_send_window(conn: var H2Conn, stream_id: Int, n: Int, now_ms: Int): Result[H2ServerErr, Int] {
+    var fsm = h2_v2b(conn.fsm_v);
+    let r = h2_window_consume(fsm, stream_id, n);
+    _h2_sync_fsm(conn, fsm);
+    match r {
+        Err(e) => Err(h2_map_err(e)),
+        Ok(rem) => { h2_conn_mark_stream_send_stall(conn, stream_id, now_ms); Ok(rem) },
+    }
+}
+
+fn _h2_evict_stalled_with_fsm(conn: var H2Conn, fsm: var Bytes, now_ms: Int, out_wire: var Bytes): Int {
+    var evicted = 0;
+    var i = 0;
+    while i < vec_len(conn.stream_sids) {
+        let sid = conn.stream_sids[i];
+        if h2_stream_send_win(fsm, sid) > 0 { conn.stream_stall_ms[i] = -1; i = i + 1; }
+        else if conn.stream_stall_ms[i] < 0 { conn.stream_stall_ms[i] = now_ms; i = i + 1; }
+        else if now_ms - conn.stream_stall_ms[i] > conn.stream_write_stall_ms {
+            discard h2_encode_rst_stream(out_wire, sid, H2_ERR_FLOW_CONTROL_ERROR);
+            h2_abort_fsm_stream(fsm, sid);
+            _h2_remove_stream_slot(conn, i);
+            conn.stalled_evicted = conn.stalled_evicted + 1;
+            evicted = evicted + 1;
+        } else { i = i + 1; }
+    }
+    evicted
+}
+
+/// Evicts any stream whose `send_window == 0` has stalled past `stream_write_stall_ms` via `RST_STREAM(FLOW_CONTROL_ERROR)`.
+pub fn h2_conn_evict_stalled(conn: var H2Conn, now_ms: Int, out_wire: var Bytes): Int {
+    var fsm = h2_v2b(conn.fsm_v);
+    let evicted = _h2_evict_stalled_with_fsm(conn, fsm, now_ms, out_wire);
+    _h2_sync_fsm(conn, fsm);
+    evicted
+}
+
+/// Begins RFC 9113 two-phase drain: emits `GOAWAY(2^31 - 1, NO_ERROR)` + `PING(ping_opaque)`.
+pub fn h2_conn_begin_drain_phase1(conn: var H2Conn, ping_opaque: borrow Bytes, out_wire: var Bytes): Bool {
+    if bytes_len(ping_opaque) != 8 || conn.goaway_phase >= 1 { return false; }
+    vec_clear(conn.ping_v);
+    var k = 0; while k < 8 { vec_push(conn.ping_v, bytes_get(ping_opaque, k)); k = k + 1; }
+    conn.goaway_phase = 1;
+    discard h2_encode_goaway(out_wire, H2_MAX_WINDOW, H2_ERR_NO_ERROR);
+    discard h2_encode_ping(out_wire, false, ping_opaque);
+    var fsm = h2_v2b(conn.fsm_v);
+    discard h2_conn_mark_goaway_sent(fsm, H2_MAX_WINDOW);
+    _h2_sync_fsm(conn, fsm);
+    conn.goaway_sent = true;
+    true
+}
+
+/// Completes two-phase drain on matching `PING ACK`, freezing `last_peer_sid` and emitting `GOAWAY(last_peer_sid, NO_ERROR)`.
+pub fn h2_conn_advance_drain_phase2(conn: var H2Conn, ack_opaque: borrow Bytes, active_streams: Int, out_wire: var Bytes): Bool {
+    let _ = active_streams;
+    if conn.goaway_phase != 1 { return false; }
+    let ping_op = h2_v2b(conn.ping_v);
+    if bytes_len(ack_opaque) != 8 || bytes_len(ping_op) != 8 || !bytes_eq(ack_opaque, 0, ping_op, 0, 8) { return false; }
+    conn.goaway_phase = 2;
+    let lsid = conn.last_peer_sid;
+    discard h2_encode_goaway(out_wire, lsid, H2_ERR_NO_ERROR);
+    var fsm = h2_v2b(conn.fsm_v);
+    discard h2_conn_mark_goaway_sent(fsm, lsid);
+    _h2_sync_fsm(conn, fsm);
+    conn.goaway_sent = true;
+    true
+}
+
+/// Replenishes connection/stream receive windows on `conn` by `emit` bytes and emits `WINDOW_UPDATE` into `out_wire`.
+pub fn h2_conn_replenish_rx_credit(conn: var H2Conn, stream_id: Int, emit: Int, out_wire: var Bytes) {
+    var fsm = h2_v2b(conn.fsm_v);
+    if h2_stream_state(fsm, stream_id) is Open {
+        discard h2_recv_window_replenish(fsm, stream_id, emit);
+        discard h2_encode_window_update(out_wire, stream_id, emit);
+    }
+    conn.conn_unacked_credit = conn.conn_unacked_credit + emit;
+    if conn.conn_unacked_credit >= conn.cfg.init_conn_window / 2 {
+        let cinc = conn.conn_unacked_credit;
+        conn.conn_unacked_credit = 0;
+        discard h2_recv_window_replenish(fsm, 0, cinc);
+        discard h2_encode_window_update(out_wire, 0, cinc);
+    }
+    _h2_sync_fsm(conn, fsm);
+}
+
+/// Pulls data from `rx` (or `conn` slab) and emits `WINDOW_UPDATE` strictly when `unacked_credit >= init_stream_window / 2`.
+pub fn h2_stream_rx_recv_and_credit(rx: borrow H2StreamRx, conn: var H2Conn, out_wire: var Bytes): Option[Bytes] with Suspend {
+    let raw = match try_recv(rx.data_ch) {
+        Some(c) => Some(c),
+        None => h2_conn_pop_rx_chunk(conn, rx.stream_id),
+    };
+    match raw {
+        None => { discard h2_stream_rx_record_pull(rx, 0, false); None },
+        Some(b) => {
+            let blen = bytes_len(b);
+            let emit = h2_stream_rx_record_pull(rx, blen, blen == 0);
+            if emit > 0 { h2_conn_replenish_rx_credit(conn, rx.stream_id, emit, out_wire); }
+            if blen > 0 { Some(b) } else { None }
+        },
+    }
+}
+
+fn _h2_scan_batch_rsts(conn: var H2Conn, rx: borrow Bytes) {
+    vec_clear(conn.batch_rst_sids);
+    vec_clear(conn.batch_coal_sids);
+    let n = bytes_len(rx);
+    var pos = 0;
+    while pos + 9 <= n {
+        match h2_frame_decode_header(rx, pos, conn.cfg.max_frame_size) {
+            Err(_) => { break; },
+            Ok(hdr) => {
+                if pos + 9 + hdr.length > n { break; }
+                if hdr.frame_type == H2_RST_STREAM && hdr.length == 4 && hdr.stream_id > 0 { vec_push(conn.batch_rst_sids, hdr.stream_id); }
+                pos = pos + 9 + hdr.length;
+            },
+        }
+    }
+}
+
+fn _h2_check_preface(conn: var H2Conn, rx: var Bytes, out_wire: var Bytes): Result[H2ServerErr, Bool] {
+    if conn.preface_done { return Ok(true); }
+    let have = bytes_len(rx);
+    let pref = bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    if have < H2_PREFACE_LEN {
+        if have > 0 && !bytes_eq(rx, 0, pref, 0, have) { discard h2_encode_goaway(out_wire, 0, H2_ERR_PROTOCOL_ERROR); return Err(H2ServerErr::BadPreface); }
+        return Ok(false);
+    }
+    if !h2_preface_check(rx, 0) { discard h2_encode_goaway(out_wire, 0, H2_ERR_PROTOCOL_ERROR); return Err(H2ServerErr::BadPreface); }
+    io_compact(rx, H2_PREFACE_LEN);
+    conn.preface_done = true;
+    h2_conn_emit_initial_settings(conn, out_wire);
+    Ok(true)
+}
+
+fn _h2_append_hfrag(conn: var H2Conn, hdr: borrow H2FrameHeader, pay: borrow Bytes): Result[H2ServerErr, Unit] {
+    var start = 0; var dlen = hdr.length;
+    if hdr.frame_type == H2_HEADERS {
+        let packed = h2_hfrag_bounds(hdr, pay)?;
+        start = packed >> 24; dlen = packed & 16777215;
+    }
+    if vec_len(conn.hbuf_v) + dlen > conn.cfg.max_header_list_bytes { return Err(H2ServerErr::CompressionError); }
+    var i = 0; while i < dlen { vec_push(conn.hbuf_v, bytes_get(pay, start + i)); i = i + 1; }
+    Ok({})
+}
+
+fn _h2_finish_headers(conn: var H2Conn, fsm: var Bytes, hdec: var Bytes, out_wire: var Bytes): Result[H2ServerErr, Unit] {
+    let sid = conn.hbuf_sid; conn.hbuf_sid = 0;
+    let hblk = h2_v2b(conn.hbuf_v); vec_clear(conn.hbuf_v);
+    var pairs = vb_new(1024);
+    if hpack_decode_block(hdec, hblk, pairs) is Err(_) { return Err(H2ServerErr::CompressionError); }
+    if conn.goaway_phase >= 2 && sid > conn.last_peer_sid {
+        discard h2_encode_rst_stream(out_wire, sid, H2_ERR_REFUSED_STREAM);
+        h2_abort_fsm_stream(fsm, sid);
+        return Ok({});
+    }
+    if sid > conn.last_peer_sid { conn.last_peer_sid = sid; }
+    if _h2_find_sid(conn, sid) >= 0 { return Ok({}); }
+    if h2_vec_contains_int(conn.batch_rst_sids, sid) { vec_push(conn.batch_coal_sids, sid); return Ok({}); }
+    let old_h = h2_v2b(conn.preq_hdr_v);
+    var nh = vb_new(bytes_len(old_h) + bytes_len(pairs) + 64);
+    var i = 0; while i < vb_len(old_h) { discard vb_push(nh, vb_get(old_h, i)); i = i + 1; }
+    discard vb_push(nh, pairs);
+    vec_clear(conn.preq_hdr_v);
+    var j = 0; while j < bytes_len(nh) { vec_push(conn.preq_hdr_v, bytes_get(nh, j)); j = j + 1; }
+    let cur_ms = conn.cur_ms;
+    vec_push(conn.pending_req_sids, sid); vec_push(conn.stream_sids, sid);
+    vec_push(conn.stream_opened_ms, cur_ms);
+    let sw = h2_stream_send_win(fsm, sid);
+    vec_push(conn.stream_stall_ms, if sw <= 0 { cur_ms } else { -1 });
+    conn.open_stream_count = conn.open_stream_count + 1;
+    Ok({})
+}
+
+fn _h2_handle_data(conn: var H2Conn, fsm: var Bytes, hdr: borrow H2FrameHeader, pay: borrow Bytes) {
+    let sid = hdr.stream_id;
+    let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+    let pad_len = if has_pad { widen(bytes_get(pay, 0)) } else { 0 };
+    let start = if has_pad { 1 } else { 0 };
+    let dlen = hdr.length - start - pad_len;
+    if h2_vec_contains_int(conn.batch_coal_sids, sid) {
+        if hdr.length > 0 { discard h2_recv_window_replenish(fsm, 0, hdr.length); }
+        return {};
+    }
+    if dlen > 0 {
+        let off = vec_len(conn.slab_v);
+        var k = 0; while k < dlen { vec_push(conn.slab_v, bytes_get(pay, start + k)); k = k + 1; }
+        vec_push(conn.rx_chunk_sids, sid); vec_push(conn.rx_chunk_offs, off); vec_push(conn.rx_chunk_lens, dlen);
+    }
+    if (hdr.flags & H2_FLAG_END_STREAM) != 0 {
+        vec_push(conn.rx_chunk_sids, sid); vec_push(conn.rx_chunk_offs, 0); vec_push(conn.rx_chunk_lens, 0);
+    }
+}
+
+fn _h2_remove_coal_sid(conn: var H2Conn, sid: Int): Bool {
+    let n = vec_len(conn.batch_coal_sids);
+    var i = 0;
+    while i < n {
+        if conn.batch_coal_sids[i] == sid {
+            if i != n - 1 { conn.batch_coal_sids[i] = conn.batch_coal_sids[n - 1]; }
+            discard vec_pop(conn.batch_coal_sids);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn _h2_handle_rst(conn: var H2Conn, fsm: var Bytes, sid: Int, out_wire: var Bytes): Result[H2ServerErr, Unit] {
+    var weight = H2_RST_WEIGHT_LATE;
+    if _h2_remove_coal_sid(conn, sid) { weight = H2_RST_WEIGHT_COALESCED; }
+    else {
+        let idx = _h2_find_sid(conn, sid);
+        if idx >= 0 {
+            let age = conn.cur_ms - conn.stream_opened_ms[idx];
+            weight = if age <= H2_RST_EARLY_MS { H2_RST_WEIGHT_EARLY } else { H2_RST_WEIGHT_LATE };
+            _h2_remove_stream_slot(conn, idx);
+        }
+    }
+    conn.rapid_resets_dropped = conn.rapid_resets_dropped + 1;
+    var bkt = conn.reset_bucket;
+    let ok = h2_reset_bucket_take(bkt, weight, conn.cur_ms);
+    conn.reset_bucket = bkt;
+    if !ok {
+        conn.caiman_h2_rapid_reset_goaway_total = conn.caiman_h2_rapid_reset_goaway_total + 1;
+        discard h2_encode_goaway(out_wire, conn.last_peer_sid, H2_ERR_ENHANCE_YOUR_CALM);
+        discard h2_conn_mark_goaway_sent(fsm, conn.last_peer_sid);
+        conn.goaway_sent = true;
+        return Err(H2ServerErr::RapidResetCalmed);
+    }
+    Ok({})
+}
+
+fn _h2_handle_ctrl_post(conn: var H2Conn, fsm: var Bytes, hdr: borrow H2FrameHeader, pay: borrow Bytes, act: Int, out_wire: var Bytes) {
+    if act == 1 {
+        discard h2_conn_clear_settings_ack(fsm);
+        discard h2_encode_settings_ack(out_wire);
+    } else if act == 2 {
+        var op = bytes_with_cap(8);
+        if h2_conn_take_ping_ack(fsm, op) { discard h2_encode_ping(out_wire, true, op); }
+    } else if hdr.frame_type == H2_PING && (hdr.flags & H2_FLAG_ACK) != 0 && conn.goaway_phase == 1 {
+        let ping_op = h2_v2b(conn.ping_v);
+        if bytes_len(pay) == 8 && bytes_len(ping_op) == 8 && bytes_eq(pay, 0, ping_op, 0, 8) {
+            conn.goaway_phase = 2;
+            discard h2_encode_goaway(out_wire, conn.last_peer_sid, H2_ERR_NO_ERROR);
+            discard h2_conn_mark_goaway_sent(fsm, conn.last_peer_sid);
+            conn.goaway_sent = true;
+        }
+    } else if hdr.frame_type == H2_WINDOW_UPDATE && hdr.stream_id > 0 {
+        let idx = _h2_find_sid(conn, hdr.stream_id);
+        if idx >= 0 && h2_stream_send_win(fsm, hdr.stream_id) > 0 { conn.stream_stall_ms[idx] = -1; }
+    }
+}
+
+fn _h2_step_one_frame(conn: var H2Conn, fsm: var Bytes, hdec: var Bytes, hdr: borrow H2FrameHeader, pay: borrow Bytes, out_wire: var Bytes): Result[H2ServerErr, Unit] {
+    let act = match h2_fsm_on_frame(fsm, hdr, pay) {
+        Ok(a) => a,
+        Err(H2Error::RefusedStream) => { discard h2_encode_rst_stream(out_wire, hdr.stream_id, H2_ERR_REFUSED_STREAM); return Ok({}); },
+        Err(e) => { return Err(h2_map_err(e)); },
+    };
+    _h2_handle_ctrl_post(conn, fsm, hdr, pay, act, out_wire);
+    if hdr.frame_type == H2_HEADERS || hdr.frame_type == H2_CONTINUATION {
+        if hdr.frame_type == H2_HEADERS { vec_clear(conn.hbuf_v); conn.hbuf_sid = hdr.stream_id; }
+        _h2_append_hfrag(conn, hdr, pay)?;
+        if (hdr.flags & H2_FLAG_END_HEADERS) != 0 { _h2_finish_headers(conn, fsm, hdec, out_wire)?; }
+    } else if hdr.frame_type == H2_DATA { _h2_handle_data(conn, fsm, hdr, pay); }
+    else if hdr.frame_type == H2_RST_STREAM { _h2_handle_rst(conn, fsm, hdr.stream_id, out_wire)?; }
+    Ok({})
+}
+
+fn _h2_step_batch_loop(conn: var H2Conn, rx: var Bytes, fsm: var Bytes, hdec: var Bytes, out_wire: var Bytes): Result[H2ServerErr, Int] {
+    var pos = 0; let total = bytes_len(rx); var pay = bytes_with_cap(1024); var frames = 0;
+    while pos + 9 <= total {
+        let hdr = match h2_frame_decode_header(rx, pos, conn.cfg.max_frame_size) { Ok(h) => h, Err(e) => { return Err(h2_map_err(e)); } };
+        if pos + 9 + hdr.length > total { break; }
+        bytes_clear(pay);
+        if hdr.length > 0 { bytes_push_copy(pay, rx, pos + 9, hdr.length); }
+        pos = pos + 9 + hdr.length;
+        _h2_step_one_frame(conn, fsm, hdec, hdr, pay, out_wire)?;
+        frames = frames + 1;
+    }
+    if pos > 0 { io_compact(rx, pos); }
+    let cur_ms = conn.cur_ms;
+    discard _h2_evict_stalled_with_fsm(conn, fsm, cur_ms, out_wire);
+    Ok(frames)
+}
+
+/// Processes a wire chunk, coalescing same-read `HEADERS+RST_STREAM`, enforcing `H2ResetBucket`, and emitting frames into `out_wire`.
+pub fn h2_conn_step_wire_chunk(conn: var H2Conn, wire_chunk: borrow Bytes, now_ms: Int, out_wire: var Bytes, out_reqs_vb: var Bytes): Result[H2ServerErr, Int] {
+    conn.cur_ms = now_ms;
+    let pre_reqs = vec_len(conn.pending_req_sids);
+    var rx = h2_v2b(conn.rx_v);
+    if bytes_len(wire_chunk) > 0 { bytes_push_copy(rx, wire_chunk, 0, bytes_len(wire_chunk)); }
+    let pre = _h2_check_preface(conn, rx, out_wire);
+    vec_clear(conn.rx_v); var ri = 0; while ri < bytes_len(rx) { vec_push(conn.rx_v, bytes_get(rx, ri)); ri = ri + 1; }
+    if !(pre?) { return Ok(0); }
+    _h2_scan_batch_rsts(conn, rx);
+    var fsm = h2_v2b(conn.fsm_v); var hdec = h2_v2b(conn.hdec_v);
+    let res = _h2_step_batch_loop(conn, rx, fsm, hdec, out_wire);
+    vec_clear(conn.rx_v); ri = 0; while ri < bytes_len(rx) { vec_push(conn.rx_v, bytes_get(rx, ri)); ri = ri + 1; }
+    _h2_sync_fsm(conn, fsm);
+    vec_clear(conn.hdec_v); var hi = 0; while hi < bytes_len(hdec) { vec_push(conn.hdec_v, bytes_get(hdec, hi)); hi = hi + 1; }
+    var pi = pre_reqs;
+    while pi < vec_len(conn.pending_req_sids) {
+        var tag = bytes_new(8); bytes_put_be(tag, 0, 8, conn.pending_req_sids[pi]);
+        discard vb_push(out_reqs_vb, tag);
+        pi = pi + 1;
+    }
+    res
+}
+
+test "same-read rapid reset coalesces at 0 spawns and trips ENHANCE_YOUR_CALM" {
+    let c0 = h2_server_cfg_default(H2TransportMode::CleartextTrustedMesh);
+    let safe_cfg = H2ServerCfg {
+        transport_mode: c0.transport_mode, max_conns: 4, max_global_streams: 16,
+        max_concurrent_streams: 16, init_conn_window: 1048576, init_stream_window: 65535,
+        max_frame_size: 16384, max_dyn_table_bytes: 4096, max_header_list_bytes: 8192,
+        rapid_reset_capacity: 2, rapid_reset_refill_per_s: 0, stream_write_stall_ms: 15000,
+        drain_budget_ms: 25000, io_timeout_ms: 5000, tls_profile: c0.tls_profile,
+    };
+    var conn = match h2_conn_driver_new(safe_cfg, 1000) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var enc = hpack_table_new(0, 8192);
+    var ns = vb_new(64); var vs = vb_new(64);
+    discard vb_push(ns, bytes_from_str(":method")); discard vb_push(vs, bytes_from_str("GET"));
+    discard vb_push(ns, bytes_from_str(":scheme")); discard vb_push(vs, bytes_from_str("http"));
+    discard vb_push(ns, bytes_from_str(":path")); discard vb_push(vs, bytes_from_str("/"));
+    var hb = bytes_with_cap(64); check hpack_encode_headers(enc, ns, vs, hb);
+    var wire = bytes_with_cap(512); check h2_encode_preface(wire);
+    var sid = 1;
+    while sid <= 5 {
+        check h2_encode_frame(wire, H2_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, sid, hb);
+        check h2_encode_rst_stream(wire, sid, H2_ERR_CANCEL);
+        sid = sid + 2;
+    }
+    var out_wire = bytes_with_cap(256); var out_reqs = vb_new(256);
+    check h2_conn_step_wire_chunk(conn, wire, 1000, out_wire, out_reqs) is Err(RapidResetCalmed);
+    let tel = h2_conn_telemetry(conn);
+    check tel.open_streams == 0 && tel.rapid_resets_dropped == 3 && tel.caiman_h2_rapid_reset_goaway_total == 1;
+    check h2_conn_take_req(conn, channel(1, Fail)) is None;
+}
+
+test "rx slab selective drop, compaction, and close_stream cleanup" {
+    let cfg = h2_server_cfg_default(H2TransportMode::CleartextTrustedMesh);
+    var conn = match h2_conn_driver_new(cfg, 1000) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var enc = hpack_table_new(0, 8192);
+    var ns = vb_new(64); var vs = vb_new(64);
+    discard vb_push(ns, bytes_from_str(":method")); discard vb_push(vs, bytes_from_str("POST"));
+    discard vb_push(ns, bytes_from_str(":scheme")); discard vb_push(vs, bytes_from_str("http"));
+    discard vb_push(ns, bytes_from_str(":path")); discard vb_push(vs, bytes_from_str("/s"));
+    var hb = bytes_with_cap(64); check hpack_encode_headers(enc, ns, vs, hb);
+    var wire = bytes_with_cap(12000); check h2_encode_preface(wire);
+    check h2_encode_frame(wire, H2_HEADERS, H2_FLAG_END_HEADERS, 1, hb);
+    check h2_encode_frame(wire, H2_DATA, 0, 1, bytes_from_str("a"));
+    check h2_encode_frame(wire, H2_HEADERS, H2_FLAG_END_HEADERS, 3, hb);
+    check h2_encode_frame(wire, H2_DATA, 0, 3, bytes_new(9000));
+    var out_wire = bytes_with_cap(256); var out_reqs = vb_new(64);
+    check h2_conn_step_wire_chunk(conn, wire, 1000, out_wire, out_reqs) is Ok(_);
+    check h2_conn_rx_count(conn) == 2;
+    check h2_conn_rx_sid_at(conn, 0) == 1 && h2_conn_rx_sid_at(conn, 1) == 3;
+    check bytes_eq_str(h2_conn_peek_rx_at(conn, 0), "a");
+    h2_conn_drop_rx_at(conn, 1);
+    check h2_conn_rx_count(conn) == 1 && vec_len(conn.slab_v) == 1;
+    h2_conn_close_stream_local(conn, 1);
+    check h2_conn_rx_count(conn) == 0 && vec_len(conn.slab_v) == 0;
+}

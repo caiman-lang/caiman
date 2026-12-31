@@ -1,0 +1,1050 @@
+// Kafka-subset broker core in Caiman (one topic "events", partition 0). Same wire behaviour as the Rust
+// reference kafka-subset/src/main.rs for ApiVersions v0, Metadata v1, Produce v3 (magic 2), Fetch v4.
+//
+// Arguments (set by broker/caiman-broker): arg(0) segment file path, arg(1) port, arg(2) policy
+// ("fsync" or "none"; batch-fsync is rejected by the wrapper). arg(3) window-ms is unused here.
+//
+// Structure: main sets up the log (recovery, which also builds the sparse index), then accepts connections. One
+// riverflow per connection parses requests and builds responses; one owner riverflow holds the segment file and
+// the index, and serves every append and fetch in turn, so the log needs no shared mutable state. Requests reach
+// the owner over a channel; each carries its own reply channel.
+//
+// Copies (DECISIONS 52.3, counted with CAIMAN_STATS): a Produce copies its records once (the owner needs an owned
+// buffer) and rewrites their base offsets in place; a Fetch has the owner read the range straight into the response
+// frame, so the data is copied by the host read only. The connection builds each response in one buffer of its
+// final size. Gaps that shaped this are in broker/FINDINGS.md.
+//
+// Every wire integer is read and written as big-endian bytes (bytes_get_be / bytes_put_be). Behaviour that
+// differs from the reference is in broker/NOT_IMPLEMENTED.md.
+// allow: file_too_long reason="the broker variant is one program file whose parts share private types; splitting waits for the import lane"
+
+// Variant of broker.cm that builds `frame` and the READY line with std/io.cm (lane 006). Behaviour is identical.
+import std.io;
+
+unique type Req { kind: Int, a: Int, b: Int, c: Int, data: Bytes, aux: Bytes, reply: Channel[Reply] }
+unique type Reply { err: Int, base: Int, hw: Int, n: Int, data: Bytes }
+unique type Scan { next: Int, pos: Int, ix: Bytes }
+
+// The broker's error: every failure closes the connection or stops the program, so one value suffices.
+// IoError (the host error) cannot be built in source (broker/FINDINGS.md), so it converts into this.
+enum BErr { Bad }
+impl Error for BErr { code: "E_BROKER", retryable: false, personal: false }
+impl Convert[IoError, BErr] for IoError {
+    fn convert(self): BErr {
+        BErr::Bad
+    }
+}
+
+// The data of a reply, taken out of the reply (a unique field cannot be read as a move; R-OWN-11).
+fn take_data(r: Reply): Bytes {
+    let Reply { err, base, hw, n, data } = r;
+    data
+}
+
+// ---------- byte helpers ----------
+
+// A new Bytes of width w holding v big-endian (the low w bytes of v).
+fn be(v: Int, w: Int): Bytes {
+    var b = bytes_new(w);
+    bytes_put_be(b, 0, w, v);
+    b
+}
+
+fn cat(a: borrow Bytes, b: borrow Bytes): Bytes {
+    let n = bytes_len(a);
+    let m = bytes_len(b);
+    var out = bytes_new(n + m);
+    bytes_copy(out, 0, a, 0, n);
+    bytes_copy(out, n, b, 0, m);
+    out
+}
+
+fn sub(b: borrow Bytes, off: Int, n: Int): Bytes {
+    var r = bytes_new(n);
+    bytes_copy(r, 0, b, off, n);
+    r
+}
+
+// The decimal value of the argument text, with one optional leading '-'. The language has no string-to-int builtin
+// (broker/FINDINGS.md F5). Call int_text_ok first: other characters are not rejected here.
+fn parse_int(s: Str): Int {
+    let b = bytes_from_str(s);
+    let n = bytes_len(b);
+    var v = 0;
+    var i = 0;
+    var neg = false;
+    if n > 0 {
+        if widen(bytes_get(b, 0)) == 45 {
+            neg = true;
+            i = 1;
+        }
+    }
+    while i < n {
+        let d = widen(bytes_get(b, i)) - 48;
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        0 - v
+    } else {
+        v
+    }
+}
+
+// a >= b (the language has no >=; see FINDINGS.md).
+fn ge(a: Int, b: Int): Bool {
+    if a < b {
+        false
+    } else {
+        true
+    }
+}
+
+// True when the `len` bytes at `off` of b are the topic name "events".
+fn is_events(b: borrow Bytes, off: Int, len: Int): Bool {
+    if len == 6 {
+        bytes_eq(b, off, bytes_from_str("events"), 0, 6)
+    } else {
+        false
+    }
+}
+
+fn write_all(c: borrow Conn, b: borrow Bytes): Result[BErr, Int] with Net, Suspend {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        let w = tcp_write(c, b, sent, n - sent)?;
+        if w == 0 {
+            return Err(BErr::Bad);
+        }
+        sent = sent + w;
+    }
+    Ok(sent)
+}
+
+// The response frame: size (correlation id plus body), correlation id, body.
+fn frame(corr: Int, body: borrow Bytes): Bytes {
+    var w = io_w_new(8 + bytes_len(body));
+    io_w_u32(w, bytes_len(body) + 4);
+    io_w_u32(w, corr);
+    io_w_bytes(w, body);
+    w
+}
+
+// ---------- record batches (magic 2, uncompressed, CRC-32C) ----------
+
+// Total length (prefix included) of the valid record batch at p, which must end by n; -1 if none.
+// Checks: 61-byte header, length within n, magic 2, CRC-32C over attributes onward, compression bits 0,
+// lastOffsetDelta not negative (as Int32).
+fn batch_at(b: borrow Bytes, p: Int, n: Int): Int {
+    if p + 12 > n {
+        return 0 - 1;
+    }
+    let blen = bytes_get_be(b, p + 8, 4);
+    if blen < 49 {
+        return 0 - 1;
+    }
+    if blen > n - p - 12 {
+        return 0 - 1;
+    }
+    let total = 12 + blen;
+    if widen(bytes_get(b, p + 16)) != 2 {
+        return 0 - 1;
+    }
+    let crc = bytes_get_be(b, p + 17, 4);
+    if widen(crc32c(b, p + 21, total - 21)) != crc {
+        return 0 - 1;
+    }
+    let attrs = bytes_get_be(b, p + 21, 2);
+    if attrs - (attrs / 8) * 8 != 0 {
+        return 0 - 1;
+    }
+    if bytes_get_be(b, p + 23, 4) > 2147483647 {
+        return 0 - 1;
+    }
+    total
+}
+
+fn last_delta(b: borrow Bytes, p: Int): Int {
+    bytes_get_be(b, p + 23, 4)
+}
+
+// True when every batch in data is valid (batch_at) and they end exactly at the end of data.
+fn batches_ok(data: borrow Bytes): Bool {
+    let n = bytes_len(data);
+    var p = 0;
+    var ok = true;
+    while p < n {
+        let t = batch_at(data, p, n);
+        if t < 0 {
+            ok = false;
+            p = n;
+        } else {
+            p = p + t;
+        }
+    }
+    ok
+}
+
+// True when a batch at pos starts 4096 bytes or more after the last entry (lastp1 is that entry's position plus
+// one, 0 when there is none): the sparse index keeps about one entry per 4 KiB of log.
+fn want_entry(lastp1: Int, pos: Int): Bool {
+    if lastp1 == 0 {
+        true
+    } else {
+        ge(pos - lastp1 + 1, 4096)
+    }
+}
+
+// ---------- the sparse index ----------
+// One Bytes value, owned by a riverflow as a plain var: a 24-byte header (entry count, last entry position plus one,
+// end of the segment), then 16 bytes per entry: the base offset and the file position of a batch. An entry is made
+// for the first batch and for each batch that starts 4096 bytes or more after the last entry. The buffer doubles
+// when full (the old one is freed at exit, like every Bytes; FINDINGS F10). The update is written out in each
+// place that makes entries, because a function that took the index would move it, and a moved value cannot be
+// used again in a loop (FINDINGS F18).
+
+fn ix_new(): Bytes {
+    bytes_new(24 + 16 * 256)
+}
+
+fn ix_count(ix: borrow Bytes): Int {
+    bytes_get_be(ix, 0, 8)
+}
+
+fn ix_end(ix: borrow Bytes): Int {
+    bytes_get_be(ix, 16, 8)
+}
+
+// The file position of the entry with the greatest base offset <= off; -1 when there is no entry.
+// The batch at that position is at or before the batch that holds off (batches are in base order).
+fn ix_seek(ix: borrow Bytes, off: Int): Int {
+    let n = ix_count(ix);
+    if n == 0 {
+        0 - 1
+    } else {
+        var lo = 0;
+        var hi = n - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if ge(off, bytes_get_be(ix, 24 + 16 * mid, 8)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if ge(off, bytes_get_be(ix, 24 + 16 * lo, 8)) {
+            bytes_get_be(ix, 32 + 16 * lo, 8)
+        } else {
+            0 - 1
+        }
+    }
+}
+
+// ---------- recovery ----------
+
+// allow: too_deep reason="recovery is one sequential pass; every check ends it at the same torn tail, so the exits stay together"
+// allow: too_complex reason="recovery is one sequential pass; every check ends it at the same torn tail, so the exits stay together"
+// Recovery: the longest prefix of valid batches whose base offsets run 0, 1, ...; the rest is a torn tail. The
+// index is built on the way, and its end is the end of the valid prefix.
+fn scan(b: borrow Bytes, n: Int): Scan {
+    var p = 0;
+    var next = 0;
+    var go = true;
+    var ix = ix_new();
+    while go {
+        if ge(p, n) {
+            go = false;
+        } else {
+            let t = batch_at(b, p, n);
+            if t < 0 {
+                go = false;
+            } else {
+                if bytes_get_be(b, p, 8) != next {
+                    go = false;
+                } else {
+                    if want_entry(bytes_get_be(ix, 8, 8), p) {
+                        let cnt = bytes_get_be(ix, 0, 8);
+                        let cap = (bytes_len(ix) - 24) / 16;
+                        if ge(cnt, cap) {
+                            var nb = bytes_new(24 + 16 * (2 * cap + 256));
+                            bytes_copy(nb, 0, ix, 0, 24 + 16 * cnt);
+                            ix = nb;
+                        }
+                        bytes_put_be(ix, 24 + 16 * cnt, 8, next);
+                        bytes_put_be(ix, 32 + 16 * cnt, 8, p);
+                        bytes_put_be(ix, 0, 8, cnt + 1);
+                        bytes_put_be(ix, 8, 8, p + 1);
+                    }
+                    next = next + last_delta(b, p) + 1;
+                    p = p + t;
+                }
+            }
+        }
+    }
+    bytes_put_be(ix, 16, 8, p);
+    Scan { next: next, pos: p, ix: ix }
+}
+
+// ---------- the owner riverflow: the only one that touches the segment ----------
+
+// Writes the validated batches of data (their base offsets are rewritten from next, in place), then syncs when
+// the policy says so. Returns the reply with the next offset in hw.
+fn write_rebased(f: borrow File, data: unique Bytes, next: Int, sync: Bool): Reply with Disk {
+    let n = bytes_len(data);
+    var cur = next;
+    var p = 0;
+    while p < n {
+        let t = 12 + bytes_get_be(data, p + 8, 4);
+        bytes_put_be(data, p, 8, cur);
+        cur = cur + last_delta(data, p) + 1;
+        p = p + t;
+    }
+    if n > 0 {
+        match file_append(f, data, 0, n) {
+            Ok(_) => {}
+            Err(_) => {
+                exit(2);
+            },
+        }
+        if sync {
+            match file_sync(f) {
+                Ok(_) => {}
+                Err(_) => {
+                    exit(2);
+                },
+            }
+        }
+    }
+    Reply { err: 0, base: next, hw: cur, n: 0, data: bytes_new(0) }
+}
+
+// allow: too_long reason="one pass that reads batch headers and builds the plan; the cases share the scan state"
+// allow: too_deep reason="one pass that reads batch headers and builds the plan; the cases share the scan state"
+// allow: too_complex reason="one pass that reads batch headers and builds the plan; the cases share the scan state"
+// The plan for a Fetch from off: the file position and length of the whole batches to return (the batch that
+// holds off, then more while they fit in maxb; the first batch is returned whole even when it is larger). It reads
+// batch headers only, never the data. base is -1 when there is nothing to return; err 1 when off is out of range.
+// `unused` is the request's data buffer, which a plan does not read: it is moved in so that this function frees it
+// (the owner cannot free it on this path, see FINDINGS F25).
+fn do_plan(f: borrow File, ix: borrow Bytes, off: Int, maxb: Int, next: Int, unused: Bytes): Reply with Disk {
+    if off < 0 {
+        return Reply { err: 1, base: 0 - 1, hw: next, n: 0, data: bytes_new(0) };
+    }
+    if off > next {
+        return Reply { err: 1, base: 0 - 1, hw: next, n: 0, data: bytes_new(0) };
+    }
+    let end = ix_end(ix);
+    var p = ix_seek(ix, off);
+    // One read covers the headers this plan looks at: the window starts at the index entry and holds maxb bytes
+    // plus 4 KiB (a Fetch returns at most maxb bytes after its first batch, so the headers it reads lie in it).
+    // A header outside the window (an index entry far before off) is read on its own (rare). This replaces one
+    // 27-byte read per batch (about 51 per Fetch before; FINDINGS F22, DECISIONS 82.3 (b)).
+    // The window is capped at 4 MiB (a byte buffer is at most 256 MiB, and a header past the cap is read alone).
+    let wstart = p;
+    var want = maxb + 4096;
+    if ge(want, 4194305) {
+        want = 4194304;
+    }
+    var wl = 0;
+    if ge(p, 0) {
+        if ge(end - p, 1) {
+            if ge(end - p, want + 1) {
+                wl = want;
+            } else {
+                wl = end - p;
+            }
+        }
+    }
+    var win = bytes_new(wl);
+    var got = 0;
+    while got < wl {
+        match file_read_at(f, wstart + got, win, got, wl - got) {
+            Ok(r) => {
+                if r == 0 {
+                    exit(2);
+                }
+                got = got + r;
+            },
+            Err(_) => {
+                exit(2);
+            },
+        }
+    }
+    let wend = wstart + wl;
+    var h = bytes_new(27);
+    var start = 0 - 1;
+    var t0 = 0;
+    var go = ge(p, 0);
+    while go {
+        if ge(p, end) {
+            go = false;
+        } else {
+            var last = 0;
+            var t = 0;
+            if ge(wend, p + 27) {
+                last = bytes_get_be(win, p - wstart, 8) + bytes_get_be(win, p - wstart + 23, 4);
+                t = 12 + bytes_get_be(win, p - wstart + 8, 4);
+            } else {
+                match file_read_at(f, p, h, 0, 27) {
+                    Ok(r) => {
+                        if r < 27 {
+                            exit(2);
+                        }
+                    },
+                    Err(_) => {
+                        exit(2);
+                    },
+                }
+                last = bytes_get_be(h, 0, 8) + bytes_get_be(h, 23, 4);
+                t = 12 + bytes_get_be(h, 8, 4);
+            }
+            if ge(last, off) {
+                start = p;
+                t0 = t;
+                go = false;
+            } else {
+                p = p + t;
+            }
+        }
+    }
+    if start < 0 {
+        return Reply { err: 0, base: 0 - 1, hw: next, n: 0, data: bytes_new(0) };
+    }
+    var stop = start + t0;
+    var q = stop;
+    go = true;
+    while go {
+        if ge(q, end) {
+            go = false;
+        } else {
+            var t = 0;
+            if ge(wend, q + 27) {
+                t = 12 + bytes_get_be(win, q - wstart + 8, 4);
+            } else {
+                match file_read_at(f, q, h, 0, 27) {
+                    Ok(r) => {
+                        if r < 27 {
+                            exit(2);
+                        }
+                    },
+                    Err(_) => {
+                        exit(2);
+                    },
+                }
+                t = 12 + bytes_get_be(h, 8, 4);
+            }
+            if ge(maxb, q + t - start) {
+                stop = q + t;
+                q = stop;
+            } else {
+                go = false;
+            }
+        }
+    }
+    Reply { err: 0, base: start, hw: next, n: stop - start, data: bytes_new(0) }
+}
+
+// allow: too_deep reason="one loop over the plan entries with the disk read and its error cases"
+// Reads the ranges of a Fetch into the frame: plan entry i (40 bytes: err, hw + 1, start + 1, length, data offset
+// in the frame) for i < count. The frame is moved in and returned; one call per Fetch.
+fn read_plans(f: borrow File, plans: borrow Bytes, count: Int, frm: Bytes): Bytes with Disk {
+    var out = frm;
+    var i = 0;
+    while i < count {
+        let len = bytes_get_be(plans, 40 * i + 24, 8);
+        if len > 0 {
+            let start = bytes_get_be(plans, 40 * i + 16, 8) - 1;
+            let dst = bytes_get_be(plans, 40 * i + 32, 8);
+            var got = 0;
+            while got < len {
+                match file_read_at(f, start + got, out, dst + got, len - got) {
+                    Ok(r) => {
+                        if r == 0 {
+                            exit(2);
+                        }
+                        got = got + r;
+                    },
+                    Err(_) => {
+                        exit(2);
+                    },
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// allow: too_deep reason="the owner is one loop over the request kinds; each kind uses the file and the index the loop holds"
+// allow: too_complex reason="the owner is one loop over the request kinds; each kind uses the file and the index the loop holds"
+// The owner's requests: kind 1 append (data), 2 fetch plan (a = offset, b = max bytes), 4 read (b = count of plan
+// entries, aux = the plans, data = the frame, moved in and returned), 3 stop.
+fn owner(f: File, start: Int, sync: Bool, ix0: Bytes, ch: Channel[Req]) with Disk, Suspend {
+    var next = start;
+    var ix = ix0;
+    var go = true;
+    while go {
+        let req = recv(ch);
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        if kind == 3 {
+            go = false;
+        } else {
+            if kind == 1 {
+                if batches_ok(data) {
+                    // Index the batches: base offsets from next, file positions from the end of the segment.
+                    let end = ix_end(ix);
+                    let n = bytes_len(data);
+                    var cur = next;
+                    var p = 0;
+                    while p < n {
+                        let t = 12 + bytes_get_be(data, p + 8, 4);
+                        if want_entry(bytes_get_be(ix, 8, 8), end + p) {
+                            let cnt = bytes_get_be(ix, 0, 8);
+                            let cap = (bytes_len(ix) - 24) / 16;
+                            if ge(cnt, cap) {
+                                var nb = bytes_new(24 + 16 * (2 * cap + 256));
+                                bytes_copy(nb, 0, ix, 0, 24 + 16 * cnt);
+                                ix = nb;
+                            }
+                            bytes_put_be(ix, 24 + 16 * cnt, 8, cur);
+                            bytes_put_be(ix, 32 + 16 * cnt, 8, end + p);
+                            bytes_put_be(ix, 0, 8, cnt + 1);
+                            bytes_put_be(ix, 8, 8, end + p + 1);
+                        }
+                        cur = cur + last_delta(data, p) + 1;
+                        p = p + t;
+                    }
+                    bytes_put_be(ix, 16, 8, end + n);
+                    let r = write_rebased(f, data, next, sync);
+                    next = r.hw;
+                    discard send(reply, r);
+                } else {
+                    discard send(reply, Reply { err: 87, base: 0 - 1, hw: next, n: 0, data: bytes_new(0) });
+                }
+            } else {
+                if kind == 2 {
+                    let r = do_plan(f, ix, a, b, next, data);
+                    discard send(reply, r);
+                } else {
+                    let buf = read_plans(f, aux, b, data);
+                    discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: buf });
+                }
+            }
+        }
+    }
+    discard f.close();
+}
+
+// allow: too_many_params reason="one round trip carries the whole owner request; the parameters are the fields of the message"
+// One round trip to the owner.
+fn call(ch: Channel[Req], rep: Channel[Reply], kind: Int, a: Int, b: Int, c: Int, data: Bytes, aux: Bytes): Reply with Suspend {
+    discard send(ch, Req { kind: kind, a: a, b: b, c: c, data: data, aux: aux, reply: rep.clone() });
+    recv(rep)
+}
+
+// ---------- request handlers: each returns the response, or an empty Bytes for "no response" ----------
+
+fn versions_body(): Bytes {
+    let head = cat(be(0, 2), be(4, 4));
+    let produce = cat(cat(be(0, 2), be(3, 2)), be(3, 2));
+    let fetch = cat(cat(be(1, 2), be(4, 2)), be(4, 2));
+    let meta = cat(cat(be(3, 2), be(1, 2)), be(1, 2));
+    let versions = cat(cat(be(18, 2), be(0, 2)), be(0, 2));
+    cat(cat(head, produce), cat(cat(fetch, meta), versions))
+}
+
+// Metadata v1. Requests for other topics, or all topics (-1), are answered as in the reference.
+fn metadata_body(body: borrow Bytes, port: Int): Result[BErr, Bytes] {
+    let n = bytes_len(body);
+    if n < 4 {
+        return Err(BErr::Bad);
+    }
+    let count = bytes_get_be(body, 0, 4);
+    let all = count > 2147483647;
+    var resp = cat(be(1, 4), cat(cat(be(0, 4), cat(be(9, 2), bytes_from_str("127.0.0.1"))), cat(be(port, 4), cat(be(65535, 2), be(0, 4)))));
+    if all {
+        resp = cat(resp, cat(be(1, 4), topic_meta(bytes_from_str("events"), 0, 6, true)));
+    } else {
+        resp = cat(resp, be(count, 4));
+        var p = 4;
+        var i = 0;
+        while i < count {
+            if p + 2 > n {
+                return Err(BErr::Bad);
+            }
+            let len = bytes_get_be(body, p, 2);
+            if p + 2 + len > n {
+                return Err(BErr::Bad);
+            }
+            let ok = is_events(body, p + 2, len);
+            let name = sub(body, p + 2, len);
+            resp = cat(resp, topic_meta(name, 0, len, ok));
+            p = p + 2 + len;
+            i = i + 1;
+        }
+    }
+    Ok(resp)
+}
+
+// One topic in a Metadata response. `ok` is whether it is the one partition.
+fn topic_meta(name: Bytes, off: Int, len: Int, ok: Bool): Bytes {
+    let nm = sub(name, off, len);
+    let head = if ok { be(0, 2) } else { be(3, 2) };
+    let body = if ok {
+        cat(cat(be(1, 4), cat(be(0, 2), be(0, 4))), cat(cat(be(0, 4), be(1, 4)), cat(be(0, 4), cat(be(1, 4), be(0, 4)))))
+    } else {
+        be(0, 4)
+    };
+    cat(cat(head, cat(be(len, 2), nm)), cat(be(0, 1), body))
+}
+
+// allow: too_long reason="decodes the Produce wire format field by field with its error exits; a helper could take a buffer only by moving it (FINDINGS F18)"
+// allow: too_complex reason="decodes the Produce wire format field by field with its error exits; a helper could take a buffer only by moving it (FINDINGS F18)"
+// Produce v3. acks = 0 gets no response. msg is the whole request; its body starts at base, and every offset
+// below is relative to the body.
+fn produce_body(msg: borrow Bytes, base: Int, corr: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg) - base;
+    var p = 0;
+    if n < 10 {
+        return Err(BErr::Bad);
+    }
+    let tl = bytes_get_be(msg, base, 2);
+    if tl != 65535 {
+        p = 2 + tl;
+    } else {
+        p = 2;
+    }
+    if p + 10 > n {
+        return Err(BErr::Bad);
+    }
+    let acks = bytes_get_be(msg, base + p, 2);
+    p = p + 6;
+    let nt = bytes_get_be(msg, base + p, 4);
+    p = p + 4;
+    var resp = be(nt, 4);
+    var t = 0;
+    while t < nt {
+        if p + 2 > n {
+            return Err(BErr::Bad);
+        }
+        let nl = bytes_get_be(msg, base + p, 2);
+        if p + 2 + nl + 4 > n {
+            return Err(BErr::Bad);
+        }
+        let ev = is_events(msg, base + p + 2, nl);
+        let name = sub(msg, base + p + 2, nl);
+        let np = bytes_get_be(msg, base + p + 2 + nl, 4);
+        p = p + 2 + nl + 4;
+        var parts = bytes_new(0);
+        var q = 0;
+        while q < np {
+            if p + 8 > n {
+                return Err(BErr::Bad);
+            }
+            let index = bytes_get_be(msg, base + p, 4);
+            let rl0 = bytes_get_be(msg, base + p + 4, 4);
+            var rl = rl0;
+            if rl0 > 2147483647 {
+                rl = 0;
+            }
+            if p + 8 + rl > n {
+                return Err(BErr::Bad);
+            }
+            let recs = sub(msg, base + p + 8, rl);
+            p = p + 8 + rl;
+            var err = 3;
+            var base_off = 0 - 1;
+            if ev {
+                if index == 0 {
+                    let r = call(ch, rep, 1, 0, 0, 0, recs, bytes_new(0));
+                    err = r.err;
+                    base_off = r.base;
+                    let reply_data = take_data(r);
+                }
+            }
+            let piece = cat(cat(cat(be(index, 4), be(err, 2)), be(base_off, 8)), be(0 - 1, 8));
+            parts = cat(parts, piece);
+            q = q + 1;
+        }
+        resp = cat(resp, cat(cat(be(nl, 2), name), cat(be(np, 4), parts)));
+        t = t + 1;
+    }
+    if acks == 0 {
+        return Ok(bytes_new(0));
+    }
+    Ok(frame(corr, cat(resp, be(0, 4))))
+}
+
+// allow: too_long reason="two passes over the Fetch request share many locals; a helper could take a buffer only by moving it (FINDINGS F18, F19)"
+// allow: too_complex reason="two passes over the Fetch request share many locals; a helper could take a buffer only by moving it (FINDINGS F18, F19)"
+// Fetch v4, in two passes over the request and one owner call. Pass 1 asks the owner for each partition's plan
+// (start and length of its whole batches; no data is read) and lays out the frame: the offset of every partition
+// and the frame size. Pass 2 writes the headers into one frame of that size. The owner then reads every range
+// straight into the frame, so no data is copied in this riverflow. max_wait is not honoured (the reference's long
+// poll is not implemented; NOT_IMPLEMENTED.md).
+fn fetch_body(msg: borrow Bytes, base: Int, corr: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg) - base;
+    if n < 21 {
+        return Err(BErr::Bad);
+    }
+    let nt = bytes_get_be(msg, base + 17, 4);
+    // One plan entry per partition, in request order (40 bytes): err, hw + 1, start + 1, length, data offset. A
+    // partition takes at least 16 request bytes, so n / 16 + 1 entries always fit.
+    var plans = bytes_new(40 * (n / 16 + 1));
+    var o = 16;
+    var k = 0;
+    var p = 21;
+    var t = 0;
+    while t < nt {
+        if p + 2 > n {
+            return Err(BErr::Bad);
+        }
+        let nl = bytes_get_be(msg, base + p, 2);
+        if p + 2 + nl + 4 > n {
+            return Err(BErr::Bad);
+        }
+        let ev = is_events(msg, base + p + 2, nl);
+        let np = bytes_get_be(msg, base + p + 2 + nl, 4);
+        o = o + 2 + nl + 4;
+        p = p + 2 + nl + 4;
+        var q = 0;
+        while q < np {
+            if p + 16 > n {
+                return Err(BErr::Bad);
+            }
+            let part = bytes_get_be(msg, base + p, 4);
+            let off = bytes_get_be(msg, base + p + 4, 8);
+            let pmax = bytes_get_be(msg, base + p + 12, 4);
+            p = p + 16;
+            var err = 3;
+            var hw = 0 - 1;
+            var start = 0 - 1;
+            var len = 0;
+            if ev {
+                if part == 0 {
+                    let r = call(ch, rep, 2, off, pmax, 0, bytes_new(0), bytes_new(0));
+                    err = r.err;
+                    hw = r.hw;
+                    start = r.base;
+                    len = r.n;
+                    // The reply's data is empty; taking it makes this riverflow its owner (freed at block end).
+                    let plan_data = take_data(r);
+                }
+            }
+            bytes_put_be(plans, 40 * k, 8, err);
+            bytes_put_be(plans, 40 * k + 8, 8, hw + 1);
+            bytes_put_be(plans, 40 * k + 16, 8, start + 1);
+            bytes_put_be(plans, 40 * k + 24, 8, len);
+            bytes_put_be(plans, 40 * k + 32, 8, o + 30);
+            o = o + 30 + len;
+            k = k + 1;
+            q = q + 1;
+        }
+        t = t + 1;
+    }
+    // Pass 2: the frame. Size and correlation id, then the topics and partitions in request order.
+    var frm = bytes_new(o);
+    bytes_put_be(frm, 0, 4, o - 4);
+    bytes_put_be(frm, 4, 4, corr);
+    bytes_put_be(frm, 8, 4, 0);
+    bytes_put_be(frm, 12, 4, nt);
+    var w = 16;
+    p = 21;
+    k = 0;
+    t = 0;
+    while t < nt {
+        let nl = bytes_get_be(msg, base + p, 2);
+        let np = bytes_get_be(msg, base + p + 2 + nl, 4);
+        bytes_put_be(frm, w, 2, nl);
+        bytes_copy(frm, w + 2, msg, base + p + 2, nl);
+        bytes_put_be(frm, w + 2 + nl, 4, np);
+        w = w + 2 + nl + 4;
+        p = p + 2 + nl + 4;
+        var q = 0;
+        while q < np {
+            let part = bytes_get_be(msg, base + p, 4);
+            p = p + 16;
+            let err = bytes_get_be(plans, 40 * k, 8);
+            let hw = bytes_get_be(plans, 40 * k + 8, 8) - 1;
+            let len = bytes_get_be(plans, 40 * k + 24, 8);
+            bytes_put_be(frm, w, 4, part);
+            bytes_put_be(frm, w + 4, 2, err);
+            bytes_put_be(frm, w + 6, 8, hw);
+            bytes_put_be(frm, w + 14, 8, hw);
+            bytes_put_be(frm, w + 22, 4, 0 - 1);
+            bytes_put_be(frm, w + 26, 4, len);
+            w = w + 30 + len;
+            k = k + 1;
+            q = q + 1;
+        }
+        t = t + 1;
+    }
+    if k > 0 {
+        let r = call(ch, rep, 4, 0, k, 0, frm, plans);
+        Ok(take_data(r))
+    } else {
+        Ok(frm)
+    }
+}
+
+// One request: header v1 (api, version, correlation id, nullable client id), then the body.
+fn handle(msg: borrow Bytes, port: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg);
+    if n < 10 {
+        return Err(BErr::Bad);
+    }
+    let api = bytes_get_be(msg, 0, 2);
+    let ver = bytes_get_be(msg, 2, 2);
+    let corr = bytes_get_be(msg, 4, 4);
+    let cl = bytes_get_be(msg, 8, 2);
+    var start = 10;
+    if cl != 65535 {
+        if 10 + cl > n {
+            return Err(BErr::Bad);
+        }
+        start = 10 + cl;
+    }
+    let key = api * 65536 + ver;
+    if key == 18 * 65536 {
+        return Ok(frame(corr, versions_body()));
+    }
+    if key == 3 * 65536 + 1 {
+        let body = sub(msg, start, n - start);
+        let m = metadata_body(body, port)?;
+        return Ok(frame(corr, m));
+    }
+    if key == 0 * 65536 + 3 {
+        return produce_body(msg, start, corr, ch, rep);
+    }
+    if key == 1 * 65536 + 4 {
+        return fetch_body(msg, start, corr, ch, rep);
+    }
+    Err(BErr::Bad)
+}
+
+// allow: too_complex reason="the read loop is written out because a helper could take the buffer only by moving it (FINDINGS F18, F19)"
+// One connection, one riverflow. Any malformed frame or unsupported request closes it (as the reference).
+// The frame header and the request buffer belong to the connection: they are allocated once and reused by every
+// request (a request of another size gets a new buffer, because a buffer's length is its size; FINDINGS F24).
+// The reads are written out here, not in a helper, because a helper could take the buffer only by moving it, and a
+// moved value cannot be reused in a loop (FINDINGS F18, F19).
+fn serve(c: borrow Conn, port: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Int] with Net, Suspend {
+    var served = 0;
+    var hb = bytes_new(4);
+    var rb = bytes_new(0);
+    while true {
+        var got = 0;
+        while got < 4 {
+            let r = tcp_read(c, hb, got, 4 - got)?;
+            if r == 0 {
+                return Err(BErr::Bad);
+            }
+            got = got + r;
+        }
+        let size = bytes_get_be(hb, 0, 4);
+        if size < 8 {
+            return Err(BErr::Bad);
+        }
+        if size > 67108864 {
+            return Err(BErr::Bad);
+        }
+        if bytes_len(rb) != size {
+            rb = bytes_new(size);
+        }
+        got = 0;
+        while got < size {
+            let r = tcp_read(c, rb, got, size - got)?;
+            if r == 0 {
+                return Err(BErr::Bad);
+            }
+            got = got + r;
+        }
+        let resp = handle(rb, port, ch, rep)?;
+        if bytes_len(resp) > 0 {
+            let w = write_all(c, resp)?;
+        }
+        served = served + 1;
+    }
+    Ok(served)
+}
+
+fn session(c: Conn, port: Int, ch: Channel[Req]): Int with Net, Suspend {
+    let rep = channel(1, Block);
+    let r = serve(c, port, ch, rep);
+    discard c.close();
+    match r {
+        Ok(n) => n,
+        Err(_) => 0 - 1,
+    }
+}
+
+// ---------- startup: recovery, listen, accept ----------
+// A resource cannot be matched (R-MAT-3), and a `?` that leaves while a resource is open is E0107. So a
+// resource is only borrowed by the functions that can fail, and the owner of an open file or listener
+// closes it on the one path where it can fail. Process exit (status 2) is the caller's only error path.
+
+// Recovery: scan the segment, truncate a torn tail, sync (the reference's recover()). An I/O failure exits 2.
+fn scan_file(f: borrow File): Scan with Disk {
+    let size = match file_size(f) {
+        Ok(v) => v,
+        Err(_) => {
+            exit(2);
+            0
+        },
+    };
+    var buf = bytes_new(size);
+    match file_read_at(f, 0, buf, 0, size) {
+        Ok(_) => {}
+        Err(_) => {
+            exit(2);
+        },
+    }
+    let sc = scan(buf, size);
+    if sc.pos < size {
+        match file_truncate(f, sc.pos) {
+            Ok(_) => {}
+            Err(_) => {
+                exit(2);
+            },
+        }
+        match file_sync(f) {
+            Ok(_) => {}
+            Err(_) => {
+                exit(2);
+            },
+        }
+    }
+    sc
+}
+
+// The READY line, as the reference prints it: READY port=P policy=X next_offset=N.
+fn ready_line(port: Int, sync: Bool, next: Int): Bytes {
+    var w = io_w_new(64);
+    io_w_text(w, "READY port=");
+    io_w_int(w, port);
+    io_w_text(w, " policy=");
+    if sync { io_w_text(w, "fsync"); } else { io_w_text(w, "none"); }
+    io_w_text(w, " next_offset=");
+    io_w_int(w, next);
+    w
+}
+
+fn accept_one(l: borrow Listener): Result[BErr, Conn] with Net, Suspend {
+    let c = tcp_accept(l)?;
+    Ok(c)
+}
+
+fn accept_loop(l: borrow Listener, port: Int, ch: Channel[Req]): Result[BErr, Int] with Net, Suspend, Spawn {
+    while true {
+        let c = accept_one(l)?;
+        spawn session(c, port, ch.clone());
+    }
+    Ok(0)
+}
+
+fn listen_and_accept(port: Int, ch: Channel[Req], line: Bytes): Result[BErr, Int] with Net, Suspend, Spawn {
+    let l = tcp_listen(port)?;
+    raw_line(line);
+    let r = accept_loop(l, port, ch);
+    discard l.close();
+    r
+}
+
+fn recover_and_serve(f: File, sc: Scan, port: Int, sync: Bool): Result[BErr, Int] with Disk, Net, Suspend, Spawn {
+    let ch = channel(64, Block);
+    let line = ready_line(port, sync, sc.next);
+    let Scan { next, pos, ix } = sc;
+    spawn owner(f, next, sync, ix, ch.clone());
+    listen_and_accept(port, ch, line)
+}
+
+// True when the argument text is one optional leading '-' and then at least one digit, and nothing else, and the value fits
+// Int (B-1084). The magnitude is accumulated digit by digit and refused before the step that would pass 9223372036854775807,
+// so no step overflows; a negative text is limited the same way because parse_int negates a positive value (the smallest Int
+// has no positive twin and is refused). Leading zeros stay legal.
+fn int_text_ok(s: Str): Bool {
+    let b = bytes_from_str(s);
+    let n = bytes_len(b);
+    var i = 0;
+    var v = 0;
+    if n > 0 {
+        if widen(bytes_get(b, 0)) == 45 {
+            i = 1;
+        }
+    }
+    if i >= n {
+        return false;
+    }
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 {
+            return false;
+        }
+        let d = c - 48;
+        if v > 922337203685477580 || (v == 922337203685477580 && d > 7) {
+            return false;
+        }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    true
+}
+
+// True when the text is an Int text naming a TCP port, 0 to 65535 ("-0" is 0; port 0 lets the OS pick a free port) (B-1084).
+fn port_text_ok(s: Str): Bool {
+    if !int_text_ok(s) {
+        return false;
+    }
+    let p = parse_int(s);
+    p >= 0 && p <= 65535
+}
+
+// parse_int of an argument that must be a number: a bad text prints one line and exits 2 (B-719).
+fn need_int(s: Str): Int {
+    if !int_text_ok(s) {
+        raw_line(bytes_from_str("caiman-broker: argument is not an integer"));
+        exit(2);
+    }
+    parse_int(s)
+}
+
+// parse_int of the port argument: a bad text prints the integer line, a port outside 0 to 65535 prints the range line, both
+// exit 2 (B-1084).
+fn need_port(s: Str): Int {
+    let p = need_int(s);
+    if !port_text_ok(s) {
+        raw_line(bytes_from_str("caiman-broker: port is out of range"));
+        exit(2);
+    }
+    p
+}
+
+fn start(path: Str, port: Int, sync: Bool): Result[BErr, Int] with Disk, Net, Suspend, Spawn {
+    let f = file_open(path)?;
+    let sc = scan_file(f);
+    recover_and_serve(f, sc, port, sync)
+}
+
+pub fn main() with Disk, Net, Suspend, Spawn {
+    let policy = arg(2);
+    if policy == "fsync" {
+        match start(arg(0), need_port(arg(1)), true) {
+            Ok(_) => {},
+            Err(_) => {
+                exit(2);
+            },
+        }
+    } else {
+        if policy == "none" {
+            match start(arg(0), need_port(arg(1)), false) {
+                Ok(_) => {},
+                Err(_) => {
+                    exit(2);
+                },
+            }
+        } else {
+            exit(64);
+        }
+    }
+}

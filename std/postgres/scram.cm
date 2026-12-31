@@ -1,0 +1,354 @@
+// std/postgres/scram.cm: SCRAM-SHA-256 (RFC 5802 / RFC 7677) for PostgreSQL v3.
+// Pure scram_client_first / scram_parse_* parsers run on both engines; PBKDF2/HMAC crypto runs on --engine c.
+import std.data;
+import std.io;
+import std.crypto.crypto;
+import wire_v3;
+
+unique type ScramServerFirst { nonce: Bytes, salt: Bytes, iters: Int }
+unique type ScramAuthResult { client_final: Bytes, server_sig: Bytes }
+
+fn _sc_b64_ch(v: Int): Int {
+    if v < 26 { 65 + v }
+    else if v < 52 { 97 + (v - 26) }
+    else if v < 62 { 48 + (v - 52) }
+    else if v == 62 { 43 }
+    else { 47 }
+}
+
+fn _sc_b64_val(c: Int): Int {
+    if c >= 65 && c <= 90 { c - 65 }
+    else if c >= 97 && c <= 122 { c - 97 + 26 }
+    else if c >= 48 && c <= 57 { c - 48 + 52 }
+    else if c == 43 { 62 }
+    else if c == 47 { 63 }
+    else { -1 }
+}
+
+pub fn scram_b64_encode(b: borrow Bytes): Bytes {
+    let n = bytes_len(b);
+    var out = bytes_with_cap(((n + 2) / 3) * 4);
+    var i = 0;
+    while i < n {
+        let b0 = widen(bytes_get(b, i));
+        let b1 = if i + 1 < n { widen(bytes_get(b, i + 1)) } else { 0 };
+        let b2 = if i + 2 < n { widen(bytes_get(b, i + 2)) } else { 0 };
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        bytes_push_be(out, 1, _sc_b64_ch((v >> 18) & 63));
+        bytes_push_be(out, 1, _sc_b64_ch((v >> 12) & 63));
+        bytes_push_be(out, 1, if i + 1 < n { _sc_b64_ch((v >> 6) & 63) } else { 61 });
+        bytes_push_be(out, 1, if i + 2 < n { _sc_b64_ch(v & 63) } else { 61 });
+        i = i + 3;
+    }
+    out
+}
+
+fn _sc_b64_quad(b: borrow Bytes, i: Int, n: Int, out: var Bytes): Result[PgError, Int] {
+    let c0 = widen(bytes_get(b, i));
+    let c1 = widen(bytes_get(b, i + 1));
+    let c2 = widen(bytes_get(b, i + 2));
+    let c3 = widen(bytes_get(b, i + 3));
+    let v0 = _sc_b64_val(c0);
+    let v1 = _sc_b64_val(c1);
+    if v0 < 0 || v1 < 0 { return Err(PgError::Auth); }
+    let pad2 = c2 == 61;
+    let pad3 = c3 == 61;
+    if (pad2 && !pad3) || ((pad2 || pad3) && i + 4 != n) { return Err(PgError::Auth); }
+    let v2 = if pad2 { 0 } else { _sc_b64_val(c2) };
+    let v3 = if pad3 { 0 } else { _sc_b64_val(c3) };
+    if v2 < 0 || v3 < 0 { return Err(PgError::Auth); }
+    let word = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    bytes_push_be(out, 1, (word >> 16) & 255);
+    if !pad2 { bytes_push_be(out, 1, (word >> 8) & 255); }
+    if !pad3 { bytes_push_be(out, 1, word & 255); }
+    Ok(0)
+}
+
+pub fn scram_b64_decode(b: borrow Bytes): Result[PgError, Bytes] {
+    let n = bytes_len(b);
+    if n == 0 || n % 4 != 0 { return Err(PgError::Auth); }
+    var out = bytes_with_cap((n / 4) * 3);
+    var i = 0;
+    while i < n {
+        discard _sc_b64_quad(b, i, n, out)?;
+        i = i + 4;
+    }
+    Ok(out)
+}
+
+pub fn scram_sasl_ascii_ok(s: borrow Str): Bool {
+    let b = bytes_from_str(s);
+    let n = bytes_len(b);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 32 || c >= 127 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _sc_push_sasl_name(out: var Bytes, user: borrow Str): Result[PgError, Int] {
+    let b = bytes_from_str(user);
+    let n = bytes_len(b);
+    if n == 0 { return Err(PgError::Auth); }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == 0 { return Err(PgError::Auth); }
+        if c == 44 { io_w_text(out, "=2C"); }
+        else if c == 61 { io_w_text(out, "=3D"); }
+        else { bytes_push_be(out, 1, c); }
+        i = i + 1;
+    }
+    Ok(n)
+}
+
+fn _sc_nonce_ok(nb: borrow Bytes): Bool {
+    let n = bytes_len(nb);
+    if n < 8 { return false; }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(nb, i));
+        if c <= 32 || c == 44 || c >= 127 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn scram_client_first_bare(user: borrow Str, nonce: borrow Str): Result[PgError, Bytes] {
+    let nb = bytes_from_str(nonce);
+    if !_sc_nonce_ok(nb) { return Err(PgError::Auth); }
+    var out = bytes_with_cap(32 + len(user) + len(nonce));
+    io_w_text(out, "n=");
+    discard _sc_push_sasl_name(out, user)?;
+    io_w_text(out, ",r=");
+    bytes_push_copy(out, nb, 0, bytes_len(nb));
+    Ok(out)
+}
+
+pub fn scram_client_first(user: borrow Str, nonce: borrow Str): Result[PgError, Bytes] {
+    let bare = scram_client_first_bare(user, nonce)?;
+    var out = bytes_with_cap(3 + bytes_len(bare));
+    io_w_text(out, "n,,");
+    bytes_push_copy(out, bare, 0, bytes_len(bare));
+    Ok(out)
+}
+
+fn _sc_next_part(msg: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(msg);
+    var i = pos;
+    while i < n {
+        if widen(bytes_get(msg, i)) == 44 { return i; }
+        i = i + 1;
+    }
+    n
+}
+
+fn _sc_parse_pos_int(b: borrow Bytes, off: Int, end: Int): Result[PgError, Int] {
+    if off >= end { return Err(PgError::Auth); }
+    var i = off;
+    var acc = 0;
+    while i < end {
+        let d = widen(bytes_get(b, i));
+        if d < 48 || d > 57 { return Err(PgError::Auth); }
+        acc = acc * 10 + (d - 48);
+        if acc > 1000000 { return Err(PgError::Limit); }
+        i = i + 1;
+    }
+    Ok(acc)
+}
+
+fn _sc_copy_slice(b: borrow Bytes, off: Int, len: Int): Bytes {
+    var out = bytes_new(len);
+    bytes_copy(out, 0, b, off, len);
+    out
+}
+
+pub fn scram_parse_server_first(msg: borrow Bytes, client_nonce: borrow Str): Result[PgError, ScramServerFirst] {
+    let n = bytes_len(msg);
+    let cnb = bytes_from_str(client_nonce);
+    var p = 0;
+    var has_r = false; var has_s = false; var has_i = false;
+    var nonce = bytes_new(0); var salt = bytes_new(0); var iters = 0;
+    while p < n {
+        let end = _sc_next_part(msg, p);
+        if end - p < 3 || widen(bytes_get(msg, p + 1)) != 61 { return Err(PgError::Auth); }
+        let tag = widen(bytes_get(msg, p));
+        let voff = p + 2;
+        let vlen = end - voff;
+        if tag == 109 { return Err(PgError::Auth); }
+        if tag == 114 {
+            if vlen <= bytes_len(cnb) || !bytes_eq(msg, voff, cnb, 0, bytes_len(cnb)) { return Err(PgError::Auth); }
+            nonce = _sc_copy_slice(msg, voff, vlen);
+            has_r = true;
+        } else if tag == 115 {
+            salt = scram_b64_decode(_sc_copy_slice(msg, voff, vlen))?;
+            if bytes_len(salt) == 0 { return Err(PgError::Auth); }
+            has_s = true;
+        } else if tag == 105 {
+            iters = _sc_parse_pos_int(msg, voff, end)?;
+            if iters < 4096 { return Err(PgError::Auth); }
+            has_i = true;
+        }
+        p = if end < n { end + 1 } else { n };
+    }
+    if !has_r || !has_s || !has_i { return Err(PgError::Auth); }
+    Ok(ScramServerFirst { nonce: nonce, salt: salt, iters: iters })
+}
+
+pub fn scram_parse_server_final(msg: borrow Bytes): Result[PgError, Bytes] {
+    let n = bytes_len(msg);
+    var p = 0;
+    while p < n {
+        let end = _sc_next_part(msg, p);
+        if end - p < 3 || widen(bytes_get(msg, p + 1)) != 61 { return Err(PgError::Auth); }
+        let tag = widen(bytes_get(msg, p));
+        if tag == 101 { return Err(PgError::Auth); }
+        if tag == 118 {
+            let sig = scram_b64_decode(_sc_copy_slice(msg, p + 2, end - (p + 2)))?;
+            if bytes_len(sig) != 32 { return Err(PgError::Auth); }
+            return Ok(sig);
+        }
+        p = if end < n { end + 1 } else { n };
+    }
+    Err(PgError::Auth)
+}
+
+fn _sc_hmac(key: borrow Bytes, data: borrow Bytes): Result[PgError, Bytes] with Foreign[Crypto] {
+    match hmac_sha256(key, data) { Ok(b) => Ok(b), Err(_) => Err(PgError::Auth) }
+}
+
+fn _sc_sha256(data: borrow Bytes): Result[PgError, Bytes] with Foreign[Crypto] {
+    match sha256(data) { Ok(b) => Ok(b), Err(_) => Err(PgError::Auth) }
+}
+
+fn _sc_xor32(dst: var Bytes, src: borrow Bytes) {
+    var i = 0;
+    while i < 32 {
+        let a = widen(bytes_get(dst, i));
+        let b = widen(bytes_get(src, i));
+        bytes_put_be(dst, i, 1, a ^ b);
+        i = i + 1;
+    }
+}
+
+pub fn scram_hi(password: borrow Bytes, salt: borrow Bytes, iters: Int): Result[PgError, Bytes] with Foreign[Crypto] {
+    if iters < 1 || iters > 1000000 { return Err(PgError::Auth); }
+    var block1 = bytes_with_cap(bytes_len(salt) + 4);
+    bytes_push_copy(block1, salt, 0, bytes_len(salt));
+    bytes_push_be(block1, 4, 1);
+    var u = _sc_hmac(password, block1)?;
+    var acc = bytes_new(32);
+    bytes_copy(acc, 0, u, 0, 32);
+    var k = 2;
+    while k <= iters {
+        var next_u = _sc_hmac(password, u)?;
+        _sc_xor32(acc, next_u);
+        wipe(u);
+        u = next_u;
+        k = k + 1;
+    }
+    wipe(u);
+    Ok(acc)
+}
+
+pub fn scram_client_final(password: borrow Bytes, client_first_bare: borrow Bytes, server_first: borrow Bytes, client_nonce: borrow Str): Result[PgError, ScramAuthResult] with Foreign[Crypto] {
+    let sf = scram_parse_server_first(server_first, client_nonce)?;
+    var salted = scram_hi(password, sf.salt, sf.iters)?;
+    var ckey = _sc_hmac(salted, bytes_from_str("Client Key"))?;
+    var skey = _sc_hmac(salted, bytes_from_str("Server Key"))?;
+    wipe(salted);
+    var stored = _sc_sha256(ckey)?;
+
+    var cf_no_proof = bytes_with_cap(9 + bytes_len(sf.nonce));
+    io_w_text(cf_no_proof, "c=biws,r=");
+    bytes_push_copy(cf_no_proof, sf.nonce, 0, bytes_len(sf.nonce));
+
+    var auth_msg = bytes_with_cap(bytes_len(client_first_bare) + bytes_len(server_first) + bytes_len(cf_no_proof) + 2);
+    bytes_push_copy(auth_msg, client_first_bare, 0, bytes_len(client_first_bare));
+    bytes_push_be(auth_msg, 1, 44);
+    bytes_push_copy(auth_msg, server_first, 0, bytes_len(server_first));
+    bytes_push_be(auth_msg, 1, 44);
+    bytes_push_copy(auth_msg, cf_no_proof, 0, bytes_len(cf_no_proof));
+
+    var csig = _sc_hmac(stored, auth_msg)?;
+    wipe(stored);
+    _sc_xor32(ckey, csig);
+    wipe(csig);
+    let proof_b64 = scram_b64_encode(ckey);
+    wipe(ckey);
+    let server_sig = _sc_hmac(skey, auth_msg)?;
+    wipe(skey);
+
+    var client_final = bytes_with_cap(bytes_len(cf_no_proof) + 3 + bytes_len(proof_b64));
+    bytes_push_copy(client_final, cf_no_proof, 0, bytes_len(cf_no_proof));
+    io_w_text(client_final, ",p=");
+    bytes_push_copy(client_final, proof_b64, 0, bytes_len(proof_b64));
+    Ok(ScramAuthResult { client_final: client_final, server_sig: server_sig })
+}
+
+pub fn scram_verify_server_final(msg: borrow Bytes, expected_sig: borrow Bytes): Result[PgError, Bool] with Foreign[Crypto] {
+    let got = scram_parse_server_final(msg)?;
+    if !ct_equal(got, expected_sig) { return Err(PgError::Auth); }
+    Ok(true)
+}
+
+pub fn scram_has_mech(frame: borrow Bytes, off: Int, len: Int): Bool {
+    let needle = bytes_from_str("SCRAM-SHA-256"); let end = off + len; var p = off;
+    while p < end {
+        var z = p; while z < end && widen(bytes_get(frame, z)) != 0 { z = z + 1; }
+        if z == p { return false; }
+        if z - p == 13 && bytes_eq(frame, p, needle, 0, 13) { return true; }
+        p = z + 1;
+    }
+    false
+}
+
+pub fn scram_random_nonce(): Result[PgError, Str] with Foreign[Crypto] {
+    let rb = match random_bytes(18) { Ok(b) => b, Err(_) => { return Err(PgError::Auth); } };
+    let enc = scram_b64_encode(rb);
+    match str_from_bytes(enc) { Ok(s) => Ok(s), Err(_) => Err(PgError::Auth) }
+}
+
+// ---------- Tests (--engine c for crypto RFC 7677; scram_parse_* pure) ----------
+
+test "scram pure parser and base64 helpers" {
+    let b64 = scram_b64_encode(bytes_from_str("user"));
+    check bytes_eq_str(b64, "dXNlcg==");
+    check match scram_b64_decode(b64) { Ok(d) => bytes_eq_str(d, "user"), Err(_) => false };
+    check scram_b64_decode(bytes_from_str("bad!")) is Err(_);
+    let cf = scram_client_first("a=b,c", "rOprNGfwEbeRWgbNEkqO");
+    check match cf { Ok(b) => bytes_eq_str(b, "n,,n=a=3Db=2Cc,r=rOprNGfwEbeRWgbNEkqO"), Err(_) => false };
+    let sf = bytes_from_str("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+    check match scram_parse_server_first(sf, "rOprNGfwEbeRWgbNEkqO") {
+        Ok(p) => p.iters == 4096 && bytes_len(p.salt) == 16,
+        Err(_) => false,
+    };
+    check scram_parse_server_first(bytes_from_str("r=wrong,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"), "rOprNGfwEbeRWgbNEkqO") is Err(_);
+    check scram_parse_server_final(bytes_from_str("e=invalid-proof")) is Err(_);
+}
+
+test "scram RFC 7677 SCRAM-SHA-256 known-answer vector (user/pencil)" {
+    let nonce = "rOprNGfwEbeRWgbNEkqO";
+    let bare = scram_client_first_bare("user", nonce);
+    check bare is Ok(_);
+    let sf = bytes_from_str("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+    let pw = bytes_from_str("pencil");
+    match bare {
+        Ok(b) => {
+            let res = scram_client_final(pw, b, sf, nonce);
+            let want_cf = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+            check match res {
+                Ok(r) => {
+                    let ok_cf = bytes_eq_str(r.client_final, want_cf);
+                    let srv_final = bytes_from_str("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+                    let ok_sv = match scram_verify_server_final(srv_final, r.server_sig) { Ok(v) => v, Err(_) => false };
+                    ok_cf && ok_sv
+                },
+                Err(_) => false,
+            };
+        },
+        Err(_) => { check false; },
+    }
+}

@@ -1,0 +1,398 @@
+// std/resilience/gcra.cm: Zero-allocation GCRA rate limiter over SwissTable v2 layout (B-2473).
+import std.data;
+import types;
+
+static _GCRA_INT64_MAX: Int = 9223372036854775807;
+static _GCRA_MAX_MS_FOR_NS: Int = 9223372036854;
+static _GCRA_NS_PER_SEC: Int = 1000000000;
+static _GCRA_EVICT_BUDGET: Int = 16;
+
+static _GCRA_CH_K0: Int = -7046029254386353131;
+static _GCRA_CH_K1: Int = -4417276706812531889;
+static _GCRA_CH_K2: Int = 1609587929392839161;
+static _GCRA_CH_F1: Int = -49064778989728563;
+static _GCRA_CH_F2: Int = -4265267296055464877;
+
+enum FullPolicy { Reject, EvictExpired }
+
+struct RateDecision { allowed: Bool, retry_after_ns: Int }
+
+unique type RateLimiter {
+    table: Vec[UInt8],
+    lut: Bytes,
+    count: Int,
+    slots: Int,
+    max_keys: Int,
+    key_width: Int,
+    emission_ns: Int,
+    burst_ns: Int,
+    policy: FullPolicy,
+    cursor: Int,
+}
+
+fn _gcra_make_lut(): Bytes {
+    var b = bytes_new(256);
+    var i = 0;
+    while i < 256 { bytes_put_be(b, i, 1, i); i = i + 1; }
+    b
+}
+
+fn _gcra_fmix(h0: Int): Int {
+    var h = h0 ^ u64_shr(h0, 33);
+    h = wrapping_mul(h, _GCRA_CH_F1);
+    h = h ^ u64_shr(h, 33);
+    h = wrapping_mul(h, _GCRA_CH_F2);
+    h ^ u64_shr(h, 33)
+}
+
+fn _gcra_h64_be8(k: Int): Int {
+    let seed = _GCRA_CH_K2 ^ wrapping_mul(8, _GCRA_CH_K0);
+    _gcra_fmix(wrapping_mul(u64_rotl(seed ^ wrapping_mul(k, _GCRA_CH_K1), 31), _GCRA_CH_K0))
+}
+
+fn _gcra_get_u32(t: borrow Vec[UInt8], off: Int): Int {
+    (widen(t[off]) << 24) | (widen(t[off + 1]) << 16) | (widen(t[off + 2]) << 8) | widen(t[off + 3])
+}
+
+fn _gcra_get_i64(t: borrow Vec[UInt8], off: Int): Int {
+    (_gcra_get_u32(t, off) << 32) | _gcra_get_u32(t, off + 4)
+}
+
+fn _gcra_put_u32(lim: var RateLimiter, off: Int, v: Int) {
+    lim.table[off] = bytes_get(lim.lut, u64_shr(v, 24) & 255);
+    lim.table[off + 1] = bytes_get(lim.lut, u64_shr(v, 16) & 255);
+    lim.table[off + 2] = bytes_get(lim.lut, u64_shr(v, 8) & 255);
+    lim.table[off + 3] = bytes_get(lim.lut, v & 255);
+}
+
+fn _gcra_put_i64(lim: var RateLimiter, off: Int, v: Int) {
+    _gcra_put_u32(lim, off, u64_shr(v, 32));
+    _gcra_put_u32(lim, off + 4, v & 4294967295);
+}
+
+fn _gcra_set_ctrl(lim: var RateLimiter, slot: Int, c: Int) {
+    let b = bytes_get(lim.lut, c & 255);
+    lim.table[48 + slot] = b;
+    if slot < 8 { lim.table[48 + lim.slots + slot] = b; }
+}
+
+fn _gcra_between(hole: Int, j: Int, home: Int): Bool {
+    if hole <= j { home > hole && home <= j } else { home > hole || home <= j }
+}
+
+fn _gcra_ent_off(lim: borrow RateLimiter, e: Int): Int {
+    56 + 5 * lim.slots + (lim.key_width + 16) * e
+}
+
+fn _gcra_key_eq_slice(t: borrow Vec[UInt8], at: Int, src: borrow Bytes, off: Int, len: Int): Bool {
+    var i = 0;
+    while i < len {
+        if widen(t[at + i]) != widen(bytes_get(src, off + i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _gcra_probe_int(lim: borrow RateLimiter, k: Int, h: Int): Int {
+    let mask = lim.slots - 1;
+    let tag = 128 | (h & 127);
+    let idx0 = 56 + lim.slots;
+    let ent0 = 56 + 5 * lim.slots;
+    var i = (h >> 7) & mask;
+    while true {
+        let c = widen(lim.table[48 + i]);
+        if c == 0 { return -i - 1; }
+        if c == tag {
+            let e = _gcra_get_u32(lim.table, idx0 + 4 * i) - 1;
+            let at = ent0 + 24 * e;
+            if _gcra_get_i64(lim.table, at) == h && _gcra_get_i64(lim.table, at + 8) == k { return i; }
+        }
+        i = (i + 1) & mask;
+    }
+    -1
+}
+
+fn _gcra_probe_slice(lim: borrow RateLimiter, src: borrow Bytes, off: Int, len: Int, h: Int): Int {
+    let mask = lim.slots - 1;
+    let tag = 128 | (h & 127);
+    let idx0 = 56 + lim.slots;
+    let ent0 = 56 + 5 * lim.slots;
+    let stride = lim.key_width + 16;
+    var i = (h >> 7) & mask;
+    while true {
+        let c = widen(lim.table[48 + i]);
+        if c == 0 { return -i - 1; }
+        if c == tag {
+            let e = _gcra_get_u32(lim.table, idx0 + 4 * i) - 1;
+            let at = ent0 + stride * e;
+            if _gcra_get_i64(lim.table, at) == h && _gcra_key_eq_slice(lim.table, at + 8, src, off, len) { return i; }
+        }
+        i = (i + 1) & mask;
+    }
+    -1
+}
+
+fn _gcra_unlink_entry(lim: var RateLimiter, cand: Int) {
+    let mask = lim.slots - 1;
+    let idx0 = 56 + lim.slots;
+    let ent0 = 56 + 5 * lim.slots;
+    let stride = lim.key_width + 16;
+    let old_h = _gcra_get_i64(lim.table, ent0 + stride * cand);
+    var slot = (old_h >> 7) & mask;
+    while _gcra_get_u32(lim.table, idx0 + 4 * slot) != cand + 1 { slot = (slot + 1) & mask; }
+    var hole = slot;
+    var j = slot;
+    while true {
+        j = (j + 1) & mask;
+        let c = widen(lim.table[48 + j]);
+        if c == 0 { break; }
+        let x = _gcra_get_u32(lim.table, idx0 + 4 * j);
+        let home = (_gcra_get_i64(lim.table, ent0 + stride * (x - 1)) >> 7) & mask;
+        if !_gcra_between(hole, j, home) {
+            _gcra_set_ctrl(lim, hole, c);
+            _gcra_put_u32(lim, idx0 + 4 * hole, x);
+            hole = j;
+        }
+    }
+    _gcra_set_ctrl(lim, hole, 0);
+    _gcra_put_u32(lim, idx0 + 4 * hole, 0);
+}
+
+fn _gcra_link_entry(lim: var RateLimiter, cand: Int, new_h: Int) {
+    let mask = lim.slots - 1;
+    let idx0 = 56 + lim.slots;
+    var p = (new_h >> 7) & mask;
+    while widen(lim.table[48 + p]) != 0 { p = (p + 1) & mask; }
+    _gcra_put_u32(lim, idx0 + 4 * p, cand + 1);
+    _gcra_set_ctrl(lim, p, 128 | (new_h & 127));
+}
+
+fn _gcra_find_expired(lim: var RateLimiter, now_ns: Int): Int {
+    let cap = lim.max_keys;
+    let budget = if cap < _GCRA_EVICT_BUDGET { cap } else { _GCRA_EVICT_BUDGET };
+    var step = 0;
+    while step < budget {
+        let cand = lim.cursor;
+        lim.cursor = lim.cursor + 1;
+        if lim.cursor >= cap { lim.cursor = 0; }
+        if _gcra_get_i64(lim.table, _gcra_ent_off(lim, cand) + 8 + lim.key_width) <= now_ns { return cand; }
+        step = step + 1;
+    }
+    -1
+}
+
+fn _gcra_write_int_entry(lim: var RateLimiter, e: Int, h: Int, key: Int, next_tat: Int) {
+    let at = _gcra_ent_off(lim, e);
+    _gcra_put_i64(lim, at, h);
+    _gcra_put_i64(lim, at + 8, key);
+    _gcra_put_i64(lim, at + 16, next_tat);
+}
+
+fn _gcra_write_slice_entry(lim: var RateLimiter, e: Int, h: Int, key: borrow Bytes, off: Int, next_tat: Int) {
+    let at = _gcra_ent_off(lim, e);
+    let kw = lim.key_width;
+    _gcra_put_i64(lim, at, h);
+    var i = 0;
+    while i < kw {
+        lim.table[at + 8 + i] = bytes_get(key, off + i);
+        i = i + 1;
+    }
+    _gcra_put_i64(lim, at + 8 + kw, next_tat);
+}
+
+fn _gcra_commit_new(lim: var RateLimiter, j: Int, e: Int, h: Int) {
+    let idx_off = 56 + lim.slots + 4 * j;
+    let next_cnt = e + 1;
+    _gcra_put_u32(lim, idx_off, next_cnt);
+    _gcra_set_ctrl(lim, j, 128 | (h & 127));
+    lim.count = next_cnt;
+    _gcra_put_i64(lim, 0, next_cnt);
+}
+
+fn _gcra_decide_existing(lim: var RateLimiter, e: Int, now_ns: Int): Result[ResilienceErr, RateDecision] {
+    let voff = _gcra_ent_off(lim, e) + 8 + lim.key_width;
+    let tat = _gcra_get_i64(lim.table, voff);
+    let new_tat = if now_ns > tat { now_ns } else { tat };
+    let delta = new_tat - now_ns;
+    if delta > lim.burst_ns { return Ok(RateDecision { allowed: false, retry_after_ns: delta - lim.burst_ns }); }
+    if new_tat > _GCRA_INT64_MAX - lim.emission_ns { return Err(ResilienceErr::ClockOverflow); }
+    let next_tat = new_tat + lim.emission_ns;
+    _gcra_put_i64(lim, voff, next_tat);
+    Ok(RateDecision { allowed: true, retry_after_ns: 0 })
+}
+
+/// core: id=std.resilience.gcra_new cost=alloc alloc=yes syscalls=0 hot=none tune=pre-allocates fixed SwissTable v2 of 56 + (26 + kw) * M bytes
+pub fn gcra_new(max_keys: Int, key_width: Int, rate_per_sec: Int, burst: Int, policy: FullPolicy): Result[ResilienceErr, RateLimiter] {
+    if max_keys < 4 || max_keys > 1048576 || (max_keys & (max_keys - 1)) != 0 { return Err(ResilienceErr::InvalidConfig); }
+    if key_width < 1 || key_width > 256 || rate_per_sec < 1 || rate_per_sec > _GCRA_NS_PER_SEC { return Err(ResilienceErr::InvalidConfig); }
+    let emission_ns = _GCRA_NS_PER_SEC / rate_per_sec;
+    let max_burst = (_GCRA_INT64_MAX / 2) / emission_ns;
+    if burst < 0 || burst > max_burst { return Err(ResilienceErr::InvalidConfig); }
+    let slots = max_keys * 2;
+    let z: UInt8 = 0;
+    var lim = RateLimiter {
+        table: vec_fill(56 + (26 + key_width) * max_keys, z),
+        lut: _gcra_make_lut(),
+        count: 0,
+        slots: slots,
+        max_keys: max_keys,
+        key_width: key_width,
+        emission_ns: emission_ns,
+        burst_ns: burst * emission_ns,
+        policy: policy,
+        cursor: 0,
+    };
+    _gcra_put_i64(lim, 8, slots);
+    _gcra_put_i64(lim, 16, max_keys);
+    _gcra_put_i64(lim, 24, key_width);
+    _gcra_put_i64(lim, 40, 2);
+    Ok(lim)
+}
+
+/// core: id=std.resilience.gcra_table_bytes cost=O1 alloc=no syscalls=0 hot=none tune=returns pre-allocated SwissTable v2 byte footprint
+pub fn gcra_table_bytes(lim: borrow RateLimiter): Int {
+    vec_len(lim.table)
+}
+
+/// core: id=std.resilience.gcra_check_int_at cost=O1 alloc=no syscalls=0 hot=none tune=zero-alloc GCRA check for 8-byte Int key
+pub fn gcra_check_int_at(lim: var RateLimiter, key: Int, now_ns: Int): Result[ResilienceErr, RateDecision] {
+    if now_ns < 0 || lim.key_width != 8 { return Err(ResilienceErr::InvalidConfig); }
+    let h = _gcra_h64_be8(key);
+    let slot = _gcra_probe_int(lim, key, h);
+    if slot >= 0 {
+        let e = _gcra_get_u32(lim.table, 56 + lim.slots + 4 * slot) - 1;
+        return _gcra_decide_existing(lim, e, now_ns);
+    }
+    if now_ns > _GCRA_INT64_MAX - lim.emission_ns { return Err(ResilienceErr::ClockOverflow); }
+    let next_tat = now_ns + lim.emission_ns;
+    if lim.count < lim.max_keys {
+        let e = lim.count;
+        _gcra_write_int_entry(lim, e, h, key, next_tat);
+        _gcra_commit_new(lim, -slot - 1, e, h);
+        return Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    }
+    match lim.policy {
+        FullPolicy::Reject => Err(ResilienceErr::TableFull),
+        FullPolicy::EvictExpired => {
+            let cand = _gcra_find_expired(lim, now_ns);
+            if cand < 0 { return Err(ResilienceErr::TableFull); }
+            _gcra_unlink_entry(lim, cand);
+            _gcra_write_int_entry(lim, cand, h, key, next_tat);
+            _gcra_link_entry(lim, cand, h);
+            Ok(RateDecision { allowed: true, retry_after_ns: 0 })
+        },
+    }
+}
+
+/// core: id=std.resilience.gcra_check_slice_at cost=O1 alloc=no syscalls=0 hot=none tune=zero-alloc GCRA check for fixed-width Bytes slice key
+pub fn gcra_check_slice_at(lim: var RateLimiter, key: borrow Bytes, off: Int, len: Int, now_ns: Int): Result[ResilienceErr, RateDecision] {
+    let total = bytes_len(key);
+    if now_ns < 0 || off < 0 || len < 0 || off > total || len > total - off || len != lim.key_width {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    let h = bytes_hash64(key, off, len);
+    let slot = _gcra_probe_slice(lim, key, off, len, h);
+    if slot >= 0 {
+        let e = _gcra_get_u32(lim.table, 56 + lim.slots + 4 * slot) - 1;
+        return _gcra_decide_existing(lim, e, now_ns);
+    }
+    if now_ns > _GCRA_INT64_MAX - lim.emission_ns { return Err(ResilienceErr::ClockOverflow); }
+    let next_tat = now_ns + lim.emission_ns;
+    if lim.count < lim.max_keys {
+        let e = lim.count;
+        _gcra_write_slice_entry(lim, e, h, key, off, next_tat);
+        _gcra_commit_new(lim, -slot - 1, e, h);
+        return Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    }
+    match lim.policy {
+        FullPolicy::Reject => Err(ResilienceErr::TableFull),
+        FullPolicy::EvictExpired => {
+            let cand = _gcra_find_expired(lim, now_ns);
+            if cand < 0 { return Err(ResilienceErr::TableFull); }
+            _gcra_unlink_entry(lim, cand);
+            _gcra_write_slice_entry(lim, cand, h, key, off, next_tat);
+            _gcra_link_entry(lim, cand, h);
+            Ok(RateDecision { allowed: true, retry_after_ns: 0 })
+        },
+    }
+}
+
+/// core: id=std.resilience.gcra_check_int cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over gcra_check_int_at
+pub fn gcra_check_int(lim: var RateLimiter, key: Int): Result[ResilienceErr, RateDecision] with Clock {
+    let ms = monotonic_ms();
+    if ms < 0 { return Err(ResilienceErr::InvalidConfig); }
+    if ms > _GCRA_MAX_MS_FOR_NS { return Err(ResilienceErr::ClockOverflow); }
+    gcra_check_int_at(lim, key, ms * 1000000)
+}
+
+/// core: id=std.resilience.gcra_check_slice cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over gcra_check_slice_at
+pub fn gcra_check_slice(lim: var RateLimiter, key: borrow Bytes, off: Int, len: Int): Result[ResilienceErr, RateDecision] with Clock {
+    let ms = monotonic_ms();
+    if ms < 0 { return Err(ResilienceErr::InvalidConfig); }
+    if ms > _GCRA_MAX_MS_FOR_NS { return Err(ResilienceErr::ClockOverflow); }
+    gcra_check_slice_at(lim, key, off, len, ms * 1000000)
+}
+
+fn _gcra_bench_loop(iters: Int): Int {
+    var lim = match gcra_new(64, 8, 1000, 10, FullPolicy::Reject) { Ok(x) => x, Err(_) => { return -1; } };
+    var i = 0;
+    var ok_cnt = 0;
+    while i < iters {
+        match gcra_check_int_at(lim, i & 63, 1000000000 + i * 2000000) {
+            Ok(d) => { if d.allowed { ok_cnt = ok_cnt + 1; } },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    ok_cnt
+}
+
+bench _gcra_bench_loop { (100) => 100; (1000) => 1000; }
+
+test "gcra config validation, footprint, burst, 30d jump, and INT64_MAX boundary" {
+    check gcra_new(3, 8, 100, 10, FullPolicy::Reject) is Err(InvalidConfig);
+    check gcra_new(6, 8, 100, 10, FullPolicy::Reject) is Err(InvalidConfig);
+    check gcra_new(4, 0, 100, 10, FullPolicy::Reject) is Err(InvalidConfig);
+    check gcra_new(4, 8, 0, 10, FullPolicy::Reject) is Err(InvalidConfig);
+    check gcra_new(4, 8, 100, -1, FullPolicy::Reject) is Err(InvalidConfig);
+    var lim = match gcra_new(1024, 8, 100, 10, FullPolicy::Reject) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    check gcra_table_bytes(lim) == 56 + 34 * 1024;
+    check gcra_check_int_at(lim, 1, -1) is Err(InvalidConfig);
+    let t0 = 1000000000;
+    var i = 0;
+    while i < 11 {
+        check gcra_check_int_at(lim, 42, t0) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+        i = i + 1;
+    }
+    check gcra_check_int_at(lim, 42, t0) == Ok(RateDecision { allowed: false, retry_after_ns: 10000000 });
+    check gcra_check_int_at(lim, 42, t0 + 10000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    check gcra_check_int_at(lim, 42, t0 + 2592000000000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    check gcra_check_int_at(lim, 99, _GCRA_INT64_MAX - 5000000) is Err(ClockOverflow);
+    check gcra_check_int_at(lim, 99, _GCRA_INT64_MAX - 10000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    check gcra_check_int_at(lim, 99, _GCRA_INT64_MAX - 10000000) is Err(ClockOverflow);
+}
+
+test "gcra Reject and EvictExpired preserve lookup integrity for Int and Slice keys" {
+    var b_ref = bytes_new(8);
+    bytes_put_be(b_ref, 0, 8, 123456789);
+    check _gcra_h64_be8(123456789) == bytes_hash64(b_ref, 0, 8);
+    var rlim = match gcra_new(4, 8, 100, 0, FullPolicy::Reject) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var k = 0;
+    while k < 4 { check gcra_check_int_at(rlim, k, 1000000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 }); k = k + 1; }
+    check gcra_check_int_at(rlim, 999, 1000000000) is Err(TableFull);
+    var elim = match gcra_new(4, 8, 100, 0, FullPolicy::EvictExpired) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var j = 0;
+    while j < 4 { check gcra_check_int_at(elim, 10 + j, 1000000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 }); j = j + 1; }
+    check gcra_check_int_at(elim, 50, 1000000000) is Err(TableFull);
+    check gcra_check_int_at(elim, 50, 1020000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    check gcra_check_int_at(elim, 50, 1020000000) == Ok(RateDecision { allowed: false, retry_after_ns: 10000000 });
+    check gcra_check_int_at(elim, 11, 1020000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    var slim = match gcra_new(4, 4, 100, 0, FullPolicy::EvictExpired) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    let keys = bytes_from_str("aaaabbbbccccddddeeee");
+    var s = 0;
+    while s < 4 { check gcra_check_slice_at(slim, keys, s * 4, 4, 1000000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 }); s = s + 1; }
+    check gcra_check_slice_at(slim, keys, 16, 4, 1000000000) is Err(TableFull);
+    check gcra_check_slice_at(slim, keys, 16, 4, 1050000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+    check gcra_check_slice_at(slim, keys, 16, 4, 1050000000) == Ok(RateDecision { allowed: false, retry_after_ns: 10000000 });
+    check gcra_check_slice_at(slim, keys, 4, 4, 1050000000) == Ok(RateDecision { allowed: true, retry_after_ns: 0 });
+}

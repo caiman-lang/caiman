@@ -1,0 +1,771 @@
+// std/jsonstream.cm: a streaming (pull) JSON reader over chunks of Bytes, written in Caiman (lane 307; B-194, B-188 part).
+// std/json.cm reads one whole document held in one Bytes. This reader keeps its whole state in ONE Bytes made by
+// jsr_new: a header of 8-byte fields, a stack of 64 container kinds and a window of unconsumed input. The caller feeds
+// chunks of any size with jsr_feed and pulls one event per jsr_next call. Nothing else allocates, so memory depends on
+// the window and the token limit chosen at creation and never on the document (jsr_str_into allocates a copy of one
+// token, at most max_token bytes, and frees it).
+// Accepts and rejects exactly what js_valid accepts (RFC 8259 with the limits of std/json.cm: nesting 64, no control
+// byte in a string, well-formed UTF-8, no lone UTF-16 surrogate in a \u escape: B-1016); a lone surrogate is error 4 at the
+// first byte that cannot be part of a valid pair. With multi true it reads several top-level values.
+// Errors: jsr_err gives a code (1 unexpected byte, 2 unexpected end, 3 bad number, 4 bad string or escape, 5 bad UTF-8,
+// 6 nesting deeper than 64, 7 token longer than max_token, 8 bytes after the single value, 9 bad argument) and
+// jsr_offset the absolute 0-based offset of the first byte that made the stream invalid (the length of the stream when
+// it ended inside a value). After an error every jsr_next answers -1 and every jsr_feed answers 0.
+// Events: 0 NEED_MORE, 1 BEGIN_OBJECT, 2 END_OBJECT, 3 BEGIN_ARRAY, 4 END_ARRAY, 5 KEY, 6 STRING, 7 NUMBER, 8 TRUE,
+// 9 FALSE, 10 NULL, 11 END_OF_INPUT, 12 VALUE_END (multi only), -1 ERROR.
+// allow: file_too_long reason="one state machine over one state buffer; the scanners share the header accessors and the split into files waits for the import lane"
+import std.data;
+import std.json;
+
+// State layout. Header fields are 8-byte big-endian ints at index * 8:
+// 0 window 1 max_token 2 multi 3 ended 4 err 5 erroff 6 base (absolute offset of window byte 0) 7 rs (next unread byte)
+// 8 wl (bytes in the window) 9 ks (first byte that must be kept: the pending token) 10 tok_s 11 tok_e 12 phase
+// 13 depth 14 ve_pending 15 need_ws 16 last event 17 numlim (longest number: one byte of look-ahead must fit) 18 magic (307001).
+// Bytes 160 to 223 are the stack (1 array, 2 object); the window starts at 224 and has one spare byte (always 0).
+// Phases: 0 top-level value, 1 value, 2 value or ], 3 key or }, 4 key, 5 colon, 6 after a value, 7 after the top value.
+
+fn _jsr_g(s: borrow Bytes, k: Int): Int {
+    bytes_get_be(s, k * 8, 8)
+}
+
+fn _jsr_p(s: var Bytes, k: Int, v: Int) {
+    bytes_put_be(s, k * 8, 8, v);
+}
+
+fn _jsr_ok(s: borrow Bytes): Bool {
+    if bytes_len(s) < 289 || _jsr_g(s, 18) != 307001 {
+        return false;
+    }
+    let w = _jsr_g(s, 0);
+    let mt = _jsr_g(s, 1);
+    let rs = _jsr_g(s, 7);
+    let wl = _jsr_g(s, 8);
+    let ks = _jsr_g(s, 9);
+    let d = _jsr_g(s, 13);
+    w >= 64 && w <= 1048576 && mt >= 1 && mt <= w && wl >= 0 && wl <= w
+        && rs >= 0 && rs <= wl && ks >= 0 && ks <= wl
+        && d >= 0 && d <= 64 && bytes_len(s) >= 224 + w + 1
+}
+
+// Records the first error only; idx is a window index.
+fn _jsr_fail(s: var Bytes, code: Int, idx: Int) {
+    if _jsr_g(s, 4) == 0 {
+        _jsr_p(s, 4, code);
+        let abs = _jsr_g(s, 6) + idx;
+        _jsr_p(s, 5, abs);
+        _jsr_p(s, 16, -1);
+    }
+}
+
+// A new reader. window 64 to 1,048,576 bytes of unconsumed input; max_token 1 to window, the longest string or number
+// token in raw bytes (a number needs one more byte of look-ahead, so its limit is at most window - 1). A bad argument
+// gives a reader that is already in error 9.
+// core: id=std.jsonstream.jsr_new cost=O1 alloc=yes syscalls=0 hot=none
+fn jsr_new(window: Int, max_token: Int, multi: Bool): Bytes {
+    let ok = window >= 64 && window <= 1048576 && max_token >= 1 && max_token <= window;
+    var w = 64;
+    var mt = 64;
+    if ok {
+        w = window;
+        mt = max_token;
+    }
+    var s = bytes_new(224 + w + 1);
+    _jsr_p(s, 0, w);
+    _jsr_p(s, 1, mt);
+    if multi {
+        _jsr_p(s, 2, 1);
+    }
+    _jsr_p(s, 17, if mt < w - 1 { mt } else { w - 1 });
+    _jsr_p(s, 18, 307001);
+    if !ok {
+        _jsr_fail(s, 9, 0);
+    }
+    s
+}
+
+// Copies up to n bytes of chunk from off into the window; answers how many it took (0 when the window is full, after
+// jsr_end, after an error, or for n 0). A bad off or n is error 9.
+// core: id=std.jsonstream.jsr_feed cost=On alloc=no syscalls=0 hot=none
+fn jsr_feed(s: var Bytes, chunk: borrow Bytes, off: Int, n: Int): Int {
+    if !_jsr_ok(s) || _jsr_g(s, 4) != 0 {
+        return 0;
+    }
+    let cl = bytes_len(chunk);
+    if off < 0 || n < 0 || off > cl || n > cl - off {
+        let at = _jsr_g(s, 7);
+        _jsr_fail(s, 9, at);
+        return 0;
+    }
+    if _jsr_g(s, 3) != 0 || n == 0 {
+        return 0;
+    }
+    let w = _jsr_g(s, 0);
+    var wl = _jsr_g(s, 8);
+    let ks = _jsr_g(s, 9);
+    if w - wl < n && ks > 0 {
+        // move the kept bytes to the front, eight at a time
+        let len = wl - ks;
+        var i = 0;
+        while i + 8 <= len {
+            bytes_put_be(s, 224 + i, 8, bytes_get_be(s, 224 + ks + i, 8));
+            i = i + 8;
+        }
+        while i < len {
+            bytes_put_be(s, 224 + i, 1, widen(bytes_get(s, 224 + ks + i)));
+            i = i + 1;
+        }
+        let rs0 = _jsr_g(s, 7) - ks;
+        let ts0 = _jsr_g(s, 10) - ks;
+        let te0 = _jsr_g(s, 11) - ks;
+        let base0 = _jsr_g(s, 6) + ks;
+        _jsr_p(s, 7, rs0);
+        _jsr_p(s, 10, ts0);
+        _jsr_p(s, 11, te0);
+        _jsr_p(s, 6, base0);
+        _jsr_p(s, 9, 0);
+        wl = len;
+    }
+    var take = n;
+    if w - wl < take {
+        take = w - wl;
+    }
+    if take > 0 {
+        bytes_copy(s, 224 + wl, chunk, off, take);
+        wl = wl + take;
+        bytes_put_be(s, 224 + wl, 1, 0);
+    }
+    _jsr_p(s, 8, wl);
+    take
+}
+
+// Says that no more input will come.
+// core: id=std.jsonstream.jsr_end cost=O1 alloc=no syscalls=0 hot=none
+fn jsr_end(s: var Bytes) {
+    if _jsr_ok(s) {
+        _jsr_p(s, 3, 1);
+    }
+}
+
+// The byte at window index i, or -1 when i is past the bytes fed.
+fn _jsr_at(s: borrow Bytes, i: Int): Int {
+    if i < _jsr_g(s, 8) {
+        widen(bytes_get(s, 224 + i))
+    } else {
+        -1
+    }
+}
+
+// The byte at window index j of a token that starts at ts: -1 when it has not arrived (error 2 when the input has
+// ended), -2 after an error (a byte at or past the token limit is error 7, whether or not it has arrived).
+fn _jsr_pk(s: var Bytes, j: Int, ts: Int): Int {
+    // the limit first: a token that has max_token bytes and is not closed can never be closed in time, whether or not
+    // byte j has arrived (when max_token equals the window it never can, and waiting for it would wait for ever)
+    if j - ts >= _jsr_g(s, 1) {
+        _jsr_fail(s, 7, j);
+        return -2;
+    }
+    let wl = _jsr_g(s, 8);
+    if j >= wl {
+        if _jsr_g(s, 3) != 0 {
+            _jsr_fail(s, 2, wl);
+            return -2;
+        }
+        return -1;
+    }
+    widen(bytes_get(s, 224 + j))
+}
+
+// The length of the \u escape whose backslash is at window index i (the u is known to follow): 6, or 12 for a high
+// surrogate and the \u escape of the low one that must follow it at once; -1 for more input needed, -2 after an error.
+// The same rules as _js_esc_len in std/json.cm, byte by byte, with error 4 at the first byte that cannot be part of a
+// valid escape: a bad hex digit, the second digit of a lone low surrogate (d then c to f), or the byte of the pair
+// after a high surrogate that is not the next byte of "\u", d, c to f and two hex digits (B-1016).
+fn _jsr_esc_len(s: var Bytes, i: Int, ts: Int): Int {
+    var cp = 0;
+    var k = 0;
+    while k < 4 {
+        let h = _jsr_pk(s, i + 2 + k, ts);
+        if h < 0 {
+            return h;
+        }
+        let v = tx_hex_val(h);
+        if v < 0 {
+            _jsr_fail(s, 4, i + 2 + k);
+            return -2;
+        }
+        cp = cp * 16 + v;
+        if k == 1 && cp >= 220 && cp <= 223 {
+            _jsr_fail(s, 4, i + 2 + k);
+            return -2;
+        }
+        k = k + 1;
+    }
+    if cp < 55296 || cp > 56319 {
+        return 6;
+    }
+    var j = 0;
+    while j < 6 {
+        let h = _jsr_pk(s, i + 6 + j, ts);
+        if h < 0 {
+            return h;
+        }
+        let v = tx_hex_val(h);
+        let ok = if j == 0 { h == 92 } else if j == 1 { h == 117 } else if j == 2 { h == 100 || h == 68 } else if j == 3 { v >= 12 } else { v >= 0 };
+        if !ok {
+            _jsr_fail(s, 4, i + 6 + j);
+            return -2;
+        }
+        j = j + 1;
+    }
+    12
+}
+
+// allow: too_deep reason="byte scanner for a string token; the escape and UTF-8 cases are one state machine and splitting would hide the transitions"
+// allow: too_complex reason="byte scanner for a string token; the escape and UTF-8 cases are one state machine and splitting would hide the transitions"
+// allow: too_long reason="byte scanner for a string token; the escape and UTF-8 cases are one state machine and splitting would hide the transitions"
+// End (one past the closing quote) of the string that starts at window index ts, -1 for more input needed, -2 after an
+// error. The same rules as js_str_end, checked byte by byte so the answer never depends on how the input was cut.
+fn _jsr_str_scan(s: var Bytes, ts: Int): Int {
+    var i = ts + 1;
+    while true {
+        let c = _jsr_pk(s, i, ts);
+        if c < 0 {
+            return c;
+        }
+        if c == 34 {
+            return i + 1;
+        }
+        if c < 32 {
+            _jsr_fail(s, 4, i);
+            return -2;
+        }
+        if c == 92 {
+            let e = _jsr_pk(s, i + 1, ts);
+            if e < 0 {
+                return e;
+            }
+            if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                i = i + 2;
+            } else if e == 117 {
+                let n = _jsr_esc_len(s, i, ts);
+                if n < 0 {
+                    return n;
+                }
+                i = i + n;
+            } else {
+                _jsr_fail(s, 4, i + 1);
+                return -2;
+            }
+        } else if c >= 128 {
+            // RFC 3629 Table 3-7: the lead byte fixes the length and the range of the second byte
+            var n = 0;
+            var lo = 128;
+            var hi = 191;
+            if c >= 194 && c <= 223 {
+                n = 2;
+            } else if c >= 224 && c <= 239 {
+                n = 3;
+                if c == 224 {
+                    lo = 160;
+                }
+                if c == 237 {
+                    hi = 159;
+                }
+            } else if c >= 240 && c <= 244 {
+                n = 4;
+                if c == 240 {
+                    lo = 144;
+                }
+                if c == 244 {
+                    hi = 143;
+                }
+            } else {
+                _jsr_fail(s, 5, i);
+                return -2;
+            }
+            var k = 1;
+            while k < n {
+                let ck = _jsr_pk(s, i + k, ts);
+                if ck < 0 {
+                    return ck;
+                }
+                if ck < lo || ck > hi {
+                    _jsr_fail(s, 5, i + k);
+                    return -2;
+                }
+                lo = 128;
+                hi = 191;
+                k = k + 1;
+            }
+            i = i + n;
+        } else {
+            i = i + 1;
+        }
+    }
+    -2
+}
+
+// More of a number is needed: -1, or error 2 when the input has ended.
+fn _jsr_more(s: var Bytes): Int {
+    if _jsr_g(s, 3) != 0 {
+        let wl = _jsr_g(s, 8);
+        _jsr_fail(s, 2, wl);
+        return -2;
+    }
+    -1
+}
+
+// Takes the byte at window index j into a number token that starts at ts; false (error 7) past the limit.
+fn _jsr_take(s: var Bytes, j: Int, ts: Int): Bool {
+    if j - ts >= _jsr_g(s, 17) {
+        _jsr_fail(s, 7, j);
+        return false;
+    }
+    true
+}
+
+// Index after the digits that start at window index j0 (the first digit is already known to be there); the number of
+// bytes fed when the digits run to the end of them (so more may follow), -2 after an error.
+fn _jsr_digits(s: var Bytes, j0: Int, ts: Int): Int {
+    var j = j0;
+    while true {
+        let c = _jsr_at(s, j);
+        if c < 48 || c > 57 {
+            return j;
+        }
+        if !_jsr_take(s, j, ts) {
+            return -2;
+        }
+        j = j + 1;
+    }
+    -2
+}
+
+// allow: too_complex reason="number token scanner: sign, leading zero, fraction and exponent stages share the cursor"
+// allow: too_long reason="number token scanner: sign, leading zero, fraction and exponent stages share the cursor"
+// End of the number token that starts at window index ts: -1 for more input needed, -2 after an error. A number ends at
+// the first byte that cannot continue it, so it is complete only when that byte (or the end of input) has arrived.
+fn _jsr_num_scan(s: var Bytes, ts: Int): Int {
+    var j = ts;
+    if _jsr_at(s, j) == 45 {
+        j = j + 1;
+    }
+    var c = _jsr_at(s, j);
+    if c < 0 {
+        return _jsr_more(s);
+    }
+    if c == 48 {
+        if !_jsr_take(s, j, ts) {
+            return -2;
+        }
+        j = j + 1;
+        c = _jsr_at(s, j);
+        if c >= 48 && c <= 57 {
+            _jsr_fail(s, 3, j);
+            return -2;
+        }
+    } else if c >= 49 && c <= 57 {
+        j = _jsr_digits(s, j, ts);
+        if j < 0 {
+            return j;
+        }
+    } else {
+        _jsr_fail(s, 3, j);
+        return -2;
+    }
+    // j is one past the integer part
+    c = _jsr_at(s, j);
+    if c == 46 {
+        if !_jsr_take(s, j, ts) {
+            return -2;
+        }
+        j = j + 1;
+        c = _jsr_at(s, j);
+        if c < 0 {
+            return _jsr_more(s);
+        }
+        if c < 48 || c > 57 {
+            _jsr_fail(s, 3, j);
+            return -2;
+        }
+        j = _jsr_digits(s, j, ts);
+        if j < 0 {
+            return j;
+        }
+        c = _jsr_at(s, j);
+    }
+    if c == 101 || c == 69 {
+        if !_jsr_take(s, j, ts) {
+            return -2;
+        }
+        j = j + 1;
+        c = _jsr_at(s, j);
+        if c == 43 || c == 45 {
+            if !_jsr_take(s, j, ts) {
+                return -2;
+            }
+            j = j + 1;
+            c = _jsr_at(s, j);
+        }
+        if c < 0 {
+            return _jsr_more(s);
+        }
+        if c < 48 || c > 57 {
+            _jsr_fail(s, 3, j);
+            return -2;
+        }
+        j = _jsr_digits(s, j, ts);
+        if j < 0 {
+            return j;
+        }
+        c = _jsr_at(s, j);
+    }
+    if c < 0 && _jsr_g(s, 3) == 0 {
+        return -1;
+    }
+    j
+}
+
+// End of the literal of n bytes packed big-endian in w (true, false, null) at window index ts: -1 for more input
+// needed, -2 after an error (a wrong byte is error 1).
+fn _jsr_lit(s: var Bytes, ts: Int, w: Int, n: Int): Int {
+    var k = 0;
+    while k < n {
+        let c = _jsr_at(s, ts + k);
+        if c < 0 {
+            return _jsr_more(s);
+        }
+        if c != ((w >> (8 * (n - 1 - k))) & 255) {
+            _jsr_fail(s, 1, ts + k);
+            return -2;
+        }
+        k = k + 1;
+    }
+    ts + n
+}
+
+// Ends one event: remembers it and answers it.
+fn _jsr_emit(s: var Bytes, ev: Int): Int {
+    _jsr_p(s, 16, ev);
+    ev
+}
+
+// A scalar value or a key ended at window index e: the token stays in the window until the next jsr_next. touchy is
+// true for a number or literal, which must not touch the next top-level value.
+fn _jsr_scalar(s: var Bytes, ts: Int, e: Int, ev: Int, touchy: Bool): Int {
+    _jsr_p(s, 7, e);
+    _jsr_p(s, 10, ts);
+    _jsr_p(s, 11, e);
+    if ev == 5 {
+        _jsr_p(s, 12, 5);
+    } else if _jsr_g(s, 13) == 0 {
+        _jsr_p(s, 12, 7);
+        if _jsr_g(s, 2) != 0 {
+            _jsr_p(s, 14, 1);
+        }
+        if touchy {
+            _jsr_p(s, 15, 1);
+        }
+    } else {
+        _jsr_p(s, 12, 6);
+    }
+    _jsr_emit(s, ev)
+}
+
+// Reads the closing bracket (c is 93 or 125) at window index rs; the kind on the stack must match.
+fn _jsr_close(s: var Bytes, rs: Int, c: Int): Int {
+    let d = _jsr_g(s, 13);
+    let want = if c == 93 { 1 } else { 2 };
+    if d == 0 || widen(bytes_get(s, 160 + d - 1)) != want {
+        _jsr_fail(s, 1, rs);
+        return -1;
+    }
+    _jsr_p(s, 13, d - 1);
+    _jsr_p(s, 7, rs + 1);
+    if d == 1 {
+        _jsr_p(s, 12, 7);
+        if _jsr_g(s, 2) != 0 {
+            _jsr_p(s, 14, 1);
+        }
+    } else {
+        _jsr_p(s, 12, 6);
+    }
+    _jsr_emit(s, if c == 93 { 4 } else { 2 })
+}
+
+// allow: too_complex reason="value start dispatch: one branch per JSON value kind"
+// Starts the value whose first byte c is at window index rs.
+fn _jsr_value(s: var Bytes, rs: Int, c: Int): Int {
+    if c == 123 || c == 91 {
+        let d = _jsr_g(s, 13);
+        if d >= 64 {
+            _jsr_fail(s, 6, rs);
+            return -1;
+        }
+        bytes_put_be(s, 160 + d, 1, if c == 91 { 1 } else { 2 });
+        _jsr_p(s, 13, d + 1);
+        _jsr_p(s, 7, rs + 1);
+        _jsr_p(s, 12, if c == 91 { 2 } else { 3 });
+        return _jsr_emit(s, if c == 91 { 3 } else { 1 });
+    }
+    var e = -2;
+    var ev = 0;
+    var touchy = true;
+    if c == 34 {
+        e = _jsr_str_scan(s, rs);
+        ev = 6;
+        touchy = false;
+    } else if c == 45 || (c >= 48 && c <= 57) {
+        e = _jsr_num_scan(s, rs);
+        ev = 7;
+    } else if c == 116 {
+        e = _jsr_lit(s, rs, 1953658213, 4);
+        ev = 8;
+    } else if c == 102 {
+        e = _jsr_lit(s, rs, 439721161573, 5);
+        ev = 9;
+    } else if c == 110 {
+        e = _jsr_lit(s, rs, 1853189228, 4);
+        ev = 10;
+    } else {
+        _jsr_fail(s, 1, rs);
+        return -1;
+    }
+    if e == -1 {
+        return 0;
+    }
+    if e < 0 {
+        return -1;
+    }
+    _jsr_scalar(s, rs, e, ev, touchy)
+}
+
+// allow: too_complex reason="one step of the pull parser: a branch per phase of the grammar"
+// allow: too_long reason="one step of the pull parser: a branch per phase of the grammar"
+// One step: an event code, or -3 when only a separator was consumed and the step must run again.
+fn _jsr_step(s: var Bytes): Int {
+    var rs = _jsr_g(s, 7);
+    let wl = _jsr_g(s, 8);
+    let ph = _jsr_g(s, 12);
+    var skipped = false;
+    while rs < wl {
+        let w = widen(bytes_get(s, 224 + rs));
+        if w == 32 || w == 9 || w == 10 || w == 13 {
+            rs = rs + 1;
+            skipped = true;
+        } else {
+            break;
+        }
+    }
+    _jsr_p(s, 7, rs);
+    _jsr_p(s, 9, rs);
+    _jsr_p(s, 16, 0);
+    if skipped {
+        _jsr_p(s, 15, 0);
+    }
+    let c = _jsr_at(s, rs);
+    let ended = _jsr_g(s, 3) != 0;
+    let multi = _jsr_g(s, 2) != 0;
+    if ph == 7 {
+        if _jsr_g(s, 14) != 0 {
+            _jsr_p(s, 14, 0);
+            _jsr_p(s, 12, 0);
+            return _jsr_emit(s, 12);
+        }
+        if c < 0 {
+            if ended {
+                return _jsr_emit(s, 11);
+            }
+            return 0;
+        }
+        _jsr_fail(s, 8, rs);
+        return -1;
+    }
+    if c < 0 {
+        if ended {
+            if ph == 0 && multi {
+                return _jsr_emit(s, 11);
+            }
+            _jsr_fail(s, 2, wl);
+            return -1;
+        }
+        return 0;
+    }
+    if ph == 0 {
+        if _jsr_g(s, 15) != 0 {
+            _jsr_fail(s, 1, rs);
+            return -1;
+        }
+        return _jsr_value(s, rs, c);
+    }
+    if ph == 1 {
+        return _jsr_value(s, rs, c);
+    }
+    if ph == 2 {
+        if c == 93 {
+            return _jsr_close(s, rs, c);
+        }
+        return _jsr_value(s, rs, c);
+    }
+    if ph == 3 || ph == 4 {
+        if c == 125 && ph == 3 {
+            return _jsr_close(s, rs, c);
+        }
+        if c != 34 {
+            _jsr_fail(s, 1, rs);
+            return -1;
+        }
+        let e = _jsr_str_scan(s, rs);
+        if e == -1 {
+            return 0;
+        }
+        if e < 0 {
+            return -1;
+        }
+        return _jsr_scalar(s, rs, e, 5, false);
+    }
+    if ph == 5 {
+        if c != 58 {
+            _jsr_fail(s, 1, rs);
+            return -1;
+        }
+        _jsr_p(s, 7, rs + 1);
+        _jsr_p(s, 12, 1);
+        return -3;
+    }
+    // phase 6: a comma or the closing bracket of the container on top of the stack
+    if c == 93 || c == 125 {
+        return _jsr_close(s, rs, c);
+    }
+    if c == 44 {
+        let d = _jsr_g(s, 13);
+        _jsr_p(s, 7, rs + 1);
+        let top = widen(bytes_get(s, 160 + d - 1));
+        _jsr_p(s, 12, if top == 1 { 1 } else { 4 });
+        return -3;
+    }
+    _jsr_fail(s, 1, rs);
+    -1
+}
+
+// The next event (see the header), or -1 after an error. A token of the event (KEY, STRING, NUMBER) can be read until
+// the next call of jsr_next or jsr_feed that needs room.
+// core: id=std.jsonstream.jsr_next cost=On alloc=no syscalls=0 hot=none
+fn jsr_next(s: var Bytes): Int {
+    if !_jsr_ok(s) || _jsr_g(s, 4) != 0 {
+        return -1;
+    }
+    while true {
+        let r = _jsr_step(s);
+        if r != -3 {
+            return r;
+        }
+    }
+    -1
+}
+
+// The last event answered by jsr_next (0 after NEED_MORE, -1 after an error).
+// core: id=std.jsonstream.jsr_kind cost=O1 alloc=no syscalls=0 hot=none
+fn jsr_kind(s: borrow Bytes): Int {
+    if !_jsr_ok(s) {
+        return -1;
+    }
+    let k = _jsr_g(s, 16);
+    if k > 100 {
+        -1
+    } else {
+        k
+    }
+}
+
+// True when the reader was made with multi true (several top-level values), whatever its error state.
+// core: id=std.jsonstream.jsr_multi cost=O1 alloc=no syscalls=0 hot=none
+fn jsr_multi(s: borrow Bytes): Bool {
+    _jsr_ok(s) && _jsr_g(s, 2) == 1
+}
+
+// Nesting depth now (the number of open objects and arrays).
+// core: id=std.jsonstream.jsr_depth cost=O1 alloc=no syscalls=0 hot=none
+fn jsr_depth(s: borrow Bytes): Int {
+    if !_jsr_ok(s) {
+        return 0;
+    }
+    _jsr_g(s, 13)
+}
+
+// The error code (0 when none).
+// core: id=std.jsonstream.jsr_err cost=O1 alloc=no syscalls=0 hot=none
+fn jsr_err(s: borrow Bytes): Int {
+    if !_jsr_ok(s) {
+        return 9;
+    }
+    _jsr_g(s, 4)
+}
+
+// The absolute offset of the first byte that made the stream invalid, or of the next unread byte when there is no error.
+// core: id=std.jsonstream.jsr_offset cost=O1 alloc=no syscalls=0 hot=none
+fn jsr_offset(s: borrow Bytes): Int {
+    if !_jsr_ok(s) {
+        return 0;
+    }
+    if _jsr_g(s, 4) != 0 {
+        _jsr_g(s, 5)
+    } else {
+        _jsr_g(s, 6) + _jsr_g(s, 7)
+    }
+}
+
+// True when the last event holds a token (KEY, STRING or NUMBER).
+fn _jsr_has_tok(s: borrow Bytes): Bool {
+    let k = jsr_kind(s);
+    k == 5 || k == 6 || k == 7
+}
+
+fn _jsr_tok_ok(s: borrow Bytes): Bool {
+    let ts = _jsr_g(s, 10);
+    let te = _jsr_g(s, 11);
+    ts >= 0 && te >= ts && te <= _jsr_g(s, 8)
+}
+
+// Appends the unescaped UTF-8 text of the last KEY or STRING to out; false (out unchanged) for any other event and for
+// a string with a lone surrogate escape (js_str_into rules; the scanner already refuses such a string, B-1016).
+// core: id=std.jsonstream.jsr_str_into cost=On alloc=bounded syscalls=0 hot=none
+fn jsr_str_into(s: borrow Bytes, out: var Bytes): Bool {
+    let k = jsr_kind(s);
+    if (k != 5 && k != 6) || !_jsr_tok_ok(s) {
+        return false;
+    }
+    js_str_into(s, 224 + _jsr_g(s, 10), out)
+}
+
+// Appends the raw bytes of the last KEY, STRING or NUMBER token (a string keeps its quotes and escapes); false for any
+// other event.
+// core: id=std.jsonstream.jsr_raw_into cost=On alloc=no syscalls=0 hot=none
+fn jsr_raw_into(s: borrow Bytes, out: var Bytes): Bool {
+    if !_jsr_has_tok(s) || !_jsr_tok_ok(s) {
+        return false;
+    }
+    let a = _jsr_g(s, 10);
+    bytes_push_copy(out, s, 224 + a, _jsr_g(s, 11) - a);
+    true
+}
+
+// The last NUMBER as an Int (js_int_at rules: None for a fraction, an exponent or an overflow, and for any other event).
+// core: id=std.jsonstream.jsr_int cost=On alloc=no syscalls=0 hot=none
+fn jsr_int(s: borrow Bytes): Option[Int] {
+    if jsr_kind(s) != 7 || !_jsr_tok_ok(s) {
+        return None;
+    }
+    js_int_at(s, 224 + _jsr_g(s, 10))
+}
+
+// The last NUMBER as a Float (the value js_float_at gives for the same text; None for any other event). The token is
+// parsed in place: js_float_at would look at the byte after the token, which here is window data and not a delimiter.
+// core: id=std.jsonstream.jsr_float cost=On alloc=no syscalls=0 hot=none
+fn jsr_float(s: borrow Bytes): Option[Float] {
+    if jsr_kind(s) != 7 || !_jsr_tok_ok(s) {
+        return None;
+    }
+    let a = _jsr_g(s, 10);
+    bytes_parse_float(s, 224 + a, _jsr_g(s, 11) - a)
+}

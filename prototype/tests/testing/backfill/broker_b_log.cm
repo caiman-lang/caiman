@@ -1,0 +1,411 @@
+// Backfill tests (lane 048, builder brokerB): new-form units for the pure log functions of broker/broker.cm
+// (batch_at, last_delta, batches_ok, the dense index ix_*, scan, do_plan). Expected values come from each function's
+// documented behaviour and the checks in its body, not from running it.
+import broker.broker;
+
+// ---------- test helpers (prefixed brokerB_ so they cannot clash with broker.cm names) ----------
+
+// One record batch of `total` bytes (61 is the minimum: header only). `field` is the batchLength written at p+8,
+// `delta` the lastOffsetDelta at p+23, `attrs` at p+21, `magic` at p+16. The CRC-32C is computed over the whole
+// buffer from p+21 to its end, then `crc_xor` is added to it (0 for a valid CRC).
+// The record count is written as delta + 1 (as in a valid batch). The payload after the header is filled with byte 90.
+fn brokerB_mk(base: Int, total: Int, field: Int, delta: Int, attrs: Int, magic: Int, crc_xor: Int): Bytes {
+    var b = bytes_new(total);
+    bytes_put_be(b, 0, 8, base);
+    bytes_put_be(b, 8, 4, field);
+    bytes_put_be(b, 16, 1, magic);
+    bytes_put_be(b, 21, 2, attrs);
+    bytes_put_be(b, 23, 4, delta);
+    bytes_put_be(b, 57, 4, delta + 1);
+    var i = 61;
+    while i < total {
+        bytes_put_be(b, i, 1, 90);
+        i = i + 1;
+    }
+    let c = widen(crc32c(b, 21, total - 21)) + crc_xor;
+    bytes_put_be(b, 17, 4, c);
+    b
+}
+
+// A valid batch of base offset `base`, `count` records (lastOffsetDelta count-1) and `size` payload bytes.
+fn brokerB_ok(base: Int, count: Int, size: Int): Bytes {
+    brokerB_mk(base, 61 + size, 49 + size, count - 1, 0, 2, 0)
+}
+
+// The bytes of a then b.
+fn brokerB_cat(a: borrow Bytes, b: borrow Bytes): Bytes {
+    var v = bytes_with_cap(bytes_len(a) + bytes_len(b));
+    bytes_push_copy(v, a, 0, bytes_len(a));
+    bytes_push_copy(v, b, 0, bytes_len(b));
+    v
+}
+
+// The first k bytes of b.
+fn brokerB_head(b: borrow Bytes, k: Int): Bytes {
+    var v = bytes_with_cap(k);
+    bytes_push_copy(v, b, 0, k);
+    v
+}
+
+// k zero bytes (not a batch: its length field is 0).
+fn brokerB_junk(k: Int): Bytes {
+    bytes_new(k)
+}
+
+// k tiny valid batches with base offsets 0, 1, ..., k-1 (one record, no payload, 61 bytes each).
+fn brokerB_run(k: Int): Bytes {
+    var v = bytes_with_cap(61 * k);
+    var i = 0;
+    while i < k {
+        let one = brokerB_ok(i, 1, 0);
+        bytes_push_copy(v, one, 0, 61);
+        i = i + 1;
+    }
+    v
+}
+
+// The byte length of an index (a Scan field read through a borrow; bytes_len on the field itself is E1401).
+fn brokerB_ixlen(ix: borrow Bytes): Int {
+    bytes_len(ix)
+}
+
+// do_plan with an empty unused buffer, as a Fetch passes it.
+fn brokerB_plan(ix: borrow Bytes, off: Int, maxb: Int, next: Int): Reply {
+    do_plan(ix, off, maxb, next, bytes_new(0))
+}
+
+// The shared fixture for ix_find and do_plan: batches with bases 0 (3 records, 61 bytes), 3 (2 records, 71 bytes)
+// and 5 (1 record, 61 bytes). Entries at file positions 0, 61, 132; segment end 193; next offset 6.
+fn brokerB_fixture(): Bytes {
+    brokerB_cat(brokerB_cat(brokerB_ok(0, 3, 0), brokerB_ok(3, 2, 10)), brokerB_ok(5, 1, 0))
+}
+
+// ---------- batch_at ----------
+
+examples batch_at {
+    (brokerB_ok(0, 1, 0), 0, 61) => 61;
+    (brokerB_ok(0, 1, 10), 0, 71) => 71;
+    (brokerB_ok(0, 1, 10), 0, 70) => -1;
+    (brokerB_ok(0, 1, 10), 0, 11) => -1;
+    (brokerB_ok(0, 1, 0), 0, 0) => -1;
+    (brokerB_mk(0, 61, 48, 0, 0, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 0, 2, 0), 0, 61) => 61;
+    (brokerB_mk(0, 62, 50, 0, 0, 2, 0), 0, 62) => 62;
+    (brokerB_mk(0, 61, 50, 0, 0, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 0, 0, 0, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 0, 1, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 0, 3, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 0, 2, 1), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 1, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 4, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 7, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 0, 8, 2, 0), 0, 61) => 61;
+    (brokerB_mk(0, 61, 49, 0, 16, 2, 0), 0, 61) => 61;
+    (brokerB_mk(0, 61, 49, 2147483647, 0, 2, 0), 0, 61) => 61;
+    (brokerB_mk(0, 61, 49, 2147483648, 0, 2, 0), 0, 61) => -1;
+    (brokerB_mk(0, 61, 49, 4294967295, 0, 2, 0), 0, 61) => -1;
+}
+
+test "batch_at finds a batch at an offset and returns its total, not the buffer length" {
+    let b = brokerB_ok(0, 1, 0);
+    check batch_at(b, 0, 61) == 61;
+    let pre = brokerB_cat(brokerB_junk(10), b);
+    check batch_at(pre, 10, 71) == 61;
+    check batch_at(pre, 10, 70) == -1;
+    let big = brokerB_ok(7, 3, 20);
+    check batch_at(big, 0, 81) == 81;
+    check batch_at(big, 0, 80) == -1;
+}
+
+test "batch_at: a change to any byte under the CRC (payload or header) fails the batch" {
+    var b = brokerB_ok(0, 1, 10);
+    check batch_at(b, 0, 71) == 71;
+    bytes_put_be(b, 70, 1, 0);
+    check batch_at(b, 0, 71) == -1;
+    var h = brokerB_ok(0, 1, 0);
+    bytes_put_be(h, 60, 1, 91);
+    check batch_at(h, 0, 61) == -1;
+    var k = brokerB_ok(0, 1, 0);
+    bytes_put_be(k, 57, 4, 2);
+    check batch_at(k, 0, 61) == -1;
+}
+
+test "batch_at: length field edges, and a batch with bytes after it" {
+    check batch_at(brokerB_mk(0, 61, 48, 0, 0, 2, 0), 0, 61) == -1;
+    check batch_at(brokerB_mk(0, 61, 49, 0, 0, 2, 0), 0, 61) == 61;
+    check batch_at(brokerB_mk(0, 62, 50, 0, 0, 2, 0), 0, 62) == 62;
+    check batch_at(brokerB_mk(0, 61, 50, 0, 0, 2, 0), 0, 61) == -1;
+    check batch_at(brokerB_mk(0, 62, 49, 0, 0, 2, 0), 0, 62) == -1;
+    check batch_at(brokerB_cat(brokerB_ok(0, 1, 0), brokerB_junk(5)), 0, 66) == 61;
+}
+
+// ---------- last_delta ----------
+
+examples last_delta {
+    (brokerB_ok(0, 1, 0), 0) => 0;
+    (brokerB_ok(0, 3, 0), 0) => 2;
+    (brokerB_ok(0, 3, 10), 0) => 2;
+    (brokerB_cat(brokerB_junk(10), brokerB_ok(0, 4, 0)), 10) => 3;
+    (brokerB_mk(0, 61, 49, 2147483647, 0, 2, 0), 0) => 2147483647;
+    (brokerB_mk(0, 61, 49, 2147483648, 0, 2, 0), 0) => 2147483648;
+}
+
+// ---------- batches_ok ----------
+
+test "batches_ok: empty, one, two, and the tail that is not a whole batch" {
+    check batches_ok(brokerB_junk(0));
+    let one = brokerB_ok(0, 1, 0);
+    check batches_ok(one);
+    let two = brokerB_cat(one, brokerB_ok(1, 2, 5));
+    check batches_ok(two);
+    check !batches_ok(brokerB_cat(one, brokerB_junk(5)));
+    check !batches_ok(brokerB_cat(one, brokerB_junk(12)));
+    let torn = brokerB_cat(one, brokerB_head(brokerB_ok(1, 2, 5), 30));
+    check !batches_ok(torn);
+    check batches_ok(brokerB_head(two, 61));
+    check !batches_ok(brokerB_head(two, 126));
+    check bytes_len(two) == 127;
+    check !batches_ok(brokerB_head(one, 60));
+}
+
+test "batches_ok: a bad CRC in any batch fails the whole buffer; base offsets are not checked" {
+    let bad = brokerB_cat(brokerB_mk(0, 61, 49, 0, 0, 2, 1), brokerB_ok(1, 1, 0));
+    check !batches_ok(bad);
+    let bad2 = brokerB_cat(brokerB_ok(0, 1, 0), brokerB_mk(1, 61, 49, 0, 0, 2, 1));
+    check !batches_ok(bad2);
+    check batches_ok(brokerB_ok(5, 1, 0));
+    check batches_ok(brokerB_cat(brokerB_ok(0, 1, 0), brokerB_ok(9, 1, 0)));
+}
+
+// ---------- ix_new, ix_count, ix_end, ix_find, ix_pos, ix_stop ----------
+
+test "ix_new is an empty index of the fixed size" {
+    var ix = ix_new();
+    check ix_count(ix) == 0;
+    check ix_end(ix) == 0;
+    check bytes_len(ix) == 24 + 16 * 256;
+    check ix_find(ix, 0) == 0 - 1;
+    check ix_find(ix, 5) == 0 - 1;
+}
+
+test "ix_find on the fixture: before first, on each entry, between, after last" {
+    let d = brokerB_fixture();
+    let sc = scan(d, bytes_len(d));
+    check sc.next == 6;
+    check sc.pos == 193;
+    check ix_count(sc.ix) == 3;
+    check ix_end(sc.ix) == 193;
+    check ix_find(sc.ix, 0 - 1) == 0 - 1;
+    check ix_find(sc.ix, 0) == 0;
+    check ix_find(sc.ix, 1) == 0;
+    check ix_find(sc.ix, 2) == 0;
+    check ix_find(sc.ix, 3) == 1;
+    check ix_find(sc.ix, 4) == 1;
+    check ix_find(sc.ix, 5) == 2;
+    check ix_find(sc.ix, 6) == 2;
+    check ix_find(sc.ix, 1000) == 2;
+}
+
+test "ix_find: an index whose first base is above 0 gives -1 below it" {
+    var ix = ix_new();
+    bytes_put_be(ix, 0, 8, 1);
+    bytes_put_be(ix, 16, 8, 10);
+    bytes_put_be(ix, 24, 8, 5);
+    bytes_put_be(ix, 32, 8, 0);
+    check ix_find(ix, 4) == 0 - 1;
+    check ix_find(ix, 5) == 0;
+    check ix_find(ix, 9) == 0;
+    check ix_pos(ix, 0) == 0;
+    check ix_stop(ix, 0) == 10;
+}
+
+test "ix_pos and ix_stop: each entry's position, the next entry's position, and the segment end for the last" {
+    let d = brokerB_fixture();
+    let sc = scan(d, bytes_len(d));
+    check ix_pos(sc.ix, 0) == 0;
+    check ix_pos(sc.ix, 1) == 61;
+    check ix_pos(sc.ix, 2) == 132;
+    check ix_stop(sc.ix, 0) == 61;
+    check ix_stop(sc.ix, 1) == 132;
+    check ix_stop(sc.ix, 2) == 193;
+    check ix_stop(sc.ix, 2) == ix_end(sc.ix);
+}
+
+// ---------- scan ----------
+
+test "scan of an empty buffer and of a buffer that does not start at offset 0" {
+    let e = brokerB_junk(0);
+    let s0 = scan(e, 0);
+    check s0.next == 0;
+    check s0.pos == 0;
+    check ix_count(s0.ix) == 0;
+    check ix_end(s0.ix) == 0;
+    let s1 = scan(brokerB_ok(1, 1, 0), 61);
+    check s1.next == 0;
+    check s1.pos == 0;
+    check ix_count(s1.ix) == 0;
+}
+
+test "scan of two back-to-back batches indexes both" {
+    let d = brokerB_cat(brokerB_ok(0, 3, 0), brokerB_ok(3, 2, 10));
+    let n = bytes_len(d);
+    check n == 132;
+    let sc = scan(d, n);
+    check sc.next == 5;
+    check sc.pos == 132;
+    check ix_count(sc.ix) == 2;
+    check ix_pos(sc.ix, 0) == 0;
+    check ix_pos(sc.ix, 1) == 61;
+    check ix_stop(sc.ix, 0) == 61;
+    check ix_stop(sc.ix, 1) == 132;
+    check ix_end(sc.ix) == 132;
+    check ix_find(sc.ix, 4) == 1;
+}
+
+test "scan stops at the first bad batch: torn tail, trailing garbage, bad CRC, base gap, short n" {
+    let a = brokerB_ok(0, 3, 0);
+    let b2 = brokerB_ok(3, 2, 10);
+    let torn = brokerB_cat(a, brokerB_head(b2, 30));
+    let st = scan(torn, bytes_len(torn));
+    check st.next == 3 && st.pos == 61 && ix_count(st.ix) == 1;
+
+    let garbage = brokerB_cat(a, brokerB_junk(5));
+    let sg = scan(garbage, bytes_len(garbage));
+    check sg.next == 3 && sg.pos == 61 && ix_count(sg.ix) == 1;
+
+    let crc_bad = brokerB_cat(a, brokerB_mk(3, 71, 60, 1, 0, 2, 1));
+    let sc = scan(crc_bad, bytes_len(crc_bad));
+    check sc.next == 3 && sc.pos == 61 && ix_count(sc.ix) == 1;
+
+    let gap = brokerB_cat(a, brokerB_ok(4, 2, 10));
+    let sgap = scan(gap, bytes_len(gap));
+    check sgap.next == 3 && sgap.pos == 61 && ix_count(sgap.ix) == 1;
+
+    let first_bad = brokerB_cat(brokerB_mk(0, 61, 49, 0, 0, 2, 1), b2);
+    let sf = scan(first_bad, bytes_len(first_bad));
+    check sf.next == 0 && sf.pos == 0 && ix_count(sf.ix) == 0;
+
+    let sn = scan(brokerB_cat(a, b2), 61);
+    check sn.next == 3 && sn.pos == 61 && ix_count(sn.ix) == 1;
+    let sn2 = scan(brokerB_cat(a, b2), 60);
+    check sn2.next == 0 && sn2.pos == 0 && ix_count(sn2.ix) == 0;
+}
+
+test "scan: a batch whose base offset is not the next offset ends the scan, the first one may be any batch" {
+    let d = brokerB_cat(brokerB_ok(0, 1, 0), brokerB_ok(2, 1, 0));
+    let s = scan(d, bytes_len(d));
+    check s.next == 1 && s.pos == 61 && ix_count(s.ix) == 1;
+}
+
+test "scan grows the index past 256 entries, and not at exactly 256" {
+    let s256 = scan(brokerB_run(256), 256 * 61);
+    check ix_count(s256.ix) == 256;
+    check brokerB_ixlen(s256.ix) == 24 + 16 * 256;
+    check ix_end(s256.ix) == 256 * 61;
+
+    let s257 = scan(brokerB_run(257), 257 * 61);
+    check s257.next == 257;
+    check ix_count(s257.ix) == 257;
+    check brokerB_ixlen(s257.ix) == 24 + 16 * 768;
+    check ix_pos(s257.ix, 256) == 256 * 61;
+    check ix_find(s257.ix, 256) == 256;
+
+    let big = brokerB_run(300);
+    let s300 = scan(big, bytes_len(big));
+    check s300.next == 300;
+    check s300.pos == 18300;
+    check ix_count(s300.ix) == 300;
+    check ix_find(s300.ix, 299) == 299;
+    check ix_find(s300.ix, 256) == 256;
+    check ix_find(s300.ix, 255) == 255;
+    check ix_find(s300.ix, 300) == 299;
+    check ix_pos(s300.ix, 255) == 255 * 61;
+    check ix_pos(s300.ix, 256) == 256 * 61;
+    check ix_pos(s300.ix, 299) == 299 * 61;
+    check ix_stop(s300.ix, 255) == 256 * 61;
+    check ix_stop(s300.ix, 299) == 18300;
+    check ix_end(s300.ix) == 18300;
+}
+
+// ---------- do_plan ----------
+
+test "do_plan: out of range offsets and the next offset answer no data" {
+    let d = brokerB_fixture();
+    let sc = scan(d, bytes_len(d));
+    let rneg = brokerB_plan(sc.ix, 0 - 1, 1000, 6);
+    check rneg.err == 1 && rneg.base == 0 - 1 && rneg.hw == 6 && rneg.n == 0;
+    let rpast = brokerB_plan(sc.ix, 7, 1000, 6);
+    check rpast.err == 1 && rpast.base == 0 - 1 && rpast.hw == 6 && rpast.n == 0;
+    let rnext = brokerB_plan(sc.ix, 6, 1000, 6);
+    check rnext.err == 0 && rnext.base == 0 - 1 && rnext.hw == 6 && rnext.n == 0;
+}
+
+test "do_plan: an empty log answers only offset 0 (the next offset)" {
+    let e = scan(brokerB_junk(0), 0);
+    let r0 = brokerB_plan(e.ix, 0, 100, 0);
+    check r0.err == 0 && r0.base == 0 - 1 && r0.n == 0;
+    let r1 = brokerB_plan(e.ix, 1, 100, 0);
+    check r1.err == 1 && r1.base == 0 - 1;
+}
+
+test "do_plan: an offset below next but before the first entry answers no data" {
+    var ix = ix_new();
+    bytes_put_be(ix, 0, 8, 1);
+    bytes_put_be(ix, 16, 8, 10);
+    bytes_put_be(ix, 24, 8, 5);
+    bytes_put_be(ix, 32, 8, 0);
+    let r = brokerB_plan(ix, 4, 100, 10);
+    check r.err == 0 && r.base == 0 - 1 && r.n == 0 && r.hw == 10;
+    let r2 = brokerB_plan(ix, 5, 100, 10);
+    check r2.err == 0 && r2.base == 0 && r2.n == 10;
+}
+
+test "do_plan: the window takes whole batches; the first batch is always returned" {
+    let d = brokerB_fixture();
+    let sc = scan(d, bytes_len(d));
+    let all = brokerB_plan(sc.ix, 0, 1000, 6);
+    check all.err == 0 && all.base == 0 && all.n == 193 && all.hw == 6;
+    let one = brokerB_plan(sc.ix, 0, 0, 6);
+    check one.base == 0 && one.n == 61;
+    let just = brokerB_plan(sc.ix, 0, 61, 6);
+    check just.base == 0 && just.n == 61;
+    let two = brokerB_plan(sc.ix, 0, 131, 6);
+    check two.base == 0 && two.n == 61;
+    let fits2 = brokerB_plan(sc.ix, 0, 132, 6);
+    check fits2.base == 0 && fits2.n == 132;
+    let inmid = brokerB_plan(sc.ix, 1, 1000, 6);
+    check inmid.base == 0 && inmid.n == 193;
+}
+
+test "do_plan: an offset inside a batch starts at that batch" {
+    let d = brokerB_fixture();
+    let sc = scan(d, bytes_len(d));
+    let at2 = brokerB_plan(sc.ix, 2, 1000, 6);
+    check at2.base == 0 && at2.n == 193;
+    let at3 = brokerB_plan(sc.ix, 3, 1000, 6);
+    check at3.base == 61 && at3.n == 132;
+    let at4 = brokerB_plan(sc.ix, 4, 1000, 6);
+    check at4.base == 61 && at4.n == 132;
+    let at4small = brokerB_plan(sc.ix, 4, 70, 6);
+    check at4small.base == 61 && at4small.n == 71;
+    let at5 = brokerB_plan(sc.ix, 5, 1000, 6);
+    check at5.base == 132 && at5.n == 61;
+    let at5zero = brokerB_plan(sc.ix, 5, 0, 6);
+    check at5zero.base == 132 && at5zero.n == 61;
+}
+
+test "do_plan returns the request's unused buffer in data" {
+    let d = brokerB_fixture();
+    let sc = scan(d, bytes_len(d));
+    let r = do_plan(sc.ix, 0, 1000, 6, brokerB_junk(7));
+    check bytes_len(take_data(r)) == 7;
+}
+
+test "do_plan on a 257-entry index: the window search stays correct past the first doubling" {
+    let big = brokerB_run(257);
+    let s = scan(big, bytes_len(big));
+    let r = brokerB_plan(s.ix, 250, 61 * 5, 257);
+    check r.base == 250 * 61 && r.n == 5 * 61;
+    let rlast = brokerB_plan(s.ix, 256, 1000, 257);
+    check rlast.base == 256 * 61 && rlast.n == 61;
+}

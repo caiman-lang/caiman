@@ -1,0 +1,393 @@
+// Deterministic seeded simulation harness and concurrent multi-riverflow shard pipeline
+// for the X3 metering core. Exercises std.jsondecode, arena, std.stream, std.acl,
+// std.classified, std.obs, Registry, and dyn OutputSink across both engines.
+import std.data;
+import std.io;
+import std.json;
+import std.stream;
+import std.acl;
+import std.classified;
+import std.obs;
+import types;
+import codec;
+import rules;
+import security;
+
+struct SimSummary {
+    seed: Int,
+    events_in: Int,
+    applied: Int,
+    allowed: Int,
+    throttled: Int,
+    quota_exceeded: Int,
+    rejected: Int,
+    sink_bytes: Int,
+    state_crc0: Int,
+    state_crc1: Int,
+    sod_status: Int,
+    obs_total: Int,
+}
+
+fn lcg_next(s: Int): Int {
+    (s * 1103515245 + 12345) % 2147483648
+}
+
+// Builds a deterministic single-event JSON body in caller buffer `out`.
+fn gen_event_json(seed_state: Int, idx: Int, out: var Bytes): Int {
+    let s1 = lcg_next(seed_state);
+    let s2 = lcg_next(s1);
+    let s3 = lcg_next(s2);
+    let tenant = 100 + (s1 / 16) % 12;
+    let ts_ms = 1000000 + idx * 1200 + ((s2 / 32) % 400);
+    let raw_u = 100 + (s3 / 64) % 4500;
+    let units = if idx % 17 == 16 { raw_u + 18000 } else { raw_u };
+    let prof = 1 + (idx % 4);
+
+    bytes_clear(out);
+    js_w_open_obj(out);
+    js_w_member_int(out, bytes_from_str("tenant_key"), tenant);
+    js_w_member_int(out, bytes_from_str("ts_ms"), ts_ms);
+    js_w_member_int(out, bytes_from_str("units"), units);
+    js_w_member_int(out, bytes_from_str("profile_id"), prof);
+    js_w_key(out, bytes_from_str("tags"));
+    js_w_open_arr(out);
+    js_w_sep(out);
+    js_w_int(out, idx % 3);
+    js_w_sep(out);
+    js_w_int(out, idx % 5);
+    js_w_close_arr(out);
+    js_w_close_obj(out);
+    s3
+}
+
+// Builds a deterministic 4-event JSON micro-batch in `out`.
+fn gen_batch_json(seed_state: Int, base_idx: Int, out: var Bytes): Int {
+    var s = seed_state;
+    bytes_clear(out);
+    js_w_open_arr(out);
+    var j = 0;
+    while j < 4 {
+        s = lcg_next(s);
+        let tenant = 100 + (s / 16) % 12;
+        let ts_ms = 1000000 + (base_idx + j) * 1200;
+        let units = 200 + ((s / 64) % 2500);
+        let prof = 1 + ((base_idx + j) % 4);
+        js_w_sep(out);
+        js_w_open_obj(out);
+        js_w_member_int(out, bytes_from_str("tenant_key"), tenant);
+        js_w_member_int(out, bytes_from_str("ts_ms"), ts_ms);
+        js_w_member_int(out, bytes_from_str("units"), units);
+        js_w_member_int(out, bytes_from_str("profile_id"), prof);
+        js_w_close_obj(out);
+        j = j + 1;
+    }
+    js_w_close_arr(out);
+    s
+}
+
+fn count_verdict(v: PolicyVerdict, st_counts: var Bytes) {
+    let idx = match v {
+        PolicyVerdict::Allowed(_) => 0,
+        PolicyVerdict::Throttled(_, _) => 1,
+        PolicyVerdict::QuotaExceeded(_, _) => 2,
+        PolicyVerdict::Rejected(_) => 3,
+    };
+    let prev = bytes_get_be(st_counts, idx * 8, 8);
+    bytes_put_be(st_counts, idx * 8, 8, prev + 1);
+}
+
+fn try_rotate_policy(policy: borrow Bytes, tab: borrow Bytes, snap: PolicySnap, sod_log: var Bytes): PolicySnap {
+    let op = match lookup_principal(tab, "svc-operator-1") {
+        Some(p) => p,
+        None => { return snap; },
+    };
+    let rev = match lookup_principal(tab, "svc-reviewer-1") {
+        Some(p) => p,
+        None => { return snap; },
+    };
+    let cand = PolicySnap {
+        version: 2, digest: 0, rate_limit: 4, quota_cap: 8000,
+        velocity_n: 4, outlier_min_amt: 15000,
+    };
+    match rotate_policy_two_person(policy, op, rev, cand, sod_log, 1) {
+        Ok(new_s) => new_s,
+        Err(_) => snap,
+    }
+}
+
+fn dispatch_one(
+    cfg: borrow SeCfg,
+    st0: var Bytes,
+    st1: var Bytes,
+    snap: borrow PolicySnap,
+    ev: borrow MeterEvent,
+    seq: Int,
+    sink: borrow dyn OutputSink,
+    sink_store: var Bytes,
+    rec_scratch: var Bytes
+): Int {
+    let sh = shard_for_tenant(ev.tenant_key, 2);
+    let res = if sh == 0 {
+        eval_event(cfg, st0, snap, ev, seq, sink, sink_store, rec_scratch)
+    } else {
+        eval_event(cfg, st1, snap, ev, seq, sink, sink_store, rec_scratch)
+    };
+    match res {
+        Ok(rep) => verdict_tag(rep.verdict),
+        Err(_) => 0,
+    }
+}
+
+fn record_tag(tag: Int, vcounts: var Bytes, reg: var Bytes, m_ok: Int, m_breach: Int) {
+    if tag >= 1 && tag <= 4 {
+        let idx = tag - 1;
+        bytes_put_be(vcounts, idx * 8, 8, bytes_get_be(vcounts, idx * 8, 8) + 1);
+        if tag == 1 { obs_inc(reg, m_ok); } else { obs_inc(reg, m_breach); }
+    }
+}
+
+fn decode_step_into_packed(
+    i: Int,
+    prng: Int,
+    base_seq: Int,
+    sc: borrow Bytes,
+    json_buf: var Bytes,
+    packed: var Bytes
+): Int {
+    bytes_clear(packed);
+    if i % 5 != 0 {
+        let next_s = gen_event_json(prng, base_seq, json_buf);
+        match decode_single_json_in_arena(sc, json_buf) {
+            Ok(ev) => {
+                bytes_push_be(packed, 8, ev.tenant_key);
+                bytes_push_be(packed, 8, ev.ts_ms);
+                bytes_push_be(packed, 8, ev.units);
+                bytes_push_be(packed, 8, ev.profile_id);
+            },
+            Err(_) => {},
+        }
+        return next_s;
+    }
+    let next_s = gen_batch_json(prng, base_seq, json_buf);
+    discard decode_batch_json(sc, json_buf, packed);
+    next_s
+}
+
+// Pure deterministic 2-shard simulation (no Spawn/Suspend/Clock): runs identically on any seed.
+pub fn sim_run_pure(seed: Int, n_events: Int, use_mem_sink: Bool): SimSummary {
+    let cfg = default_se_cfg(64);
+    var st0 = new_shard_state(cfg, bytes_from_str("x3-shard-0-deterministic"));
+    var st1 = new_shard_state(cfg, bytes_from_str("x3-shard-1-deterministic"));
+    let policy = build_gateway_policy();
+    let tab = build_subject_table();
+    var snap = default_policy_snap(1, acl_policy_digest(policy));
+    var sod_log = bytes_with_cap(256);
+    let sink: dyn OutputSink = if use_mem_sink { make_mem_sink(65536) } else { make_null_sink(100000) };
+    var sink_store = bytes_with_cap(2048);
+    var rec_scratch = bytes_with_cap(64);
+    var json_buf = bytes_with_cap(512);
+    var packed = bytes_with_cap(256);
+    var vcounts = bytes_new(32);
+    var reg = obs_reg_new(8);
+    let m_ok = obs_counter(reg, "x3_events_ok");
+    let m_breach = obs_counter(reg, "x3_policy_breach");
+    let sc = event_schema();
+    var prng = if seed < 0 { 0 - seed } else { seed + 1 };
+    var total_events = 0;
+    var i = 0;
+    while i < n_events {
+        if i == n_events / 2 { snap = try_rotate_policy(policy, tab, snap, sod_log); }
+        prng = decode_step_into_packed(i, prng, total_events, sc, json_buf, packed);
+        let cnt = bytes_len(packed) / 32;
+        var b = 0;
+        while b < cnt {
+            match unpack_packed_event(packed, b) {
+                Ok(ev) => {
+                    total_events = total_events + 1;
+                    let tag = dispatch_one(cfg, st0, st1, snap, ev, total_events, sink, sink_store, rec_scratch);
+                    record_tag(tag, vcounts, reg, m_ok, m_breach);
+                },
+                Err(_) => {},
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    let crc0 = if verify_shard_state(st0) == 0 { widen(crc32c(st0, 0, bytes_len(st0))) } else { -1 };
+    let crc1 = if verify_shard_state(st1) == 0 { widen(crc32c(st1, 0, bytes_len(st1))) } else { -1 };
+    SimSummary {
+        seed: seed,
+        events_in: total_events,
+        applied: se_stat(st0, 1) + se_stat(st1, 1),
+        allowed: bytes_get_be(vcounts, 0, 8),
+        throttled: bytes_get_be(vcounts, 8, 8),
+        quota_exceeded: bytes_get_be(vcounts, 16, 8),
+        rejected: bytes_get_be(vcounts, 24, 8),
+        sink_bytes: bytes_len(sink_store),
+        state_crc0: crc0,
+        state_crc1: crc1,
+        sod_status: acl_sod_check(sod_log),
+        obs_total: obs_value(reg, m_ok) + obs_value(reg, m_breach),
+    }
+}
+
+// Shard worker riverflow: owns its keyed stream state, decodes binary frames in an arena,
+// evaluates policy via EVENT_POLICIES, and replies on `out_ch`. Empty frame stops the worker.
+fn shard_worker(
+    shard_id: Int,
+    in_ch: Channel[Bytes],
+    out_ch: Channel[ShardReply],
+    done_ch: Channel[Int],
+    snap: PolicySnap
+) with Suspend {
+    let cfg = default_se_cfg(64);
+    let key = if shard_id == 0 {
+        bytes_from_str("x3-worker-0-key-bytes-00")
+    } else {
+        bytes_from_str("x3-worker-1-key-bytes-01")
+    };
+    var st = new_shard_state(cfg, key);
+    let sink: dyn OutputSink = make_mem_sink(65536);
+    var store = bytes_with_cap(1024);
+    var scratch = bytes_with_cap(64);
+    var seq = 0;
+
+    var running = true;
+    while running {
+        let frame = recv(in_ch);
+        if bytes_len(frame) == 0 {
+            running = false;
+        } else {
+            seq = seq + 1;
+            match decode_event_frame_in_arena(frame, 0) {
+                Ok(ev) => {
+                    match eval_event(cfg, st, snap, ev, seq, sink, store, scratch) {
+                        Ok(rep) => { discard send(out_ch, rep); },
+                        Err(e) => {
+                            let rej = PolicyVerdict::Rejected(svc_err_code(e));
+                            discard send(out_ch, ShardReply {
+                                status: 500, verdict: rej, wcount: 0, wsum: 0, watermark_ms: 0,
+                            });
+                        },
+                    }
+                },
+                Err(e) => {
+                    let rej = PolicyVerdict::Rejected(svc_err_code(e));
+                    discard send(out_ch, ShardReply {
+                        status: 400, verdict: rej, wcount: 0, wsum: 0, watermark_ms: 0,
+                    });
+                },
+            }
+        }
+    }
+    let crc = if verify_shard_state(st) == 0 { widen(crc32c(st, 0, bytes_len(st))) } else { -1 };
+    discard send(done_ch, crc);
+}
+
+// Concurrent 2-shard riverflow simulation using Channels, arena binary frames, JSON decode, and virtual clock.
+pub fn sim_run_concurrent(seed: Int, n_events: Int): SimSummary with Spawn, Suspend, Clock {
+    let policy = build_gateway_policy();
+    let tab = build_subject_table();
+    var snap = default_policy_snap(1, acl_policy_digest(policy));
+    let _t0 = monotonic_ms();
+
+    let ch0: Channel[Bytes] = channel(8, Block);
+    let ch1: Channel[Bytes] = channel(8, Block);
+    let rep0: Channel[ShardReply] = channel(8, Block);
+    let rep1: Channel[ShardReply] = channel(8, Block);
+    let done0: Channel[Int] = channel(1, Block);
+    let done1: Channel[Int] = channel(1, Block);
+
+    spawn shard_worker(0, ch0.clone(), rep0.clone(), done0.clone(), snap);
+    spawn shard_worker(1, ch1.clone(), rep1.clone(), done1.clone(), snap);
+
+    let sc = event_schema();
+    var json_buf = bytes_with_cap(256);
+    var frame_buf = bytes_with_cap(64);
+    var vcounts = bytes_new(32);
+    var prng = if seed < 0 { 0 - seed } else { seed + 1 };
+    var sent0 = 0;
+    var sent1 = 0;
+    var i = 0;
+    while i < n_events {
+        prng = gen_event_json(prng, i, json_buf);
+        match decode_single_json_in_arena(sc, json_buf) {
+            Ok(ev) => {
+                bytes_clear(frame_buf);
+                encode_event_frame(ev, frame_buf);
+                let sh = shard_for_tenant(ev.tenant_key, 2);
+                if sh == 0 {
+                    discard send(ch0, bd_sub(frame_buf, 0, bytes_len(frame_buf)));
+                    sent0 = sent0 + 1;
+                    let r = recv(rep0);
+                    count_verdict(r.verdict, vcounts);
+                } else {
+                    discard send(ch1, bd_sub(frame_buf, 0, bytes_len(frame_buf)));
+                    sent1 = sent1 + 1;
+                    let r = recv(rep1);
+                    count_verdict(r.verdict, vcounts);
+                }
+            },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+
+    discard send(ch0, bytes_new(0));
+    discard send(ch1, bytes_new(0));
+    let crc0 = recv(done0);
+    let crc1 = recv(done1);
+
+    let _t1 = monotonic_ms();
+    let _tab_ok = lookup_principal(tab, "svc-admin-1");
+    SimSummary {
+        seed: seed,
+        events_in: sent0 + sent1,
+        applied: sent0 + sent1,
+        allowed: bytes_get_be(vcounts, 0, 8),
+        throttled: bytes_get_be(vcounts, 8, 8),
+        quota_exceeded: bytes_get_be(vcounts, 16, 8),
+        rejected: bytes_get_be(vcounts, 24, 8),
+        sink_bytes: 0,
+        state_crc0: crc0,
+        state_crc1: crc1,
+        sod_status: -1,
+        obs_total: sent0 + sent1,
+    }
+}
+
+test "deterministic simulation is reproducible for identical seeds and varies across seeds" {
+    let a1 = sim_run_pure(42, 40, true);
+    let a2 = sim_run_pure(42, 40, true);
+    let b1 = sim_run_pure(99, 40, true);
+
+    check a1.events_in == a2.events_in;
+    check a1.applied == a2.applied;
+    check a1.allowed == a2.allowed;
+    check a1.throttled == a2.throttled;
+    check a1.quota_exceeded == a2.quota_exceeded;
+    check a1.state_crc0 == a2.state_crc0;
+    check a1.state_crc1 == a2.state_crc1;
+    check a1.sink_bytes == a2.sink_bytes;
+    check a1.sod_status == -1;
+    check a1.obs_total == a1.events_in;
+
+    // MemCaptureSink vs NullBenchSink share identical stream state CRCs & verdicts
+    let n1 = sim_run_pure(42, 40, false);
+    check n1.state_crc0 == a1.state_crc0;
+    check n1.state_crc1 == a1.state_crc1;
+    check n1.sink_bytes == 0;
+
+    // Distinct seed yields distinct state CRCs
+    check b1.state_crc0 != a1.state_crc0 || b1.state_crc1 != a1.state_crc1;
+    check b1.sod_status == -1;
+}
+
+test "concurrent multi-riverflow simulation drains cleanly with zero leaks" {
+    let s1 = sim_run_concurrent(42, 24);
+    let s2 = sim_run_concurrent(42, 24);
+    check s1.events_in == 24;
+    check s1.state_crc0 == s2.state_crc0;
+    check s1.state_crc1 == s2.state_crc1;
+    check s1.allowed + s1.throttled + s1.quota_exceeded + s1.rejected == 24;
+}

@@ -1,0 +1,505 @@
+import std.num;
+import layers;
+
+unique type MlnnBiEncoder {
+    cnn: MlnnCharCnn, ln1_g: Vec[Float], ln1_b: Vec[Float],
+    wq: Vec[Int], wk: Vec[Int], wv: Vec[Int], wo: Vec[Int],
+    ln2_g: Vec[Float], ln2_b: Vec[Float],
+    ffn_w1: Vec[Int], ffn_b1: Vec[Int], ffn_w2: Vec[Int], ffn_b2: Vec[Int],
+    attn_pool_w: Vec[Float],
+}
+
+fn _tr_valid_vec_sizes(w: borrow MlnnBiEncoder): Bool {
+    mlnn_cnn_shape_ok(w.cnn)
+        && vec_len(w.ln1_g) == 64 && vec_len(w.ln1_b) == 64
+        && vec_len(w.wq) == 4096 && vec_len(w.wk) == 4096
+        && vec_len(w.wv) == 4096 && vec_len(w.wo) == 4096
+        && vec_len(w.ln2_g) == 64 && vec_len(w.ln2_b) == 64
+        && vec_len(w.ffn_w1) == 2048 && vec_len(w.ffn_b1) == 32
+        && vec_len(w.ffn_w2) == 2048 && vec_len(w.ffn_b2) == 64
+        && vec_len(w.attn_pool_w) == 64
+}
+
+fn _tr_bounds_ok(w: borrow MlnnBiEncoder): Bool {
+    mlnn_cnn_bounds_ok(w.cnn)
+        && mlnn_all_i16(w.wq) && mlnn_all_i16(w.wk) && mlnn_all_i16(w.wv) && mlnn_all_i16(w.wo)
+        && mlnn_all_i16(w.ffn_w1) && mlnn_all_i32(w.ffn_b1)
+        && mlnn_all_i16(w.ffn_w2) && mlnn_all_i32(w.ffn_b2)
+}
+
+fn _tr_all_fin(v: borrow Vec[Float]): Bool {
+    var i = 0; while i < vec_len(v) { if v[i] - v[i] != 0.0 { return false; } i = i + 1; } true
+}
+
+fn _tr_fin_ok(w: borrow MlnnBiEncoder): Bool {
+    _tr_all_fin(w.ln1_g) && _tr_all_fin(w.ln1_b)
+        && _tr_all_fin(w.ln2_g) && _tr_all_fin(w.ln2_b)
+        && _tr_all_fin(w.attn_pool_w)
+}
+
+fn _tr_valid(w: borrow MlnnBiEncoder): Bool {
+    _tr_valid_vec_sizes(w) && _tr_bounds_ok(w) && _tr_fin_ok(w)
+}
+
+fn _tr_layernorm_tok(from_ffn: Bool, t: Int, g: borrow Vec[Float], b: borrow Vec[Float], ws: var MlnnWorkspace) {
+    let base = t * 64;
+    var mean = 0.0;
+    var d = 0;
+    while d < 64 {
+        let x = if from_ffn { ws.ffn_buf[base + d] } else { ws.tok_emb[base + d] };
+        mean = mean + x;
+        d = d + 1;
+    }
+    mean = mean / 64.0;
+    var vsum = 0.0;
+    d = 0;
+    while d < 64 {
+        let x = if from_ffn { ws.ffn_buf[base + d] } else { ws.tok_emb[base + d] };
+        let diff = x - mean;
+        vsum = vsum + diff * diff;
+        d = d + 1;
+    }
+    let inv_std = 1.0 / sqrt(vsum / 64.0 + 1e-5);
+    d = 0;
+    while d < 64 {
+        let x = if from_ffn { ws.ffn_buf[base + d] } else { ws.tok_emb[base + d] };
+        ws.ln_buf[base + d] = ((x - mean) * inv_std) * g[d] + b[d];
+        d = d + 1;
+    }
+}
+
+fn _tr_q_clamp(v: Float, lim: Float, lim_i: Int): Int {
+    if v - v != 0.0 { return 0; }
+    if v <= 0.0 - lim { return 0 - lim_i; }
+    if v >= lim { return lim_i; }
+    to_int(round(v))
+}
+
+fn _tr_quant_x(from_attn: Bool, off: Int, cols: Int, ws: var MlnnWorkspace) {
+    var i = 0; while i < cols {
+        let xv = if from_attn { ws.attn_out[off + i] } else { ws.ln_buf[off + i] };
+        ws.conv_buf[i] = _tr_q_clamp(xv * 64.0, 256.0, 256); i = i + 1;
+    }
+}
+
+fn _tr_matvec_qkv_pure(w: borrow Vec[Int], rows: Int, cols: Int, qkv_off: Int, ws: var MlnnWorkspace) {
+    var r = 0; while r < rows {
+        var acc = 0; var c = 0; while c < cols { acc = acc + w[r * cols + c] * ws.conv_buf[c]; c = c + 1; }
+        ws.qkv[qkv_off + r] = float(acc) / 8192.0; r = r + 1;
+    }
+}
+
+fn _tr_matvec_ffn_pure(w: borrow Vec[Int], rows: Int, cols: Int, ffn_off: Int, ws: var MlnnWorkspace) {
+    var r = 0; while r < rows {
+        var acc = 0; var c = 0; while c < cols { acc = acc + w[r * cols + c] * ws.conv_buf[c]; c = c + 1; }
+        ws.ffn_buf[ffn_off + r] = float(acc) / 8192.0; r = r + 1;
+    }
+}
+
+fn _tr_pack_i16(src: borrow Vec[Int], n: Int, dst: var Bytes) {
+    var i = 0; while i < n {
+        var v = src[i]; if v < -32768 { v = -32768; } if v > 32767 { v = 32767; }
+        bytes_put_be(dst, i * 2, 2, v & 65535); i = i + 1;
+    }
+}
+
+fn _tr_matvec_qkv_simd(w_be: borrow Bytes, x_be: borrow Bytes, out_be: var Bytes, rows: Int, qkv_off: Int, ws: var MlnnWorkspace) with Foreign[MlnnSimd] {
+    discard mlnn_matvec_i16_simd(w_be, x_be, rows, 64, out_be);
+    var r = 0;
+    while r < rows {
+        ws.qkv[qkv_off + r] = float(widen(bytes_get_i64(out_be, r * 8))) / 8192.0;
+        r = r + 1;
+    }
+}
+
+fn _tr_qkv_pure(w: borrow MlnnBiEncoder, ws: var MlnnWorkspace) {
+    var t = 0;
+    while t < ws.n_tokens {
+        _tr_layernorm_tok(false, t, w.ln1_g, w.ln1_b, ws);
+        _tr_quant_x(false, t * 64, 64, ws);
+        _tr_matvec_qkv_pure(w.wq, 64, 64, t * 192, ws);
+        _tr_matvec_qkv_pure(w.wk, 64, 64, t * 192 + 64, ws);
+        _tr_matvec_qkv_pure(w.wv, 64, 64, t * 192 + 128, ws);
+        t = t + 1;
+    }
+}
+
+fn _tr_qkv_simd(w: borrow MlnnBiEncoder, ws: var MlnnWorkspace) with Foreign[MlnnSimd] {
+    arena a {
+        var wq_be = bytes_new_in(a, 4096 * 2);
+        var wk_be = bytes_new_in(a, 4096 * 2);
+        var wv_be = bytes_new_in(a, 4096 * 2);
+        var x_be = bytes_new_in(a, 64 * 2);
+        var out_be = bytes_new_in(a, 64 * 8);
+        _tr_pack_i16(w.wq, 4096, wq_be);
+        _tr_pack_i16(w.wk, 4096, wk_be);
+        _tr_pack_i16(w.wv, 4096, wv_be);
+        var t = 0;
+        while t < ws.n_tokens {
+            _tr_layernorm_tok(false, t, w.ln1_g, w.ln1_b, ws);
+            _tr_quant_x(false, t * 64, 64, ws);
+            _tr_pack_i16(ws.conv_buf, 64, x_be);
+            _tr_matvec_qkv_simd(wq_be, x_be, out_be, 64, t * 192, ws);
+            _tr_matvec_qkv_simd(wk_be, x_be, out_be, 64, t * 192 + 64, ws);
+            _tr_matvec_qkv_simd(wv_be, x_be, out_be, 64, t * 192 + 128, ws);
+            t = t + 1;
+        }
+    }
+}
+
+fn _tr_head_attn_row(ws: var MlnnWorkspace, h: Int, qi: Int, nt: Int) {
+    let h_off = h * 16;
+    let a_base = h * 144 + qi * 12;
+    var mx = -1e30;
+    var kj = 0;
+    while kj < nt {
+        var dot = 0.0;
+        var d = 0;
+        while d < 16 {
+            dot = dot + ws.qkv[qi * 192 + h_off + d] * ws.qkv[kj * 192 + 64 + h_off + d];
+            d = d + 1;
+        }
+        let s = dot * 0.25;
+        ws.attn_scores[a_base + kj] = s;
+        if s > mx { mx = s; }
+        kj = kj + 1;
+    }
+    var denom = 0.0;
+    kj = 0;
+    while kj < nt {
+        let e = num_exp(ws.attn_scores[a_base + kj] - mx);
+        ws.attn_scores[a_base + kj] = e;
+        denom = denom + e;
+        kj = kj + 1;
+    }
+    kj = 0;
+    while kj < nt { ws.attn_scores[a_base + kj] = ws.attn_scores[a_base + kj] / denom; kj = kj + 1; }
+}
+
+fn _tr_head_value_row(ws: var MlnnWorkspace, h: Int, qi: Int, nt: Int) {
+    let h_off = h * 16;
+    let a_base = h * 144 + qi * 12;
+    var d = 0;
+    while d < 16 {
+        var sum = 0.0;
+        var kj = 0;
+        while kj < nt {
+            sum = sum + ws.attn_scores[a_base + kj] * ws.qkv[kj * 192 + 128 + h_off + d];
+            kj = kj + 1;
+        }
+        ws.attn_out[qi * 64 + h_off + d] = sum;
+        d = d + 1;
+    }
+}
+
+fn _tr_self_attn(ws: var MlnnWorkspace) {
+    let nt = ws.n_tokens;
+    var h = 0;
+    while h < 4 {
+        var qi = 0;
+        while qi < nt {
+            _tr_head_attn_row(ws, h, qi, nt);
+            _tr_head_value_row(ws, h, qi, nt);
+            qi = qi + 1;
+        }
+        h = h + 1;
+    }
+}
+
+fn _tr_ffn_tok_pure(w: borrow MlnnBiEncoder, t: Int, ws: var MlnnWorkspace) {
+    _tr_quant_x(true, t * 64, 64, ws);
+    _tr_matvec_ffn_pure(w.wo, 64, 64, t * 64, ws);
+    var d = 0;
+    while d < 64 { ws.ffn_buf[t * 64 + d] = ws.ffn_buf[t * 64 + d] + ws.tok_emb[t * 64 + d]; d = d + 1; }
+    _tr_layernorm_tok(true, t, w.ln2_g, w.ln2_b, ws);
+    _tr_quant_x(false, t * 64, 64, ws);
+    var r = 0;
+    while r < 32 {
+        var acc = w.ffn_b1[r];
+        var c = 0;
+        while c < 64 { acc = acc + w.ffn_w1[r * 64 + c] * ws.conv_buf[c]; c = c + 1; }
+        let hq = if w.cnn.use_gelu { _tr_q_clamp(mlnn_gelu(float(acc) / 8192.0) * 64.0, 256.0, 256) } else { mlnn_leaky_relu64_i32(acc) >> 7 };
+        ws.char_buf[r] = if hq < -256 { -256 } else if hq > 256 { 256 } else { hq };
+        r = r + 1;
+    }
+    r = 0;
+    while r < 64 {
+        var acc = w.ffn_b2[r];
+        var c = 0;
+        while c < 32 { acc = acc + w.ffn_w2[r * 32 + c] * ws.char_buf[c]; c = c + 1; }
+        ws.ffn_buf[t * 64 + r] = ws.ffn_buf[t * 64 + r] + float(acc) / 8192.0;
+        r = r + 1;
+    }
+}
+
+fn _tr_pool_and_quantize(w: borrow MlnnBiEncoder, ws: var MlnnWorkspace, out_i8x64: var Bytes) {
+    let nt = ws.n_tokens;
+    var mx = -1e30;
+    var t = 0;
+    while t < nt {
+        var s = 0.0;
+        var d = 0;
+        while d < 64 { s = s + ws.ffn_buf[t * 64 + d] * w.attn_pool_w[d]; d = d + 1; }
+        ws.pool_logits[t] = s;
+        if s > mx { mx = s; }
+        t = t + 1;
+    }
+    var denom = 0.0;
+    t = 0;
+    while t < nt {
+        let e = num_exp(ws.pool_logits[t] - mx);
+        ws.pool_logits[t] = e;
+        denom = denom + e;
+        t = t + 1;
+    }
+    var d = 0;
+    var norm2 = 1e-12;
+    while d < 64 {
+        var acc = 0.0;
+        t = 0;
+        while t < nt { acc = acc + (ws.pool_logits[t] / denom) * ws.ffn_buf[t * 64 + d]; t = t + 1; }
+        ws.pooled[d] = acc;
+        norm2 = norm2 + acc * acc;
+        d = d + 1;
+    }
+    let norm = sqrt(norm2);
+    d = 0;
+    while d < 64 {
+        let q = _tr_q_clamp(127.0 * (ws.pooled[d] / norm), 127.0, 127);
+        bytes_put_be(out_i8x64, d, 1, q & 255);
+        d = d + 1;
+    }
+}
+
+/// Shared post-QKV attention+FFN+pool+quantize helper for `std/mlnn/simd_scratch.cm` and `export.cm`.
+pub fn mlnn_tr_shape_ok(w: borrow MlnnBiEncoder): Bool { _tr_valid_vec_sizes(w) }
+pub fn mlnn_tr_bounds_ok(w: borrow MlnnBiEncoder): Bool { _tr_bounds_ok(w) }
+pub fn mlnn_tr_fin_ok(w: borrow MlnnBiEncoder): Bool { _tr_fin_ok(w) }
+pub fn mlnn_tr_valid(w: borrow MlnnBiEncoder): Bool { _tr_valid(w) }
+pub fn mlnn_tr_ln_tok(from_ffn: Bool, t: Int, g: borrow Vec[Float], b: borrow Vec[Float], ws: var MlnnWorkspace) { _tr_layernorm_tok(from_ffn, t, g, b, ws); }
+pub fn mlnn_tr_quant_x(from_attn: Bool, off: Int, cols: Int, ws: var MlnnWorkspace) { _tr_quant_x(from_attn, off, cols, ws); }
+pub fn mlnn_tr_finish_encode(weights: borrow MlnnBiEncoder, ws: var MlnnWorkspace, out_i8x64: var Bytes) {
+    _tr_self_attn(ws);
+    var t = 0;
+    while t < ws.n_tokens { _tr_ffn_tok_pure(weights, t, ws); t = t + 1; }
+    _tr_pool_and_quantize(weights, ws, out_i8x64);
+}
+
+/// Pure-Caiman 1-Block MHSA (d=64, 4x16-d, L<=12) + FFN + Attention Pooling + L2-norm + int8x64 quantization (0 heap allocs).
+pub fn mlnn_mhsa_1block_encode(weights: borrow MlnnBiEncoder, ws: var MlnnWorkspace, out_i8x64: var Bytes): Result[MlnnError, Unit] {
+    if bytes_len(out_i8x64) != 64 { return Err(MlnnError::BufferTooSmall); }
+    if ws.n_tokens < 1 || ws.n_tokens > 12 { return Err(MlnnError::EmptyInput); }
+    if !_tr_valid_vec_sizes(weights) { return Err(MlnnError::InvalidShape); }
+    if !_tr_bounds_ok(weights) { return Err(MlnnError::InvalidParam); }
+    if !_tr_fin_ok(weights) { return Err(MlnnError::NonFinite); }
+    _tr_qkv_pure(weights, ws);
+    mlnn_tr_finish_encode(weights, ws, out_i8x64);
+    Ok({})
+}
+
+/// SIMD-accelerated 1-Block MHSA encoder (bit-exact with mlnn_mhsa_1block_encode).
+pub fn mlnn_mhsa_1block_encode_simd(weights: borrow MlnnBiEncoder, ws: var MlnnWorkspace, out_i8x64: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnSimd] {
+    if bytes_len(out_i8x64) != 64 { return Err(MlnnError::BufferTooSmall); }
+    if ws.n_tokens < 1 || ws.n_tokens > 12 { return Err(MlnnError::EmptyInput); }
+    if !_tr_valid_vec_sizes(weights) { return Err(MlnnError::InvalidShape); }
+    if !_tr_bounds_ok(weights) { return Err(MlnnError::InvalidParam); }
+    if !_tr_fin_ok(weights) { return Err(MlnnError::NonFinite); }
+    _tr_qkv_simd(weights, ws);
+    mlnn_tr_finish_encode(weights, ws, out_i8x64);
+    Ok({})
+}
+
+unique type MlnnEncActs {
+    tok_ids: Vec[Int], tok_lens: Vec[Int], argmax_p: Vec[Int],
+    cnn_pre: Vec[Float], tok_emb: Vec[Float], ln1_out: Vec[Float], ln1_inv: Vec[Float],
+    qkv: Vec[Float], attn_p: Vec[Float], attn_out: Vec[Float], res1: Vec[Float],
+    ln2_out: Vec[Float], ln2_inv: Vec[Float], ffn_pre: Vec[Float], ffn_hid: Vec[Float],
+    res2: Vec[Float], pool_p: Vec[Float], raw_emb: Vec[Float], out_emb: Vec[Float],
+    norm: Float, n_tok: Int,
+}
+
+fn _te_zf(n: Int): Vec[Float] { var v: Vec[Float] = []; var i = 0; while i < n { vec_push(v, 0.0); i = i + 1; } v }
+fn _te_zi(n: Int): Vec[Int] { var v: Vec[Int] = []; var i = 0; while i < n { vec_push(v, 0); i = i + 1; } v }
+fn _te_rng(s: Int): Int {
+    var x = s & 4294967295; if x == 0 { x = 2463534242; }
+    x = x ^ ((x << 13) & 4294967295); x = x ^ (x >> 17); x = x ^ ((x << 5) & 4294967295);
+    if x == 0 { 2463534242 } else { x }
+}
+
+pub fn mlnn_enc_acts_new(): MlnnEncActs {
+    MlnnEncActs {
+        tok_ids: _te_zi(384), tok_lens: _te_zi(12), argmax_p: _te_zi(768),
+        cnn_pre: _te_zf(768), tok_emb: _te_zf(768), ln1_out: _te_zf(768), ln1_inv: _te_zf(12),
+        qkv: _te_zf(2304), attn_p: _te_zf(576), attn_out: _te_zf(768), res1: _te_zf(768),
+        ln2_out: _te_zf(768), ln2_inv: _te_zf(12), ffn_pre: _te_zf(384), ffn_hid: _te_zf(384),
+        res2: _te_zf(768), pool_p: _te_zf(12), raw_emb: _te_zf(64), out_emb: _te_zf(64), norm: 1.0, n_tok: 0,
+    }
+}
+
+fn _te_tok_drop(s: borrow Str, drop_p: Float, seed: Int, acts: var MlnnEncActs): Int {
+    let b = bytes_from_str(s); let n = bytes_len(b); var rng = _te_rng(seed); var nt = 0; var i = 0;
+    while i < n && nt < 12 {
+        while i < n { let c = widen(bytes_get(b, i)); if c != 32 && c != 9 && c != 10 && c != 13 { break; } i = i + 1; }
+        if i >= n { break; }
+        var len = 0;
+        while i < n {
+            let c = widen(bytes_get(b, i)); if c == 32 || c == 9 || c == 10 || c == 13 { break; }
+            rng = _te_rng(rng);
+            if len < 32 && (drop_p <= 0.0 || float(rng & 4294967295) / 4294967296.0 >= drop_p) {
+                let fc = if c >= 97 && c <= 122 { c - 32 } else { c };
+                acts.tok_ids[nt * 32 + len] = (fc ^ (fc >> 6)) & 63; len = len + 1;
+            }
+            i = i + 1;
+        }
+        if len > 0 { acts.tok_lens[nt] = len; nt = nt + 1; }
+    }
+    if nt == 0 && n > 0 {
+        var j = 0; while j < n {
+            let c0 = widen(bytes_get(b, j));
+            if c0 != 32 && c0 != 9 && c0 != 10 && c0 != 13 {
+                let fc0 = if c0 >= 97 && c0 <= 122 { c0 - 32 } else { c0 };
+                acts.tok_ids[0] = (fc0 ^ (fc0 >> 6)) & 63; acts.tok_lens[0] = 1; nt = 1; break;
+            }
+            j = j + 1;
+        }
+    }
+    acts.n_tok = nt; nt
+}
+
+fn _te_cnn_acc(th: borrow Vec[Float], acts: borrow MlnnEncActs, t: Int, f: Int, k: Int, p: Int): Float {
+    let wo = if k == 3 { 512 } else if k == 4 { 1040 } else { 1712 };
+    let co = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };
+    let tl = acts.tok_lens[t]; var acc = th[2552 + co + f]; var tap = 0;
+    while tap < k {
+        if p + tap < tl {
+            let cid = acts.tok_ids[t * 32 + p + tap]; var d = 0;
+            while d < 8 { acc = acc + th[wo + (f * k + tap) * 8 + d] * th[cid * 8 + d]; d = d + 1; }
+        }
+        tap = tap + 1;
+    }
+    acc
+}
+
+fn _te_cnn_bank(th: borrow Vec[Float], t: Int, k: Int, acts: var MlnnEncActs) {
+    let nf = if k == 3 { 22 } else { 21 }; let co = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };
+    let tl = acts.tok_lens[t]; let span = if tl >= k { tl - k + 1 } else { 1 }; var f = 0;
+    while f < nf {
+        var best = -1e30; var bp = 0; var p = 0;
+        while p < span { let acc = _te_cnn_acc(th, acts, t, f, k, p); if acc > best { best = acc; bp = p; } p = p + 1; }
+        acts.argmax_p[t * 64 + co + f] = bp; acts.cnn_pre[t * 64 + co + f] = best; acts.tok_emb[t * 64 + co + f] = mlnn_gelu(best); f = f + 1;
+    }
+}
+
+fn _te_ln(th: borrow Vec[Float], which: Int, nt: Int, acts: var MlnnEncActs) {
+    let go = if which == 1 { 2616 } else { 19128 }; var t = 0;
+    while t < nt {
+        let base = t * 64; var mu = 0.0; var d = 0;
+        while d < 64 { mu = mu + (if which == 1 { acts.tok_emb[base + d] } else { acts.res1[base + d] }); d = d + 1; }
+        mu = mu / 64.0; var vs = 0.0; d = 0;
+        while d < 64 { let x = if which == 1 { acts.tok_emb[base + d] } else { acts.res1[base + d] }; let df = x - mu; vs = vs + df * df; d = d + 1; }
+        let inv = 1.0 / sqrt(vs / 64.0 + 1e-5); if which == 1 { acts.ln1_inv[t] = inv; } else { acts.ln2_inv[t] = inv; }
+        d = 0; while d < 64 {
+            let x = if which == 1 { acts.tok_emb[base + d] } else { acts.res1[base + d] };
+            let y = ((x - mu) * inv) * th[go + d] + th[go + 64 + d];
+            if which == 1 { acts.ln1_out[base + d] = y; } else { acts.ln2_out[base + d] = y; } d = d + 1;
+        }
+        t = t + 1;
+    }
+}
+
+fn _te_attn_h(nt: Int, h: Int, acts: var MlnnEncActs) {
+    let ho = h * 16; var qi = 0;
+    while qi < nt {
+        let ab = h * 144 + qi * 12; var mx = -1e30; var kj = 0;
+        while kj < nt {
+            var dot = 0.0; var d = 0;
+            while d < 16 { dot = dot + acts.qkv[qi * 192 + ho + d] * acts.qkv[kj * 192 + 64 + ho + d]; d = d + 1; }
+            let s = dot * 0.25; acts.attn_p[ab + kj] = s; if s > mx { mx = s; } kj = kj + 1;
+        }
+        var den = 0.0; kj = 0; while kj < nt { let e = num_exp(acts.attn_p[ab + kj] - mx); acts.attn_p[ab + kj] = e; den = den + e; kj = kj + 1; }
+        kj = 0; while kj < nt { acts.attn_p[ab + kj] = acts.attn_p[ab + kj] / den; kj = kj + 1; }
+        var d = 0; while d < 16 {
+            var sm = 0.0; kj = 0; while kj < nt { sm = sm + acts.attn_p[ab + kj] * acts.qkv[kj * 192 + 128 + ho + d]; kj = kj + 1; }
+            acts.attn_out[qi * 64 + ho + d] = sm; d = d + 1;
+        }
+        qi = qi + 1;
+    }
+}
+
+pub fn mlnn_enc_fwd_acts(th: borrow Vec[Float], s: borrow Str, drop_p: Float, seed: Int, acts: var MlnnEncActs) {
+    let nt = _te_tok_drop(s, drop_p, seed, acts); var t = 0;
+    while t < nt { _te_cnn_bank(th, t, 3, acts); _te_cnn_bank(th, t, 4, acts); _te_cnn_bank(th, t, 5, acts); t = t + 1; }
+    _te_ln(th, 1, nt, acts); t = 0;
+    while t < nt {
+        var r = 0; while r < 64 {
+            var sq = 0.0; var sk = 0.0; var sv = 0.0; var c = 0;
+            while c < 64 { let x = acts.ln1_out[t * 64 + c]; sq = sq + th[2744 + r * 64 + c] * x; sk = sk + th[6840 + r * 64 + c] * x; sv = sv + th[10936 + r * 64 + c] * x; c = c + 1; }
+            acts.qkv[t * 192 + r] = sq; acts.qkv[t * 192 + 64 + r] = sk; acts.qkv[t * 192 + 128 + r] = sv; r = r + 1;
+        } t = t + 1;
+    }
+    var h = 0; while h < 4 { _te_attn_h(nt, h, acts); h = h + 1; }
+    t = 0; while t < nt {
+        var r = 0; while r < 64 {
+            var sm = 0.0; var c = 0; while c < 64 { sm = sm + th[15032 + r * 64 + c] * acts.attn_out[t * 64 + c]; c = c + 1; }
+            acts.res1[t * 64 + r] = sm + acts.tok_emb[t * 64 + r]; r = r + 1;
+        } t = t + 1;
+    }
+    _te_ln(th, 2, nt, acts); var mx = -1e30; t = 0;
+    while t < nt {
+        var r = 0; while r < 32 {
+            var sm = th[21304 + r]; var c = 0; while c < 64 { sm = sm + th[19256 + r * 64 + c] * acts.ln2_out[t * 64 + c]; c = c + 1; }
+            acts.ffn_pre[t * 32 + r] = sm; acts.ffn_hid[t * 32 + r] = mlnn_gelu(sm); r = r + 1;
+        }
+        var pl = 0.0; r = 0; while r < 64 {
+            var sm = th[23384 + r]; var c = 0; while c < 32 { sm = sm + th[21336 + r * 32 + c] * acts.ffn_hid[t * 32 + c]; c = c + 1; }
+            let rv = acts.res1[t * 64 + r] + sm; acts.res2[t * 64 + r] = rv; pl = pl + rv * th[23448 + r]; r = r + 1;
+        }
+        acts.pool_p[t] = pl; if pl > mx { mx = pl; } t = t + 1;
+    }
+    var den = 0.0; t = 0; while t < nt { let e = num_exp(acts.pool_p[t] - mx); acts.pool_p[t] = e; den = den + e; t = t + 1; }
+    t = 0; while t < nt { acts.pool_p[t] = acts.pool_p[t] / den; t = t + 1; }
+    var d = 0; var n2 = 1e-12;
+    while d < 64 { var acc = 0.0; t = 0; while t < nt { acc = acc + acts.pool_p[t] * acts.res2[t * 64 + d]; t = t + 1; } acts.raw_emb[d] = acc; n2 = n2 + acc * acc; d = d + 1; }
+    acts.norm = sqrt(n2); d = 0; while d < 64 { acts.out_emb[d] = acts.raw_emb[d] / acts.norm; d = d + 1; }
+}
+
+fn _tr_test_vec_f(n: Int, val: Float): Vec[Float] { var v: Vec[Float] = []; var i = 0; while i < n { vec_push(v, val); i = i + 1; } v }
+fn _tr_test_vec_i(n: Int, modv: Int, scale: Int): Vec[Int] { var v: Vec[Int] = []; var i = 0; while i < n { vec_push(v, ((i % modv) - modv / 2) * scale); i = i + 1; } v }
+
+fn _tr_test_enc(): MlnnBiEncoder {
+    let cnn = MlnnCharCnn {
+        char_emb: _tr_test_vec_i(512, 7, 16), conv3_w: _tr_test_vec_i(528, 5, 8), conv4_w: _tr_test_vec_i(672, 5, 6),
+        conv5_w: _tr_test_vec_i(840, 5, 4), conv_b: _tr_test_vec_i(64, 3, 16), use_gelu: false,
+    };
+    MlnnBiEncoder {
+        cnn: cnn, ln1_g: _tr_test_vec_f(64, 1.0), ln1_b: _tr_test_vec_f(64, 0.0),
+        wq: _tr_test_vec_i(4096, 9, 8), wk: _tr_test_vec_i(4096, 7, 8), wv: _tr_test_vec_i(4096, 5, 8), wo: _tr_test_vec_i(4096, 11, 6),
+        ln2_g: _tr_test_vec_f(64, 1.0), ln2_b: _tr_test_vec_f(64, 0.0),
+        ffn_w1: _tr_test_vec_i(2048, 7, 8), ffn_b1: _tr_test_vec_i(32, 3, 16),
+        ffn_w2: _tr_test_vec_i(2048, 9, 6), ffn_b2: _tr_test_vec_i(64, 3, 16), attn_pool_w: _tr_test_vec_f(64, 0.125),
+    }
+}
+
+fn _tr_bench_encode(iters: Int): Int {
+    let enc = _tr_test_enc(); var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { return -1; } };
+    let tok = bytes_from_str("alpha beta gamma"); var out = bytes_new(64); var i = 0;
+    while i < iters { discard mlnn_char_cnn_pool(tok, enc.cnn, ws); discard mlnn_mhsa_1block_encode(enc, ws, out); i = i + 1; }
+    widen(bytes_get_i8(out, 0))
+}
+
+bench _tr_bench_encode { (10) => -1; }
+
+test "transformer: pure vs simd mhsa 1-block int8x64 parity" {
+    let enc = _tr_test_enc();
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    let tok = bytes_from_str("alpha beta gamma delta");
+    var out_p = bytes_new(64);
+    var out_s = bytes_new(64);
+    check mlnn_char_cnn_pool(tok, enc.cnn, ws) is Ok(_);
+    check mlnn_mhsa_1block_encode(enc, ws, out_p) is Ok(_);
+    check mlnn_char_cnn_pool_simd(tok, enc.cnn, ws) is Ok(_);
+    check mlnn_mhsa_1block_encode_simd(enc, ws, out_s) is Ok(_);
+    check bytes_eq(out_p, 0, out_s, 0, 64);
+    var bad = bytes_new(32);
+    check mlnn_mhsa_1block_encode(enc, ws, bad) is Err(BufferTooSmall);
+}

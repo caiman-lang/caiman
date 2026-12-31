@@ -1,0 +1,174 @@
+// std/cspark/column_batch.cm: ColumnBatch v0 (CMCB0001) 64-byte-aligned big-endian slab.
+import std.data;
+import plan_proto;
+
+/// Magic number for CMCB0001.
+pub fn cb_magic(): Int { 4849606325303259185 }
+/// Number of rows in batch b.
+pub fn cb_rows(b: borrow Bytes): Int { if bytes_len(b) < 64 { 0 } else { widen(bytes_get_i64(b, 16)) } }
+/// Number of columns in batch b.
+pub fn cb_cols(b: borrow Bytes): Int { if bytes_len(b) < 64 { 0 } else { widen(bytes_get_i64(b, 24)) } }
+/// Flags word (bit 0 = 1 big-endian).
+pub fn cb_flags(b: borrow Bytes): Int { if bytes_len(b) < 64 { 0 } else { widen(bytes_get_i64(b, 40)) } }
+/// Type tag (1..7) of column col.
+pub fn cb_col_type(b: borrow Bytes, col: Int): Int { widen(bytes_get_i64(b, 64 + col * 32)) }
+/// Validity bitmap offset of column col (0 if non-nullable).
+pub fn cb_validity_off(b: borrow Bytes, col: Int): Int { widen(bytes_get_i64(b, 64 + col * 32 + 8)) }
+/// Offsets buffer offset of column col (0 unless UTF8).
+pub fn cb_offsets_off(b: borrow Bytes, col: Int): Int { widen(bytes_get_i64(b, 64 + col * 32 + 16)) }
+/// Values buffer offset of column col.
+pub fn cb_values_off(b: borrow Bytes, col: Int): Int { widen(bytes_get_i64(b, 64 + col * 32 + 24)) }
+
+/// Checks CMCB0001 magic, header size, flags, and 64-byte alignment.
+pub fn cb_valid_magic(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n < 64 || widen(bytes_get_i64(b, 0)) != 4849606325303259185 { return false; }
+    let c = widen(bytes_get_i64(b, 24));
+    c >= 0 && n >= 64 + 32 * c && (widen(bytes_get_i64(b, 40)) & 1) != 0
+}
+
+/// Allocates a 64-byte aligned CMCB0001 slab sized for max_rows of schema.
+pub fn cb_new(schema: borrow Schema, max_rows: Int): Bytes {
+    let c = csp_schema_len(schema);
+    let mr = if max_rows < 1 { 1 } else { max_rows };
+    let hdr_end = ((64 + 32 * c + 63) / 64) * 64;
+    var cur = hdr_end;
+    var j = 0;
+    while j < c {
+        if schema.nullables[j] { cur = cur + (((mr + 7) / 8 + 63) / 64) * 64; }
+        let tag = match schema.types[j] { ColType::INT64 => 1, ColType::BOOL => 2, ColType::UTF8 => 3, ColType::DATE32 => 4, ColType::TIMESTAMP_MS => 5, ColType::DECIMAL64 => 6, ColType::FLOAT64 => 7 };
+        if tag == 3 { cur = cur + (((mr + 1) * 4 + 63) / 64) * 64; }
+        let vb = if tag == 2 { (mr + 7) / 8 } else if tag == 4 { mr * 4 } else if tag == 3 { mr * 64 } else { mr * 8 };
+        cur = cur + ((vb + 63) / 64) * 64;
+        j = j + 1;
+    }
+    var b = bytes_new(cur);
+    bytes_put_be(b, 0, 8, 4849606325303259185); bytes_put_be(b, 8, 8, schema.schema_version);
+    bytes_put_be(b, 24, 8, c); bytes_put_be(b, 32, 8, hdr_end); bytes_put_be(b, 40, 8, 1);
+    var pos = hdr_end;
+    j = 0;
+    while j < c {
+        let dir = 64 + j * 32; let tag = match schema.types[j] { ColType::INT64 => 1, ColType::BOOL => 2, ColType::UTF8 => 3, ColType::DATE32 => 4, ColType::TIMESTAMP_MS => 5, ColType::DECIMAL64 => 6, ColType::FLOAT64 => 7 };
+        var vo = 0; if schema.nullables[j] { vo = pos; pos = pos + (((mr + 7) / 8 + 63) / 64) * 64; }
+        var oo = 0; if tag == 3 { oo = pos; pos = pos + (((mr + 1) * 4 + 63) / 64) * 64; }
+        let doff = pos;
+        let vb = if tag == 2 { (mr + 7) / 8 } else if tag == 4 { mr * 4 } else if tag == 3 { mr * 64 } else { mr * 8 };
+        pos = pos + ((vb + 63) / 64) * 64;
+        bytes_put_be(b, dir, 8, tag); bytes_put_be(b, dir + 8, 8, vo);
+        bytes_put_be(b, dir + 16, 8, oo); bytes_put_be(b, dir + 24, 8, doff);
+        j = j + 1;
+    }
+    b
+}
+
+/// Resets batch row count and cursors in O(1) without reallocating.
+pub fn cb_clear(b: var Bytes) {
+    if bytes_len(b) >= 64 {
+        let c = widen(bytes_get_i64(b, 24));
+        bytes_put_be(b, 16, 8, 0);
+        bytes_put_be(b, 32, 8, ((64 + 32 * c + 63) / 64) * 64);
+        var j = 0;
+        while j < c {
+            let oo = cb_offsets_off(b, j);
+            if oo > 0 { bytes_put_be(b, oo, 4, 0); }
+            j = j + 1;
+        }
+    }
+}
+
+/// Returns true if row is null in column col.
+pub fn cb_is_null(b: borrow Bytes, col: Int, row: Int): Bool {
+    let vo = cb_validity_off(b, col);
+    if vo == 0 { return false; }
+    ((widen(bytes_get(b, vo + row / 8)) >> (row % 8)) & 1) == 0
+}
+
+/// Marks row as null (is_null=true) or valid (is_null=false) in Arrow LSB-first order.
+pub fn cb_set_null(b: var Bytes, col: Int, row: Int, is_null: Bool) {
+    let vo = cb_validity_off(b, col);
+    if vo > 0 {
+        let at = vo + row / 8; let bit = 1 << (row % 8);
+        let cur = if row % 8 == 0 { 0 } else { widen(bytes_get(b, at)) };
+        bytes_put_be(b, at, 1, if is_null { cur & (255 ^ bit) } else { cur | bit });
+    }
+}
+
+/// Reads 64-bit signed value (INT64, DECIMAL64, TIMESTAMP_MS).
+pub fn cb_get_i64(b: borrow Bytes, col: Int, row: Int): Int { widen(bytes_get_i64(b, cb_values_off(b, col) + row * 8)) }
+/// Writes 64-bit signed value (INT64, DECIMAL64, TIMESTAMP_MS).
+pub fn cb_set_i64(b: var Bytes, col: Int, row: Int, v: Int) { let off = cb_values_off(b, col) + row * 8; bytes_put_be(b, off, 8, v); }
+/// Reads 64-bit IEEE-754 FLOAT64 value.
+pub fn cb_get_f64(b: borrow Bytes, col: Int, row: Int): Float { float_from_bits(widen(bytes_get_i64(b, cb_values_off(b, col) + row * 8))) }
+/// Writes 64-bit IEEE-754 FLOAT64 value.
+pub fn cb_set_f64(b: var Bytes, col: Int, row: Int, v: Float) { let off = cb_values_off(b, col) + row * 8; bytes_put_be(b, off, 8, float_bits(v)); }
+/// Reads 32-bit signed DATE32 value.
+pub fn cb_get_date32(b: borrow Bytes, col: Int, row: Int): Int { widen(bytes_get_i32(b, cb_values_off(b, col) + row * 4)) }
+/// Writes 32-bit signed DATE32 value.
+pub fn cb_set_date32(b: var Bytes, col: Int, row: Int, v: Int) { let off = cb_values_off(b, col) + row * 4; bytes_put_be(b, off, 4, v & 4294967295); }
+
+/// Reads bit-packed BOOL value at row.
+pub fn cb_get_bool(b: borrow Bytes, col: Int, row: Int): Bool { ((widen(bytes_get(b, cb_values_off(b, col) + row / 8)) >> (row % 8)) & 1) != 0 }
+/// Writes bit-packed BOOL value at row.
+pub fn cb_set_bool(b: var Bytes, col: Int, row: Int, v: Bool) {
+    let at = cb_values_off(b, col) + row / 8; let bit = 1 << (row % 8);
+    let cur = if row % 8 == 0 { 0 } else { widen(bytes_get(b, at)) };
+    bytes_put_be(b, at, 1, if v { cur | bit } else { cur & (255 ^ bit) });
+}
+
+/// Absolute byte offset in b where UTF8 row data begins.
+pub fn cb_utf8_off(b: borrow Bytes, col: Int, row: Int): Int { cb_values_off(b, col) + bytes_get_be(b, cb_offsets_off(b, col) + row * 4, 4) }
+/// Byte length of UTF8 row value.
+pub fn cb_utf8_len(b: borrow Bytes, col: Int, row: Int): Int { let oo = cb_offsets_off(b, col); bytes_get_be(b, oo + (row + 1) * 4, 4) - bytes_get_be(b, oo + row * 4, 4) }
+
+/// Appends UTF8 bytes for row; false when column data region is full.
+pub fn cb_push_utf8(b: var Bytes, col: Int, row: Int, src: borrow Bytes, off: Int, len: Int): Bool {
+    let c = cb_cols(b);
+    let end_lim = if col + 1 >= c { bytes_len(b) } else {
+        let vo2 = cb_validity_off(b, col + 1);
+        if vo2 > 0 { vo2 } else { let oo2 = cb_offsets_off(b, col + 1); if oo2 > 0 { oo2 } else { cb_values_off(b, col + 1) } }
+    };
+    let oo = cb_offsets_off(b, col); let vo = cb_values_off(b, col);
+    let start = bytes_get_be(b, oo + row * 4, 4);
+    if vo + start + len > end_lim { return false; }
+    if len > 0 { bytes_copy(b, vo + start, src, off, len); }
+    bytes_put_be(b, oo + (row + 1) * 4, 4, start + len);
+    true
+}
+
+/// Sets active row count on batch b.
+pub fn cb_set_rows(b: var Bytes, rows: Int) { bytes_put_be(b, 16, 8, rows); bytes_put_be(b, 32, 8, bytes_len(b)); }
+
+/// Packs src into dst as a compact 64-byte-aligned CMCB0001 slab (recycled via bytes_clear).
+pub fn cb_pack(src: borrow Bytes, dst: var Bytes): Bool {
+    if !cb_valid_magic(src) { return false; }
+    let rows = cb_rows(src); let c = cb_cols(src); let hdr_end = ((64 + 32 * c + 63) / 64) * 64;
+    bytes_clear(dst);
+    bytes_push_be(dst, 8, 4849606325303259185); bytes_push_be(dst, 8, widen(bytes_get_i64(src, 8)));
+    bytes_push_be(dst, 8, rows); bytes_push_be(dst, 8, c); bytes_push_be(dst, 8, 0); bytes_push_be(dst, 8, 1);
+    var z = 0; while z < hdr_end - 48 { bytes_push_be(dst, 1, 0); z = z + 1; }
+    var j = 0;
+    while j < c {
+        let dir = 64 + j * 32; let tag = cb_col_type(src, j);
+        let svo = cb_validity_off(src, j); let soo = cb_offsets_off(src, j); let sdo = cb_values_off(src, j);
+        var dvo = 0;
+        if svo > 0 {
+            dvo = bytes_len(dst); let vb = (rows + 7) / 8; bytes_push_copy(dst, src, svo, vb);
+            z = (((vb + 63) / 64) * 64) - vb; while z > 0 { bytes_push_be(dst, 1, 0); z = z - 1; }
+        }
+        var doo = 0; var ulen = 0;
+        if soo > 0 {
+            doo = bytes_len(dst); let ob = (rows + 1) * 4; ulen = bytes_get_be(src, soo + rows * 4, 4);
+            bytes_push_copy(dst, src, soo, ob);
+            z = (((ob + 63) / 64) * 64) - ob; while z > 0 { bytes_push_be(dst, 1, 0); z = z - 1; }
+        }
+        let ddo = bytes_len(dst);
+        let db = if tag == 3 { ulen } else if tag == 2 { (rows + 7) / 8 } else if tag == 4 { rows * 4 } else { rows * 8 };
+        if db > 0 { bytes_push_copy(dst, src, sdo, db); }
+        z = (((db + 63) / 64) * 64) - db; while z > 0 { bytes_push_be(dst, 1, 0); z = z - 1; }
+        bytes_put_be(dst, dir, 8, tag); bytes_put_be(dst, dir + 8, 8, dvo);
+        bytes_put_be(dst, dir + 16, 8, doo); bytes_put_be(dst, dir + 24, 8, ddo);
+        j = j + 1;
+    }
+    bytes_put_be(dst, 32, 8, bytes_len(dst));
+    true
+}

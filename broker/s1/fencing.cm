@@ -1,0 +1,422 @@
+// broker/s1/fencing.cm: Idempotent Produce & producer-epoch writer fencing (O8=A).
+// Tracks highest (producer_id, producer_epoch), expected_next_seq, and last 5
+// (base_seq, last_delta, assigned_offset) entries per (fence_family, partition_id).
+import std.data;
+import std.lease.lease;
+
+static FENCE_ERR_SEQ: Int = 45;
+static FENCE_ERR_EPOCH: Int = 47;
+static FENCE_HDR_BYTES: Int = 32;
+static FENCE_ENT_BYTES: Int = 120;
+static FENCE_RING_CAP: Int = 5;
+static FENCE_STAGE_STRIDE: Int = 56;
+static FENCE_DISK_ENT_BYTES: Int = 106;
+static SEQ_MASK: Int = 2147483647;
+
+struct FenceRes {
+    status: Int,
+    assigned_off: Int,
+    family: Int,
+    prod_id: Int,
+    prod_epoch: Int,
+    base_seq: Int,
+    last_delta: Int,
+}
+
+struct FenceApply {
+    family: Int,
+    pid: Int,
+    prod_id: Int,
+    prod_epoch: Int,
+    base_seq: Int,
+    last_delta: Int,
+    assigned_off: Int,
+}
+
+fn _fi32(b: borrow Bytes, off: Int): Int { widen(bytes_get_i32(b, off)) }
+fn _fi64(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _f_slots(ftab: borrow Bytes): Int { _fi64(ftab, 16) }
+fn _f_eoff(ftab: borrow Bytes, idx: Int): Int { _fi64(ftab, 24) + idx * FENCE_ENT_BYTES }
+
+fn _f_hash(family: Int, pid: Int, slots: Int): Int {
+    let a = (family & 16777215) * 1315423911;
+    let b = (pid & 16777215) * 2654435761;
+    let c = ((family >> 24) & 16777215) * 40503;
+    ((a ^ b ^ c) & 2147483647) % slots
+}
+
+fn _fence_alloc(cap: Int): Bytes {
+    var slots = 16;
+    while slots < cap * 2 { slots = slots * 2; }
+    let eoff = FENCE_HDR_BYTES + slots * 8;
+    var b = bytes_new(eoff + cap * FENCE_ENT_BYTES);
+    bytes_put_be(b, 0, 8, 0);
+    bytes_put_be(b, 8, 8, cap);
+    bytes_put_be(b, 16, 8, slots);
+    bytes_put_be(b, 24, 8, eoff);
+    b
+}
+
+pub fn fence_new(): Bytes { _fence_alloc(64) }
+pub fn fence_count(ftab: borrow Bytes): Int { _fi64(ftab, 0) }
+
+fn _fence_find(ftab: borrow Bytes, family: Int, pid: Int): Int {
+    let slots = _f_slots(ftab);
+    var i = _f_hash(family, pid, slots);
+    var probes = 0;
+    while probes < slots {
+        let bval = _fi64(ftab, FENCE_HDR_BYTES + i * 8);
+        if bval == 0 { return -1; }
+        let eo = _f_eoff(ftab, bval - 1);
+        if _fi64(ftab, eo) == family && _fi64(ftab, eo + 8) == pid { return bval - 1; }
+        i = (i + 1) % slots;
+        probes = probes + 1;
+    }
+    -1
+}
+
+fn _fence_grow(ftab: var Bytes) {
+    let cnt = _fi64(ftab, 0);
+    let ncap = _fi64(ftab, 8) * 2 + 64;
+    var nb = _fence_alloc(ncap);
+    let nslots = _f_slots(nb);
+    let neoff = _fi64(nb, 24);
+    var idx = 0;
+    while idx < cnt {
+        let src = _f_eoff(ftab, idx);
+        let fam = _fi64(ftab, src);
+        let pid = _fi64(ftab, src + 8);
+        let dst = neoff + idx * FENCE_ENT_BYTES;
+        bytes_copy(nb, dst, ftab, src, FENCE_ENT_BYTES);
+        var j = _f_hash(fam, pid, nslots);
+        while _fi64(nb, FENCE_HDR_BYTES + j * 8) != 0 { j = (j + 1) % nslots; }
+        bytes_put_be(nb, FENCE_HDR_BYTES + j * 8, 8, idx + 1);
+        idx = idx + 1;
+    }
+    bytes_put_be(nb, 0, 8, cnt);
+    bytes_clear(ftab);
+    bytes_push_copy(ftab, nb, 0, bytes_len(nb));
+}
+
+fn _ring_find_in_ent(ftab: borrow Bytes, eo: Int, base_seq: Int): Int {
+    let rcnt = widen(bytes_get(ftab, eo + 32));
+    var j = 0;
+    while j < rcnt {
+        let ro = eo + 40 + j * 16;
+        if _fi32(ftab, ro) == base_seq { return _fi64(ftab, ro + 8); }
+        j = j + 1;
+    }
+    -1
+}
+
+fn _ring_push_ent(ftab: var Bytes, eo: Int, base_seq: Int, last_delta: Int, assigned_off: Int) {
+    let rcnt = widen(bytes_get(ftab, eo + 32));
+    let rhead = widen(bytes_get(ftab, eo + 33));
+    let ro = eo + 40 + rhead * 16;
+    bytes_put_be(ftab, ro, 4, base_seq);
+    bytes_put_be(ftab, ro + 4, 4, last_delta);
+    bytes_put_be(ftab, ro + 8, 8, assigned_off);
+    bytes_put_be(ftab, eo + 33, 1, (rhead + 1) % FENCE_RING_CAP);
+    if rcnt < FENCE_RING_CAP { bytes_put_be(ftab, eo + 32, 1, rcnt + 1); }
+}
+
+fn _fence_insert_new(ftab: var Bytes, e: FenceApply) {
+    if _fi64(ftab, 0) >= _fi64(ftab, 8) { _fence_grow(ftab); }
+    let idx = _fi64(ftab, 0);
+    let slots = _f_slots(ftab);
+    var j = _f_hash(e.family, e.pid, slots);
+    while _fi64(ftab, FENCE_HDR_BYTES + j * 8) != 0 { j = (j + 1) % slots; }
+    let eo = _f_eoff(ftab, idx);
+    bytes_put_be(ftab, eo, 8, e.family);
+    bytes_put_be(ftab, eo + 8, 8, e.pid);
+    bytes_put_be(ftab, eo + 16, 8, e.prod_id);
+    bytes_put_be(ftab, eo + 24, 4, e.prod_epoch);
+    bytes_put_be(ftab, eo + 28, 4, (e.base_seq + e.last_delta + 1) & SEQ_MASK);
+    bytes_put_be(ftab, eo + 32, 1, 0);
+    bytes_put_be(ftab, eo + 33, 1, 0);
+    _ring_push_ent(ftab, eo, e.base_seq, e.last_delta, e.assigned_off);
+    bytes_put_be(ftab, FENCE_HDR_BYTES + j * 8, 8, idx + 1);
+    bytes_put_be(ftab, 0, 8, idx + 1);
+}
+
+pub fn fence_apply_entry(ftab: var Bytes, e: FenceApply) {
+    let idx = _fence_find(ftab, e.family, e.pid);
+    if idx < 0 {
+        _fence_insert_new(ftab, e);
+    } else {
+        let eo = _f_eoff(ftab, idx);
+        let cur_pid = _fi64(ftab, eo + 16);
+        let cur_ep = _fi32(ftab, eo + 24);
+        let newer = e.prod_id > cur_pid || (e.prod_id == cur_pid && e.prod_epoch > cur_ep);
+        if newer {
+            bytes_put_be(ftab, eo + 16, 8, e.prod_id);
+            bytes_put_be(ftab, eo + 24, 4, e.prod_epoch);
+            bytes_put_be(ftab, eo + 32, 1, 0);
+            bytes_put_be(ftab, eo + 33, 1, 0);
+        }
+        if newer || (e.prod_id == cur_pid && e.prod_epoch == cur_ep && _ring_find_in_ent(ftab, eo, e.base_seq) < 0) {
+            _ring_push_ent(ftab, eo, e.base_seq, e.last_delta, e.assigned_off);
+            bytes_put_be(ftab, eo + 28, 4, (e.base_seq + e.last_delta + 1) & SEQ_MASK);
+        }
+    }
+}
+
+fn _parse_batch_fence(batch: borrow Bytes, off: Int): FenceRes {
+    if off < 0 || off + 61 > bytes_len(batch) {
+        return FenceRes { status: FENCE_ERR_EPOCH, assigned_off: -1, family: 0, prod_id: -1, prod_epoch: -1, base_seq: -1, last_delta: 0 };
+    }
+    let prod_id = _fi64(batch, off + 43);
+    let prod_ep = widen(bytes_get_i16(batch, off + 51));
+    let base_seq = _fi32(batch, off + 53);
+    let ldelta = _fi32(batch, off + 23);
+    if prod_id == -1 {
+        return FenceRes { status: 2, assigned_off: -1, family: -1, prod_id: -1, prod_epoch: prod_ep, base_seq: base_seq, last_delta: ldelta };
+    }
+    if prod_id < -1 || prod_ep < 0 {
+        return FenceRes { status: FENCE_ERR_EPOCH, assigned_off: -1, family: 0, prod_id: prod_id, prod_epoch: prod_ep, base_seq: base_seq, last_delta: ldelta };
+    }
+    if base_seq < 0 {
+        return FenceRes { status: FENCE_ERR_SEQ, assigned_off: -1, family: prod_id >> 20, prod_id: prod_id, prod_epoch: prod_ep, base_seq: base_seq, last_delta: ldelta };
+    }
+    FenceRes { status: 0, assigned_off: -1, family: prod_id >> 20, prod_id: prod_id, prod_epoch: prod_ep, base_seq: base_seq, last_delta: ldelta }
+}
+
+fn _check_vs_ftab(ftab: borrow Bytes, pid: Int, parsed: FenceRes): FenceRes {
+    let idx = _fence_find(ftab, parsed.family, pid);
+    if idx < 0 { return parsed; }
+    let eo = _f_eoff(ftab, idx);
+    let cur_pid = _fi64(ftab, eo + 16);
+    let cur_ep = _fi32(ftab, eo + 24);
+    if parsed.prod_id < cur_pid || (parsed.prod_id == cur_pid && parsed.prod_epoch < cur_ep) {
+        return FenceRes { status: FENCE_ERR_EPOCH, assigned_off: -1, family: parsed.family, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch, base_seq: parsed.base_seq, last_delta: parsed.last_delta };
+    }
+    if parsed.prod_id > cur_pid || parsed.prod_epoch > cur_ep {
+        return parsed;
+    }
+    let dup_off = _ring_find_in_ent(ftab, eo, parsed.base_seq);
+    if dup_off >= 0 {
+        return FenceRes { status: 1, assigned_off: dup_off, family: parsed.family, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch, base_seq: parsed.base_seq, last_delta: parsed.last_delta };
+    }
+    if parsed.base_seq == _fi32(ftab, eo + 28) { return parsed; }
+    FenceRes { status: FENCE_ERR_SEQ, assigned_off: -1, family: parsed.family, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch, base_seq: parsed.base_seq, last_delta: parsed.last_delta }
+}
+
+fn _check_staged_tail(ftab: borrow Bytes, staged: borrow Bytes, pid: Int, parsed: FenceRes): FenceRes {
+    var p = bytes_len(staged) - FENCE_STAGE_STRIDE;
+    var found_idx = -1;
+    var ring_seen = 0;
+    var dup_off = -1;
+    var hit_reset = false;
+    while p >= 0 && ring_seen < FENCE_RING_CAP && !hit_reset {
+        if _fi64(staged, p) == parsed.family && _fi64(staged, p + 8) == pid {
+            if found_idx < 0 { found_idx = p; }
+            if _fi64(staged, p + 16) == parsed.prod_id && _fi32(staged, p + 24) == parsed.prod_epoch {
+                if dup_off < 0 && _fi32(staged, p + 28) == parsed.base_seq { dup_off = _fi64(staged, p + 36); }
+                ring_seen = ring_seen + 1;
+            }
+            if _fi32(staged, p + 48) == 1 { hit_reset = true; }
+        }
+        p = p - FENCE_STAGE_STRIDE;
+    }
+    if found_idx < 0 { return _check_vs_ftab(ftab, pid, parsed); }
+    let cur_pid = _fi64(staged, found_idx + 16);
+    let cur_ep = _fi32(staged, found_idx + 24);
+    if parsed.prod_id < cur_pid || (parsed.prod_id == cur_pid && parsed.prod_epoch < cur_ep) {
+        return FenceRes { status: FENCE_ERR_EPOCH, assigned_off: -1, family: parsed.family, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch, base_seq: parsed.base_seq, last_delta: parsed.last_delta };
+    }
+    if parsed.prod_id > cur_pid || parsed.prod_epoch > cur_ep { return parsed; }
+    if dup_off >= 0 {
+        return FenceRes { status: 1, assigned_off: dup_off, family: parsed.family, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch, base_seq: parsed.base_seq, last_delta: parsed.last_delta };
+    }
+    if !hit_reset && ring_seen < FENCE_RING_CAP {
+        let fr = _check_vs_ftab(ftab, pid, parsed);
+        if fr.status == 1 { return fr; }
+    }
+    if parsed.base_seq == _fi32(staged, found_idx + 44) { return parsed; }
+    FenceRes { status: FENCE_ERR_SEQ, assigned_off: -1, family: parsed.family, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch, base_seq: parsed.base_seq, last_delta: parsed.last_delta }
+}
+
+pub fn fence_check_staged(ftab: borrow Bytes, staged: borrow Bytes, pid: Int, batch: borrow Bytes, off: Int): FenceRes {
+    let parsed = _parse_batch_fence(batch, off);
+    if parsed.status != 0 { return parsed; }
+    if bytes_len(staged) == 0 { return _check_vs_ftab(ftab, pid, parsed); }
+    _check_staged_tail(ftab, staged, pid, parsed)
+}
+
+pub fn fence_stage_push(staged: var Bytes, pid: Int, r: FenceRes, assigned_off: Int) {
+    bytes_push_be(staged, 8, r.family);
+    bytes_push_be(staged, 8, pid);
+    bytes_push_be(staged, 8, r.prod_id);
+    bytes_push_be(staged, 4, r.prod_epoch);
+    bytes_push_be(staged, 4, r.base_seq);
+    bytes_push_be(staged, 4, r.last_delta);
+    bytes_push_be(staged, 8, assigned_off);
+    bytes_push_be(staged, 4, (r.base_seq + r.last_delta + 1) & SEQ_MASK);
+    bytes_push_be(staged, 4, 0);
+    bytes_push_be(staged, 4, 0);
+}
+
+pub fn fence_commit_staged(ftab: var Bytes, staged: borrow Bytes) {
+    let n = bytes_len(staged);
+    var p = 0;
+    while p + FENCE_STAGE_STRIDE <= n {
+        let e = FenceApply {
+            family: _fi64(staged, p),
+            pid: _fi64(staged, p + 8),
+            prod_id: _fi64(staged, p + 16),
+            prod_epoch: _fi32(staged, p + 24),
+            base_seq: _fi32(staged, p + 28),
+            last_delta: _fi32(staged, p + 32),
+            assigned_off: _fi64(staged, p + 36),
+        };
+        fence_apply_entry(ftab, e);
+        p = p + FENCE_STAGE_STRIDE;
+    }
+}
+
+pub fn fence_replay_batch(ftab: var Bytes, pid: Int, batch: borrow Bytes, off: Int, assigned_off: Int) {
+    let parsed = _parse_batch_fence(batch, off);
+    if parsed.status == 0 {
+        fence_apply_entry(ftab, FenceApply {
+            family: parsed.family, pid: pid, prod_id: parsed.prod_id, prod_epoch: parsed.prod_epoch,
+            base_seq: parsed.base_seq, last_delta: parsed.last_delta, assigned_off: assigned_off,
+        });
+    }
+}
+
+pub fn fence_export_part(ftab: borrow Bytes, pid: Int, out: var Bytes) {
+    let tot = _fi64(ftab, 0);
+    if tot == 0 { bytes_push_be(out, 2, 0); }
+    else {
+        let cnt_pos = bytes_len(out);
+        bytes_push_be(out, 2, 0);
+        var fc = 0;
+        var idx = 0;
+        while idx < tot {
+            let eo = _f_eoff(ftab, idx);
+            if _fi64(ftab, eo + 8) == pid {
+                bytes_push_be(out, 8, _fi64(ftab, eo));
+                bytes_push_be(out, 8, _fi64(ftab, eo + 16));
+                bytes_push_be(out, 4, _fi32(ftab, eo + 24));
+                bytes_push_be(out, 4, _fi32(ftab, eo + 28));
+                bytes_push_be(out, 1, widen(bytes_get(ftab, eo + 32)));
+                bytes_push_be(out, 1, widen(bytes_get(ftab, eo + 33)));
+                var r = 0;
+                while r < FENCE_RING_CAP {
+                    let ro = eo + 40 + r * 16;
+                    bytes_push_be(out, 4, _fi32(ftab, ro));
+                    bytes_push_be(out, 4, _fi32(ftab, ro + 4));
+                    bytes_push_be(out, 8, _fi64(ftab, ro + 8));
+                    r = r + 1;
+                }
+                fc = fc + 1;
+            }
+            idx = idx + 1;
+        }
+        bytes_put_be(out, cnt_pos, 2, fc);
+    }
+}
+
+fn _fence_import_one(ftab: var Bytes, pid: Int, b: borrow Bytes, p: Int) {
+    let fam = _fi64(b, p);
+    let idx = _fence_find(ftab, fam, pid);
+    if idx < 0 {
+        _fence_insert_new(ftab, FenceApply {
+            family: fam, pid: pid, prod_id: _fi64(b, p + 8), prod_epoch: _fi32(b, p + 16),
+            base_seq: 0, last_delta: 0, assigned_off: 0,
+        });
+    }
+    let idx2 = _fence_find(ftab, fam, pid);
+    let eo = _f_eoff(ftab, idx2);
+    bytes_put_be(ftab, eo + 16, 8, _fi64(b, p + 8));
+    bytes_put_be(ftab, eo + 24, 4, _fi32(b, p + 16));
+    bytes_put_be(ftab, eo + 28, 4, _fi32(b, p + 20));
+    bytes_put_be(ftab, eo + 32, 1, widen(bytes_get(b, p + 24)));
+    bytes_put_be(ftab, eo + 33, 1, widen(bytes_get(b, p + 25)));
+    bytes_copy(ftab, eo + 40, b, p + 26, FENCE_RING_CAP * 16);
+}
+
+pub fn fence_import_part(ftab: var Bytes, pid: Int, b: borrow Bytes, pos: Int, end: Int): Int {
+    if pos + 2 > end { return -1; }
+    let fc = bytes_get_be(b, pos, 2);
+    var p = pos + 2;
+    if p + fc * FENCE_DISK_ENT_BYTES > end { return -1; }
+    var i = 0;
+    while i < fc {
+        _fence_import_one(ftab, pid, b, p);
+        p = p + FENCE_DISK_ENT_BYTES;
+        i = i + 1;
+    }
+    p
+}
+
+// ---------- module unit tests (dual engine: interp + c) ----------
+
+fn _test_idemp_batch(pid: Int, pep: Int, seq: Int, recs: Int): Bytes {
+    var recs_b = bytes_with_cap(32);
+    var i = 0;
+    while i < recs {
+        var r = bytes_with_cap(16);
+        bytes_push_be(r, 1, 0); bytes_push_be(r, 1, 0); bytes_push_be(r, 1, i * 2);
+        bytes_push_be(r, 1, 1); bytes_push_be(r, 1, 2); bytes_push_be(r, 1, 65); bytes_push_be(r, 1, 0);
+        discard vr_put(recs_b, bytes_len(r));
+        bytes_push_copy(recs_b, r, 0, bytes_len(r));
+        i = i + 1;
+    }
+    let tail_len = 40 + bytes_len(recs_b);
+    var out = bytes_with_cap(21 + tail_len);
+    bytes_push_be(out, 8, 0); bytes_push_be(out, 4, 9 + tail_len); bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 1, 2); bytes_push_be(out, 4, 0); bytes_push_be(out, 2, 0);
+    bytes_push_be(out, 4, recs - 1); bytes_push_be(out, 8, 1000); bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, pid); bytes_push_be(out, 2, pep); bytes_push_be(out, 4, seq);
+    bytes_push_be(out, 4, recs); bytes_push_copy(out, recs_b, 0, bytes_len(recs_b));
+    bytes_put_be(out, 17, 4, widen(crc32c(out, 21, tail_len)));
+    out
+}
+
+test "fencing rules, 5-entry dedupe ring, staged rollback, and export/import" {
+    var ftab = fence_new();
+    let pid1 = 1048576;
+    let pid2 = 1048577;
+    var staged = bytes_with_cap(256);
+
+    // First batch seq=0 (2 records) -> accept at offset 10
+    let b0 = _test_idemp_batch(pid1, 1, 0, 2);
+    let r0 = fence_check_staged(ftab, staged, 0, b0, 0);
+    check r0.status == 0;
+    fence_stage_push(staged, 0, r0, 10);
+
+    // Second batch seq=2 in same group -> accept at offset 12
+    let b1 = _test_idemp_batch(pid1, 1, 2, 1);
+    let r1 = fence_check_staged(ftab, staged, 0, b1, 0);
+    check r1.status == 0;
+    fence_stage_push(staged, 0, r1, 12);
+
+    // Duplicate retry in same group -> status 1, offset 10
+    let rdup = fence_check_staged(ftab, staged, 0, b0, 0);
+    check rdup.status == 1 && rdup.assigned_off == 10;
+
+    // Commit staged -> ftab updated
+    fence_commit_staged(ftab, staged);
+    check fence_count(ftab) == 1;
+
+    // Sequence gap seq=4 -> 45; stale epoch -> 47; new pid2 -> accept
+    let bgap = _test_idemp_batch(pid1, 1, 4, 1);
+    check fence_check_staged(ftab, bytes_new(0), 0, bgap, 0).status == 45;
+    let bstale = _test_idemp_batch(pid1, 0, 0, 1);
+    check fence_check_staged(ftab, bytes_new(0), 0, bstale, 0).status == 47;
+    let bnew = _test_idemp_batch(pid2, 0, 0, 1);
+    let rnew = fence_check_staged(ftab, bytes_new(0), 0, bnew, 0);
+    check rnew.status == 0;
+    fence_replay_batch(ftab, 0, bnew, 0, 13);
+    check fence_check_staged(ftab, bytes_new(0), 0, b0, 0).status == 47;
+
+    // Export / import roundtrip
+    var ser = bytes_with_cap(256);
+    fence_export_part(ftab, 0, ser);
+    var ftab2 = fence_new();
+    check fence_import_part(ftab2, 0, ser, 0, bytes_len(ser)) == bytes_len(ser);
+    check fence_check_staged(ftab2, bytes_new(0), 0, b0, 0).status == 47;
+    check fence_check_staged(ftab2, bytes_new(0), 0, bnew, 0).status == 1;
+    check fence_check_staged(ftab2, bytes_new(0), 0, bnew, 0).assigned_off == 13;
+}

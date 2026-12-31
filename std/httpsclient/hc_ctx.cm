@@ -1,0 +1,177 @@
+// std/httpsclient/hc_ctx.cm: Scoped Context (*_ctx) entry points for std/httpsclient (B-2498).
+import std.data;
+import std.ctx.ctx;
+import hc_types;
+import client;
+
+resource type _HcCtxLeaseGuard closes HttpsError {
+    kill_ch: Channel[Int],
+    on_unwind(self) deadline 50 {
+        let _HcCtxLeaseGuard { kill_ch } = self;
+        discard send(kill_ch, 1);
+    }
+}
+
+fn _hc_min_pos(a: Int, b: Int): Int {
+    if a < b { a } else { b }
+}
+
+fn _hc_narrow_dl(ctx: borrow Context, dl: HttpsDeadlines): Result[HttpsError, HttpsDeadlines] with Clock {
+    ctx_check(ctx)?;
+    match ctx_remaining_ms(ctx) {
+        None => Ok(dl),
+        Some(rem) => {
+            if rem <= 0 { return Err(HttpsError::ResponseTimeout); }
+            let tot = _hc_min_pos(dl.total_ms, rem);
+            Ok(HttpsDeadlines {
+                total_ms: tot,
+                dns_ms: _hc_min_pos(dl.dns_ms, tot),
+                connect_ms: _hc_min_pos(dl.connect_ms, tot),
+                handshake_ms: _hc_min_pos(dl.handshake_ms, tot),
+                response_ms: _hc_min_pos(dl.response_ms, tot),
+            })
+        },
+    }
+}
+
+fn _hc_dial_worker_ctx(
+    ctx: borrow Context,
+    cl: borrow HttpsClient,
+    u: HttpsUrl,
+    dl: HttpsDeadlines,
+    t0: Int
+): Result[HttpsError, _HcWorkerRef] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let dns_b = hc_cap_ms_ctx(dl.dns_ms, t0, dl.total_ms);
+    let ip = hc_resolve_ip_ctx(u.host, u.port, dns_b)?;
+    let conn_b = hc_cap_ms_ctx(dl.connect_ms, t0, dl.total_ms);
+    let spec = _HcDialSpec {
+        tls_ctx: cl.tls_ctx, host: u.host, ip_addr: ip, port: u.port,
+        t0: t0, total_ms: dl.total_ms, connect_ms: conn_b, handshake_ms: dl.handshake_ms,
+        max_body_bytes: cl.cfg.max_body_bytes, proto: cl.cfg.proto,
+    };
+    let wch = channel(2, Block);
+    let rdy = channel(1, Block);
+    let kch = channel(1, DropNewest);
+    hc_spawn_conn_sup(ctx, spec, wch, rdy, kch);
+    let dguard = _HcCtxLeaseGuard { kill_ch: kch };
+    let rr: Result[HttpsError, Int] = select {
+        r <- recv(rdy) => r,
+        ce <- ctx_done(ctx) => { let he: HttpsError = convert(ce); Err(he) },
+    };
+    let _HcCtxLeaseGuard { kill_ch } = dguard;
+    match rr {
+        Ok(_) => Ok(_HcWorkerRef { ch: wch, kill_ch: kill_ch }),
+        Err(e) => {
+            discard send(kill_ch, 1);
+            if ctx_was_canceled() { Err(HttpsError::Closed) } else { Err(e) }
+        },
+    }
+}
+
+fn _hc_exec_worker_ctx(
+    ctx: borrow Context,
+    wch: Channel[_HcWorkerCmd],
+    u: HttpsUrl,
+    req: HttpsRequest,
+    resp_b: Int
+): Result[HttpsError, _HcRawResp] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let HttpsRequest { method, url, headers, body } = req;
+    discard url;
+    let rch = channel(1, Block);
+    let dch = channel(1, Block);
+    let cmd = _HcWorkerCmd {
+        op: 1, method: method, authority: u.authority, path: u.path,
+        extra_headers: headers, body: body, response_ms: resp_b, resp_ch: rch, done_ch: dch,
+    };
+    discard send(wch, cmd);
+    select {
+        raw <- recv(rch) => raw,
+        ce <- ctx_done(ctx) => { let he: HttpsError = convert(ce); Err(he) },
+    }
+}
+
+fn _hc_send_scoped_ctx(
+    ctx: borrow Context,
+    cl: borrow HttpsClient,
+    u: HttpsUrl,
+    req: HttpsRequest,
+    dl: HttpsDeadlines
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let t0 = monotonic_ms();
+    let key = hc_pool_key_ctx(u.host, u.port, cl.cfg.proto);
+    let hit = hc_checkout_ctx(cl, key, t0);
+    let reused = match hit { _HcCheckout::Hit(_) => true, _HcCheckout::Miss => false };
+    let w = match hit {
+        _HcCheckout::Hit(wr) => wr,
+        _HcCheckout::Miss => _hc_dial_worker_ctx(ctx, cl, u, dl, t0)?,
+    };
+    let lguard = _HcCtxLeaseGuard { kill_ch: w.kill_ch };
+    let resp_b = hc_cap_ms_ctx(dl.response_ms, t0, dl.total_ms);
+    let raw_res = _hc_exec_worker_ctx(ctx, w.ch, u, req, resp_b);
+    let _HcCtxLeaseGuard { kill_ch } = lguard;
+    match raw_res {
+        Err(e) => { discard send(kill_ch, 1); Err(e) },
+        Ok(raw) => {
+            let _HcRawResp { status, headers, body, keep_alive, proto } = raw;
+            if keep_alive {
+                let ack = hc_checkin_ctx(cl, key, w, monotonic_ms());
+                discard recv(ack);
+            } else {
+                discard send(kill_ch, 1);
+            }
+            if https_is_redirect(status) && cl.cfg.follow_redirects {
+                return Err(HttpsError::RedirectDisabled);
+            }
+            Ok(HttpsResponse { status: status, headers: headers, body: body, reused: reused, proto: proto })
+        },
+    }
+}
+
+/// Executes `req` over a pooled or freshly dialed verified TLS connection bounded by `ctx` and `dl`.
+pub fn https_request_ctx(
+    ctx: borrow Context,
+    cl: borrow HttpsClient,
+    req: HttpsRequest,
+    dl: HttpsDeadlines
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let eff_dl = _hc_narrow_dl(ctx, dl)?;
+    let u = https_parse_url(req.url)?;
+    with sub = ctx_timeout(ctx, eff_dl.total_ms)? {
+        let sc = scope_ctx(sub);
+        _hc_send_scoped_ctx(sc, cl, u, req, eff_dl)
+    }
+}
+
+/// Alias for `https_request_ctx`.
+pub fn https_send_ctx(
+    ctx: borrow Context,
+    cl: borrow HttpsClient,
+    req: HttpsRequest,
+    dl: HttpsDeadlines
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    https_request_ctx(ctx, cl, req, dl)
+}
+
+/// Performs a `Context`-bounded HTTPS `GET` to `url` with split deadlines `dl`.
+pub fn https_get_ctx(
+    ctx: borrow Context,
+    cl: borrow HttpsClient,
+    url: borrow Str,
+    dl: HttpsDeadlines
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    https_request_ctx(ctx, cl, https_req_new("GET", url + ""), dl)
+}
+
+/// Performs a `Context`-bounded HTTPS `POST` to `url` with `body` and split deadlines `dl`.
+pub fn https_post_ctx(
+    ctx: borrow Context,
+    cl: borrow HttpsClient,
+    url: borrow Str,
+    body: borrow Bytes,
+    dl: HttpsDeadlines
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    var bcopy = bytes_with_cap(bytes_len(body));
+    if bytes_len(body) > 0 { bytes_push_copy(bcopy, body, 0, bytes_len(body)); }
+    https_request_ctx(ctx, cl, https_req_with_body("POST", url + "", vb_new(16), bcopy), dl)
+}

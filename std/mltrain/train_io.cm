@@ -1,0 +1,257 @@
+// std/mltrain/train_io.cm: Internal shared JSON array writers and InfoNCE contrastive batch gradient helpers.
+import std.num;
+import std.io;
+import splits;
+
+fn _tio_fin(x: Float): Bool { x - x == 0.0 }
+
+fn _tio_zeros(n: Int): Vec[Float] {
+    var v: Vec[Float] = [];
+    var i = 0;
+    while i < n { vec_push(v, 0.0); i = i + 1; }
+    v
+}
+
+fn _tio_split_rows(split: borrow TrainSplit, n_rows: Int): Option[Vec[Int]] {
+    let n = split_train_len(split);
+    if n < 1 { return None; }
+    var out: Vec[Int] = [];
+    var i = 0;
+    while i < n {
+        let r = split_train_row(split, i);
+        if r < 0 || r >= n_rows { return None; }
+        vec_push(out, r);
+        i = i + 1;
+    }
+    Some(out)
+}
+
+fn _tio_dense_ok(x: borrow Vec[Float], y: borrow Vec[Float], nr: Int, nf: Int, rows: borrow Vec[Int]): Int {
+    if nr < 1 || nf < 1 || vec_len(y) != nr { return 1; }
+    if vec_len(x) % nf != 0 || vec_len(x) / nf != nr { return 1; }
+    var i = 0;
+    while i < vec_len(rows) {
+        let r = rows[i];
+        if !_tio_fin(y[r]) { return 2; }
+        var f = 0;
+        while f < nf { if !_tio_fin(x[r * nf + f]) { return 2; } f = f + 1; }
+        i = i + 1;
+    }
+    0
+}
+
+fn _tio_status_err(st: Int): TrainError {
+    if st == 2 { return TrainError::NonFinite; }
+    if st == 3 { return TrainError::InvalidParam; }
+    TrainError::InvalidShape
+}
+
+fn _tio_j_sep(w: var Bytes) {
+    let n = bytes_len(w);
+    if n > 0 {
+        let c = widen(bytes_get(w, n - 1));
+        if c != 91 && c != 123 && c != 58 { bytes_push_be(w, 1, 44); }
+    }
+}
+
+fn _tio_j_open_obj(w: var Bytes) { _tio_j_sep(w); bytes_push_be(w, 1, 123); }
+fn _tio_j_close_obj(w: var Bytes) { bytes_push_be(w, 1, 125); }
+
+fn _tio_j_key(w: var Bytes, key: Str) {
+    _tio_j_sep(w);
+    bytes_push_be(w, 1, 34);
+    io_w_text(w, key);
+    io_w_text(w, "\":");
+}
+
+fn _tio_j_str(w: var Bytes, key: Str, val: Str) {
+    _tio_j_key(w, key);
+    bytes_push_be(w, 1, 34);
+    io_w_text(w, val);
+    bytes_push_be(w, 1, 34);
+}
+
+fn _tio_j_int(w: var Bytes, key: Str, n: Int) {
+    _tio_j_key(w, key);
+    io_w_int(w, n);
+}
+
+fn _tio_w_farr(out: var Bytes, key: Str, v: borrow Vec[Float]): Bool {
+    _tio_j_key(out, key);
+    bytes_push_be(out, 1, 91);
+    var i = 0;
+    while i < vec_len(v) {
+        _tio_j_sep(out);
+        if !mlt_write_float(out, v[i]) { return false; }
+        i = i + 1;
+    }
+    bytes_push_be(out, 1, 93);
+    true
+}
+
+fn _tio_w_iarr(out: var Bytes, key: Str, v: borrow Vec[Int]) {
+    _tio_j_key(out, key);
+    bytes_push_be(out, 1, 91);
+    var i = 0;
+    while i < vec_len(v) {
+        _tio_j_sep(out);
+        io_w_int(out, v[i]);
+        i = i + 1;
+    }
+    bytes_push_be(out, 1, 93);
+}
+
+fn _tio_proj_norm(w: borrow Vec[Float], x: borrow Vec[Float], meta: borrow Vec[Int], out: var Vec[Float]): Float {
+    let off = meta[0];
+    let in_dim = meta[1];
+    let proj_dim = meta[2];
+    let out_off = meta[3];
+    var n2 = 1e-12;
+    var r = 0;
+    while r < proj_dim {
+        var s = 0.0;
+        var c = 0;
+        while c < in_dim {
+            s = s + w[r * in_dim + c] * x[off + c];
+            c = c + 1;
+        }
+        out[out_off + r] = s;
+        n2 = n2 + s * s;
+        r = r + 1;
+    }
+    let norm = sqrt(n2);
+    r = 0;
+    while r < proj_dim {
+        out[out_off + r] = out[out_off + r] / norm;
+        r = r + 1;
+    }
+    norm
+}
+
+fn _tio_norm_bwd(d_hat: borrow Vec[Float], hat: borrow Vec[Float], off: Int, proj_dim: Int, norm: Float, d_raw: var Vec[Float]) {
+    var dot = 0.0;
+    var r = 0;
+    while r < proj_dim {
+        dot = dot + d_hat[off + r] * hat[off + r];
+        r = r + 1;
+    }
+    r = 0;
+    while r < proj_dim {
+        d_raw[off + r] = (d_hat[off + r] - dot * hat[off + r]) / norm;
+        r = r + 1;
+    }
+}
+
+fn _tio_nce_logits(uh: borrow Vec[Float], vh: borrow Vec[Float], b: Int, d: Int, temp: Float, probs: var Vec[Float]) {
+    var i = 0;
+    while i < b {
+        var mx = -1e30;
+        var j = 0;
+        while j < b {
+            var s = 0.0;
+            var r = 0;
+            while r < d { s = s + uh[i * d + r] * vh[j * d + r]; r = r + 1; }
+            let lv = s / temp;
+            probs[i * b + j] = lv;
+            if lv > mx { mx = lv; }
+            j = j + 1;
+        }
+        var denom = 0.0;
+        j = 0;
+        while j < b {
+            let e = num_exp(probs[i * b + j] - mx);
+            probs[i * b + j] = e;
+            denom = denom + e;
+            j = j + 1;
+        }
+        j = 0;
+        while j < b { probs[i * b + j] = probs[i * b + j] / denom; j = j + 1; }
+        i = i + 1;
+    }
+}
+
+fn _tio_nce_accum(probs: borrow Vec[Float], uh: borrow Vec[Float], vh: borrow Vec[Float], meta: borrow Vec[Int], temp: Float, duv: var Vec[Float]) {
+    let b = meta[0];
+    let d = meta[1];
+    let bd = b * d;
+    let scale = 1.0 / (float(b) * temp);
+    var i = 0;
+    while i < b {
+        var j = 0;
+        while j < b {
+            let tgt = if i == j { 1.0 } else { 0.0 };
+            let dl = (probs[i * b + j] - tgt) * scale;
+            var r = 0;
+            while r < d {
+                duv[i * d + r] = duv[i * d + r] + dl * vh[j * d + r];
+                duv[bd + j * d + r] = duv[bd + j * d + r] + dl * uh[i * d + r];
+                r = r + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn _tio_nce_w_update(w: var Vec[Float], x: borrow Vec[Float], rows: borrow Vec[Int], meta: borrow Vec[Int], d_raw: borrow Vec[Float], lr: Float) {
+    let b0 = meta[0];
+    let b = meta[1];
+    let in_dim = meta[2];
+    let d = meta[3];
+    var i = 0;
+    while i < b {
+        let row_off = rows[b0 + i] * in_dim;
+        var r = 0;
+        while r < d {
+            let dr = d_raw[i * d + r] * lr;
+            var c = 0;
+            while c < in_dim {
+                w[r * in_dim + c] = w[r * in_dim + c] - dr * x[row_off + c];
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn _tio_nce_batch(ax: borrow Vec[Float], px: borrow Vec[Float], rows: borrow Vec[Int], meta: borrow Vec[Int], parms: borrow Vec[Float], w: var Vec[Float]) {
+    let b0 = meta[0];
+    let b = meta[1];
+    let in_dim = meta[2];
+    let d = meta[3];
+    let lr = parms[0];
+    let temp = parms[1];
+    var uh = _tio_zeros(b * d);
+    var vh = _tio_zeros(b * d);
+    var nu = _tio_zeros(b);
+    var nv = _tio_zeros(b);
+    var pm: Vec[Int] = [0, in_dim, d, 0];
+    var i = 0;
+    while i < b {
+        pm[0] = rows[b0 + i] * in_dim;
+        pm[3] = i * d;
+        nu[i] = _tio_proj_norm(w, ax, pm, uh);
+        nv[i] = _tio_proj_norm(w, px, pm, vh);
+        i = i + 1;
+    }
+    var probs = _tio_zeros(b * b);
+    _tio_nce_logits(uh, vh, b, d, temp, probs);
+    var duv = _tio_zeros(2 * b * d);
+    let m2: Vec[Int] = [b, d];
+    _tio_nce_accum(probs, uh, vh, m2, temp, duv);
+    var duh = _tio_zeros(b * d);
+    var dvh = _tio_zeros(b * d);
+    var k = 0;
+    while k < b * d { duh[k] = duv[k]; dvh[k] = duv[b * d + k]; k = k + 1; }
+    var du = _tio_zeros(b * d);
+    var dv = _tio_zeros(b * d);
+    i = 0;
+    while i < b {
+        _tio_norm_bwd(duh, uh, i * d, d, nu[i], du);
+        _tio_norm_bwd(dvh, vh, i * d, d, nv[i], dv);
+        i = i + 1;
+    }
+    _tio_nce_w_update(w, ax, rows, meta, du, lr);
+    _tio_nce_w_update(w, px, rows, meta, dv, lr);
+}

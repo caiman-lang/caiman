@@ -1,0 +1,506 @@
+// std/lease/voter.cm: durable 3-voter state machine, CRC32C-framed log recovery, and TCP server.
+import std.data;
+import std.io;
+import std.frame;
+import lease;
+
+static _VT_MAGIC: Int = 6219283622293320753;
+static _VT_HDR: Int = 64;
+static _VT_ENT: Int = 80;
+static _VT_DEF_DIG_CAP: Int = 64;
+
+fn _vt_rd(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _vt_wr(b: var Bytes, off: Int, v: Int) { bytes_put_be(b, off, 8, v); }
+
+pub fn voter_new_with_buckets(cfg: LeaseConfig, req_buckets: Int): Bytes {
+    var buckets = 16;
+    while buckets < req_buckets && buckets < 65536 {
+        buckets = buckets * 2;
+    }
+    var st = bytes_new(_VT_HDR + buckets * 4);
+    _vt_wr(st, 0, _VT_MAGIC);
+    _vt_wr(st, 8, cfg.ttl_ms);
+    _vt_wr(st, 16, cfg.renew_ms);
+    _vt_wr(st, 24, cfg.rho_num);
+    _vt_wr(st, 32, cfg.rho_den);
+    _vt_wr(st, 40, cfg.delta_ms);
+    _vt_wr(st, 48, buckets);
+    _vt_wr(st, 56, 0);
+    st
+}
+
+pub fn voter_new(log_path: Str, cfg: LeaseConfig): Bytes {
+    let _p = log_path;
+    voter_new_with_buckets(cfg, 32768)
+}
+
+fn _vt_ok(st: borrow Bytes): Bool {
+    if bytes_len(st) < _VT_HDR { return false; }
+    if _vt_rd(st, 0) != _VT_MAGIC { return false; }
+    let b = _vt_rd(st, 48);
+    b >= 16 && bytes_len(st) >= _VT_HDR + b * 4
+}
+
+fn _vt_find_slot(st: borrow Bytes, key: borrow Bytes, kh: Int): Int {
+    let buckets = _vt_rd(st, 48);
+    let kl = bytes_len(key);
+    var idx = kh & (buckets - 1);
+    var i = 0;
+    while i < buckets {
+        let off = bytes_get_be(st, _VT_HDR + idx * 4, 4);
+        if off == 0 { return idx; }
+        let ekl = bytes_get_be(st, off + 50, 2);
+        if _vt_rd(st, off) == kh && ekl == kl && bytes_eq(st, off + _VT_ENT, key, 0, kl) {
+            return idx;
+        }
+        idx = (idx + 1) & (buckets - 1);
+        i = i + 1;
+    }
+    -1
+}
+
+fn _vt_append_entry(st: var Bytes, key: borrow Bytes, kh: Int, dcap: Int): Int {
+    let off = bytes_len(st);
+    let kl = bytes_len(key);
+    var i = 0;
+    while i < 10 {
+        bytes_push_be(st, 8, 0);
+        i = i + 1;
+    }
+    _vt_wr(st, off, kh);
+    bytes_put_be(st, off + 50, 2, kl);
+    bytes_put_be(st, off + 54, 2, dcap);
+    bytes_push_copy(st, key, 0, kl);
+    var j = 0;
+    while j < dcap {
+        bytes_push_be(st, 1, 0);
+        j = j + 1;
+    }
+    off
+}
+
+fn _vt_ensure(st: var Bytes, key: borrow Bytes): Int {
+    let kl = bytes_len(key);
+    if !_vt_ok(st) || kl < 1 || kl > LEASE_MAX_KEY_LEN { return -1; }
+    let kh = lease_key_hash(key);
+    let slot = _vt_find_slot(st, key, kh);
+    if slot < 0 { return -1; }
+    let cur = bytes_get_be(st, _VT_HDR + slot * 4, 4);
+    if cur > 0 { return cur; }
+    let off = _vt_append_entry(st, key, kh, _VT_DEF_DIG_CAP);
+    bytes_put_be(st, _VT_HDR + slot * 4, 4, off);
+    let cnt = _vt_rd(st, 56) + 1;
+    _vt_wr(st, 56, cnt);
+    off
+}
+
+fn _vt_set_digest(st: var Bytes, key: borrow Bytes, dig: borrow Bytes): Int {
+    let off = _vt_ensure(st, key);
+    if off < 0 { return -1; }
+    let dl = bytes_len(dig);
+    let kl = bytes_get_be(st, off + 50, 2);
+    let dcap = bytes_get_be(st, off + 54, 2);
+    if dl <= dcap {
+        bytes_put_be(st, off + 52, 2, dl);
+        var i = 0;
+        while i < dl {
+            bytes_put_be(st, off + _VT_ENT + kl + i, 1, widen(bytes_get(dig, i)));
+            i = i + 1;
+        }
+        return off;
+    }
+    let kh = _vt_rd(st, off);
+    let slot = _vt_find_slot(st, key, kh);
+    let hdr_copy = bd_sub(st, off, _VT_ENT + kl);
+    let noff = _vt_append_entry(st, key, kh, dl);
+    bytes_copy(st, noff, hdr_copy, 0, _VT_ENT + kl);
+    bytes_put_be(st, noff + 52, 2, dl);
+    bytes_put_be(st, noff + 54, 2, dl);
+    var k = 0;
+    while k < dl {
+        bytes_put_be(st, noff + _VT_ENT + kl + k, 1, widen(bytes_get(dig, k)));
+        k = k + 1;
+    }
+    bytes_put_be(st, _VT_HDR + slot * 4, 4, noff);
+    noff
+}
+
+fn _vt_cfg(st: borrow Bytes): LeaseConfig {
+    LeaseConfig {
+        ttl_ms: _vt_rd(st, 8), renew_ms: _vt_rd(st, 16),
+        rho_num: _vt_rd(st, 24), rho_den: _vt_rd(st, 32), delta_ms: _vt_rd(st, 40),
+    }
+}
+
+fn _vt_acc_active(st: borrow Bytes, off: Int, now_ms: Int): Bool {
+    if widen(bytes_get(st, off + 48)) == 0 {
+        return false;
+    }
+    let recv = _vt_rd(st, off + 40);
+    if now_ms < recv { return true; }
+    let ttl = _vt_rd(st, off + 32);
+    let exp = lease_voter_expire(recv, ttl, _vt_cfg(st));
+    now_ms < exp
+}
+
+fn _vt_promise(st: borrow Bytes, off: Int, key: borrow Bytes, epoch: Int, ok: Bool): LeaseMsg {
+    let kl = bytes_get_be(st, off + 50, 2);
+    let dl = bytes_get_be(st, off + 52, 2);
+    var dig = bytes_new(dl);
+    if dl > 0 { bytes_copy(dig, 0, st, off + _VT_ENT + kl, dl); }
+    var kcopy = bytes_new(kl);
+    bytes_copy(kcopy, 0, key, 0, kl);
+    LeaseMsg {
+        kind: LEASE_KIND_PROMISE, key: kcopy, epoch: epoch, holder: 0, ttl_ms: 0,
+        log_epoch: 0, log_end: 0, ok: ok, promised: _vt_rd(st, off + 8),
+        has_acc: widen(bytes_get(st, off + 48)) != 0, acc_epoch: _vt_rd(st, off + 16),
+        acc_holder: _vt_rd(st, off + 24), acc_ttl_ms: _vt_rd(st, off + 32),
+        has_comm: widen(bytes_get(st, off + 49)) != 0, comm_epoch: _vt_rd(st, off + 56), digest: dig,
+    }
+}
+
+pub fn voter_set_watermark(st: var Bytes, key: borrow Bytes, log_epoch: Int, log_end: Int) {
+    let off = _vt_ensure(st, key);
+    if off >= 0 {
+        _vt_wr(st, off + 64, log_epoch);
+        _vt_wr(st, off + 72, log_end);
+    }
+}
+
+fn _vt_on_prepare(st: var Bytes, off: Int, msg: borrow LeaseMsg, now_ms: Int): LeaseMsg {
+    let promised = _vt_rd(st, off + 8);
+    let lle = _vt_rd(st, off + 64);
+    let llend = _vt_rd(st, off + 72);
+    let up_to_date = msg.log_epoch > lle || (msg.log_epoch == lle && msg.log_end >= llend);
+    if _vt_rd(st, off + 40) > now_ms && widen(bytes_get(st, off + 48)) != 0 {
+        _vt_wr(st, off + 40, now_ms);
+    }
+    let active = _vt_acc_active(st, off, now_ms);
+    if msg.epoch > promised && !active && up_to_date {
+        _vt_wr(st, off + 8, msg.epoch);
+        return _vt_promise(st, off, msg.key, msg.epoch, true);
+    }
+    _vt_promise(st, off, msg.key, msg.epoch, false)
+}
+
+fn _vt_on_accept(st: var Bytes, off: Int, msg: borrow LeaseMsg, now_ms: Int): LeaseMsg {
+    let promised = _vt_rd(st, off + 8);
+    if msg.epoch >= promised && msg.ttl_ms > 0 {
+        _vt_wr(st, off + 8, msg.epoch);
+        bytes_put_be(st, off + 48, 1, 1);
+        _vt_wr(st, off + 16, msg.epoch);
+        _vt_wr(st, off + 24, msg.holder);
+        _vt_wr(st, off + 32, msg.ttl_ms);
+        _vt_wr(st, off + 40, now_ms);
+        return lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, true, msg.epoch, msg.epoch);
+    }
+    lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, false, msg.epoch, promised)
+}
+
+fn _vt_on_renew(st: var Bytes, off: Int, msg: borrow LeaseMsg, now_ms: Int): LeaseMsg {
+    let promised = _vt_rd(st, off + 8);
+    let same = widen(bytes_get(st, off + 48)) != 0 && _vt_rd(st, off + 16) == msg.epoch && _vt_rd(st, off + 24) == msg.holder;
+    if msg.epoch >= promised && same && msg.ttl_ms > 0 {
+        _vt_wr(st, off + 32, msg.ttl_ms);
+        _vt_wr(st, off + 40, now_ms);
+        return lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, true, msg.epoch, promised);
+    }
+    lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, false, msg.epoch, promised)
+}
+
+fn _vt_on_commit(st: var Bytes, off: Int, msg: borrow LeaseMsg): LeaseMsg {
+    let promised = _vt_rd(st, off + 8);
+    let dl = bytes_len(msg.digest);
+    if msg.epoch < promised || dl > LEASE_MAX_DIGEST_LEN {
+        return lease_msg_reply(LEASE_KIND_COMMITTED, msg.key, false, msg.epoch, promised);
+    }
+    if widen(bytes_get(st, off + 49)) != 0 {
+        let kl = bytes_get_be(st, off + 50, 2);
+        let odl = bytes_get_be(st, off + 52, 2);
+        if odl != dl || !bytes_eq(st, off + _VT_ENT + kl, msg.digest, 0, dl) {
+            return lease_msg_reply(LEASE_KIND_COMMITTED, msg.key, false, msg.epoch, promised);
+        }
+    }
+    let noff = _vt_set_digest(st, msg.key, msg.digest);
+    if noff < 0 { return lease_msg_reply(LEASE_KIND_COMMITTED, msg.key, false, msg.epoch, promised); }
+    _vt_wr(st, noff + 8, msg.epoch);
+    bytes_put_be(st, noff + 49, 1, 1);
+    _vt_wr(st, noff + 56, msg.epoch);
+    lease_msg_reply(LEASE_KIND_COMMITTED, msg.key, true, msg.epoch, msg.epoch)
+}
+
+fn _vt_on_release(st: var Bytes, off: Int, msg: borrow LeaseMsg): LeaseMsg {
+    let promised = _vt_rd(st, off + 8);
+    let match_acc = widen(bytes_get(st, off + 48)) != 0 && widen(bytes_get(st, off + 49)) == 0 && _vt_rd(st, off + 16) == msg.epoch && _vt_rd(st, off + 24) == msg.holder;
+    if match_acc {
+        bytes_put_be(st, off + 48, 1, 0);
+        return lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, true, msg.epoch, promised);
+    }
+    lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, false, msg.epoch, promised)
+}
+
+pub fn voter_handle_mem(st: var Bytes, msg: borrow LeaseMsg, now_ms: Int): LeaseMsg {
+    let off = _vt_ensure(st, msg.key);
+    if off < 0 {
+        return lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, false, msg.epoch, 0);
+    }
+    if msg.kind == LEASE_KIND_PREPARE { return _vt_on_prepare(st, off, msg, now_ms); }
+    if msg.kind == LEASE_KIND_ACCEPT { return _vt_on_accept(st, off, msg, now_ms); }
+    if msg.kind == LEASE_KIND_RENEW { return _vt_on_renew(st, off, msg, now_ms); }
+    if msg.kind == LEASE_KIND_COMMIT { return _vt_on_commit(st, off, msg); }
+    if msg.kind == LEASE_KIND_RELEASE { return _vt_on_release(st, off, msg); }
+    lease_msg_reply(LEASE_KIND_ACCEPTED, msg.key, false, msg.epoch, _vt_rd(st, off + 8))
+}
+
+fn _vt_log_encode(rec: var Bytes, msg: borrow LeaseMsg, now_ms: Int) {
+    let kl = bytes_len(msg.key);
+    let dl = bytes_len(msg.digest);
+    var body = bytes_with_cap(53 + kl + dl);
+    bytes_push_be(body, 1, msg.kind);
+    bytes_push_be(body, 8, msg.epoch);
+    bytes_push_be(body, 8, msg.holder);
+    bytes_push_be(body, 8, msg.ttl_ms);
+    bytes_push_be(body, 8, now_ms);
+    bytes_push_be(body, 8, msg.log_epoch);
+    bytes_push_be(body, 8, msg.log_end);
+    bytes_push_be(body, 2, kl);
+    bytes_push_be(body, 2, dl);
+    bytes_push_copy(body, msg.key, 0, kl);
+    bytes_push_copy(body, msg.digest, 0, dl);
+    frc_put(rec, body);
+}
+
+pub fn voter_handle_durable(st: var Bytes, f: borrow File, msg: borrow LeaseMsg, now_ms: Int): Result[IoErr, LeaseMsg] with Disk {
+    let rep = voter_handle_mem(st, msg, now_ms);
+    if !rep.ok { return Ok(rep); }
+    var rec = bytes_with_cap(128);
+    _vt_log_encode(rec, msg, now_ms);
+    discard io_file_append_all(f, rec)?;
+    discard file_sync(f)?;
+    Ok(rep)
+}
+
+fn _vt_apply_log_rec(st: var Bytes, b: borrow Bytes, pos: Int, n: Int): Bool {
+    if n < 53 { return false; }
+    let kind = widen(bytes_get(b, pos));
+    let kl = bytes_get_be(b, pos + 49, 2);
+    let dl = bytes_get_be(b, pos + 51, 2);
+    if kl < 1 || kl > LEASE_MAX_KEY_LEN || dl > LEASE_MAX_DIGEST_LEN || n != 53 + kl + dl {
+        return false;
+    }
+    let key = bd_sub(b, pos + 53, kl);
+    let dig = bd_sub(b, pos + 53 + kl, dl);
+    let recv = widen(bytes_get_i64(b, pos + 25));
+    let m = LeaseMsg {
+        kind: kind, key: key, epoch: widen(bytes_get_i64(b, pos + 1)),
+        holder: widen(bytes_get_i64(b, pos + 9)), ttl_ms: widen(bytes_get_i64(b, pos + 17)),
+        log_epoch: widen(bytes_get_i64(b, pos + 33)), log_end: widen(bytes_get_i64(b, pos + 41)),
+        ok: true, promised: 0, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0,
+        has_comm: false, comm_epoch: 0, digest: dig,
+    };
+    discard voter_handle_mem(st, m, recv);
+    true
+}
+
+fn _vt_rec_fill(f: borrow File, fpos: Int, sz: Int, buf: var Bytes): Result[IoErr, Int] with Disk {
+    var want = sz - fpos;
+    if want > 65536 { want = 65536; }
+    if bytes_cap(buf) - bytes_len(buf) < want {
+        var nb = bytes_with_cap(bytes_len(buf) + want);
+        bytes_push_copy(nb, buf, 0, bytes_len(buf));
+        let got = file_read_at(f, fpos, nb, bytes_len(nb), want)?;
+        bytes_clear(buf);
+        bytes_push_copy(buf, nb, 0, bytes_len(nb));
+        return Ok(got);
+    }
+    Ok(file_read_at(f, fpos, buf, bytes_len(buf), want)?)
+}
+
+fn _vt_rec_step(st: var Bytes, buf: borrow Bytes, bp: Int, at_eof: Bool): Int {
+    let n = frc_size(buf, bp);
+    if n == -2 || (n == -1 && at_eof) { return -2; }
+    if n == -1 { return -1; }
+    if !_vt_apply_log_rec(st, buf, bp + 8, n) { return -2; }
+    8 + n
+}
+
+struct _RecProg { bp: Int, good: Int, cnt: Int, done: Bool }
+
+fn _vt_rec_drain(st: var Bytes, f: borrow File, buf: borrow Bytes, good: Int, cnt: Int, at_eof: Bool): Result[IoErr, _RecProg] with Disk {
+    var bp = 0;
+    var g = good;
+    var c = cnt;
+    while bp < bytes_len(buf) {
+        let adv = _vt_rec_step(st, buf, bp, at_eof);
+        if adv == -1 { return Ok(_RecProg { bp: bp, good: g, cnt: c, done: false }); }
+        if adv == -2 {
+            discard file_truncate(f, g)?;
+            discard file_sync(f)?;
+            return Ok(_RecProg { bp: bp, good: g, cnt: c, done: true });
+        }
+        bp = bp + adv;
+        g = g + adv;
+        c = c + 1;
+    }
+    Ok(_RecProg { bp: bp, good: g, cnt: c, done: false })
+}
+
+fn _vt_rec_loop(st: var Bytes, f: borrow File, sz: Int): Result[IoErr, Int] with Disk {
+    var buf = bytes_with_cap(65536);
+    var fpos = 0;
+    var good = 0;
+    var cnt = 0;
+    while fpos < sz || bytes_len(buf) > 0 {
+        if fpos < sz && bytes_len(buf) < 32768 {
+            let r = _vt_rec_fill(f, fpos, sz, buf)?;
+            fpos = if r == 0 { sz } else { fpos + r };
+        }
+        let p = _vt_rec_drain(st, f, buf, good, cnt, fpos >= sz)?;
+        good = p.good;
+        cnt = p.cnt;
+        if p.done { return Ok(cnt); }
+        io_compact(buf, p.bp);
+    }
+    Ok(cnt)
+}
+
+pub fn voter_recover(st: var Bytes, log_path: Str): Result[IoErr, Int] with Disk {
+    if !_vt_ok(st) { return Err(IoErr::Failed); }
+    let f = file_open_append(log_path)?;
+    let sz = file_size(f);
+    let r = match sz {
+        Ok(n) => if n == 0 { Ok(0) } else { _vt_rec_loop(st, f, n) },
+        Err(_) => Err(IoErr::Failed),
+    };
+    discard f.close();
+    r
+}
+
+fn _vt_read_exact(c: borrow Conn, buf: var Bytes, at: Int, want: Int, ms: Int): Int with Net, Suspend {
+    var got = 0;
+    while got < want {
+        net_deadline(ms);
+        let r = tcp_read(c, buf, at + got, want - got);
+        net_deadline(0);
+        match r {
+            Ok(k) => { if k == 0 { return if got == 0 { 0 } else { -1 }; } got = got + k; },
+            Err(_) => { return -1; },
+        }
+    }
+    1
+}
+
+fn _vt_write_all(c: borrow Conn, b: borrow Bytes, ms: Int): Bool with Net, Suspend {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        net_deadline(ms);
+        let r = tcp_write(c, b, sent, n - sent);
+        net_deadline(0);
+        match r {
+            Ok(w) => { if w == 0 { return false; } sent = sent + w; },
+            Err(_) => { return false; },
+        }
+    }
+    true
+}
+
+fn _vt_serve_frame(st: var Bytes, f: borrow File, c: borrow Conn, frame: borrow Bytes): Bool with Net, Disk, Suspend, Clock {
+    let msg = match lease_msg_decode(frame, 0) {
+        Ok(m) => m,
+        Err(_) => { return false; },
+    };
+    let rep = match voter_handle_durable(st, f, msg, monotonic_ms()) {
+        Ok(r) => r,
+        Err(_) => { return false; },
+    };
+    var out = bytes_with_cap(128);
+    lease_msg_encode(out, rep) && _vt_write_all(c, out, 500)
+}
+
+fn _vt_serve_conn(st: var Bytes, f: borrow File, c: borrow Conn) with Net, Disk, Suspend, Clock {
+    var hdr = bytes_new(8);
+    while _vt_read_exact(c, hdr, 0, 8, 500) == 1 {
+        let len = bytes_get_be(hdr, 0, 4);
+        if len < 14 || len > LEASE_MAX_FRAME { break; }
+        var frame = bytes_with_cap(8 + len);
+        bytes_push_copy(frame, hdr, 0, 8);
+        if _vt_read_exact(c, frame, 8, len, 500) != 1 || !_vt_serve_frame(st, f, c, frame) { break; }
+        bytes_clear(hdr);
+        bytes_push_be(hdr, 8, 0);
+    }
+}
+
+fn _vt_accept_loop(st: var Bytes, f: borrow File, l: borrow Listener) with Net, Disk, Suspend, Clock {
+    while true {
+        match tcp_accept(l) {
+            Ok(c) => {
+                _vt_serve_conn(st, f, c);
+                discard c.close();
+            },
+            Err(_) => { break; },
+        }
+    }
+}
+
+pub fn voter_serve(port: Int, log_path: Str, cfg: LeaseConfig) with Net, Disk, Suspend, Clock {
+    var st = voter_new(log_path, cfg);
+    if voter_recover(st, log_path) is Ok(_) {
+        match file_open_append(log_path) {
+            Ok(f) => {
+                match tcp_listen(port) {
+                    Ok(l) => {
+                        _vt_accept_loop(st, f, l);
+                        discard l.close();
+                    },
+                    Err(_) => {},
+                }
+                discard f.close();
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+test "voter prepare accept renew commit release and up-to-date hint" {
+    let cfg = lease_config_default();
+    var st = voter_new_with_buckets(cfg, 64);
+    let k = bytes_from_str("group/0");
+    voter_set_watermark(st, k, 2, 100);
+    check !voter_handle_mem(st, lease_msg_prepare(k, 1, 1, 999), 1000).ok;
+    check !voter_handle_mem(st, lease_msg_prepare(k, 1, 2, 99), 1000).ok;
+    check voter_handle_mem(st, lease_msg_prepare(k, 1, 2, 100), 1000).ok;
+    check voter_handle_mem(st, lease_msg_accept(k, 1, 7, 2000), 1000).ok;
+    check !voter_handle_mem(st, lease_msg_prepare(k, 2, 2, 100), 3019).ok;
+    check voter_handle_mem(st, lease_msg_prepare(k, 2, 2, 100), 3020).ok;
+    let d1 = bytes_from_str("d1");
+    let d2 = bytes_from_str("d2");
+    check voter_handle_mem(st, lease_msg_commit(k, 2, d1), 3020).ok;
+    check !voter_handle_mem(st, lease_msg_commit(k, 2, d2), 3021).ok;
+    check voter_handle_mem(st, lease_msg_commit(k, 3, d1), 3022).ok;
+}
+
+test "voter durable log recovery truncates torn tail and keeps state" {
+    let cfg = lease_config_default();
+    let path = "scratch_voter_test_log.bin";
+    discard file_unlink(path);
+    var st = voter_new_with_buckets(cfg, 64);
+    let k = bytes_from_str("slot/1");
+    match file_open_append(path) {
+        Ok(f) => {
+            check voter_handle_durable(st, f, lease_msg_prepare(k, 5, 0, 0), 100) is Ok(_);
+            check voter_handle_durable(st, f, lease_msg_accept(k, 5, 9, 2000), 100) is Ok(_);
+            var garbage = bytes_from_str("TORNTAIL123");
+            discard file_append(f, garbage, 0, bytes_len(garbage));
+            discard f.close();
+            var st2 = voter_new_with_buckets(cfg, 64);
+            let rec = voter_recover(st2, path);
+            check rec is Ok(_);
+            check !voter_handle_mem(st2, lease_msg_prepare(k, 5, 0, 0), 150).ok;
+            check !voter_handle_mem(st2, lease_msg_prepare(k, 6, 0, 0), 150).ok;
+            check voter_handle_mem(st2, lease_msg_prepare(k, 6, 0, 0), 2120).ok;
+        },
+        Err(_) => { check false; },
+    }
+    discard file_unlink(path);
+}

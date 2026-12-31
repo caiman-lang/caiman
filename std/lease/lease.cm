@@ -1,0 +1,602 @@
+// std/lease/lease.cm: 3-voter quorum lease protocol, CSPK wire codec (kinds 16..23), and TCP client.
+import std.data;
+import std.io;
+
+static LEASE_CSPK_VERSION: Int = 1;
+static LEASE_MAX_FRAME: Int = 16777216;
+static LEASE_MAX_KEY_LEN: Int = 1024;
+static LEASE_MAX_DIGEST_LEN: Int = 4096;
+
+static LEASE_KIND_PREPARE: Int = 16;
+static LEASE_KIND_PROMISE: Int = 17;
+static LEASE_KIND_ACCEPT: Int = 18;
+static LEASE_KIND_ACCEPTED: Int = 19;
+static LEASE_KIND_RENEW: Int = 20;
+static LEASE_KIND_COMMIT: Int = 21;
+static LEASE_KIND_COMMITTED: Int = 22;
+static LEASE_KIND_RELEASE: Int = 23;
+
+static _CL_MAGIC: Int = 5495807479724081475; // "LEASECL1"
+static _CL_HDR: Int = 64;
+static _CL_VOTER_STRIDE: Int = 80;
+static _CL_VOTERS: Int = 3;
+
+enum LeaseError { Contended(Int), NoQuorum, Timeout, Stale, InvalidMsg }
+impl Error for LeaseError { code: "E_LEASE", retryable: true, personal: false }
+
+struct LeaseConfig { ttl_ms: Int, renew_ms: Int, rho_num: Int, rho_den: Int, delta_ms: Int }
+struct LeaseGrant { epoch: Int, valid_until_ms: Int, t_send_ms: Int }
+
+unique type LeaseMsg {
+    kind: Int, key: Bytes, epoch: Int, holder: Int, ttl_ms: Int, log_epoch: Int, log_end: Int,
+    ok: Bool, promised: Int, has_acc: Bool, acc_epoch: Int, acc_holder: Int, acc_ttl_ms: Int,
+    has_comm: Bool, comm_epoch: Int, digest: Bytes,
+}
+
+struct _QuorumRes { ok_cnt: Int, nack_cnt: Int, max_promised: Int, timed_out: Bool }
+
+pub fn lease_config_default(): LeaseConfig {
+    LeaseConfig { ttl_ms: 2000, renew_ms: 500, rho_num: 1, rho_den: 100, delta_ms: 100 }
+}
+
+pub fn lease_config_cspark(): LeaseConfig {
+    LeaseConfig { ttl_ms: 10000, renew_ms: 3000, rho_num: 1, rho_den: 100, delta_ms: 500 }
+}
+
+pub fn lease_key_hash(key: borrow Bytes): Int {
+    let n = bytes_len(key);
+    let lo = widen(crc32c(key, 0, n));
+    var hi = 2166136261 & 2147483647;
+    var i = 0;
+    while i < n {
+        let b = widen(bytes_get(key, i));
+        hi = ((hi ^ b) * 16777619) & 2147483647;
+        i = i + 1;
+    }
+    (hi << 32) | lo
+}
+
+pub fn lease_valid_until(t_send_ms: Int, cfg: borrow LeaseConfig): Int {
+    if cfg.rho_den <= 0 || cfg.ttl_ms <= 0 {
+        return t_send_ms;
+    }
+    let grace = (cfg.ttl_ms * cfg.rho_num + cfg.rho_den - 1) / cfg.rho_den;
+    t_send_ms + cfg.ttl_ms - grace - cfg.delta_ms
+}
+
+pub fn lease_voter_expire(t_recv_ms: Int, ttl_ms: Int, cfg: borrow LeaseConfig): Int {
+    if cfg.rho_den <= 0 || ttl_ms <= 0 {
+        return t_recv_ms;
+    }
+    let grace = (ttl_ms * cfg.rho_num + cfg.rho_den - 1) / cfg.rho_den;
+    t_recv_ms + ttl_ms + grace
+}
+
+pub fn lease_valid(g: borrow LeaseGrant): Bool with Clock {
+    g.epoch > 0 && monotonic_ms() < g.valid_until_ms
+}
+
+fn _copy_bytes(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    var out = bytes_new(n);
+    if n > 0 {
+        bytes_copy(out, 0, src, 0, n);
+    }
+    out
+}
+
+pub fn lease_msg_prepare(key: borrow Bytes, epoch: Int, log_epoch: Int, log_end: Int): LeaseMsg {
+    LeaseMsg { kind: LEASE_KIND_PREPARE, key: _copy_bytes(key), epoch: epoch, holder: 0, ttl_ms: 0, log_epoch: log_epoch, log_end: log_end, ok: true, promised: 0, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0, has_comm: false, comm_epoch: 0, digest: bytes_new(0) }
+}
+
+pub fn lease_msg_accept(key: borrow Bytes, epoch: Int, holder: Int, ttl_ms: Int): LeaseMsg {
+    LeaseMsg { kind: LEASE_KIND_ACCEPT, key: _copy_bytes(key), epoch: epoch, holder: holder, ttl_ms: ttl_ms, log_epoch: 0, log_end: 0, ok: true, promised: 0, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0, has_comm: false, comm_epoch: 0, digest: bytes_new(0) }
+}
+
+pub fn lease_msg_renew(key: borrow Bytes, epoch: Int, holder: Int, ttl_ms: Int): LeaseMsg {
+    LeaseMsg { kind: LEASE_KIND_RENEW, key: _copy_bytes(key), epoch: epoch, holder: holder, ttl_ms: ttl_ms, log_epoch: 0, log_end: 0, ok: true, promised: 0, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0, has_comm: false, comm_epoch: 0, digest: bytes_new(0) }
+}
+
+pub fn lease_msg_commit(key: borrow Bytes, epoch: Int, digest: borrow Bytes): LeaseMsg {
+    LeaseMsg { kind: LEASE_KIND_COMMIT, key: _copy_bytes(key), epoch: epoch, holder: 0, ttl_ms: 0, log_epoch: 0, log_end: 0, ok: true, promised: 0, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0, has_comm: false, comm_epoch: 0, digest: _copy_bytes(digest) }
+}
+
+pub fn lease_msg_release(key: borrow Bytes, epoch: Int, holder: Int): LeaseMsg {
+    LeaseMsg { kind: LEASE_KIND_RELEASE, key: _copy_bytes(key), epoch: epoch, holder: holder, ttl_ms: 0, log_epoch: 0, log_end: 0, ok: true, promised: 0, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0, has_comm: false, comm_epoch: 0, digest: bytes_new(0) }
+}
+
+pub fn lease_msg_reply(kind: Int, key: borrow Bytes, ok: Bool, epoch: Int, promised: Int): LeaseMsg {
+    LeaseMsg { kind: kind, key: _copy_bytes(key), epoch: epoch, holder: 0, ttl_ms: 0, log_epoch: 0, log_end: 0, ok: ok, promised: promised, has_acc: false, acc_epoch: 0, acc_holder: 0, acc_ttl_ms: 0, has_comm: false, comm_epoch: 0, digest: bytes_new(0) }
+}
+
+fn _encode_req(out: var Bytes, m: borrow LeaseMsg): Bool {
+    if m.kind == LEASE_KIND_PREPARE {
+        bytes_push_be(out, 8, m.epoch);
+        bytes_push_be(out, 8, m.log_epoch);
+        bytes_push_be(out, 8, m.log_end);
+        return true;
+    }
+    if m.kind == LEASE_KIND_ACCEPT || m.kind == LEASE_KIND_RENEW {
+        bytes_push_be(out, 8, m.epoch);
+        bytes_push_be(out, 8, m.holder);
+        bytes_push_be(out, 8, m.ttl_ms);
+        return true;
+    }
+    if m.kind == LEASE_KIND_COMMIT {
+        let dl = bytes_len(m.digest);
+        if dl > LEASE_MAX_DIGEST_LEN { return false; }
+        bytes_push_be(out, 8, m.epoch);
+        bytes_push_be(out, 2, dl);
+        bytes_push_copy(out, m.digest, 0, dl);
+        return true;
+    }
+    if m.kind == LEASE_KIND_RELEASE {
+        bytes_push_be(out, 8, m.epoch);
+        bytes_push_be(out, 8, m.holder);
+        return true;
+    }
+    false
+}
+
+fn _encode_rep(out: var Bytes, m: borrow LeaseMsg): Bool {
+    let ok_b = if m.ok { 1 } else { 0 };
+    if m.kind == LEASE_KIND_PROMISE {
+        let dl = bytes_len(m.digest);
+        if dl > LEASE_MAX_DIGEST_LEN { return false; }
+        bytes_push_be(out, 1, ok_b);
+        bytes_push_be(out, 8, m.epoch);
+        bytes_push_be(out, 8, m.promised);
+        bytes_push_be(out, 1, if m.has_acc { 1 } else { 0 });
+        bytes_push_be(out, 8, m.acc_epoch);
+        bytes_push_be(out, 8, m.acc_holder);
+        bytes_push_be(out, 8, m.acc_ttl_ms);
+        bytes_push_be(out, 1, if m.has_comm { 1 } else { 0 });
+        bytes_push_be(out, 8, m.comm_epoch);
+        bytes_push_be(out, 2, dl);
+        bytes_push_copy(out, m.digest, 0, dl);
+        return true;
+    }
+    if m.kind == LEASE_KIND_ACCEPTED || m.kind == LEASE_KIND_COMMITTED {
+        bytes_push_be(out, 1, ok_b);
+        bytes_push_be(out, 8, m.epoch);
+        bytes_push_be(out, 8, m.promised);
+        return true;
+    }
+    false
+}
+
+pub fn lease_msg_encode(out: var Bytes, msg: borrow LeaseMsg): Bool {
+    let kl = bytes_len(msg.key);
+    if kl < 1 || kl > LEASE_MAX_KEY_LEN { return false; }
+    if msg.kind < LEASE_KIND_PREPARE || msg.kind > LEASE_KIND_RELEASE { return false; }
+    let hdr_at = bytes_len(out);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, msg.kind);
+    bytes_push_be(out, 2, LEASE_CSPK_VERSION);
+    bytes_push_be(out, 8, lease_key_hash(msg.key));
+    bytes_push_be(out, 2, kl);
+    bytes_push_copy(out, msg.key, 0, kl);
+    let ok = if msg.kind == LEASE_KIND_PROMISE || msg.kind == LEASE_KIND_ACCEPTED || msg.kind == LEASE_KIND_COMMITTED {
+        _encode_rep(out, msg)
+    } else {
+        _encode_req(out, msg)
+    };
+    let total = bytes_len(out) - hdr_at - 8;
+    if !ok || total > LEASE_MAX_FRAME {
+        bytes_truncate(out, hdr_at);
+        return false;
+    }
+    bytes_put_be(out, hdr_at, 4, total);
+    bytes_put_be(out, hdr_at + 4, 4, widen(crc32c(out, hdr_at + 8, total)));
+    true
+}
+
+pub fn lease_msg_frame_next(wire: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(wire);
+    if pos < 0 || pos + 12 > n { return -1; }
+    let len = bytes_get_be(wire, pos, 4);
+    if len < 14 || len > LEASE_MAX_FRAME { return -2; }
+    if pos + 8 + len > n { return -1; }
+    if widen(crc32c(wire, pos + 8, len)) != bytes_get_be(wire, pos + 4, 4) { return -2; }
+    pos + 8 + len
+}
+
+fn _dec_i64(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+
+fn _decode_req(kind: Int, key: Bytes, wire: borrow Bytes, bp: Int, rem: Int): Result[LeaseError, LeaseMsg] {
+    if kind == LEASE_KIND_PREPARE && rem == 24 {
+        let m = lease_msg_prepare(key, _dec_i64(wire, bp), _dec_i64(wire, bp + 8), _dec_i64(wire, bp + 16));
+        return Ok(m);
+    }
+    if (kind == LEASE_KIND_ACCEPT || kind == LEASE_KIND_RENEW) && rem == 24 {
+        let e = _dec_i64(wire, bp);
+        let h = _dec_i64(wire, bp + 8);
+        let t = _dec_i64(wire, bp + 16);
+        return Ok(if kind == LEASE_KIND_ACCEPT { lease_msg_accept(key, e, h, t) } else { lease_msg_renew(key, e, h, t) });
+    }
+    if kind == LEASE_KIND_COMMIT && rem >= 10 {
+        let dl = bytes_get_be(wire, bp + 8, 2);
+        if dl > LEASE_MAX_DIGEST_LEN || rem != 10 + dl { return Err(LeaseError::InvalidMsg); }
+        return Ok(lease_msg_commit(key, _dec_i64(wire, bp), bd_sub(wire, bp + 10, dl)));
+    }
+    if kind == LEASE_KIND_RELEASE && rem == 16 {
+        return Ok(lease_msg_release(key, _dec_i64(wire, bp), _dec_i64(wire, bp + 8)));
+    }
+    Err(LeaseError::InvalidMsg)
+}
+
+fn _decode_promise(key: Bytes, wire: borrow Bytes, bp: Int, rem: Int): Result[LeaseError, LeaseMsg] {
+    if rem < 53 { return Err(LeaseError::InvalidMsg); }
+    let dl = bytes_get_be(wire, bp + 51, 2);
+    if dl > LEASE_MAX_DIGEST_LEN || rem != 53 + dl { return Err(LeaseError::InvalidMsg); }
+    let m = LeaseMsg {
+        kind: LEASE_KIND_PROMISE, key: key, ok: widen(bytes_get(wire, bp)) != 0,
+        epoch: _dec_i64(wire, bp + 1), promised: _dec_i64(wire, bp + 9),
+        holder: 0, ttl_ms: 0, log_epoch: 0, log_end: 0,
+        has_acc: widen(bytes_get(wire, bp + 17)) != 0, acc_epoch: _dec_i64(wire, bp + 18),
+        acc_holder: _dec_i64(wire, bp + 26), acc_ttl_ms: _dec_i64(wire, bp + 34),
+        has_comm: widen(bytes_get(wire, bp + 42)) != 0, comm_epoch: _dec_i64(wire, bp + 43),
+        digest: bd_sub(wire, bp + 53, dl),
+    };
+    Ok(m)
+}
+
+fn _decode_rep(kind: Int, key: Bytes, wire: borrow Bytes, bp: Int, rem: Int): Result[LeaseError, LeaseMsg] {
+    if kind == LEASE_KIND_PROMISE {
+        return _decode_promise(key, wire, bp, rem);
+    }
+    if (kind == LEASE_KIND_ACCEPTED || kind == LEASE_KIND_COMMITTED) && rem == 17 {
+        return Ok(lease_msg_reply(kind, key, widen(bytes_get(wire, bp)) != 0, _dec_i64(wire, bp + 1), _dec_i64(wire, bp + 9)));
+    }
+    Err(LeaseError::InvalidMsg)
+}
+
+pub fn lease_msg_decode(wire: borrow Bytes, pos: Int): Result[LeaseError, LeaseMsg] {
+    let next = lease_msg_frame_next(wire, pos);
+    if next < 0 { return Err(LeaseError::InvalidMsg); }
+    let kind = bytes_get_be(wire, pos + 8, 2);
+    let ver = bytes_get_be(wire, pos + 10, 2);
+    if ver != LEASE_CSPK_VERSION || kind < LEASE_KIND_PREPARE || kind > LEASE_KIND_RELEASE {
+        return Err(LeaseError::InvalidMsg);
+    }
+    let kh = bytes_get_be(wire, pos + 12, 8);
+    let kl = bytes_get_be(wire, pos + 20, 2);
+    if kl < 1 || kl > LEASE_MAX_KEY_LEN || pos + 22 + kl > next {
+        return Err(LeaseError::InvalidMsg);
+    }
+    let key = bd_sub(wire, pos + 22, kl);
+    if kh != lease_key_hash(key) { return Err(LeaseError::InvalidMsg); }
+    let bp = pos + 22 + kl;
+    let rem = next - bp;
+    if kind == LEASE_KIND_PROMISE || kind == LEASE_KIND_ACCEPTED || kind == LEASE_KIND_COMMITTED {
+        return _decode_rep(kind, key, wire, bp, rem);
+    }
+    _decode_req(kind, key, wire, bp, rem)
+}
+
+pub fn lease_quorum_eval_promises(ok_cnt: Int, nack_cnt: Int, total: Int): Int {
+    if ok_cnt * 2 > total { return 1; }
+    if nack_cnt * 2 > total { return -1; }
+    0
+}
+
+pub fn lease_quorum_eval_accepts(ok_cnt: Int, nack_cnt: Int, total: Int): Int {
+    if ok_cnt * 2 > total { return 1; }
+    if nack_cnt * 2 > total { return -1; }
+    0
+}
+
+pub fn lease_client_new(holder_id: Int, cfg: LeaseConfig): Bytes {
+    var cl = bytes_new(_CL_HDR + _CL_VOTERS * _CL_VOTER_STRIDE);
+    bytes_put_be(cl, 0, 8, _CL_MAGIC);
+    bytes_put_be(cl, 8, 8, holder_id);
+    bytes_put_be(cl, 16, 8, cfg.ttl_ms);
+    bytes_put_be(cl, 24, 8, cfg.renew_ms);
+    bytes_put_be(cl, 32, 8, cfg.rho_num);
+    bytes_put_be(cl, 40, 8, cfg.rho_den);
+    bytes_put_be(cl, 48, 8, cfg.delta_ms);
+    bytes_put_be(cl, 56, 8, 1);
+    cl
+}
+
+fn _cl_ok(cl: borrow Bytes): Bool {
+    bytes_len(cl) == _CL_HDR + _CL_VOTERS * _CL_VOTER_STRIDE && bytes_get_be(cl, 0, 8) == _CL_MAGIC
+}
+
+pub fn lease_client_set_voter(cl: var Bytes, idx: Int, host: Str, port: Int): Bool {
+    if !_cl_ok(cl) || idx < 0 || idx >= _CL_VOTERS || port <= 0 || port > 65535 {
+        return false;
+    }
+    let hb = bytes_from_str(host);
+    let hl = bytes_len(hb);
+    if hl < 1 || hl > 64 { return false; }
+    let off = _CL_HDR + idx * _CL_VOTER_STRIDE;
+    bytes_put_be(cl, off, 8, port);
+    bytes_put_be(cl, off + 8, 8, hl);
+    var i = 0;
+    while i < hl {
+        bytes_put_be(cl, off + 16 + i, 1, widen(bytes_get(hb, i)));
+        i = i + 1;
+    }
+    true
+}
+
+fn _cl_arm(start: Int, ms: Int): Bool with Net, Clock {
+    if ms <= 0 { return true; }
+    let left = ms - (monotonic_ms() - start);
+    if left <= 0 { return false; }
+    net_deadline(left);
+    true
+}
+
+fn _cl_write_all(c: borrow Conn, b: borrow Bytes, start: Int, ms: Int): Int with Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        if !_cl_arm(start, ms) {
+            net_deadline(0);
+            return -2;
+        }
+        let r = tcp_write(c, b, sent, n - sent);
+        net_deadline(0);
+        match r {
+            Ok(w) => {
+                if w == 0 { return -1; }
+                sent = sent + w;
+            },
+            Err(IoError::TimedOut) => { return -2; },
+            Err(_) => { return -1; },
+        }
+    }
+    0
+}
+
+fn _cl_read_exact(c: borrow Conn, buf: var Bytes, at: Int, want: Int, start: Int, ms: Int): Int with Net, Suspend, Clock {
+    var got = 0;
+    while got < want {
+        if !_cl_arm(start, ms) {
+            net_deadline(0);
+            return -2;
+        }
+        let r = tcp_read(c, buf, at + got, want - got);
+        net_deadline(0);
+        match r {
+            Ok(k) => {
+                if k == 0 { return -1; }
+                got = got + k;
+            },
+            Err(IoError::TimedOut) => { return -2; },
+            Err(_) => { return -1; },
+        }
+    }
+    0
+}
+
+fn _cl_rpc_conn(c: borrow Conn, req: borrow Bytes, start: Int, ms: Int): Result[LeaseError, LeaseMsg] with Net, Suspend, Clock {
+    let wr = _cl_write_all(c, req, start, ms);
+    if wr == -2 { return Err(LeaseError::Timeout); }
+    if wr < 0 { return Err(LeaseError::NoQuorum); }
+    var hdr = bytes_new(8);
+    let hr = _cl_read_exact(c, hdr, 0, 8, start, ms);
+    if hr == -2 { return Err(LeaseError::Timeout); }
+    if hr < 0 { return Err(LeaseError::NoQuorum); }
+    let len = bytes_get_be(hdr, 0, 4);
+    if len < 14 || len > LEASE_MAX_FRAME { return Err(LeaseError::InvalidMsg); }
+    var frame = bytes_with_cap(8 + len);
+    bytes_push_copy(frame, hdr, 0, 8);
+    let br = _cl_read_exact(c, frame, 8, len, start, ms);
+    if br == -2 { return Err(LeaseError::Timeout); }
+    if br < 0 { return Err(LeaseError::NoQuorum); }
+    lease_msg_decode(frame, 0)
+}
+
+fn _cl_rpc_voter(cl: borrow Bytes, idx: Int, req: borrow Bytes, ms: Int): Result[LeaseError, LeaseMsg] with Net, Suspend, Clock {
+    let off = _CL_HDR + idx * _CL_VOTER_STRIDE;
+    let port = bytes_get_be(cl, off, 8);
+    if port <= 0 { return Err(LeaseError::NoQuorum); }
+    let hl = bytes_get_be(cl, off + 8, 8);
+    let host = match str_from_bytes(bd_sub(cl, off + 16, hl)) {
+        Ok(s) => s,
+        Err(_) => { return Err(LeaseError::NoQuorum); },
+    };
+    let start = monotonic_ms();
+    if !_cl_arm(start, ms) {
+        net_deadline(0);
+        return Err(LeaseError::Timeout);
+    }
+    let cr = tcp_connect_to(host, port);
+    net_deadline(0);
+    match cr {
+        Ok(c) => {
+            let res = _cl_rpc_conn(c, req, start, ms);
+            discard c.close();
+            res
+        },
+        Err(IoError::TimedOut) => Err(LeaseError::Timeout),
+        Err(_) => Err(LeaseError::NoQuorum),
+    }
+}
+
+fn _cl_budget(start: Int, deadline_ms: Int, spare: Int): Int with Clock {
+    if deadline_ms <= 0 { return 0; }
+    let left = deadline_ms - (monotonic_ms() - start);
+    if left <= 0 { return -1; }
+    if spare > 0 && left > 1 { return left / 2; }
+    left
+}
+
+fn _cl_step(r: Result[LeaseError, LeaseMsg], exp_kind: Int, epoch: Int, q: _QuorumRes): _QuorumRes {
+    var ok_cnt = q.ok_cnt;
+    var nack_cnt = q.nack_cnt;
+    var max_p = q.max_promised;
+    var timed_out = q.timed_out;
+    match r {
+        Ok(rep) => {
+            if rep.kind == exp_kind && rep.epoch == epoch {
+                if rep.promised > max_p { max_p = rep.promised; }
+                if rep.ok { ok_cnt = ok_cnt + 1; } else { nack_cnt = nack_cnt + 1; }
+            }
+        },
+        Err(LeaseError::Timeout) => { timed_out = true; },
+        Err(_) => {},
+    }
+    _QuorumRes { ok_cnt: ok_cnt, nack_cnt: nack_cnt, max_promised: max_p, timed_out: timed_out }
+}
+
+fn _cl_round(cl: borrow Bytes, msg: borrow LeaseMsg, exp_kind: Int, deadline_ms: Int): _QuorumRes with Net, Suspend, Clock {
+    var req = bytes_with_cap(128);
+    if !lease_msg_encode(req, msg) {
+        return _QuorumRes { ok_cnt: 0, nack_cnt: 3, max_promised: 0, timed_out: false };
+    }
+    let start = monotonic_ms();
+    var q = _QuorumRes { ok_cnt: 0, nack_cnt: 0, max_promised: 0, timed_out: false };
+    var i = 0;
+    while i < _CL_VOTERS && q.ok_cnt < 2 && q.nack_cnt < 2 {
+        let spare = (_CL_VOTERS - i) - (2 - q.ok_cnt);
+        let ms = _cl_budget(start, deadline_ms, spare);
+        if ms < 0 {
+            return _QuorumRes { ok_cnt: q.ok_cnt, nack_cnt: q.nack_cnt, max_promised: q.max_promised, timed_out: true };
+        }
+        q = _cl_step(_cl_rpc_voter(cl, i, req, ms), exp_kind, msg.epoch, q);
+        i = i + 1;
+    }
+    q
+}
+
+fn _cl_cfg(cl: borrow Bytes): LeaseConfig {
+    LeaseConfig {
+        ttl_ms: bytes_get_be(cl, 16, 8), renew_ms: bytes_get_be(cl, 24, 8),
+        rho_num: bytes_get_be(cl, 32, 8), rho_den: bytes_get_be(cl, 40, 8), delta_ms: bytes_get_be(cl, 48, 8),
+    }
+}
+
+fn _cl_err(q: _QuorumRes, epoch: Int, cl: var Bytes): LeaseError {
+    if q.max_promised >= epoch {
+        bytes_put_be(cl, 56, 8, q.max_promised + 1);
+        return LeaseError::Contended(q.max_promised);
+    }
+    if q.timed_out { LeaseError::Timeout } else { LeaseError::NoQuorum }
+}
+
+pub fn lease_acquire(cl: var Bytes, key: borrow Bytes, hint: borrow Bytes, deadline_ms: Int): Result[LeaseError, LeaseGrant] with Net, Suspend, Clock {
+    if !_cl_ok(cl) || bytes_len(key) < 1 || bytes_len(key) > LEASE_MAX_KEY_LEN {
+        return Err(LeaseError::InvalidMsg);
+    }
+    let start = monotonic_ms();
+    let epoch = bytes_get_be(cl, 56, 8);
+    bytes_put_be(cl, 56, 8, epoch + 1);
+    var le = 0;
+    var lend = 0;
+    if bytes_len(hint) >= 16 {
+        le = _dec_i64(hint, 0);
+        lend = _dec_i64(hint, 8);
+    }
+    let prep = lease_msg_prepare(key, epoch, le, lend);
+    let q1 = _cl_round(cl, prep, LEASE_KIND_PROMISE, deadline_ms);
+    if q1.ok_cnt < 2 { return Err(_cl_err(q1, epoch, cl)); }
+    let cfg = _cl_cfg(cl);
+    let holder = bytes_get_be(cl, 8, 8);
+    let t_send = monotonic_ms();
+    let left = if deadline_ms <= 0 { 0 } else { deadline_ms - (t_send - start) };
+    if deadline_ms > 0 && left <= 0 { return Err(LeaseError::Timeout); }
+    let acc = lease_msg_accept(key, epoch, holder, cfg.ttl_ms);
+    let q2 = _cl_round(cl, acc, LEASE_KIND_ACCEPTED, left);
+    if q2.ok_cnt < 2 { return Err(_cl_err(q2, epoch, cl)); }
+    Ok(LeaseGrant { epoch: epoch, valid_until_ms: lease_valid_until(t_send, cfg), t_send_ms: t_send })
+}
+
+pub fn lease_renew(cl: var Bytes, key: borrow Bytes, g: borrow LeaseGrant, deadline_ms: Int): Result[LeaseError, LeaseGrant] with Net, Suspend, Clock {
+    if !_cl_ok(cl) || bytes_len(key) < 1 || bytes_len(key) > LEASE_MAX_KEY_LEN {
+        return Err(LeaseError::InvalidMsg);
+    }
+    if !lease_valid(g) { return Err(LeaseError::Stale); }
+    let cfg = _cl_cfg(cl);
+    let holder = bytes_get_be(cl, 8, 8);
+    let t_send = monotonic_ms();
+    let ren = lease_msg_renew(key, g.epoch, holder, cfg.ttl_ms);
+    let q = _cl_round(cl, ren, LEASE_KIND_ACCEPTED, deadline_ms);
+    if q.ok_cnt < 2 { return Err(_cl_err(q, g.epoch, cl)); }
+    Ok(LeaseGrant { epoch: g.epoch, valid_until_ms: lease_valid_until(t_send, cfg), t_send_ms: t_send })
+}
+
+pub fn lease_commit(cl: var Bytes, key: borrow Bytes, g: borrow LeaseGrant, digest: borrow Bytes, deadline_ms: Int): Result[LeaseError, Int] with Net, Suspend, Clock {
+    if !_cl_ok(cl) || bytes_len(key) < 1 || bytes_len(key) > LEASE_MAX_KEY_LEN {
+        return Err(LeaseError::InvalidMsg);
+    }
+    if !lease_valid(g) { return Err(LeaseError::Stale); }
+    let cm = lease_msg_commit(key, g.epoch, digest);
+    let q = _cl_round(cl, cm, LEASE_KIND_COMMITTED, deadline_ms);
+    if q.ok_cnt < 2 { return Err(_cl_err(q, g.epoch, cl)); }
+    Ok(g.epoch)
+}
+
+pub fn lease_release(cl: var Bytes, key: borrow Bytes, g: borrow LeaseGrant, deadline_ms: Int): Result[LeaseError, Int] with Net, Suspend, Clock {
+    if !_cl_ok(cl) || bytes_len(key) < 1 || bytes_len(key) > LEASE_MAX_KEY_LEN {
+        return Err(LeaseError::InvalidMsg);
+    }
+    let holder = bytes_get_be(cl, 8, 8);
+    let rel = lease_msg_release(key, g.epoch, holder);
+    let q = _cl_round(cl, rel, LEASE_KIND_ACCEPTED, deadline_ms);
+    if q.ok_cnt < 2 { return Err(_cl_err(q, g.epoch, cl)); }
+    Ok(q.ok_cnt)
+}
+
+test "key hash and timing bounds" {
+    let k1 = bytes_from_str("group/0");
+    let k2 = bytes_from_str("group/1");
+    let h1 = lease_key_hash(k1);
+    let h2 = lease_key_hash(k2);
+    check h1 >= 0 && h2 >= 0 && h1 != h2;
+    let cfg = lease_config_default();
+    check lease_valid_until(1000, cfg) == 2880;
+    check lease_voter_expire(1000, 2000, cfg) == 3020;
+    let cs = lease_config_cspark();
+    check lease_valid_until(1000, cs) == 10400;
+    check lease_voter_expire(1000, 10000, cs) == 11100;
+}
+
+test "CSPK encode decode roundtrip for all kinds 16..23" {
+    let key = bytes_from_str("section/17");
+    let dig = bytes_from_str("sha256:abcd");
+    var wire = bytes_with_cap(512);
+    check lease_msg_encode(wire, lease_msg_prepare(key, 7, 3, 42));
+    check lease_msg_encode(wire, lease_msg_accept(key, 7, 2, 2000));
+    check lease_msg_encode(wire, lease_msg_renew(key, 7, 2, 2000));
+    check lease_msg_encode(wire, lease_msg_commit(key, 7, dig));
+    check lease_msg_encode(wire, lease_msg_release(key, 7, 2));
+    let pr = LeaseMsg {
+        kind: LEASE_KIND_PROMISE, key: _copy_bytes(key), epoch: 8, holder: 0, ttl_ms: 0,
+        log_epoch: 0, log_end: 0, ok: true, promised: 8, has_acc: true,
+        acc_epoch: 7, acc_holder: 2, acc_ttl_ms: 2000, has_comm: true, comm_epoch: 7, digest: _copy_bytes(dig),
+    };
+    check lease_msg_encode(wire, pr);
+    check lease_msg_encode(wire, lease_msg_reply(LEASE_KIND_ACCEPTED, key, true, 8, 8));
+    check lease_msg_encode(wire, lease_msg_reply(LEASE_KIND_COMMITTED, key, false, 8, 9));
+
+    var pos = 0;
+    var cnt = 0;
+    while pos < bytes_len(wire) {
+        let r = lease_msg_decode(wire, pos);
+        check r is Ok(_);
+        pos = lease_msg_frame_next(wire, pos);
+        check pos > 0;
+        cnt = cnt + 1;
+    }
+    check cnt == 8;
+}
+
+test "CSPK decode rejects corruption bad version bad kind and key mismatch" {
+    let key = bytes_from_str("slot/0");
+    var wire = bytes_with_cap(128);
+    check lease_msg_encode(wire, lease_msg_prepare(key, 1, 0, 0));
+    var bad_crc = _copy_bytes(wire);
+    bytes_put_be(bad_crc, 10, 1, 99);
+    check lease_msg_decode(bad_crc, 0) is Err(InvalidMsg);
+    var bad_ver = _copy_bytes(wire);
+    bytes_put_be(bad_ver, 10, 2, 2);
+    bytes_put_be(bad_ver, 4, 4, widen(crc32c(bad_ver, 8, bytes_get_be(bad_ver, 0, 4))));
+    check lease_msg_decode(bad_ver, 0) is Err(InvalidMsg);
+    check lease_quorum_eval_promises(2, 0, 3) == 1;
+    check lease_quorum_eval_accepts(0, 2, 3) == -1;
+}

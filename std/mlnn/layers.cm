@@ -1,0 +1,533 @@
+import std.num;
+
+enum MlnnError { InvalidShape, InvalidParam, NonFinite, EmptyInput, BadHash, SizeLimit, BufferTooSmall }
+impl Error for MlnnError { code: "E_MLNN", retryable: false, personal: false }
+
+static MLNN_MAX_TOKENS: Int = 12;
+static MLNN_MAX_TOKEN_LEN: Int = 32;
+static MLNN_VOCAB: Int = 64;
+static MLNN_D_CHAR: Int = 8;
+static MLNN_D_MODEL: Int = 64;
+static MLNN_N_HEADS: Int = 4;
+static MLNN_D_HEAD: Int = 16;
+static MLNN_FFN_DIM: Int = 32;
+static MLNN_K3_OUT: Int = 22;
+static MLNN_K4_OUT: Int = 21;
+static MLNN_K5_OUT: Int = 21;
+static MLNN_Q_ACT: Float = 64.0;
+static MLNN_Q_WT: Float = 128.0;
+static MLNN_Q_PROD: Float = 8192.0;
+
+unique type MlnnWorkspace {
+    tok_bytes: Vec[Int],
+    tok_lens: Vec[Int],
+    char_buf: Vec[Int],
+    conv_buf: Vec[Int],
+    tok_emb: Vec[Float],
+    ln_buf: Vec[Float],
+    qkv: Vec[Float],
+    attn_scores: Vec[Float],
+    attn_out: Vec[Float],
+    ffn_buf: Vec[Float],
+    ffn_hid: Vec[Float],
+    pool_logits: Vec[Float],
+    pooled: Vec[Float],
+    rank_h1: Vec[Float],
+    rank_h2: Vec[Float],
+    rank_h3: Vec[Float],
+    rank_logits: Vec[Float],
+    n_tokens: Int,
+    max_cands: Int,
+}
+
+unique type MlnnCharCnn {
+    char_emb: Vec[Int],
+    conv3_w: Vec[Int],
+    conv4_w: Vec[Int],
+    conv5_w: Vec[Int],
+    conv_b: Vec[Int],
+    use_gelu: Bool,
+}
+
+unique type MlnnResRanker {
+    d_feat: Int,
+    w1: Vec[Float],
+    b1: Vec[Float],
+    w2: Vec[Float],
+    b2: Vec[Float],
+    w3: Vec[Float],
+    b3: Vec[Float],
+    w_deep_out: Vec[Float],
+    b_deep_out: Float,
+    w_wide: Vec[Float],
+    b_wide: Float,
+    null_logit: Float,
+    temp: Float,
+}
+
+fn _ml_zeros_i(n: Int): Vec[Int] {
+    var v: Vec[Int] = [];
+    var i = 0;
+    while i < n { vec_push(v, 0); i = i + 1; }
+    v
+}
+
+fn _ml_zeros_f(n: Int): Vec[Float] {
+    var v: Vec[Float] = [];
+    var i = 0;
+    while i < n { vec_push(v, 0.0); i = i + 1; }
+    v
+}
+
+fn _ml_is_fin(x: Float): Bool { x - x == 0.0 }
+
+fn _ml_all_fin(v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if !_ml_is_fin(v[i]) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _ml_clamp_i(x: Int, lo: Int, hi: Int): Int {
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    x
+}
+
+/// Deterministic integer LeakyReLU(1/64) via arithmetic shift `>> 6`.
+pub fn mlnn_leaky_relu64_i32(x: Int): Int {
+    if x < 0 { x >> 6 } else { x }
+}
+
+/// IEEE-754 GELU approximation using `std.num.num_tanh`.
+pub fn mlnn_gelu(x: Float): Float {
+    if x > 10.0 { return x; }
+    if x < -10.0 { return 0.0; }
+    let x3 = x * x * x;
+    let inner = 0.7978845608028654 * (x + 0.044715 * x3);
+    0.5 * x * (1.0 + num_tanh(inner))
+}
+
+/// Derivative of IEEE-754 GELU approximation for analytical backprop.
+pub fn mlnn_gelu_grad(x: Float): Float {
+    if x > 10.0 { return 1.0; }
+    if x < -10.0 { return 0.0; }
+    let x2 = x * x;
+    let inner = 0.7978845608028654 * (x + 0.044715 * x * x2);
+    let t = num_tanh(inner);
+    let dt = (1.0 - t * t) * 0.7978845608028654 * (1.0 + 0.134145 * x2);
+    0.5 * (1.0 + t) + 0.5 * x * dt
+}
+
+/// Allocates all scratch buffers once so subsequent forward passes allocate zero heap memory.
+pub fn mlnn_workspace_new(max_cands: Int): Result[MlnnError, MlnnWorkspace] {
+    if max_cands < 1 || max_cands > 4096 {
+        return Err(MlnnError::InvalidParam);
+    }
+    Ok(MlnnWorkspace {
+        tok_bytes: _ml_zeros_i(MLNN_MAX_TOKENS * MLNN_MAX_TOKEN_LEN),
+        tok_lens: _ml_zeros_i(MLNN_MAX_TOKENS),
+        char_buf: _ml_zeros_i(MLNN_MAX_TOKEN_LEN * MLNN_D_CHAR),
+        conv_buf: _ml_zeros_i(MLNN_D_MODEL),
+        tok_emb: _ml_zeros_f(MLNN_MAX_TOKENS * MLNN_D_MODEL),
+        ln_buf: _ml_zeros_f(MLNN_MAX_TOKENS * MLNN_D_MODEL),
+        qkv: _ml_zeros_f(MLNN_MAX_TOKENS * 192),
+        attn_scores: _ml_zeros_f(MLNN_N_HEADS * MLNN_MAX_TOKENS * MLNN_MAX_TOKENS),
+        attn_out: _ml_zeros_f(MLNN_MAX_TOKENS * MLNN_D_MODEL),
+        ffn_buf: _ml_zeros_f(MLNN_MAX_TOKENS * MLNN_D_MODEL),
+        ffn_hid: _ml_zeros_f(MLNN_MAX_TOKENS * MLNN_FFN_DIM),
+        pool_logits: _ml_zeros_f(MLNN_MAX_TOKENS),
+        pooled: _ml_zeros_f(MLNN_D_MODEL),
+        rank_h1: _ml_zeros_f(32),
+        rank_h2: _ml_zeros_f(16),
+        rank_h3: _ml_zeros_f(16),
+        rank_logits: _ml_zeros_f(max_cands + 1),
+        n_tokens: 0,
+        max_cands: max_cands,
+    })
+}
+
+fn _ml_is_ws(b: Int): Bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn _ml_tokenize_ws(src: borrow Bytes, ws: var MlnnWorkspace): Int {
+    let n = bytes_len(src);
+    var nt = 0;
+    var i = 0;
+    while i < n && nt < MLNN_MAX_TOKENS {
+        while i < n && _ml_is_ws(widen(bytes_get(src, i))) { i = i + 1; }
+        if i >= n { break; }
+        var len = 0;
+        let base = nt * MLNN_MAX_TOKEN_LEN;
+        while i < n && !_ml_is_ws(widen(bytes_get(src, i))) {
+            if len < MLNN_MAX_TOKEN_LEN {
+                let raw_c = widen(bytes_get(src, i));
+                let c = if raw_c >= 97 && raw_c <= 122 { raw_c - 32 } else { raw_c };
+                ws.tok_bytes[base + len] = (c ^ (c >> 6)) & 63;
+                len = len + 1;
+            }
+            i = i + 1;
+        }
+        ws.tok_lens[nt] = len;
+        nt = nt + 1;
+    }
+    ws.n_tokens = nt;
+    nt
+}
+
+fn _ml_all_i16(v: borrow Vec[Int]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if v[i] < -32768 || v[i] > 32767 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _ml_all_i32(v: borrow Vec[Int]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if v[i] < -2147483648 || v[i] > 2147483647 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _ml_cnn_shape_ok(w: borrow MlnnCharCnn): Bool {
+    vec_len(w.char_emb) == MLNN_VOCAB * MLNN_D_CHAR
+        && vec_len(w.conv3_w) == MLNN_K3_OUT * 3 * MLNN_D_CHAR
+        && vec_len(w.conv4_w) == MLNN_K4_OUT * 4 * MLNN_D_CHAR
+        && vec_len(w.conv5_w) == MLNN_K5_OUT * 5 * MLNN_D_CHAR
+        && vec_len(w.conv_b) == MLNN_D_MODEL
+}
+
+fn _ml_cnn_bounds_ok(w: borrow MlnnCharCnn): Bool {
+    _ml_all_i16(w.char_emb) && _ml_all_i16(w.conv3_w) && _ml_all_i16(w.conv4_w)
+        && _ml_all_i16(w.conv5_w) && _ml_all_i32(w.conv_b)
+}
+
+fn _ml_cnn_valid(w: borrow MlnnCharCnn): Bool {
+    _ml_cnn_shape_ok(w) && _ml_cnn_bounds_ok(w)
+}
+
+fn _ml_fill_char_buf(t_idx: Int, t_len: Int, emb: borrow Vec[Int], ws: var MlnnWorkspace) {
+    let base = t_idx * MLNN_MAX_TOKEN_LEN;
+    var p = 0;
+    while p < MLNN_MAX_TOKEN_LEN {
+        var d = 0;
+        if p < t_len {
+            let cid = ws.tok_bytes[base + p];
+            while d < MLNN_D_CHAR {
+                ws.char_buf[p * MLNN_D_CHAR + d] = emb[cid * MLNN_D_CHAR + d];
+                d = d + 1;
+            }
+        } else {
+            while d < MLNN_D_CHAR {
+                ws.char_buf[p * MLNN_D_CHAR + d] = 0;
+                d = d + 1;
+            }
+        }
+        p = p + 1;
+    }
+}
+
+fn _ml_conv_pos(cw: borrow Vec[Int], f_off: Int, k: Int, pos: Int, ws: borrow MlnnWorkspace): Int {
+    var acc = 0;
+    var tap = 0;
+    let kw = k * MLNN_D_CHAR;
+    while tap < kw {
+        acc = acc + cw[f_off * kw + tap] * ws.char_buf[pos * MLNN_D_CHAR + tap];
+        tap = tap + 1;
+    }
+    acc
+}
+
+fn _ml_pool_bank(cw: borrow Vec[Int], k: Int, eff_len: Int, bias: borrow Vec[Int], ws: var MlnnWorkspace) {
+    let n_filt = if k == 3 { MLNN_K3_OUT } else if k == 4 { MLNN_K4_OUT } else { MLNN_K5_OUT };
+    let ch_off = if k == 3 { 0 } else if k == 4 { MLNN_K3_OUT } else { MLNN_K3_OUT + MLNN_K4_OUT };
+    let span = if eff_len >= k { eff_len - k + 1 } else { 1 };
+    var f = 0;
+    while f < n_filt {
+        var best = _ml_conv_pos(cw, f, k, 0, ws) + bias[ch_off + f];
+        var p = 1;
+        while p < span {
+            let v = _ml_conv_pos(cw, f, k, p, ws) + bias[ch_off + f];
+            if v > best { best = v; }
+            p = p + 1;
+        }
+        ws.conv_buf[ch_off + f] = best;
+        f = f + 1;
+    }
+}
+
+fn _ml_commit_tok_emb(t_idx: Int, use_gelu: Bool, ws: var MlnnWorkspace) {
+    let out_base = t_idx * MLNN_D_MODEL;
+    var c = 0;
+    while c < MLNN_D_MODEL {
+        let raw = ws.conv_buf[c];
+        let val = if use_gelu {
+            mlnn_gelu(float(raw) / MLNN_Q_PROD)
+        } else {
+            float(mlnn_leaky_relu64_i32(raw)) / MLNN_Q_PROD
+        };
+        ws.tok_emb[out_base + c] = val;
+        c = c + 1;
+    }
+}
+
+/// Pure-Caiman 1D Multi-Scale Char-CNN (k=3,4,5 + max-over-time pooling) into ws.tok_emb (0 heap allocs).
+pub fn mlnn_char_cnn_pool(tokens: borrow Bytes, weights: borrow MlnnCharCnn, ws: var MlnnWorkspace): Result[MlnnError, Unit] {
+    if !_ml_cnn_shape_ok(weights) { return Err(MlnnError::InvalidShape); }
+    if !_ml_cnn_bounds_ok(weights) { return Err(MlnnError::InvalidParam); }
+    let nt = _ml_tokenize_ws(tokens, ws);
+    if nt == 0 { return Err(MlnnError::EmptyInput); }
+    var t = 0;
+    while t < nt {
+        let tl = ws.tok_lens[t];
+        _ml_fill_char_buf(t, tl, weights.char_emb, ws);
+        _ml_pool_bank(weights.conv3_w, 3, tl, weights.conv_b, ws);
+        _ml_pool_bank(weights.conv4_w, 4, tl, weights.conv_b, ws);
+        _ml_pool_bank(weights.conv5_w, 5, tl, weights.conv_b, ws);
+        _ml_commit_tok_emb(t, weights.use_gelu, ws);
+        t = t + 1;
+    }
+    Ok({})
+}
+
+@foreign(lib: MlnnSimd, reason: "reads big-endian int16 weights and vector within lengths; writes big-endian int64 outputs into out_be; keeps nothing", symbol: "cm_mlnn_matvec_i16_simd")
+fn _ml_matvec_i16_raw(w_be: borrow Bytes, x_be: borrow Bytes, rows: Int, cols: Int, out_be: var Bytes): Int with Foreign[MlnnSimd] {
+    if rows < 0 || cols < 0 || rows > 256 || cols > 256 { return -1; }
+    if bytes_len(w_be) < rows * cols * 2 || bytes_len(x_be) < cols * 2 || bytes_len(out_be) < rows * 8 { return -2; }
+    var r = 0;
+    while r < rows {
+        var acc = 0;
+        var c = 0;
+        while c < cols {
+            let wv = widen(bytes_get_i16(w_be, (r * cols + c) * 2));
+            let xv = widen(bytes_get_i16(x_be, c * 2));
+            acc = acc + wv * xv;
+            c = c + 1;
+        }
+        bytes_put_be(out_be, r * 8, 8, acc);
+        r = r + 1;
+    }
+    rows
+}
+
+/// SIMD-accelerated Int16->Int64 matrix-vector multiply (bit-exact stand-in in interpreter).
+pub fn mlnn_matvec_i16_simd(w_be: borrow Bytes, x_be: borrow Bytes, rows: Int, cols: Int, out_be: var Bytes): Int with Foreign[MlnnSimd] {
+    _ml_matvec_i16_raw(w_be, x_be, rows, cols, out_be)
+}
+
+fn _ml_pack_i16_be(src: borrow Vec[Int], off: Int, count: Int, dst: var Bytes) {
+    var i = 0;
+    while i < count {
+        bytes_put_be(dst, i * 2, 2, _ml_clamp_i(src[off + i], -32768, 32767) & 65535);
+        i = i + 1;
+    }
+}
+
+fn _ml_pool_bank_simd(w_be: borrow Bytes, meta: borrow Vec[Int], bias: borrow Vec[Int], ws: var MlnnWorkspace, x_be: var Bytes, o_be: var Bytes) with Foreign[MlnnSimd] {
+    let k = meta[0];
+    let eff_len = meta[1];
+    let n_filt = if k == 3 { MLNN_K3_OUT } else if k == 4 { MLNN_K4_OUT } else { MLNN_K5_OUT };
+    let ch_off = if k == 3 { 0 } else if k == 4 { MLNN_K3_OUT } else { MLNN_K3_OUT + MLNN_K4_OUT };
+    let kw = k * MLNN_D_CHAR;
+    let span = if eff_len >= k { eff_len - k + 1 } else { 1 };
+    var p = 0;
+    while p < span {
+        _ml_pack_i16_be(ws.char_buf, p * MLNN_D_CHAR, kw, x_be);
+        discard _ml_matvec_i16_raw(w_be, x_be, n_filt, kw, o_be);
+        var f = 0;
+        while f < n_filt {
+            let v = widen(bytes_get_i64(o_be, f * 8)) + bias[ch_off + f];
+            if p == 0 || v > ws.conv_buf[ch_off + f] { ws.conv_buf[ch_off + f] = v; }
+            f = f + 1;
+        }
+        p = p + 1;
+    }
+}
+
+/// Shared helpers for `std/mlnn/simd_scratch.cm`, `transformer.cm`, and `export.cm` (single source of truth).
+pub fn mlnn_all_i16(v: borrow Vec[Int]): Bool { _ml_all_i16(v) }
+pub fn mlnn_all_i32(v: borrow Vec[Int]): Bool { _ml_all_i32(v) }
+pub fn mlnn_cnn_shape_ok(w: borrow MlnnCharCnn): Bool { _ml_cnn_shape_ok(w) }
+pub fn mlnn_cnn_bounds_ok(w: borrow MlnnCharCnn): Bool { _ml_cnn_bounds_ok(w) }
+pub fn mlnn_cnn_valid(w: borrow MlnnCharCnn): Bool { _ml_cnn_valid(w) }
+pub fn mlnn_tokenize_ws(src: borrow Bytes, ws: var MlnnWorkspace): Int { _ml_tokenize_ws(src, ws) }
+pub fn mlnn_fill_char_buf(t_idx: Int, t_len: Int, emb: borrow Vec[Int], ws: var MlnnWorkspace) { _ml_fill_char_buf(t_idx, t_len, emb, ws); }
+pub fn mlnn_commit_tok_emb(t_idx: Int, use_gelu: Bool, ws: var MlnnWorkspace) { _ml_commit_tok_emb(t_idx, use_gelu, ws); }
+
+/// SIMD-accelerated 1D Multi-Scale Char-CNN (bit-exact with mlnn_char_cnn_pool; single hoisted arena, zero per-token allocs).
+pub fn mlnn_char_cnn_pool_simd(tokens: borrow Bytes, weights: borrow MlnnCharCnn, ws: var MlnnWorkspace): Result[MlnnError, Unit] with Foreign[MlnnSimd] {
+    if !_ml_cnn_shape_ok(weights) { return Err(MlnnError::InvalidShape); }
+    if !_ml_cnn_bounds_ok(weights) { return Err(MlnnError::InvalidParam); }
+    let nt = _ml_tokenize_ws(tokens, ws);
+    if nt == 0 { return Err(MlnnError::EmptyInput); }
+    arena a {
+        var w3 = bytes_new_in(a, MLNN_K3_OUT * 3 * MLNN_D_CHAR * 2);
+        var w4 = bytes_new_in(a, MLNN_K4_OUT * 4 * MLNN_D_CHAR * 2);
+        var w5 = bytes_new_in(a, MLNN_K5_OUT * 5 * MLNN_D_CHAR * 2);
+        var x_be = bytes_new_in(a, 5 * MLNN_D_CHAR * 2);
+        var o_be = bytes_new_in(a, MLNN_K3_OUT * 8);
+        _ml_pack_i16_be(weights.conv3_w, 0, MLNN_K3_OUT * 3 * MLNN_D_CHAR, w3);
+        _ml_pack_i16_be(weights.conv4_w, 0, MLNN_K4_OUT * 4 * MLNN_D_CHAR, w4);
+        _ml_pack_i16_be(weights.conv5_w, 0, MLNN_K5_OUT * 5 * MLNN_D_CHAR, w5);
+        var meta: Vec[Int] = [0, 0];
+        var t = 0;
+        while t < nt {
+            let tl = ws.tok_lens[t];
+            _ml_fill_char_buf(t, tl, weights.char_emb, ws);
+            meta[1] = tl;
+            meta[0] = 3; _ml_pool_bank_simd(w3, meta, weights.conv_b, ws, x_be, o_be);
+            meta[0] = 4; _ml_pool_bank_simd(w4, meta, weights.conv_b, ws, x_be, o_be);
+            meta[0] = 5; _ml_pool_bank_simd(w5, meta, weights.conv_b, ws, x_be, o_be);
+            _ml_commit_tok_emb(t, weights.use_gelu, ws);
+            t = t + 1;
+        }
+    }
+    Ok({})
+}
+
+fn _ml_ranker_shape_ok(w: borrow MlnnResRanker): Bool {
+    if w.d_feat < 1 || w.d_feat > 16 { return false; }
+    vec_len(w.w1) == 32 * w.d_feat && vec_len(w.b1) == 32
+        && vec_len(w.w2) == 16 * 32 && vec_len(w.b2) == 16
+        && vec_len(w.w3) == 16 * 16 && vec_len(w.b3) == 16
+        && vec_len(w.w_deep_out) == 16 && vec_len(w.w_wide) == w.d_feat
+}
+
+fn _ml_ranker_fin_ok(w: borrow MlnnResRanker): Bool {
+    _ml_is_fin(w.b_deep_out) && _ml_is_fin(w.b_wide) && _ml_is_fin(w.null_logit) && _ml_is_fin(w.temp)
+        && _ml_all_fin(w.w1) && _ml_all_fin(w.b1) && _ml_all_fin(w.w2) && _ml_all_fin(w.b2)
+        && _ml_all_fin(w.w3) && _ml_all_fin(w.b3) && _ml_all_fin(w.w_deep_out) && _ml_all_fin(w.w_wide)
+}
+
+fn _ml_rank_one(cands: borrow Vec[Float], c_off: Int, d_feat: Int, w: borrow MlnnResRanker, ws: var MlnnWorkspace): Float {
+    var i = 0;
+    while i < 32 {
+        var s = w.b1[i];
+        var j = 0;
+        while j < d_feat { s = s + w.w1[i * d_feat + j] * cands[c_off + j]; j = j + 1; }
+        let skip = if i < d_feat { cands[c_off + i] } else { 0.0 };
+        ws.rank_h1[i] = mlnn_gelu(s) + skip;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        var s = w.b2[i];
+        var j = 0;
+        while j < 32 { s = s + w.w2[i * 32 + j] * ws.rank_h1[j]; j = j + 1; }
+        ws.rank_h2[i] = mlnn_gelu(s) + 0.5 * (ws.rank_h1[2 * i] + ws.rank_h1[2 * i + 1]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        var s = w.b3[i];
+        var j = 0;
+        while j < 16 { s = s + w.w3[i * 16 + j] * ws.rank_h2[j]; j = j + 1; }
+        ws.rank_h3[i] = mlnn_gelu(s) + ws.rank_h2[i];
+        i = i + 1;
+    }
+    var deep = w.b_deep_out;
+    i = 0;
+    while i < 16 { deep = deep + w.w_deep_out[i] * ws.rank_h3[i]; i = i + 1; }
+    var wide = w.b_wide;
+    i = 0;
+    while i < d_feat { wide = wide + w.w_wide[i] * cands[c_off + i]; i = i + 1; }
+    deep + wide
+}
+
+/// Evaluates 2-Block Wide & Deep Residual FFN (32->16->16 + wide + null_logit) and temperature softmax into out_probs.
+pub fn mlnn_wide_deep_res2_score(cands: borrow Vec[Float], n_cands: Int, d_feat: Int, weights: borrow MlnnResRanker, ws: var MlnnWorkspace, out_probs: var Vec[Float]): Result[MlnnError, Int] {
+    vec_clear(out_probs);
+    if d_feat < 1 || d_feat > 16 || d_feat != weights.d_feat || !_ml_ranker_shape_ok(weights) { return Err(MlnnError::InvalidShape); }
+    if !_ml_ranker_fin_ok(weights) { return Err(MlnnError::NonFinite); }
+    if weights.temp <= 0.0 || n_cands < 1 || n_cands > ws.max_cands { return Err(MlnnError::InvalidParam); }
+    if vec_len(cands) != n_cands * d_feat { return Err(MlnnError::InvalidShape); }
+    if !_ml_all_fin(cands) { return Err(MlnnError::NonFinite); }
+    var mx = weights.null_logit / weights.temp;
+    if !_ml_is_fin(mx) { return Err(MlnnError::NonFinite); }
+    var k = 0;
+    while k < n_cands {
+        let z = _ml_rank_one(cands, k * d_feat, d_feat, weights, ws) / weights.temp;
+        if !_ml_is_fin(z) { return Err(MlnnError::NonFinite); }
+        ws.rank_logits[k] = z;
+        if z > mx { mx = z; }
+        k = k + 1;
+    }
+    ws.rank_logits[n_cands] = weights.null_logit / weights.temp;
+    var denom = 0.0;
+    k = 0;
+    while k <= n_cands {
+        let d = ws.rank_logits[k] - mx;
+        if !_ml_is_fin(d) { vec_clear(out_probs); return Err(MlnnError::NonFinite); }
+        let e = num_exp(d);
+        if !_ml_is_fin(e) { vec_clear(out_probs); return Err(MlnnError::NonFinite); }
+        vec_push(out_probs, e);
+        denom = denom + e;
+        k = k + 1;
+    }
+    if !_ml_is_fin(denom) || denom <= 0.0 { vec_clear(out_probs); return Err(MlnnError::NonFinite); }
+    k = 0;
+    while k <= n_cands {
+        let p = out_probs[k] / denom;
+        if !_ml_is_fin(p) { vec_clear(out_probs); return Err(MlnnError::NonFinite); }
+        out_probs[k] = p;
+        k = k + 1;
+    }
+    Ok(n_cands)
+}
+
+fn _ml_test_cnn(): MlnnCharCnn {
+    var ce = _ml_zeros_i(MLNN_VOCAB * MLNN_D_CHAR);
+    var c3 = _ml_zeros_i(MLNN_K3_OUT * 3 * MLNN_D_CHAR);
+    var c4 = _ml_zeros_i(MLNN_K4_OUT * 4 * MLNN_D_CHAR);
+    var c5 = _ml_zeros_i(MLNN_K5_OUT * 5 * MLNN_D_CHAR);
+    var cb = _ml_zeros_i(MLNN_D_MODEL);
+    var i = 0;
+    while i < vec_len(ce) { ce[i] = ((i % 7) - 3) * 16; i = i + 1; }
+    i = 0;
+    while i < vec_len(c3) { c3[i] = ((i % 5) - 2) * 8; i = i + 1; }
+    i = 0;
+    while i < vec_len(c4) { c4[i] = ((i % 5) - 2) * 6; i = i + 1; }
+    i = 0;
+    while i < vec_len(c5) { c5[i] = ((i % 5) - 2) * 4; i = i + 1; }
+    MlnnCharCnn { char_emb: ce, conv3_w: c3, conv4_w: c4, conv5_w: c5, conv_b: cb, use_gelu: false }
+}
+
+fn _ml_bench_cnn(iters: Int): Int {
+    let cnn = _ml_test_cnn();
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { return -1; } };
+    let tok = bytes_from_str("alpha beta gamma");
+    var i = 0;
+    while i < iters {
+        discard mlnn_char_cnn_pool(tok, cnn, ws);
+        i = i + 1;
+    }
+    ws.n_tokens
+}
+
+bench _ml_bench_cnn { (10) => 3; }
+
+test "layers: workspace, leaky_relu, gelu, and char-cnn pure vs simd" {
+    check mlnn_leaky_relu64_i32(-128) == -2;
+    check mlnn_leaky_relu64_i32(128) == 128;
+    check mlnn_gelu(0.0) == 0.0;
+    check mlnn_workspace_new(0) is Err(InvalidParam);
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    let cnn = _ml_test_cnn();
+    check mlnn_char_cnn_pool(bytes_from_str("   \n\t "), cnn, ws) is Err(EmptyInput);
+    let inp = bytes_from_str("a ab abc abcd abcde hello world");
+    check mlnn_char_cnn_pool(inp, cnn, ws) is Ok(_);
+    check ws.n_tokens == 7;
+    var ref0: Vec[Float] = [];
+    var d = 0;
+    while d < MLNN_D_MODEL { vec_push(ref0, ws.tok_emb[d]); d = d + 1; }
+    check mlnn_char_cnn_pool_simd(inp, cnn, ws) is Ok(_);
+    d = 0;
+    while d < MLNN_D_MODEL { check ws.tok_emb[d] == ref0[d]; d = d + 1; }
+}

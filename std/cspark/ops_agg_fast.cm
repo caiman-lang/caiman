@@ -1,0 +1,477 @@
+// std/cspark/ops_agg_fast.cm: Zero-copy streaming fast path for unquoted delimited Scan(CSV) -> Aggregate.
+import std.data;
+import std.io;
+import plan_proto;
+import column_batch;
+import ops_agg;
+import ops_csv;
+
+struct _FastMeta { delim: Int, scale0: Int, nc: Int, kcol: Int, n_u: Int, cap_g: Int }
+struct _FastSpan { lo: Int, hi: Int }
+unique type _FastAcc4 { cnts: Vec[Int], sums: Vec[Int], mins: Vec[Int], maxs: Vec[Int] }
+
+fn _fast_eligible(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, in_sc: borrow Schema): Bool {
+    if sn.csv.header || an.key_len != 1 || an.agg_len <= 0 { return false; }
+    let nc = csp_schema_len(in_sc); let kcol = p.int_pool[an.key_off];
+    if kcol < 0 || kcol >= nc { return false; }
+    let k_utf8 = match in_sc.types[kcol] { ColType::UTF8 => true, _ => false };
+    if !k_utf8 { return false; }
+    var a = 0;
+    while a < an.agg_len {
+        let ag = p.agg_pool[an.agg_off + a];
+        if ag.column < 0 || ag.column >= nc { return false; }
+        let ok = match in_sc.types[ag.column] { ColType::INT64 => true, ColType::DECIMAL64 => true, _ => false };
+        if !ok { return false; }
+        a = a + 1;
+    }
+    true
+}
+
+fn _fast_parse_dec_tight(buf: borrow Bytes, lo0: Int, hi0: Int, scale: Int, delim: Int, out2: var Vec[Int]): Int {
+    var p = lo0; var hi = hi0;
+    if p < hi && widen(bytes_get(buf, p)) <= 32 { while p < hi && widen(bytes_get(buf, p)) <= 32 { p = p + 1; } }
+    if p < hi && widen(bytes_get(buf, hi - 1)) <= 32 { while hi > p && widen(bytes_get(buf, hi - 1)) <= 32 { hi = hi - 1; } }
+    if p >= hi { out2[0] = 0; out2[1] = 0; return 1; }
+    var neg = false; let c0 = widen(bytes_get(buf, p));
+    if c0 == 45 { neg = true; p = p + 1; }
+    else if c0 == 43 { p = p + 1; }
+    else if c0 == 34 || c0 == delim { return -1; }
+    if p >= hi { out2[0] = 0; out2[1] = 0; return 1; }
+    var val = 0; var frac = 0; var digits = 0;
+    while p < hi {
+        let c = widen(bytes_get(buf, p));
+        if c < 48 || c > 57 { break; }
+        val = val * 10 + (c - 48); digits = digits + 1; p = p + 1;
+    }
+    if p < hi && scale > 0 && widen(bytes_get(buf, p)) == 46 {
+        p = p + 1;
+        while p < hi {
+            let c = widen(bytes_get(buf, p));
+            if c < 48 || c > 57 { break; }
+            digits = digits + 1;
+            if frac < scale { val = val * 10 + (c - 48); frac = frac + 1; }
+            p = p + 1;
+        }
+    }
+    if p < hi {
+        let bad = widen(bytes_get(buf, p));
+        if bad == 34 || bad == delim { return -1; }
+        out2[0] = 0; out2[1] = 0; return 1;
+    }
+    if digits == 0 { out2[0] = 0; out2[1] = 0; return 1; }
+    if frac < scale { while frac < scale { val = val * 10; frac = frac + 1; } }
+    out2[0] = if neg { 0 - val } else { val }; out2[1] = 1;
+    1
+}
+
+fn _fast_parse_2col_line(buf: borrow Bytes, lo: Int, hi0: Int, delim: Int, scale: Int, out2: var Vec[Int]): Int {
+    var hi = hi0;
+    if hi > lo && widen(bytes_get(buf, hi - 1)) == 13 { hi = hi - 1; }
+    if hi <= lo { return -2; }
+    var i = lo; var d1 = -1;
+    while i < hi {
+        let ch = widen(bytes_get(buf, i));
+        if ch == delim { d1 = i; break; }
+        if ch == 34 { return -1; }
+        i = i + 1;
+    }
+    if d1 <= lo { return -1; }
+    var p = d1 + 1;
+    if p >= hi { out2[0] = 0; out2[1] = 0; return d1; }
+    var c0 = widen(bytes_get(buf, p));
+    if c0 <= 32 || widen(bytes_get(buf, hi - 1)) <= 32 {
+        if _fast_parse_dec_tight(buf, p, hi, scale, delim, out2) < 0 { return -1; }
+        return d1;
+    }
+    var neg = false;
+    if c0 == 45 { neg = true; p = p + 1; } else if c0 == 43 { p = p + 1; }
+    else if c0 == 34 || c0 == delim { return -1; }
+    var val = 0; var frac = 0; var digits = 0; var seen_dot = false;
+    while p < hi {
+        let c = widen(bytes_get(buf, p));
+        if c >= 48 && c <= 57 {
+            digits = digits + 1;
+            if !seen_dot { val = val * 10 + (c - 48); } else if frac < scale { val = val * 10 + (c - 48); frac = frac + 1; }
+        } else if c == 46 && scale > 0 && !seen_dot { seen_dot = true; }
+        else if c == 34 || c == delim { return -1; }
+        else { out2[0] = 0; out2[1] = 0; return d1; }
+        p = p + 1;
+    }
+    if digits == 0 { out2[0] = 0; out2[1] = 0; return d1; }
+    if frac < scale { while frac < scale { val = val * 10; frac = frac + 1; } }
+    out2[0] = if neg { 0 - val } else { val }; out2[1] = 1;
+    d1
+}
+
+fn _fast_line_fields(buf: borrow Bytes, sp: _FastSpan, fm: _FastMeta, fbuf: var Vec[Int]): Int {
+    let fl_base = fm.n_u * 2; let fh_base = fl_base + fm.nc;
+    var col = 0; fbuf[fl_base] = sp.lo; var i = sp.lo;
+    while i < sp.hi {
+        let ch = widen(bytes_get(buf, i));
+        if ch == 34 { return -1; }
+        if ch == fm.delim {
+            if col < fm.nc { fbuf[fh_base + col] = i; }
+            col = col + 1;
+            if col < fm.nc { fbuf[fl_base + col] = i + 1; }
+        }
+        i = i + 1;
+    }
+    if col < fm.nc { fbuf[fh_base + col] = sp.hi; }
+    var k = col + 1;
+    while k < fm.nc { fbuf[fl_base + k] = sp.hi; fbuf[fh_base + k] = sp.hi; k = k + 1; }
+    col + 1
+}
+
+fn _fast_upd_slot(acc: var CspAggAcc, slot: Int, is_new: Bool, pval: Int, v: Int) {
+    if is_new {
+        if pval == 1 { acc.cnts[slot] = 1; acc.sums_i[slot] = v; acc.mins_i[slot] = v; acc.maxs_i[slot] = v; }
+        else { acc.cnts[slot] = 0; acc.sums_i[slot] = 0; acc.mins_i[slot] = 0; acc.maxs_i[slot] = 0; }
+    } else if pval == 1 {
+        let old_c = acc.cnts[slot];
+        acc.cnts[slot] = old_c + 1; acc.sums_i[slot] = acc.sums_i[slot] + v;
+        if old_c == 0 || v < acc.mins_i[slot] { acc.mins_i[slot] = v; }
+        if old_c == 0 || v > acc.maxs_i[slot] { acc.maxs_i[slot] = v; }
+    }
+}
+
+fn _fast_row_gen(rbuf: borrow Bytes, sp: _FastSpan, fm: _FastMeta, fbuf: var Vec[Int], tbl: var Bytes, acc: var CspAggAcc): Int {
+    var hi = sp.hi;
+    if hi > sp.lo && widen(bytes_get(rbuf, hi - 1)) == 13 { hi = hi - 1; }
+    if hi <= sp.lo { return 0; }
+    if _fast_line_fields(rbuf, _FastSpan { lo: sp.lo, hi: hi }, fm, fbuf) < 0 { return -1; }
+    let fl_base = fm.n_u * 2; let fh_base = fl_base + fm.nc;
+    let klo = fbuf[fl_base + fm.kcol]; let khi = fbuf[fh_base + fm.kcol];
+    if khi <= klo { return -1; }
+    let prev_n = hk_len(tbl);
+    if prev_n >= (hk_capacity(tbl) * 3) / 4 { return -2; }
+    let e = hk_upsert_slice(tbl, rbuf, klo, khi - klo, 0);
+    if e < 0 { return -2; }
+    let is_new = e == prev_n; var u = 0;
+    while (e + 1) * fm.n_u > vec_len(acc.cnts) { vec_push(acc.cnts, 0); vec_push(acc.sums_i, 0); vec_push(acc.mins_i, 0); vec_push(acc.maxs_i, 0); }
+    var out2: Vec[Int] = [0, 0];
+    while u < fm.n_u {
+        let uc = fbuf[u]; let usc = fbuf[fm.n_u + u];
+        let flo = fbuf[fl_base + uc]; let fhi = fbuf[fh_base + uc];
+        if _fast_parse_dec_tight(rbuf, flo, fhi, usc, fm.delim, out2) < 0 { return -1; }
+        _fast_upd_slot(acc, e * fm.n_u + u, is_new, out2[1], out2[0]);
+        u = u + 1;
+    }
+    1
+}
+
+fn _fast_shift_carry(buf: var Bytes, line_start: Int, carry: Int) {
+    if carry > 0 && line_start > 0 {
+        var tmp = bytes_new(carry);
+        bytes_copy(tmp, 0, buf, line_start, carry);
+        bytes_copy(buf, 0, tmp, 0, carry);
+    }
+}
+
+fn _fast_init_meta(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, in_sc: borrow Schema, fbuf: var Vec[Int], u_of_agg: var Vec[Int]): _FastMeta {
+    var ucols: Vec[Int] = []; var uscales: Vec[Int] = []; var a = 0;
+    while a < an.agg_len {
+        let col = p.agg_pool[an.agg_off + a].column; var found = -1; var u = 0;
+        while u < vec_len(ucols) { if ucols[u] == col { found = u; break; } u = u + 1; }
+        if found < 0 {
+            found = vec_len(ucols); vec_push(ucols, col);
+            vec_push(uscales, match in_sc.types[col] { ColType::DECIMAL64 => in_sc.scales[col], _ => 0 });
+        }
+        vec_push(u_of_agg, found); a = a + 1;
+    }
+    let n_u = vec_len(ucols); let nc = csp_schema_len(in_sc);
+    var u = 0; while u < n_u { vec_push(fbuf, ucols[u]); u = u + 1; }
+    u = 0; while u < n_u { vec_push(fbuf, uscales[u]); u = u + 1; }
+    var k = 0; while k < nc * 2 + 3 { vec_push(fbuf, 0); k = k + 1; }
+    var cap_g = p.budget.memory_bytes / 128; if cap_g < 16 { cap_g = 16; } if cap_g > 65536 { cap_g = 65536; }
+    _FastMeta { delim: sn.csv.delimiter, scale0: uscales[0], nc: nc, kcol: p.int_pool[an.key_off], n_u: n_u, cap_g: cap_g }
+}
+
+fn _fast_ensure_acc4(a4: var _FastAcc4, cap: Int) {
+    while vec_len(a4.cnts) < cap {
+        vec_push(a4.cnts, 0); vec_push(a4.sums, 0); vec_push(a4.mins, 0); vec_push(a4.maxs, 0);
+    }
+}
+
+fn _fast_pack_acc(an: AggNode, src_f: borrow Vec[Bool], n_u: Int, a4: borrow _FastAcc4): CspAggAcc {
+    var sf: Vec[Bool] = []; var k = 0; while k < vec_len(src_f) { vec_push(sf, src_f[k]); k = k + 1; }
+    var c2: Vec[Int] = []; var s2: Vec[Int] = []; var n2: Vec[Int] = []; var x2: Vec[Int] = [];
+    k = 0; let n = vec_len(a4.cnts);
+    while k < n { vec_push(c2, a4.cnts[k]); vec_push(s2, a4.sums[k]); vec_push(n2, a4.mins[k]); vec_push(x2, a4.maxs[k]); k = k + 1; }
+    CspAggAcc { cnts: c2, sums_i: s2, mins_i: n2, maxs_i: x2, sums_f: [], mins_f: [], maxs_f: [], src_is_f: sf, key_off: an.key_off, key_len: an.key_len, agg_off: an.agg_off, agg_len: an.agg_len, n_aggs: n_u }
+}
+
+fn _fast_acc4_upd(a4: var _FastAcc4, e: Int, is_new: Bool, pv: Int, v: Int) {
+    if is_new {
+        a4.cnts[e] = pv; let iv = if pv == 1 { v } else { 0 };
+        a4.sums[e] = iv; a4.mins[e] = iv; a4.maxs[e] = iv;
+    } else if pv == 1 {
+        let oc = a4.cnts[e]; a4.cnts[e] = oc + 1; a4.sums[e] = a4.sums[e] + v;
+        if oc == 0 || v < a4.mins[e] { a4.mins[e] = v; }
+        if oc == 0 || v > a4.maxs[e] { a4.maxs[e] = v; }
+    }
+}
+
+fn _fast_scan_2col_chunk(rbuf: borrow Bytes, vlen: Int, fm: _FastMeta, tbl: var Bytes, a4: var _FastAcc4, st: var Vec[Int]): Int {
+    var pos = st[0]; var line_start = st[1]; var nrows = st[2]; let slim = st[3]; var out2: Vec[Int] = [0, 0];
+    while pos < vlen {
+        let is_nl = widen(bytes_get(rbuf, pos)) == 10;
+        if is_nl && pos > line_start {
+            let d1 = _fast_parse_2col_line(rbuf, line_start, pos, fm.delim, fm.scale0, out2);
+            if d1 == -1 { st[0] = pos; st[1] = line_start; st[2] = nrows; return -1; }
+            if d1 >= 0 {
+                let prev_n = hk_len(tbl);
+                if prev_n >= slim { st[0] = pos; st[1] = line_start; st[2] = nrows; return -2; }
+                let e = hk_upsert_slice(tbl, rbuf, line_start, d1 - line_start, 0);
+                if e < 0 { st[0] = pos; st[1] = line_start; st[2] = nrows; return -2; }
+                nrows = nrows + 1;
+                _fast_acc4_upd(a4, e, e == prev_n, out2[1], out2[0]);
+            }
+        }
+        if is_nl { line_start = pos + 1; }
+        pos = pos + 1;
+    }
+    st[0] = pos; st[1] = line_start; st[2] = nrows; 0
+}
+
+fn _fast_2col_finish(p: borrow CsparkPlan, an: AggNode, ag_sc: borrow Schema, tbl: borrow Bytes, acc: var CspAggAcc, scx: borrow CspAggSpillCtx): Result[PlanError, CspBatchStream] with Disk {
+    var u_of_agg: Vec[Int] = []; var a = 0; while a < an.agg_len { vec_push(u_of_agg, 0); a = a + 1; }
+    if vec_len(scx.paths) == 0 { return Ok(csp_agg_emit_fast_utf8(p, ag_sc, acc, tbl, u_of_agg)); }
+    acc.n_aggs = an.agg_len; var kbuf = bytes_with_cap(128);
+    csp_agg_merge_spilled(p, ag_sc, acc, kbuf, scx)
+}
+
+fn _fast_run_2col_file(p: borrow CsparkPlan, node_id: Int, an: AggNode, sn: ScanNode, path: Str, rows_spill: var Vec[Int]): Result[PlanError, CspBatchStream] with Disk {
+    let in_sc = csp_plan_node_schema(p, an.input);
+    var src_f: Vec[Bool] = []; let ag_sc = csp_agg_out_schema(p, an, in_sc, src_f);
+    var fbuf: Vec[Int] = []; var u_of_agg: Vec[Int] = [];
+    let fm = _fast_init_meta(p, an, sn, in_sc, fbuf, u_of_agg);
+    var tbl = hk_new(if fm.cap_g > 2048 { 2048 } else { fm.cap_g }, 0);
+    var a4 = _FastAcc4 { cnts: [], sums: [], mins: [], maxs: [] }; _fast_ensure_acc4(a4, hk_capacity(tbl));
+    var scx = CspAggSpillCtx { node_id: node_id, cap_g: fm.cap_g, part_sc: csp_agg_spill_schema(in_sc, p, an), paths: [], parts: [], run_ctr: 0, base: "cspark_agg_spill" };
+    let ccap = if p.budget.memory_bytes < 65536 { 65536 } else { 8388608 };
+    var rbuf = bytes_new(ccap); var st: Vec[Int] = [0, 0, 0, (hk_capacity(tbl) * 3) / 4];
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    var foff = 0; var carry = 0; var eof = false; var fallback = false; var err_off = -1; var spill_bytes = 0;
+    while !eof && !fallback && err_off < 0 {
+        let nr = match file_read_at(f, foff, rbuf, carry, ccap - carry) { Ok(n) => n, Err(_) => { err_off = foff; break; } };
+        if nr == 0 { eof = true; } else { foff = foff + nr; }
+        let vlen = carry + nr; st[0] = 0; st[1] = 0;
+        var rc = _fast_scan_2col_chunk(rbuf, vlen, fm, tbl, a4, st);
+        while rc == -2 {
+            if hk_capacity(tbl) < fm.cap_g { tbl = hk_grown(tbl, hk_next_cap(tbl, fm.cap_g)); _fast_ensure_acc4(a4, hk_capacity(tbl)); st[3] = (hk_capacity(tbl) * 3) / 4; }
+            else {
+                var tmp_acc = _fast_pack_acc(an, src_f, 1, a4);
+                match csp_agg_flush_spill_tbl(p, tmp_acc, tbl, scx, true, u_of_agg) { Ok(sb) => { spill_bytes = spill_bytes + sb; hk_clear(tbl); }, Err(_) => { err_off = foff; break; } }
+            }
+            rc = _fast_scan_2col_chunk(rbuf, vlen, fm, tbl, a4, st);
+        }
+        if rc == -1 { fallback = true; break; }
+        carry = vlen - st[1]; _fast_shift_carry(rbuf, st[1], carry);
+    }
+    discard f.close();
+    if err_off >= 0 { return Err(PlanError::Malformed(err_off)); }
+    if fallback { var sp = 0; while sp < vec_len(scx.paths) { discard file_unlink(scx.paths[sp]); sp = sp + 1; } return csp_agg_csv_full(p, node_id, an, sn, path, rows_spill); }
+    var acc = _fast_pack_acc(an, src_f, 1, a4);
+    if carry > 0 {
+        var out2: Vec[Int] = [0, 0]; let d1 = _fast_parse_2col_line(rbuf, 0, carry, fm.delim, fm.scale0, out2);
+        if d1 == -1 { var sp = 0; while sp < vec_len(scx.paths) { discard file_unlink(scx.paths[sp]); sp = sp + 1; } return csp_agg_csv_full(p, node_id, an, sn, path, rows_spill); }
+        if d1 >= 0 {
+            if hk_len(tbl) >= st[3] && hk_capacity(tbl) >= fm.cap_g { spill_bytes = spill_bytes + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; hk_clear(tbl); }
+            let prev_n = hk_len(tbl); let e = hk_upsert_slice(tbl, rbuf, 0, d1, 0);
+            if e >= 0 { st[2] = st[2] + 1; while e >= vec_len(acc.cnts) { vec_push(acc.cnts, 0); vec_push(acc.sums_i, 0); vec_push(acc.mins_i, 0); vec_push(acc.maxs_i, 0); } _fast_upd_slot(acc, e, e == prev_n, out2[1], out2[0]); }
+        }
+    }
+    rows_spill[0] = rows_spill[0] + st[2]; rows_spill[1] = rows_spill[1] + spill_bytes;
+    if vec_len(scx.paths) > 0 && hk_len(tbl) > 0 { rows_spill[1] = rows_spill[1] + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; }
+    _fast_2col_finish(p, an, ag_sc, tbl, acc, scx)
+}
+
+fn _fast_flush_gen_tbl(p: borrow CsparkPlan, acc: var CspAggAcc, tbl: borrow Bytes, scx: var CspAggSpillCtx, u_of_agg: borrow Vec[Int]): Int with Disk {
+    match csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg) { Ok(sb) => sb, Err(_) => -1 }
+}
+
+fn _fast_scan_gen_chunk(rbuf: borrow Bytes, vlen: Int, fm: _FastMeta, fbuf: var Vec[Int], tbl: var Bytes, acc: var CspAggAcc): Int {
+    let base = vec_len(fbuf) - 3; var pos = fbuf[base]; var line_start = fbuf[base + 1]; var nrows = fbuf[base + 2];
+    while pos < vlen {
+        let is_nl = widen(bytes_get(rbuf, pos)) == 10;
+        if is_nl && pos > line_start {
+            let r = _fast_row_gen(rbuf, _FastSpan { lo: line_start, hi: pos }, fm, fbuf, tbl, acc);
+            if r < 0 { fbuf[base] = pos; fbuf[base + 1] = line_start; fbuf[base + 2] = nrows; return r; }
+            if r == 1 { nrows = nrows + 1; }
+        }
+        if is_nl { line_start = pos + 1; }
+        pos = pos + 1;
+    }
+    fbuf[base] = pos; fbuf[base + 1] = line_start; fbuf[base + 2] = nrows; 0
+}
+
+fn _fast_run_gen_file(p: borrow CsparkPlan, node_id: Int, an: AggNode, sn: ScanNode, path: Str, rows_spill: var Vec[Int]): Result[PlanError, CspBatchStream] with Disk {
+    let in_sc = csp_plan_node_schema(p, an.input);
+    var fbuf: Vec[Int] = []; var u_of_agg: Vec[Int] = [];
+    let fm = _fast_init_meta(p, an, sn, in_sc, fbuf, u_of_agg);
+    var src_f: Vec[Bool] = []; let ag_sc = csp_agg_out_schema(p, an, in_sc, src_f);
+    var sf: Vec[Bool] = []; var k = 0; while k < vec_len(src_f) { vec_push(sf, src_f[k]); k = k + 1; }
+    var acc = CspAggAcc { cnts: [], sums_i: [], mins_i: [], maxs_i: [], sums_f: [], mins_f: [], maxs_f: [], src_is_f: sf, key_off: an.key_off, key_len: an.key_len, agg_off: an.agg_off, agg_len: an.agg_len, n_aggs: fm.n_u };
+    var scx = CspAggSpillCtx { node_id: node_id, cap_g: fm.cap_g, part_sc: csp_agg_spill_schema(in_sc, p, an), paths: [], parts: [], run_ctr: 0, base: "cspark_agg_spill" };
+    var tbl = hk_new(if fm.cap_g > 2048 { 2048 } else { fm.cap_g }, 0);
+    let ccap = if p.budget.memory_bytes < 65536 { 65536 } else { 8388608 };
+    var rbuf = bytes_new(ccap);
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    var foff = 0; var carry = 0; var eof = false; var fallback = false; var err_off = -1;
+    var rows_in = 0; var spill_bytes = 0; let base = vec_len(fbuf) - 3; fbuf[base + 2] = 0;
+    while !eof && !fallback && err_off < 0 {
+        let nr = match file_read_at(f, foff, rbuf, carry, ccap - carry) { Ok(n) => n, Err(_) => { err_off = foff; break; } };
+        if nr == 0 { eof = true; } else { foff = foff + nr; }
+        let vlen = carry + nr; fbuf[base] = 0; fbuf[base + 1] = 0;
+        var rc = _fast_scan_gen_chunk(rbuf, vlen, fm, fbuf, tbl, acc);
+        while rc == -2 {
+            if hk_capacity(tbl) < fm.cap_g { tbl = hk_grown(tbl, hk_next_cap(tbl, fm.cap_g)); }
+            else { let sb = _fast_flush_gen_tbl(p, acc, tbl, scx, u_of_agg); if sb < 0 { err_off = foff; break; } spill_bytes = spill_bytes + sb; hk_clear(tbl); }
+            rc = _fast_scan_gen_chunk(rbuf, vlen, fm, fbuf, tbl, acc);
+        }
+        if rc == -1 { fallback = true; break; }
+        carry = vlen - fbuf[base + 1]; _fast_shift_carry(rbuf, fbuf[base + 1], carry);
+    }
+    rows_in = fbuf[base + 2];
+    discard f.close();
+    if err_off >= 0 { return Err(PlanError::Malformed(err_off)); }
+    if fallback { var sp = 0; while sp < vec_len(scx.paths) { discard file_unlink(scx.paths[sp]); sp = sp + 1; } return csp_agg_csv_full(p, node_id, an, sn, path, rows_spill); }
+    if carry > 0 {
+        var r = _fast_row_gen(rbuf, _FastSpan { lo: 0, hi: carry }, fm, fbuf, tbl, acc);
+        if r == -2 && hk_capacity(tbl) >= fm.cap_g { spill_bytes = spill_bytes + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; hk_clear(tbl); r = _fast_row_gen(rbuf, _FastSpan { lo: 0, hi: carry }, fm, fbuf, tbl, acc); }
+        if r < 0 { var sp = 0; while sp < vec_len(scx.paths) { discard file_unlink(scx.paths[sp]); sp = sp + 1; } return csp_agg_csv_full(p, node_id, an, sn, path, rows_spill); }
+        if r == 1 { rows_in = rows_in + 1; }
+    }
+    rows_spill[0] = rows_spill[0] + rows_in; rows_spill[1] = rows_spill[1] + spill_bytes;
+    if vec_len(scx.paths) > 0 && hk_len(tbl) > 0 { rows_spill[1] = rows_spill[1] + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; }
+    if vec_len(scx.paths) == 0 { return Ok(csp_agg_emit_fast_utf8(p, ag_sc, acc, tbl, u_of_agg)); }
+    acc.n_aggs = an.agg_len; var kbuf = bytes_with_cap(128);
+    csp_agg_merge_spilled(p, ag_sc, acc, kbuf, scx)
+}
+
+/// Runs unquoted delimited CSV Scan->Aggregate fast path, falling back to `csp_agg_csv_full` on quotes/unsupported lines.
+pub fn csp_agg_csv_entry(p: borrow CsparkPlan, node_id: Int, an: AggNode, sn: ScanNode, path: Str, rows_spill: var Vec[Int]): Result[PlanError, CspBatchStream] with Disk {
+    let in_sc = csp_plan_node_schema(p, an.input);
+    if !_fast_eligible(p, an, sn, in_sc) { return csp_agg_csv_full(p, node_id, an, sn, path, rows_spill); }
+    var ucols: Vec[Int] = []; var a = 0;
+    while a < an.agg_len {
+        let col = p.agg_pool[an.agg_off + a].column; var found = false; var u = 0;
+        while u < vec_len(ucols) { if ucols[u] == col { found = true; break; } u = u + 1; }
+        if !found { vec_push(ucols, col); }
+        a = a + 1;
+    }
+    if csp_schema_len(in_sc) == 2 && p.int_pool[an.key_off] == 0 && vec_len(ucols) == 1 && ucols[0] == 1 {
+        return _fast_run_2col_file(p, node_id, an, sn, path, rows_spill);
+    }
+    _fast_run_gen_file(p, node_id, an, sn, path, rows_spill)
+}
+
+fn _fast_unlink_all(paths: borrow Vec[Str]) with Disk {
+    var sp = 0; while sp < vec_len(paths) { discard file_unlink(paths[sp]); sp = sp + 1; }
+}
+
+fn _fast_is_2col_ok(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, in_sc: borrow Schema): Bool {
+    if !_fast_eligible(p, an, sn, in_sc) || csp_schema_len(in_sc) != 2 || p.int_pool[an.key_off] != 0 { return false; }
+    var a = 0; while a < an.agg_len { if p.agg_pool[an.agg_off + a].column != 1 { return false; } a = a + 1; }
+    true
+}
+
+fn _fast_range_spill_finish(p: borrow CsparkPlan, scx: var CspAggSpillCtx, acc: var CspAggAcc, tbl: borrow Bytes, u_of_agg: borrow Vec[Int], out_path: Str): Result[PlanError, Int] with Disk {
+    if vec_len(scx.paths) == 0 { return csp_agg_write_chunk_spill(p, acc, tbl, scx, u_of_agg, out_path); }
+    var sb = 0;
+    if hk_len(tbl) > 0 { sb = sb + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; }
+    acc.n_aggs = acc.agg_len; var kbuf = bytes_with_cap(128);
+    let fb = csp_agg_merge_spill_to_chunk(p, scx, acc, kbuf, out_path)?;
+    Ok(sb + fb)
+}
+
+/// Scans byte range `[rs[0], rs[1])` into one partial spill file `out_path`, falling back on quotes or spilling above `cap_g`.
+pub fn csp_agg_csv_range_to_spill(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, path: Str, rs: var Vec[Int], out_path: Str): Result[PlanError, Int] with Disk {
+    let in_sc = csp_plan_node_schema(p, an.input);
+    if !_fast_is_2col_ok(p, an, sn, in_sc) { return csp_agg_csv_range_full_to_spill(p, an, sn, path, rs, out_path); }
+    var fbuf: Vec[Int] = []; var u_of_agg: Vec[Int] = []; let fm = _fast_init_meta(p, an, sn, in_sc, fbuf, u_of_agg);
+    var src_f: Vec[Bool] = []; discard csp_agg_out_schema(p, an, in_sc, src_f);
+    var tbl = hk_new(if fm.cap_g > 2048 { 2048 } else { fm.cap_g }, 0);
+    var a4 = _FastAcc4 { cnts: [], sums: [], mins: [], maxs: [] }; _fast_ensure_acc4(a4, hk_capacity(tbl));
+    var scx = CspAggSpillCtx { node_id: 0, cap_g: fm.cap_g, part_sc: csp_agg_spill_schema(in_sc, p, an), paths: [], parts: [], run_ctr: 0, base: out_path + ".sp" };
+    let ccap = if p.budget.memory_bytes < 65536 { 65536 } else { 8388608 };
+    var rbuf = bytes_new(ccap); var st: Vec[Int] = [0, 0, 0, (hk_capacity(tbl) * 3) / 4];
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    var foff = rs[0]; let end_off = rs[1]; var carry = 0; var fallback = false; var err_off = -1; var spill_bytes = 0;
+    while foff < end_off && !fallback && err_off < 0 {
+        let want = if end_off - foff < ccap - carry { end_off - foff } else { ccap - carry };
+        let nr = match file_read_at(f, foff, rbuf, carry, want) { Ok(n) => n, Err(_) => { err_off = foff; break; } };
+        if nr == 0 { break; }
+        foff = foff + nr; let vlen = carry + nr; st[0] = 0; st[1] = 0;
+        var rc = _fast_scan_2col_chunk(rbuf, vlen, fm, tbl, a4, st);
+        while rc == -2 {
+            if hk_capacity(tbl) < fm.cap_g { tbl = hk_grown(tbl, hk_next_cap(tbl, fm.cap_g)); _fast_ensure_acc4(a4, hk_capacity(tbl)); st[3] = (hk_capacity(tbl) * 3) / 4; }
+            else { var tmp_acc = _fast_pack_acc(an, src_f, 1, a4); match csp_agg_flush_spill_tbl(p, tmp_acc, tbl, scx, true, u_of_agg) { Ok(sb) => { spill_bytes = spill_bytes + sb; hk_clear(tbl); }, Err(_) => { err_off = foff; break; } } }
+            rc = _fast_scan_2col_chunk(rbuf, vlen, fm, tbl, a4, st);
+        }
+        if rc == -1 { fallback = true; break; }
+        carry = vlen - st[1]; _fast_shift_carry(rbuf, st[1], carry);
+    }
+    discard f.close();
+    if err_off >= 0 { _fast_unlink_all(scx.paths); return Err(PlanError::Malformed(err_off)); }
+    if fallback { _fast_unlink_all(scx.paths); return csp_agg_csv_range_full_to_spill(p, an, sn, path, rs, out_path); }
+    var acc = _fast_pack_acc(an, src_f, 1, a4);
+    if carry > 0 {
+        var out2: Vec[Int] = [0, 0]; let d1 = _fast_parse_2col_line(rbuf, 0, carry, fm.delim, fm.scale0, out2);
+        if d1 == -1 { _fast_unlink_all(scx.paths); return csp_agg_csv_range_full_to_spill(p, an, sn, path, rs, out_path); }
+        if d1 >= 0 {
+            if hk_len(tbl) >= st[3] && hk_capacity(tbl) >= fm.cap_g { spill_bytes = spill_bytes + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; hk_clear(tbl); }
+            let pn = hk_len(tbl); let e = hk_upsert_slice(tbl, rbuf, 0, d1, 0);
+            if e >= 0 { st[2] = st[2] + 1; while e >= vec_len(acc.cnts) { vec_push(acc.cnts, 0); vec_push(acc.sums_i, 0); vec_push(acc.mins_i, 0); vec_push(acc.maxs_i, 0); } _fast_upd_slot(acc, e, e == pn, out2[1], out2[0]); }
+        }
+    }
+    let sb = _fast_range_spill_finish(p, scx, acc, tbl, u_of_agg, out_path)?;
+    rs[2] = st[2]; rs[3] = spill_bytes + sb; rs[4] = st[2] ^ ((hk_len(tbl) + sb) * 65537);
+    Ok(st[2])
+}
+
+/// Yielding variant of `csp_agg_csv_range_to_spill` for cooperative worker threads hosting concurrent TCP voters.
+pub fn csp_agg_csv_range_to_spill_y(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, path: Str, rs: var Vec[Int], out_path: Str): Result[PlanError, Int] with Disk, Suspend {
+    let in_sc = csp_plan_node_schema(p, an.input);
+    if !_fast_is_2col_ok(p, an, sn, in_sc) { return csp_agg_csv_range_full_to_spill(p, an, sn, path, rs, out_path); }
+    var fbuf: Vec[Int] = []; var u_of_agg: Vec[Int] = []; let fm = _fast_init_meta(p, an, sn, in_sc, fbuf, u_of_agg);
+    var src_f: Vec[Bool] = []; discard csp_agg_out_schema(p, an, in_sc, src_f);
+    var tbl = hk_new(if fm.cap_g > 2048 { 2048 } else { fm.cap_g }, 0);
+    var a4 = _FastAcc4 { cnts: [], sums: [], mins: [], maxs: [] }; _fast_ensure_acc4(a4, hk_capacity(tbl));
+    var scx = CspAggSpillCtx { node_id: 0, cap_g: fm.cap_g, part_sc: csp_agg_spill_schema(in_sc, p, an), paths: [], parts: [], run_ctr: 0, base: out_path + ".sp" };
+    let ccap = if p.budget.memory_bytes < 65536 { 65536 } else { 4194304 };
+    var rbuf = bytes_new(ccap); var st: Vec[Int] = [0, 0, 0, (hk_capacity(tbl) * 3) / 4];
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    var foff = rs[0]; let end_off = rs[1]; var carry = 0; var fallback = false; var err_off = -1; var spill_bytes = 0;
+    while foff < end_off && !fallback && err_off < 0 {
+        let want = if end_off - foff < ccap - carry { end_off - foff } else { ccap - carry };
+        let nr = match file_read_at(f, foff, rbuf, carry, want) { Ok(n) => n, Err(_) => { err_off = foff; break; } };
+        if nr == 0 { break; }
+        foff = foff + nr; let vlen = carry + nr; st[0] = 0; st[1] = 0;
+        var rc = _fast_scan_2col_chunk(rbuf, vlen, fm, tbl, a4, st);
+        while rc == -2 {
+            if hk_capacity(tbl) < fm.cap_g { tbl = hk_grown(tbl, hk_next_cap(tbl, fm.cap_g)); _fast_ensure_acc4(a4, hk_capacity(tbl)); st[3] = (hk_capacity(tbl) * 3) / 4; }
+            else { var tmp_acc = _fast_pack_acc(an, src_f, 1, a4); match csp_agg_flush_spill_tbl(p, tmp_acc, tbl, scx, true, u_of_agg) { Ok(sb) => { spill_bytes = spill_bytes + sb; hk_clear(tbl); }, Err(_) => { err_off = foff; break; } } }
+            rc = _fast_scan_2col_chunk(rbuf, vlen, fm, tbl, a4, st);
+        }
+        if rc == -1 { fallback = true; break; }
+        carry = vlen - st[1]; _fast_shift_carry(rbuf, st[1], carry);
+        yield();
+    }
+    discard f.close();
+    if err_off >= 0 { _fast_unlink_all(scx.paths); return Err(PlanError::Malformed(err_off)); }
+    if fallback { _fast_unlink_all(scx.paths); return csp_agg_csv_range_full_to_spill(p, an, sn, path, rs, out_path); }
+    var acc = _fast_pack_acc(an, src_f, 1, a4);
+    if carry > 0 {
+        var out2: Vec[Int] = [0, 0]; let d1 = _fast_parse_2col_line(rbuf, 0, carry, fm.delim, fm.scale0, out2);
+        if d1 == -1 { _fast_unlink_all(scx.paths); return csp_agg_csv_range_full_to_spill(p, an, sn, path, rs, out_path); }
+        if d1 >= 0 {
+            if hk_len(tbl) >= st[3] && hk_capacity(tbl) >= fm.cap_g { spill_bytes = spill_bytes + csp_agg_flush_spill_tbl(p, acc, tbl, scx, true, u_of_agg)?; hk_clear(tbl); }
+            let pn = hk_len(tbl); let e = hk_upsert_slice(tbl, rbuf, 0, d1, 0);
+            if e >= 0 { st[2] = st[2] + 1; while e >= vec_len(acc.cnts) { vec_push(acc.cnts, 0); vec_push(acc.sums_i, 0); vec_push(acc.mins_i, 0); vec_push(acc.maxs_i, 0); } _fast_upd_slot(acc, e, e == pn, out2[1], out2[0]); }
+        }
+    }
+    let sb = _fast_range_spill_finish(p, scx, acc, tbl, u_of_agg, out_path)?;
+    rs[2] = st[2]; rs[3] = spill_bytes + sb; rs[4] = st[2] ^ ((hk_len(tbl) + sb) * 65537);
+    Ok(st[2])
+}

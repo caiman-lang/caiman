@@ -1,0 +1,493 @@
+// Lane 420 (B-921): js_w_str replaces every byte that does not start or continue a well-formed UTF-8 sequence with U+FFFD
+// (EF BF BD), so the writer never emits a document that js_valid refuses; js_w_str_checked writes the same bytes for a
+// well-formed source and, for an ill-formed one, appends nothing and answers false. D3 fixes the hand rows, D4 the sweep:
+// the oracle for "well-formed" is the reader (js_valid on quote + source + quote), and the printed counts are checked
+// against a closed form worked out from RFC 3629 Table 3-7 (not from the code under test).
+import std.json;
+import std.data;
+
+fn u_s(x: Str): Bytes {
+    bytes_from_str(x)
+}
+
+fn u1(a: Int): Bytes {
+    var b = bytes_with_cap(1);
+    bytes_push_be(b, 1, a);
+    b
+}
+
+fn u2(a: Int, c: Int): Bytes {
+    var b = u1(a);
+    bytes_push_be(b, 1, c);
+    b
+}
+
+fn u3(a: Int, c: Int, d: Int): Bytes {
+    var b = u2(a, c);
+    bytes_push_be(b, 1, d);
+    b
+}
+
+fn u4(a: Int, c: Int, d: Int, e: Int): Bytes {
+    var b = u3(a, c, d);
+    bytes_push_be(b, 1, e);
+    b
+}
+
+fn u_cat(a: borrow Bytes, b: borrow Bytes): Bytes {
+    var r = bytes_with_cap(bytes_len(a) + bytes_len(b) + 1);
+    bytes_push_copy(r, a, 0, bytes_len(a));
+    bytes_push_copy(r, b, 0, bytes_len(b));
+    r
+}
+
+fn u_quoted(inner: borrow Bytes): Bytes {
+    u_cat(u_cat(u_s("\""), inner), u_s("\""))
+}
+
+// What js_w_str writes for src into an empty buffer.
+fn wstr(src: borrow Bytes): Bytes {
+    var w = bytes_with_cap(16);
+    js_w_str(w, src);
+    w
+}
+
+// Does b hold the bytes EF BF BD at some position?
+fn has_fffd(b: borrow Bytes): Bool {
+    var i = 0;
+    while i + 2 < bytes_len(b) {
+        if widen(bytes_get(b, i)) == 239 && widen(bytes_get(b, i + 1)) == 191 && widen(bytes_get(b, i + 2)) == 189 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn fffd(): Bytes {
+    u3(239, 191, 189)
+}
+
+// The expected output of js_w_str for a source of n ill-formed bytes: n times U+FFFD inside quotes.
+fn fffds(n: Int): Bytes {
+    var inner = bytes_with_cap(3 * n + 1);
+    var i = 0;
+    while i < n {
+        bytes_push_copy(inner, fffd(), 0, 3);
+        i = i + 1;
+    }
+    u_quoted(inner)
+}
+
+// One hand row: js_w_str gives want, js_valid accepts it, js_w_str_checked answers ok_status and, on a refusal, leaves a
+// non-empty prefix untouched (on success it appends exactly want).
+fn row_ok(src: borrow Bytes, want: borrow Bytes, ok_status: Bool): Bool {
+    let got = wstr(src);
+    if got != want || !js_valid(got) {
+        return false;
+    }
+    let prefix = u_s("{\"k\":");
+    var w = bytes_with_cap(8);
+    bytes_push_copy(w, prefix, 0, bytes_len(prefix));
+    let st = js_w_str_checked(w, src);
+    if st != ok_status {
+        return false;
+    }
+    if ok_status {
+        w == u_cat(prefix, want)
+    } else {
+        w == prefix
+    }
+}
+
+test "ill-formed bytes become one U+FFFD each: lone continuation, overlong, surrogate, above U+10FFFF, truncated" {
+    check row_ok(u1(128), fffds(1), false);
+    check row_ok(u1(255), fffds(1), false);
+    check row_ok(u2(192, 175), fffds(2), false);
+    check row_ok(u3(237, 160, 128), fffds(3), false);
+    check row_ok(u4(244, 144, 128, 128), fffds(4), false);
+    check row_ok(u4(245, 128, 128, 128), fffds(4), false);
+    check row_ok(u3(224, 128, 128), fffds(3), false);
+    // E2 82 41: the truncated 3-byte lead gives two U+FFFD, then the 41 is copied
+    check row_ok(u3(226, 130, 65), u_quoted(u_cat(u_cat(fffd(), fffd()), u1(65))), false);
+    check row_ok(u2(226, 130), fffds(2), false);
+    check row_ok(u3(240, 159, 152), fffds(3), false);
+}
+
+test "well-formed sequences of every length are written byte for byte" {
+    check row_ok(u2(195, 169), u_quoted(u2(195, 169)), true);
+    check row_ok(u3(226, 130, 172), u_quoted(u3(226, 130, 172)), true);
+    check row_ok(u4(240, 159, 152, 128), u_quoted(u4(240, 159, 152, 128)), true);
+    check row_ok(u2(200, 128), u_quoted(u2(200, 128)), true);
+    check row_ok(u1(127), u_quoted(u1(127)), true);
+    check row_ok(u_s("plain ascii"), u_s("\"plain ascii\""), true);
+}
+
+test "escapes and bad bytes mix: the escape rules are unchanged, only the bad byte is replaced" {
+    // a quote, a lone 0x80, a newline, a backslash, a valid é, a control byte, a lone 0xFF
+    var src = bytes_with_cap(16);
+    bytes_push_be(src, 1, 34);
+    bytes_push_be(src, 1, 128);
+    bytes_push_be(src, 1, 10);
+    bytes_push_be(src, 1, 92);
+    bytes_push_copy(src, u2(195, 169), 0, 2);
+    bytes_push_be(src, 1, 1);
+    bytes_push_be(src, 1, 255);
+    var inner = bytes_with_cap(32);
+    bytes_push_copy(inner, u_s("\\\""), 0, 2);
+    bytes_push_copy(inner, fffd(), 0, 3);
+    bytes_push_copy(inner, u_s("\\n\\\\"), 0, 4);
+    bytes_push_copy(inner, u2(195, 169), 0, 2);
+    bytes_push_copy(inner, u_s("\\u0001"), 0, 6);
+    bytes_push_copy(inner, fffd(), 0, 3);
+    check row_ok(src, u_quoted(inner), false);
+    // the same string without the two bad bytes is accepted by the checked writer
+    var good = bytes_with_cap(16);
+    bytes_push_be(good, 1, 34);
+    bytes_push_be(good, 1, 10);
+    bytes_push_copy(good, u2(195, 169), 0, 2);
+    check row_ok(good, u_quoted(u_cat(u_s("\\\"\\n"), u2(195, 169))), true);
+}
+
+test "an empty source writes two quotes and answers true, with or without a prefix" {
+    let empty = bytes_with_cap(1);
+    check row_ok(empty, u_s("\"\""), true);
+    var w = bytes_with_cap(4);
+    check js_w_str_checked(w, empty);
+    check w == u_s("\"\"");
+}
+
+test "a refused checked write keeps a non-empty buffer exactly as it was, and a later write still works" {
+    var w = bytes_with_cap(4);
+    js_w_open_obj(w);
+    js_w_member_int(w, u_s("a"), 1);
+    let before = u_cat(w, bytes_with_cap(1));
+    check !js_w_str_checked(w, u2(65, 128));
+    check w == before;
+    check !js_w_str_checked(w, u3(226, 130, 65));
+    check w == before;
+    js_w_key(w, u_s("b"));
+    check js_w_str_checked(w, u_s("ok"));
+    js_w_close_obj(w);
+    check w == u_s("{\"a\":1,\"b\":\"ok\"}");
+    check js_valid(w);
+}
+
+test "js_w_key and js_w_member_str replace a bad byte and the document stays valid" {
+    var w = bytes_with_cap(16);
+    js_w_open_obj(w);
+    js_w_member_str(w, u2(97, 128), u2(255, 98));
+    js_w_close_obj(w);
+    var want = bytes_with_cap(32);
+    bytes_push_copy(want, u_s("{\"a"), 0, 3);
+    bytes_push_copy(want, fffd(), 0, 3);
+    bytes_push_copy(want, u_s("\":\""), 0, 3);
+    bytes_push_copy(want, fffd(), 0, 3);
+    bytes_push_copy(want, u_s("b\"}"), 0, 3);
+    check w == want;
+    check js_valid(w);
+    var k = bytes_with_cap(8);
+    js_w_key(k, u1(254));
+    check k == u_cat(fffds(1), u_s(":"));
+}
+
+// ---- the sweep (D4) ----
+
+// The second and later bytes of the multi-byte sources.
+fn pick(i: Int): Int {
+    if i == 0 { return 65; }
+    if i == 1 { return 127; }
+    if i == 2 { return 128; }
+    if i == 3 { return 143; }
+    if i == 4 { return 144; }
+    if i == 5 { return 159; }
+    if i == 6 { return 160; }
+    if i == 7 { return 191; }
+    if i == 8 { return 192; }
+    255
+}
+
+fn bump(stats: var Bytes, i: Int) {
+    let v = vi_get(stats, i);
+    discard vi_set(stats, i, v + 1);
+}
+
+// Scratch buffers of one sweep, reused for every source so that the loop allocates nothing per source.
+// Counters: [0] sources, [1] well-formed, [2] ill-formed, [3] escaped-byte sources (output only), [4] differences.
+fn sweep_one(src: borrow Bytes, special: Bool, stats: var Bytes, out: var Bytes, w: var Bytes, q: var Bytes, exp: var Bytes) {
+    bump(stats, 0);
+    bytes_clear(out);
+    js_w_str(out, src);
+    bytes_truncate(w, 5);
+    let st = js_w_str_checked(w, src);
+    bytes_truncate(exp, 5);
+    bytes_push_copy(exp, out, 0, bytes_len(out));
+    bytes_clear(q);
+    bytes_push_be(q, 1, 34);
+    bytes_push_copy(q, src, 0, bytes_len(src));
+    bytes_push_be(q, 1, 34);
+    var bad = 0;
+    if !js_valid(out) {
+        bad = bad + 1;
+    }
+    if special {
+        bump(stats, 3);
+        // quote, backslash and control bytes are escaped by both writers: the status is true and the output is shared
+        if !st || w != exp {
+            bad = bad + 1;
+        }
+    } else if js_valid(q) {
+        bump(stats, 1);
+        if out != q || !st || w != exp {
+            bad = bad + 1;
+        }
+    } else {
+        bump(stats, 2);
+        // the output differs from the quoted source and holds U+FFFD; the refusal leaves the prefix {"k": alone
+        if out == q || !has_fffd(out) || st || bytes_len(w) != 5 {
+            bad = bad + 1;
+        }
+    }
+    if bad > 0 {
+        bump(stats, 4);
+        print("sweep differs for source of length", bytes_len(src), "first byte", widen(bytes_get(src, 0)));
+    }
+}
+
+// The loops of the sweep. low: the 256 single bytes and, by depth, the 2-byte (depth 2) and 3-byte (depth 3) sources; the 4-byte
+// sources (depth 4) are those whose lead is in lo4 .. hi4 - 1 (F0 .. F7 is 240 .. 247). One sweep over 240 .. 247 is the whole of depth 4.
+fn sweep_core(depth: Int, low: Bool, lo4: Int, hi4: Int): Bytes {
+    var stats = vi_new(5);
+    var z = 0;
+    while z < 5 {
+        discard vi_push(stats, 0);
+        z = z + 1;
+    }
+    var out = bytes_with_cap(32);
+    var w = u_s("{\"k\":");
+    var q = bytes_with_cap(16);
+    var exp = u_s("{\"k\":");
+    var a = 0;
+    while low && a < 256 {
+        sweep_one(u1(a), a < 32 || a == 34 || a == 92, stats, out, w, q, exp);
+        a = a + 1;
+    }
+    a = 192;
+    while low && depth >= 2 && a < 256 {
+        var i = 0;
+        while i < 10 {
+            sweep_one(u2(a, pick(i)), false, stats, out, w, q, exp);
+            i = i + 1;
+        }
+        a = a + 1;
+    }
+    a = 224;
+    while low && depth >= 3 && a < 240 {
+        var i = 0;
+        while i < 10 {
+            var j = 0;
+            while j < 10 {
+                sweep_one(u3(a, pick(i), pick(j)), false, stats, out, w, q, exp);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        a = a + 1;
+    }
+    a = lo4;
+    while depth >= 4 && a < hi4 {
+        var i = 0;
+        while i < 10 {
+            var j = 0;
+            while j < 10 {
+                var k = 0;
+                while k < 10 {
+                    sweep_one(u4(a, pick(i), pick(j), pick(k)), false, stats, out, w, q, exp);
+                    k = k + 1;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        a = a + 1;
+    }
+    stats
+}
+
+// depth 1 is the single bytes, 2 adds the two-byte sources, 3 the three-byte ones, 4 the four-byte ones. main runs depth 2 to stay
+// near a few seconds on the debug interpreter (about 2 ms a source; DECISIONS 117.54); the tests run the same sources in five parts.
+fn sweep(depth: Int): Bytes {
+    sweep_core(depth, true, 240, 248)
+}
+
+// Lane 559 (B-1598): the depth-4 sweep in five parts that together run exactly its 10,496 sources, none over 3,000. Part 0: the 256
+// single bytes and the 2- and 3-byte sources (2,496). Parts 1 to 4: the 4-byte sources of the leads F0 F1, F2 F3, F4 F5 and F6 F7 (2,000 each).
+fn part_low(part: Int): Bool {
+    part == 0
+}
+
+fn part_depth(part: Int): Int {
+    if part == 0 { return 3; }
+    4
+}
+
+fn part_lo4(part: Int): Int {
+    if part == 0 { return 240; }
+    240 + 2 * (part - 1)
+}
+
+fn part_hi4(part: Int): Int {
+    if part == 0 { return 240; }
+    240 + 2 * part
+}
+
+fn sweep_part(part: Int): Bytes {
+    sweep_core(part_depth(part), part_low(part), part_lo4(part), part_hi4(part))
+}
+
+// How many of the 10 picks lie in 80..BF (continuation bytes): 80 8F 90 9F A0 BF.
+fn cont_picks(): Int {
+    6
+}
+
+// How many picks a given lead accepts as its second byte (RFC 3629 Table 3-7 restricts E0 to A0..BF, ED to 80..9F,
+// F0 to 90..BF and F4 to 80..8F): worked out by hand from the picks A0 BF / 80 8F 90 9F / 90 9F A0 BF / 80 8F.
+fn second_ok(lead: Int): Int {
+    if lead == 224 { return 2; }
+    if lead == 237 { return 4; }
+    if lead == 240 { return 4; }
+    if lead == 244 { return 2; }
+    cont_picks()
+}
+
+// The closed form of the number of well-formed sources of a sweep (the oracle js_valid must agree with): low is the single bytes and the
+// 2- and 3-byte sources of the depth, lo4 .. hi4 - 1 the leads of the 4-byte sources.
+fn closed_wellformed_r(depth: Int, low: Bool, lo4: Int, hi4: Int): Int {
+    var n = 0;
+    var a = 194;
+    if low {
+        // one byte: 0x20..0x7F except the quote and the backslash
+        n = 96 - 2;
+    }
+    // two bytes: leads C2..DF, a continuation second byte
+    while low && depth >= 2 && a < 224 {
+        n = n + cont_picks();
+        a = a + 1;
+    }
+    // three bytes: leads E0..EF, the restricted second byte, a continuation third byte
+    a = 224;
+    while low && depth >= 3 && a < 240 {
+        n = n + second_ok(a) * cont_picks();
+        a = a + 1;
+    }
+    // four bytes: leads F0..F4 (F5..F7 never start a sequence)
+    a = lo4;
+    while depth >= 4 && a < hi4 && a < 245 {
+        n = n + second_ok(a) * cont_picks() * cont_picks();
+        a = a + 1;
+    }
+    n
+}
+
+fn closed_wellformed(depth: Int): Int {
+    closed_wellformed_r(depth, true, 240, 248)
+}
+
+fn closed_total_r(depth: Int, low: Bool, lo4: Int, hi4: Int): Int {
+    var n = 0;
+    if low { n = 256; }
+    if low && depth >= 2 { n = n + 64 * 10; }
+    if low && depth >= 3 { n = n + 16 * 100; }
+    if depth >= 4 { n = n + (hi4 - lo4) * 1000; }
+    n
+}
+
+fn closed_total(depth: Int): Int {
+    closed_total_r(depth, true, 240, 248)
+}
+
+// The escaped sources (the 32 control bytes, the quote and the backslash) are single bytes: only the low part holds them.
+fn closed_special_r(low: Bool): Int {
+    if low { return 32 + 2; }
+    0
+}
+
+fn closed_special(): Int {
+    closed_special_r(true)
+}
+
+// 0 when the counters of a sweep equal the closed form (printed with them), else the number of counters that differ.
+fn counts_cmp(st: borrow Bytes, total: Int, wf: Int, special: Int): Int {
+    let ill = total - wf - special;
+    var d = 0;
+    if vi_get(st, 0) != total { d = d + 1; }
+    if vi_get(st, 1) != wf { d = d + 1; }
+    if vi_get(st, 2) != ill { d = d + 1; }
+    if vi_get(st, 3) != special { d = d + 1; }
+    d + vi_get(st, 4)
+}
+
+fn counts_differ(st: borrow Bytes, depth: Int): Int {
+    let total = closed_total(depth);
+    let wf = closed_wellformed(depth);
+    let ill = total - wf - closed_special();
+    print("depth", depth, "sources", vi_get(st, 0), "well-formed", vi_get(st, 1), "ill-formed", vi_get(st, 2), "escaped", vi_get(st, 3), "differences", vi_get(st, 4));
+    print("closed form: sources", total, "well-formed", wf, "ill-formed", ill, "escaped", closed_special());
+    counts_cmp(st, total, wf, closed_special())
+}
+
+// The same for one part of the depth-4 sweep: the counters beside the closed form of that part, 0 when they are equal.
+fn part_differ(st: borrow Bytes, part: Int): Int {
+    let depth = part_depth(part);
+    let low = part_low(part);
+    let total = closed_total_r(depth, low, part_lo4(part), part_hi4(part));
+    let wf = closed_wellformed_r(depth, low, part_lo4(part), part_hi4(part));
+    let special = closed_special_r(low);
+    let ill = total - wf - special;
+    print("part", part, "sources", vi_get(st, 0), "well-formed", vi_get(st, 1), "ill-formed", vi_get(st, 2), "escaped", vi_get(st, 3), "differences", vi_get(st, 4));
+    print("closed form: sources", total, "well-formed", wf, "ill-formed", ill, "escaped", special);
+    counts_cmp(st, total, wf, special) + part_chain(part)
+}
+
+test "sweep part 0 of 5: every single byte and every 2- and 3-byte source over the pick set; counts equal the closed form" {
+    let st = sweep_part(0);
+    check part_differ(st, 0) == 0;
+}
+
+test "sweep part 1 of 5: every 4-byte source of the leads F0 and F1 over the pick set; counts equal the closed form" {
+    let st = sweep_part(1);
+    check part_differ(st, 1) == 0;
+}
+
+test "sweep part 2 of 5: every 4-byte source of the leads F2 and F3 over the pick set; counts equal the closed form" {
+    let st = sweep_part(2);
+    check part_differ(st, 2) == 0;
+}
+
+test "sweep part 3 of 5: every 4-byte source of the leads F4 and F5 over the pick set; counts equal the closed form" {
+    let st = sweep_part(3);
+    check part_differ(st, 3) == 0;
+}
+
+test "sweep part 4 of 5: every 4-byte source of the leads F6 and F7 over the pick set; counts equal the closed form" {
+    let st = sweep_part(4);
+    check part_differ(st, 4) == 0;
+}
+
+// No argument: depth 2. Any argument (for example `full`): depth 4, the sweep of the test, with its counts printed.
+pub fn main() {
+    let depth = if len(arg(0)) > 0 { 4 } else { 2 };
+    let st = sweep(depth);
+    print("differences", counts_differ(st, depth));
+}
+
+// The five parts together are exactly the sweep of depth 4: part 1 starts at lead F0, each part holds two leads, a part ends where the next
+// begins, part 4 ends at F8, and part 0 holds no 4-byte lead. 0 when that holds, else 1 (so a later edit of the ranges cannot drop a lead).
+fn part_chain(part: Int): Int {
+    if part == 0 && (part_hi4(0) != part_lo4(0) || !part_low(0) || part_depth(0) != 3) { return 1; }
+    if part >= 1 && (part_hi4(part) - part_lo4(part) != 2 || part_low(part) || part_depth(part) != 4) { return 1; }
+    if part == 1 && part_lo4(1) != 240 { return 1; }
+    if part >= 1 && part < 4 && part_hi4(part) != part_lo4(part + 1) { return 1; }
+    if part == 4 && part_hi4(4) != 248 { return 1; }
+    0
+}

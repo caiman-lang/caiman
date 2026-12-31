@@ -1,0 +1,114 @@
+// RT2-12: `rt_fd_close` fails to clear `rt_short_fd[fd]`, so a recycled socket fd's first `tcp_read`
+// spuriously suspends even when bytes are already buffered, consuming and disarming `net_deadline`!
+
+fn cause(e: IoError): Str {
+    match e {
+        IoError::Failed => "Failed",
+        IoError::NotFound => "NotFound",
+        IoError::Denied => "Denied",
+        IoError::Closed => "Closed",
+        IoError::TimedOut => "TimedOut",
+    }
+}
+
+fn client_one_write(port: Int, done_ch: Channel[Int]): Int with Net, Suspend {
+    match tcp_connect(port) {
+        Ok(c) => {
+            var b = bytes_new(4);
+            bytes_put_be(b, 0, 4, 1346981447);
+            discard tcp_write(c, b, 0, 4);
+            discard recv(done_ch);
+            discard c.close();
+            1
+        }
+        Err(_) => 0 - 1,
+    }
+}
+
+fn client_send_then_stall(port: Int, ready_ch: Channel[Int], release_ch: Channel[Int]): Int with Net, Suspend {
+    match tcp_connect(port) {
+        Ok(c) => {
+            var b = bytes_new(4);
+            bytes_put_be(b, 0, 4, 1346981447);
+            discard tcp_write(c, b, 0, 4);
+            discard send(ready_ch, 1);
+            // Stall without sending frame 2 until server releases us:
+            discard recv(release_ch);
+            discard c.close();
+            1
+        }
+        Err(_) => 0 - 1,
+    }
+}
+
+fn sleep_wall_ms(ms: Int) with Clock, Suspend {
+    let t0 = monotonic_ms();
+    while monotonic_ms() - t0 < ms {
+        yield();
+    }
+}
+
+fn killer_after_ms(ms: Int, release_ch: Channel[Int]): Int with Clock, Suspend {
+    sleep_wall_ms(ms);
+    discard send(release_ch, 1);
+    0
+}
+
+pub fn main() with Net, Clock, Spawn, Suspend {
+    let port = 18912;
+    match tcp_listen(port) {
+        Ok(l) => {
+            // Step 1: Connection 1 on server accepted socket `fd = K`: call `tcp_write` so `rt_short_fd[K] = 1`, then close `c1`
+            // (and close client 1) so the kernel recycles `fd = K` on the next `accept`.
+            let c1_done = channel(1, Block);
+            let h1 = spawn client_one_write(port, c1_done);
+            match tcp_accept(l) {
+                Ok(s1) => {
+                    var wb = bytes_new(4);
+                    bytes_put_be(wb, 0, 4, 1);
+                    discard tcp_write(s1, wb, 0, 4); // sets rt_short_fd[K] = 1!
+                    discard s1.close();              // rt_fd_close(K) does NOT clear rt_short_fd[K]!
+                }
+                Err(_) => print("accept1_err"),
+            }
+            discard send(c1_done, 1);
+            discard h1.join();
+
+            // Step 2: Connection 2 recycles `fd = K`. Client 2 sends 4 bytes immediately, then stalls 300 ms without sending frame 2.
+            let ready_ch = channel(1, Block);
+            let release_ch = channel(1, Block);
+            let h2 = spawn client_send_then_stall(port, ready_ch, release_ch);
+            match tcp_accept(l) {
+                Ok(s2) => {
+                    discard recv(ready_ch);
+                    // Wait 25 ms so the 4 bytes are guaranteed to sit in `s2`'s kernel receive buffer:
+                    sleep_wall_ms(25);
+                    let hk = spawn killer_after_ms(300, release_ch);
+                    var rb = bytes_new(4);
+                    // Arm a 90 ms deadline. Frame 1 (4 bytes) is ALREADY buffered, so `tcp_read` should return immediately
+                    // and leave `net_deadline(90)` armed for Frame 2!
+                    net_deadline(90);
+                    let r1 = tcp_read(s2, rb, 0, 4);
+                    let t0 = monotonic_ms();
+                    let r2 = tcp_read(s2, rb, 0, 4);
+                    let elapsed = monotonic_ms() - t0;
+                    net_deadline(0);
+                    match r1 {
+                        Ok(n1) => print("frame1_bytes", n1),
+                        Err(e1) => print("frame1_err", cause(e1)),
+                    }
+                    match r2 {
+                        Ok(n2) => print("frame2_result", "DISARMED_NO_TIMEOUT_EOF", n2, "elapsed_ge_250", elapsed >= 250),
+                        Err(e2) => print("frame2_result", "TIMED_OUT_AS_EXPECTED", cause(e2), "elapsed_lt_220", elapsed < 220),
+                    }
+                    discard s2.close();
+                    discard hk.join();
+                }
+                Err(_) => print("accept2_err"),
+            }
+            discard h2.join();
+            discard l.close();
+        }
+        Err(e) => print("listen_err", cause(e)),
+    }
+}

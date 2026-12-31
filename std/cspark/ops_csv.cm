@@ -1,0 +1,171 @@
+// std/cspark/ops_csv.cm: Row-buffered CSV batch scanner and full/range HashAggregate fallback.
+import std.data;
+import std.io;
+import std.csv;
+import plan_proto;
+import column_batch;
+import ops_agg;
+
+fn _csv_rb_meta_new(nc: Int): Vec[Int] {
+    var m: Vec[Int] = []; var i = 0;
+    while i < nc * 3 { vec_push(m, 0); i = i + 1; }
+    m
+}
+
+fn _csv_rb_reset(rb_data: var Bytes, rb_meta: var Vec[Int], nc: Int) {
+    bytes_clear(rb_data); var i = 0;
+    while i < nc { rb_meta[2 * nc + i] = 0; i = i + 1; }
+}
+
+fn _csv_rb_push(rb_data: var Bytes, rb_meta: var Vec[Int], col: Int, fld: borrow Bytes) {
+    let nc = vec_len(rb_meta) / 3;
+    let off = bytes_len(rb_data); let fl = bytes_len(fld);
+    if fl > 0 { bytes_push_copy(rb_data, fld, 0, fl); }
+    rb_meta[col] = off; rb_meta[nc + col] = fl; rb_meta[2 * nc + col] = 1;
+}
+
+fn _csv_rb_need_rows(rb_meta: borrow Vec[Int], sc: borrow Schema, min_rows: Int): Int {
+    let nc = csp_schema_len(sc); var max_b = 0; var c = 0;
+    while c < nc {
+        match sc.types[c] { ColType::UTF8 => { if rb_meta[2 * nc + c] != 0 && rb_meta[nc + c] > max_b { max_b = rb_meta[nc + c]; } }, _ => {} }
+        c = c + 1;
+    }
+    let need = (max_b / 64) + 2;
+    if need > min_rows { need } else { min_rows }
+}
+
+fn _csv_rb_write(rb_data: borrow Bytes, rb_meta: borrow Vec[Int], batch: var Bytes, row: Int, sc: borrow Schema, tmp: var Bytes): Bool {
+    let nc = csp_schema_len(sc); var c = 0;
+    while c < nc {
+        let len = rb_meta[nc + c];
+        if rb_meta[2 * nc + c] == 0 || len == 0 { cb_set_null(batch, c, row, true); }
+        else {
+            bytes_clear(tmp); bytes_push_copy(tmp, rb_data, rb_meta[c], len);
+            if !csp_set_csv_field(batch, c, row, tmp, sc.types[c], sc.scales[c]) { return false; }
+        }
+        c = c + 1;
+    }
+    true
+}
+
+fn _csv_feed_or_read(f: borrow File, rbuf: var Bytes, csv: var Bytes, io: var Vec[Int]): Int with Disk {
+    if io[1] < io[2] { io[1] = io[1] + csv_feed(csv, rbuf, io[1], io[2] - io[1]); return 0; }
+    if io[4] != 0 { return 0; }
+    let want = if io[3] >= 0 && io[3] - io[0] < 65536 { io[3] - io[0] } else { 65536 };
+    if want <= 0 { csv_end(csv); io[4] = 1; return 0; }
+    match file_read_at(f, io[0], rbuf, 0, want) {
+        Ok(n) => { if n == 0 { csv_end(csv); io[4] = 1; } else { io[0] = io[0] + n; io[1] = 0; io[2] = n; } 0 },
+        Err(_) => -1,
+    }
+}
+
+/// Scans an entire CSV file into packed CMCB0001 batches, buffering each record so UTF8 overflow never truncates a row.
+pub fn csp_csv_scan_file(sn: ScanNode, sc: borrow Schema, path: Str, batch_rows: Int, out_data: var Bytes, meta: var CspBatchMeta): Result[PlanError, Int] with Disk {
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    let maxf = if sn.csv.max_field < 1 { 4096 } else { sn.csv.max_field }; let nc = csp_schema_len(sc);
+    var csv = csv_new(sn.csv.delimiter, if maxf > 65536 { maxf } else { 65536 }, maxf, if nc < 8 { 16 } else { nc * 2 }, 0);
+    var rbuf = bytes_new(65536); var fld = bytes_with_cap(maxf);
+    var rb_data = bytes_with_cap(if nc < 4 { 128 } else { nc * 32 }); var rb_meta = _csv_rb_meta_new(nc);
+    var batch = cb_new(sc, batch_rows); var io: Vec[Int] = [0, 0, 0, -1, 0];
+    var row = 0; var rec_no = 0; var n_rows = 0; var err_off = -1;
+    while true {
+        let ev = csv_next(csv);
+        if ev == 0 { if _csv_feed_or_read(f, rbuf, csv, io) < 0 { err_off = io[0]; break; } }
+        else if ev == 1 && !(sn.csv.header && rec_no == 0) {
+            let col = csv_col(csv); if col >= 0 && col < nc { discard csv_field_into(csv, fld); _csv_rb_push(rb_data, rb_meta, col, fld); }
+        } else if ev == 2 && sn.csv.header && rec_no == 0 {
+            rec_no = 1;
+        } else if ev == 2 {
+            if !_csv_rb_write(rb_data, rb_meta, batch, row, sc, fld) {
+                if row > 0 { cb_set_rows(batch, row); csp_bs_push(out_data, meta, batch); cb_clear(batch); row = 0; }
+                if !_csv_rb_write(rb_data, rb_meta, batch, row, sc, fld) { batch = cb_new(sc, _csv_rb_need_rows(rb_meta, sc, batch_rows)); discard _csv_rb_write(rb_data, rb_meta, batch, 0, sc, fld); }
+            }
+            row = row + 1; n_rows = n_rows + 1; rec_no = rec_no + 1; _csv_rb_reset(rb_data, rb_meta, nc);
+            if row >= batch_rows { cb_set_rows(batch, row); csp_bs_push(out_data, meta, batch); cb_clear(batch); row = 0; }
+        } else if ev == 3 { break; }
+        else if ev < 0 { err_off = csv_offset(csv); break; }
+    }
+    discard f.close();
+    if err_off >= 0 { return Err(PlanError::Malformed(err_off)); }
+    if row > 0 { cb_set_rows(batch, row); csp_bs_push(out_data, meta, batch); }
+    Ok(n_rows)
+}
+
+fn _csv_agg_flush_one(p: borrow CsparkPlan, batch: var Bytes, row: Int, acc: var CspAggAcc, tbl: var Bytes, scx: var CspAggSpillCtx): Int with Disk {
+    if row <= 0 { return 0; }
+    var kbuf = bytes_with_cap(128);
+    cb_set_rows(batch, row);
+    let r = match csp_agg_feed_batch_stream(p, batch, acc, tbl, kbuf, scx) { Ok(n) => n, Err(_) => -1 };
+    cb_clear(batch);
+    r
+}
+
+fn _csv_agg_finish_chunk(p: borrow CsparkPlan, scx: var CspAggSpillCtx, acc: var CspAggAcc, tbl: var Bytes, io_cfg: var Vec[Int], out_path: Str): Result[PlanError, CspBatchStream] with Disk {
+    var empty_map: Vec[Int] = []; var kbuf = bytes_with_cap(128); var csz = 0;
+    if vec_len(scx.paths) == 0 { csz = csp_agg_write_chunk_spill(p, acc, tbl, scx, empty_map, out_path)?; }
+    else { if hk_len(tbl) > 0 { io_cfg[5] = io_cfg[5] + csp_agg_flush_spill_tbl(p, acc, tbl, scx, false, empty_map)?; } csz = csp_agg_merge_spill_to_chunk(p, scx, acc, kbuf, out_path)?; }
+    io_cfg[5] = io_cfg[5] + csz; io_cfg[6] = io_cfg[4] ^ ((csz + 1) * 65537);
+    Ok(CspBatchStream { data: bytes_new(0), offs: [], lens: [] })
+}
+
+fn _csv_agg_finish_full(p: borrow CsparkPlan, ag_sc: borrow Schema, scx: var CspAggSpillCtx, acc: var CspAggAcc, tbl: var Bytes, io_cfg: var Vec[Int]): Result[PlanError, CspBatchStream] with Disk {
+    if vec_len(scx.paths) == 0 { return Ok(csp_agg_emit_all(p, ag_sc, acc, tbl)); }
+    var empty_map: Vec[Int] = []; var kbuf = bytes_with_cap(128);
+    if hk_len(tbl) > 0 { io_cfg[5] = io_cfg[5] + csp_agg_flush_spill_tbl(p, acc, tbl, scx, false, empty_map)?; }
+    csp_agg_merge_spilled(p, ag_sc, acc, kbuf, scx)
+}
+
+fn _csv_agg_range_exec(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, path: Str, io_cfg: var Vec[Int], out_path: Str): Result[PlanError, CspBatchStream] with Disk {
+    let in_sc = csp_plan_node_schema(p, an.input); var src_f: Vec[Bool] = []; let ag_sc = csp_agg_out_schema(p, an, in_sc, src_f);
+    var cap_g = p.budget.memory_bytes / 128; if cap_g < 16 { cap_g = 16; } if cap_g > 65536 { cap_g = 65536; }
+    var tbl = hk_new(cap_g, 0);
+    var acc = CspAggAcc { cnts: [], sums_i: [], mins_i: [], maxs_i: [], sums_f: [], mins_f: [], maxs_f: [], src_is_f: src_f, key_off: an.key_off, key_len: an.key_len, agg_off: an.agg_off, agg_len: an.agg_len, n_aggs: an.agg_len };
+    var scx = CspAggSpillCtx { node_id: io_cfg[3], cap_g: cap_g, part_sc: csp_agg_spill_schema(in_sc, p, an), paths: [], parts: [], run_ctr: 0, base: if bytes_len(bytes_from_str(out_path)) > 0 { out_path + ".sp" } else { "cspark_agg_spill" } };
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    let maxf = if sn.csv.max_field < 1 { 4096 } else { sn.csv.max_field }; let nc = csp_schema_len(in_sc);
+    var csv = csv_new(sn.csv.delimiter, if maxf > 65536 { maxf } else { 65536 }, maxf, if nc < 8 { 16 } else { nc * 2 }, 0);
+    var rbuf = bytes_new(65536); var fld = bytes_with_cap(maxf);
+    var rb_data = bytes_with_cap(if nc < 4 { 128 } else { nc * 32 }); var rb_meta = _csv_rb_meta_new(nc);
+    var batch = cb_new(in_sc, p.budget.batch_rows); var io: Vec[Int] = [io_cfg[0], 0, 0, io_cfg[1], 0];
+    let hdr0 = io_cfg[2] != 0; var row = 0; var rec_no = 0; var err_off = -1; var rows_in = 0; var sb = 0;
+    while true {
+        let ev = csv_next(csv);
+        if ev == 0 { if _csv_feed_or_read(f, rbuf, csv, io) < 0 { err_off = io[0]; break; } }
+        else if ev == 1 && !(hdr0 && rec_no == 0) {
+            let col = csv_col(csv); if col >= 0 && col < nc { discard csv_field_into(csv, fld); _csv_rb_push(rb_data, rb_meta, col, fld); }
+        } else if ev == 2 && hdr0 && rec_no == 0 { rec_no = 1; }
+        else if ev == 2 {
+            if !_csv_rb_write(rb_data, rb_meta, batch, row, in_sc, fld) {
+                let n0 = _csv_agg_flush_one(p, batch, row, acc, tbl, scx); rows_in = rows_in + row; row = 0;
+                if n0 < 0 { err_off = io[0]; break; }
+                sb = sb + n0;
+                if !_csv_rb_write(rb_data, rb_meta, batch, 0, in_sc, fld) { batch = cb_new(in_sc, _csv_rb_need_rows(rb_meta, in_sc, p.budget.batch_rows)); discard _csv_rb_write(rb_data, rb_meta, batch, 0, in_sc, fld); }
+            }
+            row = row + 1; rec_no = rec_no + 1; _csv_rb_reset(rb_data, rb_meta, nc);
+            if row >= p.budget.batch_rows { let n1 = _csv_agg_flush_one(p, batch, row, acc, tbl, scx); rows_in = rows_in + row; row = 0; if n1 < 0 { err_off = io[0]; break; } sb = sb + n1; }
+        } else if ev == 3 { break; }
+        else if ev < 0 { err_off = csv_offset(csv); break; }
+    }
+    discard f.close();
+    if err_off >= 0 { return Err(PlanError::Malformed(err_off)); }
+    if row > 0 { rows_in = rows_in + row; sb = sb + _csv_agg_flush_one(p, batch, row, acc, tbl, scx); }
+    io_cfg[4] = rows_in; io_cfg[5] = sb;
+    if bytes_len(bytes_from_str(out_path)) > 0 { return _csv_agg_finish_chunk(p, scx, acc, tbl, io_cfg, out_path); }
+    _csv_agg_finish_full(p, ag_sc, scx, acc, tbl, io_cfg)
+}
+
+/// General streaming CSV HashAggregate (handles quoted fields, headers, and arbitrary schemas).
+pub fn csp_agg_csv_full(p: borrow CsparkPlan, node_id: Int, an: AggNode, sn: ScanNode, path: Str, rows_spill: var Vec[Int]): Result[PlanError, CspBatchStream] with Disk {
+    var io_cfg: Vec[Int] = [0, -1, if sn.csv.header { 1 } else { 0 }, node_id, 0, 0, 0];
+    let bs = _csv_agg_range_exec(p, an, sn, path, io_cfg, "")?;
+    rows_spill[0] = rows_spill[0] + io_cfg[4]; rows_spill[1] = rows_spill[1] + io_cfg[5];
+    Ok(bs)
+}
+
+/// Scans byte range `[rs[0], rs[1])` with `std.csv` into one partial-aggregate CMSNAP01 file `out_path`.
+pub fn csp_agg_csv_range_full_to_spill(p: borrow CsparkPlan, an: AggNode, sn: ScanNode, path: Str, rs: var Vec[Int], out_path: Str): Result[PlanError, Int] with Disk {
+    var io_cfg: Vec[Int] = [rs[0], rs[1], if sn.csv.header && rs[0] == 0 { 1 } else { 0 }, 0, 0, 0, 0];
+    discard _csv_agg_range_exec(p, an, sn, path, io_cfg, out_path)?;
+    rs[2] = io_cfg[4]; rs[3] = io_cfg[5]; rs[4] = io_cfg[6];
+    Ok(io_cfg[4])
+}

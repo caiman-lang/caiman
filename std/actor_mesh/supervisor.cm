@@ -1,0 +1,675 @@
+// std/actor_mesh/supervisor.cm: Bounded-mailbox OTP supervision, RestForOne/OneForOne CMSNAP01+WAL recovery,
+// intensity lease_release escalation, and 512-B 3-strike SHA-256 CAIMAUD1 DLQ poison quarantine.
+import std.data;
+import std.audit;
+import camf;
+import lease_port;
+import directory;
+import host;
+import failover;
+
+static SUP_MAILBOX_CAP: Int = 256;
+static SUP_POISON_SLOTS: Int = 32;
+static SUP_POISON_BYTES: Int = 512;
+static SUP_DEFAULT_MAX_RESTARTS: Int = 5;
+static SUP_POISON_CODE: Int = 7;
+static _SUP_HDR_BYTES: Int = 48;
+static _SUP_SLOT_BYTES: Int = 64;
+static _SHA_M32: Int = 4294967295;
+
+enum RestartStrategy { OneForOne, RestForOne }
+enum ChildRestart { Permanent, Transient, Temporary }
+enum ChildExit { Normal, Panic(Int), Poisoned(Int) }
+enum SupervisorError { PoisonQuarantined, Overloaded, Paused, IntensityExceeded, BadSnapshot }
+impl Error for SupervisorError { code: "supervisor", retryable: false, personal: false }
+enum SupDirective { Restart(Int, Int), EscalateAndPause(Int), QuarantineAndResume(Int), Ignore }
+
+struct BackoffCfg { base_ms: Int, max_ms: Int, jitter_ppm: Int }
+struct SupervisorCfg { strategy: RestartStrategy, max_restarts: Int, window_ms: Int, backoff: BackoffCfg, poison_threshold: Int, audit_dir: Str }
+
+unique type SupChildSpec { id: Int, slot_id: Int, kind: ChildRestart, actor_name: Bytes, mailbox: Channel[MeshEnvelope] }
+unique type DlqQuarantineRecord { slot_id: Int, env_hash_ch64: Int, fault_code: Int, audit_frame: Bytes, payload: Bytes }
+unique type SupChildHandle { id: Int, slot_id: Int, kind: ChildRestart, mailbox: Channel[MeshEnvelope], stop_ch: Channel[Int], done_ch: Channel[Int] }
+unique type SupRoster {
+    count: Int, cfg: SupervisorCfg,
+    dlq_sink: Channel[DlqQuarantineRecord], audit_ch: Channel[Bytes],
+    c0: SupChildHandle, c1: SupChildHandle, c2: SupChildHandle, c3: SupChildHandle,
+    c4: SupChildHandle, c5: SupChildHandle, c6: SupChildHandle, c7: SupChildHandle,
+}
+unique type SupRecoverArgs { failed_idx: Int, now_ms: Int, snap_vb: Bytes }
+struct SupExitCtx { idx: Int, exit: ChildExit, now_ms: Int }
+
+// ---------- Private pure-Caiman FIPS 180-4 SHA-256 (no foreign FFI, no std/crypto dep) ----------
+
+fn _s_rotr(x: Int, n: Int): Int { ((x >> n) | (x << (32 - n))) & _SHA_M32 }
+fn _s_ch(x: Int, y: Int, z: Int): Int { ((x & y) ^ ((_SHA_M32 ^ x) & z)) & _SHA_M32 }
+fn _s_maj(x: Int, y: Int, z: Int): Int { ((x & y) ^ (x & z) ^ (y & z)) & _SHA_M32 }
+
+fn _s_k(): Vec[Int] {
+    [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+}
+
+fn _s_pad(data: borrow Bytes): Bytes {
+    let n = bytes_len(data);
+    let plen = ((n + 9 + 63) / 64) * 64;
+    var msg = bytes_with_cap(plen);
+    if n > 0 { bytes_push_copy(msg, data, 0, n); }
+    bytes_push_be(msg, 1, 128);
+    var z = n + 1;
+    while z < plen - 8 { bytes_push_be(msg, 1, 0); z = z + 1; }
+    bytes_push_be(msg, 8, n * 8);
+    msg
+}
+
+fn _s_block(msg: borrow Bytes, off: Int, h: var Vec[Int], k: borrow Vec[Int], w: var Vec[Int]) {
+    var i = 0;
+    while i < 16 { w[i] = bytes_get_be(msg, off + i * 4, 4) & _SHA_M32; i = i + 1; }
+    while i < 64 {
+        let s0 = _s_rotr(w[i - 15], 7) ^ _s_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1 = _s_rotr(w[i - 2], 17) ^ _s_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & _SHA_M32;
+        i = i + 1;
+    }
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
+    var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7];
+    i = 0;
+    while i < 64 {
+        let b1 = _s_rotr(e, 6) ^ _s_rotr(e, 11) ^ _s_rotr(e, 25);
+        let b0 = _s_rotr(a, 2) ^ _s_rotr(a, 13) ^ _s_rotr(a, 22);
+        let t1 = (hv + b1 + _s_ch(e, f, g) + k[i] + w[i]) & _SHA_M32;
+        let t2 = (b0 + _s_maj(a, b, c)) & _SHA_M32;
+        hv = g; g = f; f = e; e = (d + t1) & _SHA_M32;
+        d = c; c = b; b = a; a = (t1 + t2) & _SHA_M32;
+        i = i + 1;
+    }
+    h[0] = (h[0] + a) & _SHA_M32; h[1] = (h[1] + b) & _SHA_M32;
+    h[2] = (h[2] + c) & _SHA_M32; h[3] = (h[3] + d) & _SHA_M32;
+    h[4] = (h[4] + e) & _SHA_M32; h[5] = (h[5] + f) & _SHA_M32;
+    h[6] = (h[6] + g) & _SHA_M32; h[7] = (h[7] + hv) & _SHA_M32;
+}
+
+fn _sup_sha256(data: borrow Bytes): Bytes {
+    let msg = _s_pad(data);
+    let k = _s_k();
+    var h: Vec[Int] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var w: Vec[Int] = [];
+    var wi = 0;
+    while wi < 64 { vec_push(w, 0); wi = wi + 1; }
+    let total = bytes_len(msg);
+    var off = 0;
+    while off < total { _s_block(msg, off, h, k, w); off = off + 64; }
+    var out = bytes_with_cap(32);
+    var i = 0;
+    while i < 8 { bytes_push_be(out, 4, h[i]); i = i + 1; }
+    out
+}
+
+// ---------- Core codecs, backoff, poison tracker & audit ----------
+
+pub fn sup_cfg_default(strategy: RestartStrategy): SupervisorCfg {
+    SupervisorCfg {
+        strategy: strategy, max_restarts: SUP_DEFAULT_MAX_RESTARTS, window_ms: 10000,
+        backoff: BackoffCfg { base_ms: 10, max_ms: 2000, jitter_ppm: 250000 },
+        poison_threshold: 3, audit_dir: "",
+    }
+}
+
+pub fn sup_mailbox_new(): Channel[MeshEnvelope] { channel(SUP_MAILBOX_CAP, Fail) }
+
+pub fn sup_reply_encode_poison(): Bytes {
+    var b = bytes_with_cap(2);
+    bytes_push_be(b, 1, 1);
+    bytes_push_be(b, 1, SUP_POISON_CODE);
+    b
+}
+
+pub fn sup_reply_decode(raw: borrow Bytes): Result[SupervisorError, Bytes] {
+    let n = bytes_len(raw);
+    if n < 1 { return Err(SupervisorError::BadSnapshot); }
+    if widen(bytes_get(raw, 0)) == 0 {
+        return Ok(if n > 1 { bd_sub(raw, 1, n - 1) } else { bytes_new(0) });
+    }
+    if widen(bytes_get(raw, 0)) != 1 || n < 2 { return Err(SupervisorError::BadSnapshot); }
+    let code = widen(bytes_get(raw, 1));
+    if code == SUP_POISON_CODE { return Err(SupervisorError::PoisonQuarantined); }
+    if code == 5 { return Err(SupervisorError::Overloaded); }
+    if code == 4 { return Err(SupervisorError::Paused); }
+    Err(SupervisorError::BadSnapshot)
+}
+
+pub fn sup_backoff_ms(cfg: borrow BackoffCfg, attempt: Int, seed: Int): Int {
+    let base = if cfg.base_ms < 1 { 1 } else { cfg.base_ms };
+    let mx = if cfg.max_ms < base { base } else { cfg.max_ms };
+    let sh = if attempt < 0 { 0 } else if attempt > 20 { 20 } else { attempt };
+    let sc = base << sh;
+    let cur = if sc > mx || sc < 0 { mx } else { sc };
+    if cfg.jitter_ppm <= 0 { return cur; }
+    let rng = wrap_add(wrap_add(wrap_mul(seed, 1103515245), wrap_mul(attempt, 12345)), 97) & 2147483647;
+    let jit_ppm = rng % (cfg.jitter_ppm + 1);
+    let total = cur + (cur * jit_ppm) / 1000000;
+    if total > mx { mx } else { total }
+}
+
+pub fn sup_env_fingerprint(scratch: var Bytes, env: borrow MeshEnvelope): Int {
+    let ilen = bytes_len(env.idem_key);
+    let blen = bytes_len(env.body);
+    let need = ilen + blen;
+    var raw = 0;
+    if need <= bytes_cap(scratch) {
+        bytes_clear(scratch);
+        if ilen > 0 { bytes_push_copy(scratch, env.idem_key, 0, ilen); }
+        if blen > 0 { bytes_push_copy(scratch, env.body, 0, blen); }
+        raw = ch64(scratch, 0, need);
+    } else {
+        var tmp = bytes_with_cap(need);
+        if ilen > 0 { bytes_push_copy(tmp, env.idem_key, 0, ilen); }
+        if blen > 0 { bytes_push_copy(tmp, env.body, 0, blen); }
+        raw = ch64(tmp, 0, need);
+    }
+    if raw == 0 { 1 } else { raw }
+}
+
+fn _pt_find_or_evict(tbl: borrow Bytes, base: Int, h: Int): Int {
+    let start = h & 31;
+    var i = 0;
+    var empty = -1;
+    var oldest_slot = 0;
+    var oldest_ms = 2147483648;
+    while i < SUP_POISON_SLOTS {
+        let idx = (start + i) & 31;
+        let off = base + idx * 16;
+        let cur = widen(bytes_get_i64(tbl, off));
+        if cur == h { return idx; }
+        if cur == 0 && empty < 0 { empty = idx; }
+        let lms = bytes_get_be(tbl, off + 12, 4);
+        if cur != 0 && lms < oldest_ms { oldest_ms = lms; oldest_slot = idx; }
+        i = i + 1;
+    }
+    if empty >= 0 { empty } else { oldest_slot }
+}
+
+fn _pt_record_at_slot(tbl: var Bytes, base: Int, idx: Int, h: Int, now_ms: Int): Int {
+    let off = base + idx * 16;
+    let cur = widen(bytes_get_i64(tbl, off));
+    let cnt = if cur == h { bytes_get_be(tbl, off + 8, 4) + 1 } else { 1 };
+    bytes_put_be(tbl, off, 8, h);
+    bytes_put_be(tbl, off + 8, 4, cnt);
+    bytes_put_be(tbl, off + 12, 4, now_ms & 2147483647);
+    cnt
+}
+
+pub fn sup_poison_record_at(tbl: var Bytes, base: Int, h_in: Int, now_ms: Int): Int {
+    let h = if h_in == 0 { 1 } else { h_in };
+    let idx = _pt_find_or_evict(tbl, base, h);
+    _pt_record_at_slot(tbl, base, idx, h, now_ms)
+}
+
+pub fn sup_poison_clear_at(tbl: var Bytes, base: Int, h_in: Int): Bool {
+    let h = if h_in == 0 { 1 } else { h_in };
+    let start = h & 31;
+    var i = 0;
+    while i < SUP_POISON_SLOTS {
+        let idx = (start + i) & 31;
+        let off = base + idx * 16;
+        if widen(bytes_get_i64(tbl, off)) == h {
+            bytes_put_be(tbl, off, 8, 0);
+            bytes_put_be(tbl, off + 8, 4, 0);
+            bytes_put_be(tbl, off + 12, 4, 0);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn sup_audit_header_frame(first_seq: Int): Bytes {
+    let prev = au_hash32(0);
+    let part = au_header_part_w(AU_ALGO_SHA256, 1, prev, first_seq);
+    let dig = _sup_sha256(au_digest_input(prev, part));
+    au_frame(au_header_seal(part, dig))
+}
+
+pub fn sup_verify_audit_frame(hdr: borrow Bytes, afr: borrow Bytes): Bool {
+    var seg = bytes_with_cap(bytes_len(hdr) + bytes_len(afr));
+    bytes_push_copy(seg, hdr, 0, bytes_len(hdr));
+    bytes_push_copy(seg, afr, 0, bytes_len(afr));
+    var vst = au_vs_new(false);
+    var open = au_open_new();
+    var pos = 0;
+    while pos < bytes_len(seg) {
+        let flen = au_frame_len(seg, pos, bytes_len(seg));
+        if flen <= 0 { return false; }
+        let inp = au_feed_input(vst, seg, pos + AU_FRAME_HDR, flen);
+        if au_feed_w(vst, open, seg, pos + AU_FRAME_HDR, flen, _sup_sha256(inp)) != AU_OK { return false; }
+        pos = pos + AU_FRAME_HDR + flen;
+    }
+    au_entries(vst) == 1 && au_algo(vst) == AU_ALGO_SHA256
+}
+
+fn _sup_seal_audit(slot_id: Int, env_hash: Int, fault_code: Int, fail_cnt_ms: Int, st: var Bytes): Bytes {
+    let cur_seq = widen(bytes_get_i64(st, 32)) + 1;
+    bytes_put_be(st, 32, 8, cur_seq);
+    let now_ms = u64_shr(fail_cnt_ms, 16) & 65535;
+    let fcnt = fail_cnt_ms & 65535;
+    let lbl = if fault_code == 429 { "sup.intensity" } else { "dlq.poison" };
+    let ent = AuEntry {
+        seq: cur_seq, time_utc: now_ms, principal: slot_id, action: AuAction::Deny,
+        object: env_hash, link: 0, outcome: fault_code, reason: fcnt, input_digest: env_hash,
+    };
+    let prev32 = bd_sub(st, 0, 32);
+    let body = au_entry_body_w(ent, bytes_from_str(lbl));
+    let dig = _sup_sha256(au_digest_input(prev32, body));
+    let rec_b = au_entry_seal(body, prev32, dig);
+    bytes_copy(st, 0, dig, 0, 32);
+    au_frame(rec_b)
+}
+
+pub fn sup_sleep_ms(ms: Int) with Suspend, Clock {
+    if ms <= 0 { return {}; }
+    yield();
+    let target = monotonic_ms() + ms;
+    while monotonic_ms() < target {}
+}
+
+// ---------- Flat Bytes Supervisor State (0 steady-state allocs) + SupRoster ----------
+
+// State layout: [0..32) audit_prev32 | [32..40) audit_seq | [40..48) count
+// Per child i (stride = _SUP_SLOT_BYTES + SUP_POISON_BYTES + ring_bytes):
+//   [0] slot_id, [8] kind, [16] paused, [24] attempts, [32] ring_head, [40] ring_count, [48] poison_active, [56] holder_epoch_pack
+//   [64..576) 512B _PoisonTracker | [576..) max_restarts * 8B ring (40B at max_restarts=5)
+fn _sup_stride(cfg: borrow SupervisorCfg): Int {
+    let mr = if cfg.max_restarts > 0 { cfg.max_restarts } else { 1 };
+    _SUP_SLOT_BYTES + SUP_POISON_BYTES + mr * 8
+}
+
+fn _sup_off(cfg: borrow SupervisorCfg, idx: Int): Int {
+    _SUP_HDR_BYTES + idx * _sup_stride(cfg)
+}
+
+fn _sup_rd(st: borrow Bytes, off: Int): Int { widen(bytes_get_i64(st, off)) }
+fn _sup_wr(st: var Bytes, off: Int, v: Int) { bytes_put_be(st, off, 8, v); }
+
+pub fn sup_state_new(cfg: borrow SupervisorCfg, max_children: Int): Bytes {
+    let cap_n = if max_children < 1 { 1 } else { max_children };
+    let st = bytes_new(_SUP_HDR_BYTES + cap_n * _sup_stride(cfg));
+    st
+}
+
+pub fn sup_state_add_child(st: var Bytes, cfg: borrow SupervisorCfg, slot_id: Int, kind: ChildRestart, holder_id: Int, epoch: Int): Int {
+    let idx = _sup_rd(st, 40);
+    let off = _sup_off(cfg, idx);
+    if off + _sup_stride(cfg) > bytes_len(st) { return -1; }
+    let kc = match kind { ChildRestart::Permanent => 0, ChildRestart::Transient => 1, ChildRestart::Temporary => 2 };
+    _sup_wr(st, off, slot_id);
+    _sup_wr(st, off + 8, kc);
+    _sup_wr(st, off + 16, 0);
+    _sup_wr(st, off + 24, 0);
+    _sup_wr(st, off + 32, 0);
+    _sup_wr(st, off + 40, 0);
+    _sup_wr(st, off + 48, 0);
+    _sup_wr(st, off + 56, ((holder_id & 4294967295) << 32) | (epoch & 4294967295));
+    _sup_wr(st, 40, idx + 1);
+    idx
+}
+
+pub fn sup_child_paused(st: borrow Bytes, cfg: borrow SupervisorCfg, idx: Int): Bool {
+    if idx < 0 || idx >= _sup_rd(st, 40) { return true; }
+    _sup_rd(st, _sup_off(cfg, idx) + 16) != 0
+}
+
+pub fn sup_dispatch_healthy(st: var Bytes, scratch: var Bytes, cfg: borrow SupervisorCfg, idx: Int, env: borrow MeshEnvelope): Bool {
+    if idx < 0 || idx >= _sup_rd(st, 40) { return false; }
+    let off = _sup_off(cfg, idx);
+    let pa = _sup_rd(st, off + 48);
+    if pa == 0 { return true; }
+    let h = sup_env_fingerprint(scratch, env);
+    if sup_poison_clear_at(st, off + _SUP_SLOT_BYTES, h) {
+        _sup_wr(st, off + 48, pa - 1);
+    }
+    true
+}
+
+pub fn sup_on_envelope_fault(
+    st: var Bytes,
+    scratch: var Bytes,
+    cfg: borrow SupervisorCfg,
+    idx: Int,
+    dlq_sink: Channel[DlqQuarantineRecord],
+    env: borrow MeshEnvelope
+): SupDirective with Suspend {
+    let fault_code = (env.corr_id >> 32) & 65535;
+    let now_ms = env.slot_epoch & 2147483647;
+    if idx < 0 || idx >= _sup_rd(st, 40) { return SupDirective::Ignore; }
+    let off = _sup_off(cfg, idx);
+    let slot_id = _sup_rd(st, off);
+    let h = sup_env_fingerprint(scratch, env);
+    let tbase = off + _SUP_SLOT_BYTES;
+    let tidx = _pt_find_or_evict(st, tbase, h);
+    let was_empty = widen(bytes_get_i64(st, tbase + tidx * 16)) == 0;
+    let cnt = _pt_record_at_slot(st, tbase, tidx, h, now_ms);
+    if was_empty {
+        let pa = _sup_rd(st, off + 48) + 1;
+        _sup_wr(st, off + 48, pa);
+    }
+    let thresh = if cfg.poison_threshold < 1 { 3 } else { cfg.poison_threshold };
+    if cnt < thresh { return SupDirective::Ignore; }
+    let frame = _sup_seal_audit(slot_id, h, fault_code, (now_ms << 16) | (cnt & 65535), st);
+    let plen = bytes_len(env.body);
+    let pcopy = if plen > 0 { bd_sub(env.body, 0, plen) } else { bytes_new(0) };
+    let rec = DlqQuarantineRecord { slot_id: slot_id, env_hash_ch64: h, fault_code: fault_code, audit_frame: frame, payload: pcopy };
+    if send(dlq_sink, rec) is Err(_) {
+        _sup_wr(st, off + 16, 1);
+        return SupDirective::EscalateAndPause(slot_id);
+    }
+    if sup_poison_clear_at(st, off + _SUP_SLOT_BYTES, h) {
+        let pa = _sup_rd(st, off + 48);
+        if pa > 0 { _sup_wr(st, off + 48, pa - 1); }
+    }
+    discard send(env.reply, sup_reply_encode_poison());
+    SupDirective::QuarantineAndResume(slot_id)
+}
+
+fn _sup_ring_allow(st: var Bytes, ring_off: Int, off: Int, cfg: borrow SupervisorCfg, now_ms: Int): Bool {
+    let max_r = cfg.max_restarts;
+    if max_r <= 0 { return false; }
+    let hd = _sup_rd(st, off + 32);
+    let cnt = _sup_rd(st, off + 40);
+    if cnt < max_r {
+        _sup_wr(st, ring_off + ((hd + cnt) % max_r) * 8, now_ms);
+        _sup_wr(st, off + 40, cnt + 1);
+        return true;
+    }
+    let oldest = _sup_rd(st, ring_off + hd * 8);
+    if now_ms - oldest <= cfg.window_ms { return false; }
+    _sup_wr(st, ring_off + hd * 8, now_ms);
+    _sup_wr(st, off + 32, (hd + 1) % max_r);
+    true
+}
+
+pub fn sup_on_child_exit(
+    st: var Bytes, cfg: borrow SupervisorCfg, idx: Int, exit: ChildExit, lp: var LeasePort, now_ms: Int
+): SupDirective {
+    if idx < 0 || idx >= _sup_rd(st, 40) { return SupDirective::Ignore; }
+    let off = _sup_off(cfg, idx);
+    let kc = _sup_rd(st, off + 8);
+    if kc == 2 || (kc == 1 && (exit is ChildExit::Normal)) { return SupDirective::Ignore; }
+    let slot_id = _sup_rd(st, off);
+    let ring_off = off + _SUP_SLOT_BYTES + SUP_POISON_BYTES;
+    if !_sup_ring_allow(st, ring_off, off, cfg, now_ms) {
+        _sup_wr(st, off + 16, 1);
+        let he = _sup_rd(st, off + 56);
+        discard lease_release(lp, lease_slot_key(slot_id), u64_shr(he, 32) & 4294967295, he & 4294967295);
+        return SupDirective::EscalateAndPause(slot_id);
+    }
+    let att = _sup_rd(st, off + 24);
+    _sup_wr(st, off + 24, att + 1);
+    SupDirective::Restart(idx, sup_backoff_ms(cfg.backoff, att, idx + now_ms))
+}
+
+pub fn sup_on_child_exit_audited(
+    st: var Bytes, cfg: borrow SupervisorCfg, ctx: SupExitCtx, lp: var LeasePort, audit_ch: Channel[Bytes]
+): SupDirective with Suspend {
+    let dir = sup_on_child_exit(st, cfg, ctx.idx, ctx.exit, lp, ctx.now_ms);
+    match dir {
+        SupDirective::EscalateAndPause(slot_id) => {
+            let fr = _sup_seal_audit(slot_id, 0, 429, (ctx.now_ms << 16) | (cfg.max_restarts & 65535), st);
+            discard send(audit_ch, fr);
+            SupDirective::EscalateAndPause(slot_id)
+        },
+        other => other,
+    }
+}
+
+// ---------- SupChildHandle & Roster (riverflow mailboxes + RestForOne) ----------
+
+pub fn sup_child_handle_new(id: Int, slot_id: Int, kind: ChildRestart): SupChildHandle {
+    SupChildHandle {
+        id: id, slot_id: slot_id, kind: kind,
+        mailbox: sup_mailbox_new(), stop_ch: channel(1, Fail), done_ch: channel(1, Block),
+    }
+}
+
+pub fn sup_child_clone(c: borrow SupChildHandle): SupChildHandle {
+    SupChildHandle {
+        id: c.id, slot_id: c.slot_id, kind: c.kind,
+        mailbox: c.mailbox.clone(), stop_ch: c.stop_ch.clone(), done_ch: c.done_ch.clone(),
+    }
+}
+
+pub fn sup_child_submit(ch: borrow SupChildHandle, paused: Bool, own env: MeshEnvelope): Result[SupervisorError, Unit] with Suspend {
+    if paused { return Err(SupervisorError::Paused); }
+    match send(ch.mailbox, env) { Ok(_) => Ok({}), Err(_) => Err(SupervisorError::Overloaded) }
+}
+
+fn _sup_child_handle_env(dir: borrow MeshDirectory, idem: var ActorIdem, env: borrow MeshEnvelope): Bool with Suspend, Clock {
+    if env.kind == CAMF_KIND_CANCEL {
+        discard send(env.reply, mesh_reply_encode_ok(bytes_new(0)));
+        return false;
+    }
+    let gr = mesh_actor_gate(dir, env, monotonic_ms());
+    if gr is Err(e) {
+        discard send(env.reply, mesh_reply_encode_err(e));
+        return true;
+    }
+    if bytes_len(env.idem_key) == 16 {
+        let hit = actor_idem_lookup(idem, env.idem_key);
+        match hit {
+            Some(prev) => { discard send(env.reply, mesh_reply_encode_ok(prev)); return true; },
+            None => {},
+        }
+    }
+    let n = bytes_len(env.body);
+    let cp = if n > 0 { bd_sub(env.body, 0, n) } else { bytes_new(0) };
+    if bytes_len(env.idem_key) == 16 { discard actor_idem_insert(idem, env.idem_key, cp); }
+    discard send(env.reply, mesh_reply_encode_ok(cp));
+    true
+}
+
+fn _sup_child_actor_loop(
+    mailbox: Channel[MeshEnvelope], stop_ch: Channel[Int], done_ch: Channel[Int],
+    own dir_in: MeshDirectory, own idem_in: ActorIdem, slot_id: Int
+) with Suspend, Clock {
+    var dir = dir_in;
+    var idem = idem_in;
+    var running = true;
+    while running {
+        if try_recv(stop_ch) is Some(_) { running = false; }
+        else {
+            match try_recv(mailbox) {
+                None => { yield(); },
+                Some(env) => { running = _sup_child_handle_env(dir, idem, env); },
+            }
+        }
+    }
+    discard send(done_ch, slot_id);
+}
+
+pub fn sup_child_spawn(ch: borrow SupChildHandle, own dir: MeshDirectory, own idem: ActorIdem, trace: var Vec[Int]) with Spawn, Suspend, Clock {
+    spawn _sup_child_actor_loop(ch.mailbox.clone(), ch.stop_ch.clone(), ch.done_ch.clone(), dir, idem, ch.slot_id);
+    vec_push(trace, ch.slot_id + 1000);
+}
+
+pub fn sup_child_stop(ch: borrow SupChildHandle, trace: var Vec[Int]): Int with Suspend {
+    discard send(ch.stop_ch, 1);
+    let sid = recv(ch.done_ch);
+    vec_push(trace, 0 - sid - 1000);
+    sid
+}
+
+fn _roster_get(r: borrow SupRoster, idx: Int): SupChildHandle {
+    match idx {
+        0 => sup_child_clone(r.c0), 1 => sup_child_clone(r.c1), 2 => sup_child_clone(r.c2),
+        3 => sup_child_clone(r.c3), 4 => sup_child_clone(r.c4), 5 => sup_child_clone(r.c5),
+        6 => sup_child_clone(r.c6), _ => sup_child_clone(r.c7),
+    }
+}
+
+pub fn sup_recover_range(
+    st: var Bytes, roster: borrow SupRoster, lp: var LeasePort, lg: var Bytes,
+    trace: var Vec[Int], args: borrow SupRecoverArgs
+): Result[SupervisorError, Int] with Spawn, Suspend, Clock {
+    let failed_idx = args.failed_idx;
+    let exit_ctx = SupExitCtx { idx: failed_idx, exit: ChildExit::Panic(1), now_ms: args.now_ms };
+    var backoff_ms = 0;
+    match sup_on_child_exit_audited(st, roster.cfg, exit_ctx, lp, roster.audit_ch) {
+        SupDirective::EscalateAndPause(_) => { return Err(SupervisorError::IntensityExceeded); },
+        SupDirective::Ignore => { return Ok(0); },
+        SupDirective::Restart(_, bms) => { backoff_ms = bms; },
+        _ => {},
+    }
+    let is_rest = roster.cfg.strategy is RestartStrategy::RestForOne;
+    if is_rest {
+        var j = roster.count - 1;
+        while j > failed_idx { discard sup_child_stop(_roster_get(roster, j), trace); j = j - 1; }
+    }
+    sup_sleep_ms(backoff_ms);
+    let end_idx = if is_rest { roster.count - 1 } else { failed_idx };
+    var k = failed_idx;
+    while k <= end_idx {
+        let ch = _roster_get(roster, k);
+        let hoff = _sup_off(roster.cfg, k) + 56;
+        let holder = u64_shr(_sup_rd(st, hoff), 32) & 4294967295;
+        let g = match lease_acquire(lp, lease_slot_key(ch.slot_id), holder, LEASE_TTL_MS, LEASE_DELTA_MS) {
+            Ok(gr) => gr,
+            Err(_) => { return Err(SupervisorError::Paused); },
+        };
+        _sup_wr(st, hoff, ((holder & 4294967295) << 32) | (g.epoch & 4294967295));
+        var d = mesh_dir_new(holder);
+        var idem = actor_idem_new(4096);
+        let sb = if bytes_len(args.snap_vb) >= 8 && k < vb_len(args.snap_vb) { vb_get(args.snap_vb, k) } else { bytes_new(0) };
+        let tr = match failover_takeover_slot(d, lg, ch.slot_id, g, sb, idem) {
+            Ok(r) => r,
+            Err(_) => { return Err(SupervisorError::BadSnapshot); },
+        };
+        let _ = tr;
+        sup_child_spawn(ch, d, idem, trace);
+        k = k + 1;
+    }
+    Ok(end_idx - failed_idx + 1)
+}
+
+test "OneForOne vs RestForOne LIFO stop / FIFO start, intensity lease_release, and 0-alloc healthy dispatch" {
+    var cfg = sup_cfg_default(RestartStrategy::RestForOne);
+    cfg.max_restarts = 5;
+    cfg.window_ms = 5000;
+    cfg.backoff = BackoffCfg { base_ms: 1, max_ms: 4, jitter_ppm: 0 };
+    var st = sup_state_new(cfg, 4);
+    var scratch = bytes_with_cap(4096);
+    var lp = lease_port_new();
+    var lg = failover_ledger_new();
+
+    let c0_i = sup_state_add_child(st, cfg, 10, ChildRestart::Permanent, 1, 1);
+    let c1_i = sup_state_add_child(st, cfg, 11, ChildRestart::Permanent, 1, 1);
+    let c2_i = sup_state_add_child(st, cfg, 12, ChildRestart::Permanent, 1, 1);
+    check c0_i == 0 && c1_i == 1 && c2_i == 2;
+
+    let rep: Channel[Bytes] = channel(1, Block);
+    let healthy = mesh_env_make(1, 1, bytes_from_str("k"), bytes_new(16), bytes_from_str("ok"), rep);
+    let a0 = runtime_stat(1);
+    check sup_dispatch_healthy(st, scratch, cfg, 0, healthy);
+    let a1 = runtime_stat(1);
+    check a1 == a0;
+
+    let dlq: Channel[DlqQuarantineRecord] = channel(8, Fail);
+    let audit_ch: Channel[Bytes] = channel(8, DropOldest);
+    let c0 = sup_child_handle_new(0, 10, ChildRestart::Permanent);
+    let c1 = sup_child_handle_new(1, 11, ChildRestart::Permanent);
+    let c2 = sup_child_handle_new(2, 12, ChildRestart::Permanent);
+    let dum = sup_child_handle_new(9, 99, ChildRestart::Temporary);
+    let roster = SupRoster {
+        count: 3, cfg: cfg, dlq_sink: dlq, audit_ch: audit_ch.clone(),
+        c0: sup_child_clone(c0), c1: sup_child_clone(c1), c2: sup_child_clone(c2), c3: sup_child_clone(dum),
+        c4: sup_child_clone(dum), c5: sup_child_clone(dum), c6: sup_child_clone(dum), c7: dum,
+    };
+    var trace: Vec[Int] = [];
+    var i = 0;
+    while i < 3 {
+        let ch = _roster_get(roster, i);
+        let g = match lease_acquire(lp, lease_slot_key(ch.slot_id), 1, LEASE_TTL_MS, LEASE_DELTA_MS) {
+            Ok(x) => x, Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+        };
+        var d = mesh_dir_new(1);
+        check mesh_dir_claim_local(d, ch.slot_id, g);
+        sup_child_spawn(ch, d, actor_idem_new(4096), trace);
+        discard lease_release(lp, lease_slot_key(ch.slot_id), 1, g.epoch);
+        i = i + 1;
+    }
+    vec_clear(trace);
+    check sup_child_stop(c1, trace) == 11;
+    let rargs = SupRecoverArgs { failed_idx: 1, now_ms: 1000, snap_vb: bytes_new(0) };
+    check sup_recover_range(st, roster, lp, lg, trace, rargs) == Ok(2);
+    check vec_len(trace) == 4;
+    check trace[0] == -1011 && trace[1] == -1012 && trace[2] == 1011 && trace[3] == 1012;
+    check sup_child_stop(c0, trace) == 10;
+    check sup_child_stop(c1, trace) == 11;
+    check sup_child_stop(c2, trace) == 12;
+
+    let g_esc = match lease_acquire(lp, lease_slot_key(20), 9, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(x) => x, Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+    };
+    let c3_i = sup_state_add_child(st, cfg, 20, ChildRestart::Permanent, 9, g_esc.epoch);
+    var r = 0;
+    while r < 5 {
+        let ec = SupExitCtx { idx: c3_i, exit: ChildExit::Panic(1), now_ms: 2000 + r * 10 };
+        check sup_on_child_exit_audited(st, cfg, ec, lp, audit_ch.clone()) is SupDirective::Restart(_, _);
+        r = r + 1;
+    }
+    let ec_b = SupExitCtx { idx: c3_i, exit: ChildExit::Panic(1), now_ms: 2100 };
+    check sup_on_child_exit_audited(st, cfg, ec_b, lp, audit_ch.clone()) is SupDirective::EscalateAndPause(20);
+    check sup_child_paused(st, cfg, c3_i);
+    check lease_slot_holder(lp, 20) == 0;
+    check au_frame_len(recv(audit_ch), 0, 200) > 0;
+}
+
+test "3-strike SHA-256 CAIMAUD1 DLQ quarantine resumes healthy, PauseSlot only when dlq_sink full" {
+    let hdr = sup_audit_header_frame(1);
+    let dlq: Channel[DlqQuarantineRecord] = channel(1, Fail);
+    let cfg = sup_cfg_default(RestartStrategy::OneForOne);
+    var st = sup_state_new(cfg, 2);
+    var scratch = bytes_with_cap(4096);
+    let c0 = sup_state_add_child(st, cfg, 5, ChildRestart::Permanent, 1, 1);
+
+    let rep: Channel[Bytes] = channel(4, Block);
+    let bad_env = mesh_env_make(102, (42 << 32) | 77, bytes_from_str("k5"), bytes_from_str("0123456789abcdef"), bytes_from_str("POISON"), rep.clone());
+    check sup_on_envelope_fault(st, scratch, cfg, c0, dlq.clone(), bad_env) is SupDirective::Ignore;
+    check sup_on_envelope_fault(st, scratch, cfg, c0, dlq.clone(), bad_env) is SupDirective::Ignore;
+    check sup_on_envelope_fault(st, scratch, cfg, c0, dlq.clone(), bad_env) is SupDirective::QuarantineAndResume(5);
+    check !sup_child_paused(st, cfg, c0);
+    check sup_reply_decode(recv(rep)) is Err(PoisonQuarantined);
+
+    let rec = recv(dlq);
+    check rec.slot_id == 5 && rec.fault_code == 42;
+    var seg = bytes_with_cap(bytes_len(hdr) + bytes_len(rec.audit_frame));
+    bytes_push_copy(seg, hdr, 0, bytes_len(hdr));
+    bytes_push_copy(seg, rec.audit_frame, 0, bytes_len(rec.audit_frame));
+    var vst = au_vs_new(false);
+    var open = au_open_new();
+    var pos = 0;
+    while pos < bytes_len(seg) {
+        let flen = au_frame_len(seg, pos, bytes_len(seg));
+        check flen > 0;
+        let inp = au_feed_input(vst, seg, pos + AU_FRAME_HDR, flen);
+        let dig = _sup_sha256(inp);
+        check au_feed_w(vst, open, seg, pos + AU_FRAME_HDR, flen, dig) == AU_OK;
+        pos = pos + AU_FRAME_HDR + flen;
+    }
+    check au_entries(vst) == 1 && au_algo(vst) == AU_ALGO_SHA256;
+
+    let dlq2_fill = DlqQuarantineRecord { slot_id: 0, env_hash_ch64: 1, fault_code: 1, audit_frame: bytes_new(0), payload: bytes_new(0) };
+    check send(dlq, dlq2_fill) is Ok(_);
+    let bad2 = mesh_env_make(202, (43 << 32) | 78, bytes_from_str("k5"), bytes_from_str("fedcba9876543210"), bytes_from_str("POISON2"), rep);
+    check sup_on_envelope_fault(st, scratch, cfg, c0, dlq.clone(), bad2) is SupDirective::Ignore;
+    check sup_on_envelope_fault(st, scratch, cfg, c0, dlq.clone(), bad2) is SupDirective::Ignore;
+    check sup_on_envelope_fault(st, scratch, cfg, c0, dlq.clone(), bad2) is SupDirective::EscalateAndPause(5);
+    check sup_child_paused(st, cfg, c0);
+    discard recv(dlq);
+}

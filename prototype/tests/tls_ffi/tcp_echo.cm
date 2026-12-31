@@ -1,0 +1,209 @@
+// Lane 335 (DECISIONS 117.335), check C3: a Caiman TLS echo server over loopback TCP (an acceptor that spawns one riverflow per
+// connection, each making its own session from the shared context id) and 50 client riverflows that each send 20 messages of 1 to
+// 100,000 bytes and compare what comes back. The port below is replaced by the test with a free one.
+import std.tls.tls;
+
+fn ctx_id(r: Result[TlsError, Int]): Int {
+    match r {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+}
+
+fn is_closed(e: TlsError): Bool {
+    match e {
+        TlsError::Closed => true,
+        _ => false,
+    }
+}
+
+fn pattern(n: Int, seed: Int): Bytes {
+    var b = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(b, i, 1, (i * 131 + i / 251 + seed) % 256);
+        i = i + 1;
+    }
+    b
+}
+
+fn fold(h0: Int, b: borrow Bytes, off: Int, n: Int): Int {
+    var h = h0;
+    var i = off;
+    while i < off + n {
+        h = (h * 31 + widen(bytes_get(b, i))) % 2147483647;
+        i = i + 1;
+    }
+    h
+}
+
+// The size of message i of client k (the test computes the same formula).
+fn size_of(k: Int, i: Int): Int {
+    if i == 19 && k % 10 == 0 {
+        100000
+    } else if i == 0 && k % 10 == 1 {
+        1
+    } else {
+        1 + ((k * 7919 + i * 30011 + (k * i) % 977) * (i + 3)) % 100000
+    }
+}
+
+fn send_all(c: borrow Conn, s: borrow TlsSession, b: borrow Bytes, n: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    var sent = 0;
+    while sent < n {
+        let k = tls_send(c, s, b, sent, n - sent, 60000)?;
+        sent = sent + k;
+    }
+    Ok(sent)
+}
+
+fn echo(c: borrow Conn, s: borrow TlsSession): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    var buf = bytes_new(16384);
+    var total = 0;
+    var open = true;
+    while open {
+        match tls_recv(c, s, buf, 60000) {
+            Ok(n) => {
+                discard send_all(c, s, buf, n)?;
+                total = total + n;
+            },
+            Err(e) => {
+                if is_closed(e) {
+                    open = false;
+                } else {
+                    return Err(e);
+                }
+            },
+        }
+    }
+    discard tls_shutdown_send(c, s, 60000)?;
+    Ok(total)
+}
+
+fn handle(srv: Int, c: Conn, rep: Channel[Int]) with Foreign[Tls], Net, Suspend, Clock {
+    var r = -1;
+    match tls_session_new(srv, "") {
+        Some(s) => {
+            match tls_accept(c, s, 60000) {
+                Ok(_) => {
+                    match echo(c, s) {
+                        Ok(n) => { r = n; },
+                        Err(_) => { r = -2; },
+                    }
+                },
+                Err(_) => { r = -3; },
+            }
+            discard s.close();
+        },
+        None => {},
+    }
+    discard c.close();
+    discard send(rep, r);
+}
+
+fn talk(k: Int, c: borrow Conn, s: borrow TlsSession): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tls_connect(c, s, 60000) {
+        Err(_) => -3,
+        Ok(_) => {
+            var good = 0;
+            var i = 0;
+            var rb = bytes_new(16384);
+            while i < 20 {
+                let n = size_of(k, i);
+                let data = pattern(n, k * 31 + i);
+                let want = fold(0, data, 0, n);
+                match send_all(c, s, data, n) {
+                    Err(_) => { return -4; },
+                    Ok(_) => {},
+                }
+                var got = 0;
+                var h = 0;
+                while got < n {
+                    match tls_recv(c, s, rb, 60000) {
+                        Ok(m) => {
+                            h = fold(h, rb, 0, m);
+                            got = got + m;
+                        },
+                        Err(_) => { return -5; },
+                    }
+                }
+                if got == n && h == want {
+                    good = good + 1;
+                }
+                i = i + 1;
+            }
+            discard tls_shutdown_send(c, s, 60000);
+            var open = true;
+            var clean = false;
+            while open {
+                match tls_recv(c, s, rb, 60000) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        clean = is_closed(e);
+                        open = false;
+                    },
+                }
+            }
+            if clean { good } else { -6 }
+        },
+    }
+}
+
+fn client(k: Int, cli: Int, port: Int, rep: Channel[Int]) with Foreign[Tls], Net, Suspend, Clock {
+    var r = -1;
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    r = talk(k, c, s);
+                    discard s.close();
+                },
+                None => { r = -2; },
+            }
+            discard c.close();
+        },
+        Err(_) => {},
+    }
+    discard send(rep, r);
+}
+
+pub fn main() with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let srv = ctx_id(tls_ctx_server("cert.pem", "key.pem"));
+    let cli = ctx_id(tls_ctx_client("ca.pem"));
+    let crep = channel(64, Block);
+    let srep = channel(64, Block);
+    match tcp_listen_at("127.0.0.1", 7801) {
+        Ok(l) => {
+            var k = 1;
+            while k <= 50 {
+                spawn client(k, cli, 7801, crep.clone());
+                k = k + 1;
+            }
+            var accepted = 0;
+            while accepted < 50 {
+                match tcp_accept(l) {
+                    Ok(c) => { spawn handle(srv, c, srep.clone()); },
+                    Err(_) => {},
+                }
+                accepted = accepted + 1;
+            }
+            var verified = 0;
+            var bad = 0;
+            var echoed = 0;
+            var i = 0;
+            while i < 50 {
+                let v = recv(crep);
+                if v < 0 { bad = bad + 1; } else { verified = verified + v; }
+                let e = recv(srep);
+                if e < 0 { bad = bad + 1; } else { echoed = echoed + e; }
+                i = i + 1;
+            }
+            discard l.close();
+            print("client messages verified", verified);
+            print("server bytes echoed", echoed);
+            print("failed riverflows", bad);
+        },
+        Err(_) => print("listen failed"),
+    }
+    print("sessions live", tls_sessions_live());
+}

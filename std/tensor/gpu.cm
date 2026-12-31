@@ -1,0 +1,448 @@
+// std/tensor/gpu.cm: Compile-time VRAM safety, Stage F2 linear handles, linear own state transitions,
+// O(1) non-blocking on_unwind deferred reclamation, Stage F3 fence sync, dlopen adapters, and Classified PII safety (B-2438).
+import std.classified;
+
+enum GpuError {
+    LibraryNotFound,
+    BackendUnavailable,
+    OutOfVram,
+    DeviceLost,
+    ShapeMismatch,
+    DTypeMismatch,
+    InvalidAlignment,
+    Timeout,
+    QueueFull,
+    Aborted,
+    ForeignCrashed,
+    AuditRefused,
+    InvalidInput,
+}
+
+impl Error for GpuError { code: "gpu", retryable: false, personal: false }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: decrements atomic child refcount on cm_gpu_ctx and destroys driver context at 0", closes: cm_gpu_ctx_close)
+resource type DeviceContext closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: decrements atomic refcount on stream or enqueues onto deferred-reclaim queue", closes: cm_gpu_stream_close)
+resource type DeviceStream closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: frees VRAM if idle or enqueues onto deferred-reclaim queue if fence pending", closes: cm_gpu_tensor_close)
+resource type DeviceTensor closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: decrements atomic refcount on shared ReadOnlyTensor weights", closes: cm_gpu_ro_close)
+resource type ReadOnlyTensor closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: frees pinned host DMA buffer if idle or defers until fence signals", closes: cm_gpu_pinned_close)
+resource type PinnedHostBuffer closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking unwind close: orphans or retires moved tensors onto deferred-reclaim queue without blocking shard", closes: cm_gpu_ticket_close)
+resource type InFlightTicket closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: retires bound tensors if aborted before submit", closes: cm_gpu_batch_close)
+resource type CommandBatch closes GpuError { }
+
+@foreign(lib: Gpu, reason: "O(1) non-blocking close: schedules private VRAM zero-fill and deferred free before allocator reuse", closes: cm_gpu_classified_tensor_close)
+resource type ClassifiedDeviceTensor closes GpuError { }
+
+unique type ClassifiedHostTensor {
+    buf: Bytes,
+    audit_tag: Classified[Int],
+}
+
+@foreign(lib: Gpu, reason: "reads thread-local last error status from cm_gpu.c", symbol: "cm_gpu_last_status")
+fn _gpu_last_status(): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "probes dynamic library availability for backend_id via POSIX dlopen", symbol: "cm_gpu_probe_backend")
+fn _gpu_probe(backend_id: Int): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "opens DeviceContext via dlopen provider vtable", symbol: "cm_gpu_ctx_open")
+fn _gpu_ctx_open(backend_id: Int, device_id: Int): Option[DeviceContext] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "creates DeviceStream retaining atomic ref on parent DeviceContext", symbol: "cm_gpu_stream_new")
+fn _gpu_stream_new(ctx: borrow DeviceContext): Option[DeviceStream] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "allocates float32 DeviceTensor in VRAM", symbol: "cm_gpu_tensor_alloc_f32")
+fn _gpu_tensor_alloc(ctx: borrow DeviceContext, n_elems: Int): Option[DeviceTensor] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "detaches inner VRAM buffer from DeviceTensor into shared atomic-RC ReadOnlyTensor", symbol: "cm_gpu_ro_from_tensor_detach")
+fn _gpu_ro_detach(dev: borrow DeviceTensor): Option[ReadOnlyTensor] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "atomically increments ReadOnlyTensor refcount for multi-stream sharing", symbol: "cm_gpu_ro_clone")
+fn _gpu_ro_clone(ro: borrow ReadOnlyTensor): Option[ReadOnlyTensor] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "allocates pinned host DMA buffer", symbol: "cm_gpu_pinned_alloc")
+fn _gpu_pinned_alloc(ctx: borrow DeviceContext, nbytes: Int): Option[PinnedHostBuffer] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "copies bytes from host Bytes into PinnedHostBuffer", symbol: "cm_gpu_pinned_write")
+fn _gpu_pinned_write(p: borrow PinnedHostBuffer, src: borrow Bytes): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "copies bytes from PinnedHostBuffer into dst Bytes", symbol: "cm_gpu_pinned_read")
+fn _gpu_pinned_read(p: borrow PinnedHostBuffer, dst: var Bytes): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "uploads classified host bytes to private non-host-mappable VRAM and scrubs temporary staging buffer", symbol: "cm_gpu_classified_upload")
+fn _gpu_cls_upload(ctx: borrow DeviceContext, st: borrow DeviceStream, src: borrow Bytes): Option[ClassifiedDeviceTensor] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads scalar sum of ClassifiedDeviceTensor via scrubbed temporary staging buffer after audit", symbol: "cm_gpu_classified_sum_f32_slot")
+fn _gpu_cls_sum(t: borrow ClassifiedDeviceTensor, st: borrow DeviceStream, out8: var Bytes): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "wipes sensitive host Bytes in place with volatile zero loop", symbol: "cm_gpu_secure_wipe_bytes")
+fn _gpu_wipe_bytes(b: var Bytes) with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "begins CommandBatch bound to DeviceStream with optional mock fence delay", symbol: "cm_gpu_batch_begin")
+fn _gpu_batch_begin(st: borrow DeviceStream, delay_ms: Int): Option[CommandBatch] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "detaches inner DeviceTensor buffer into CommandBatch RW slot", symbol: "cm_gpu_batch_bind_rw_detach")
+fn _gpu_batch_bind_rw(b: borrow CommandBatch, dev: borrow DeviceTensor): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "detaches inner PinnedHostBuffer into CommandBatch pinned slot", symbol: "cm_gpu_batch_bind_pinned_detach")
+fn _gpu_batch_bind_pin(b: borrow CommandBatch, pin: borrow PinnedHostBuffer): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "retains shared ReadOnlyTensor into CommandBatch RO slot", symbol: "cm_gpu_batch_bind_ro")
+fn _gpu_batch_bind_ro(b: borrow CommandBatch, ro: borrow ReadOnlyTensor): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "enqueues typed op (H2D/D2H/SCALE/AXPY) into CommandBatch", symbol: "cm_gpu_batch_add_op")
+fn _gpu_batch_add_op(b: borrow CommandBatch, kind: Int, slot_a: Int, slot_b: Int, scalar: Float): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "submits CommandBatch to provider stream and detaches into InFlightTicket", symbol: "cm_gpu_batch_submit_detach")
+fn _gpu_batch_submit(b: borrow CommandBatch): Option[InFlightTicket] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "transitions InFlightTicket slot (op=0 begin_await returning scalar ticket_id, op=1 orphan on timeout)", symbol: "cm_gpu_ticket_ctrl")
+fn _gpu_ticket_ctrl(t: borrow InFlightTicket, op: Int): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "claims completed CommandBatch from InFlightTicket after F3 fence completion", symbol: "cm_gpu_ticket_claim_batch")
+fn _gpu_ticket_claim(t: borrow InFlightTicket): Option[CommandBatch] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reclaims DeviceTensor from completed CommandBatch slot", symbol: "cm_gpu_batch_take_dev")
+fn _gpu_batch_take_dev(b: borrow CommandBatch, slot: Int): Option[DeviceTensor] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reclaims PinnedHostBuffer from completed CommandBatch slot", symbol: "cm_gpu_batch_take_pinned")
+fn _gpu_batch_take_pin(b: borrow CommandBatch, slot: Int): Option[PinnedHostBuffer] with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "Stage F3 blocking fence wait on OS pool (150ms tier) passing scalar ticket_id only", symbol: "cm_gpu_f3_await_ticket", blocking: true, deadline: 150)
+fn _gpu_f3_await_150(ticket_id: Int, wait_ms: Int): Result[IoError, Int] with Suspend, Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "Stage F3 blocking fence wait on OS pool (5000ms tier) passing scalar ticket_id only", symbol: "cm_gpu_f3_await_ticket", blocking: true, deadline: 5000)
+fn _gpu_f3_await_5000(ticket_id: Int, wait_ms: Int): Result[IoError, Int] with Suspend, Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "Stage F3 blocking deferred-reclaim queue drain waiting for pending GPU fences and zeroization", symbol: "cm_gpu_f3_reclaim_drain", blocking: true, deadline: 5000)
+fn _gpu_f3_drain_5000(timeout_ms: Int): Result[IoError, Int] with Suspend, Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "queries provider telemetry counter on DeviceContext", symbol: "cm_gpu_ctx_stat")
+pub fn gpu_ctx_stat(ctx: borrow DeviceContext, stat_id: Int): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads float32 element count of DeviceTensor", symbol: "cm_gpu_tensor_len")
+pub fn gpu_tensor_len(dev: borrow DeviceTensor): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads float32 element count of ClassifiedDeviceTensor", symbol: "cm_gpu_classified_len")
+pub fn gpu_classified_len(t: borrow ClassifiedDeviceTensor): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "polls deferred-reclaim queue non-blockingly and frees resources whose fences signaled", symbol: "cm_gpu_reclaim_poll")
+pub fn gpu_reclaim_poll(): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads count of live GPU Stage-F2 handles", symbol: "cm_gpu_live_handles")
+pub fn gpu_live_handles(): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads count of resources enqueued onto O(1) deferred-reclaim queue", symbol: "cm_gpu_deferred_enqueued")
+pub fn gpu_deferred_enqueued(): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads count of deferred resources reclaimed after fence signaling", symbol: "cm_gpu_deferred_reclaimed")
+pub fn gpu_deferred_reclaimed(): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads count of pending items remaining in deferred-reclaim queue", symbol: "cm_gpu_reclaim_pending")
+pub fn gpu_reclaim_pending(): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "writes native IEEE-754 float32 at idx in var Bytes", symbol: "cm_gpu_f32_set")
+pub fn gpu_f32_set(buf: var Bytes, idx: Int, val: Float): Int with Foreign[Gpu];
+
+@foreign(lib: Gpu, reason: "reads native IEEE-754 float32 at idx in borrow Bytes", symbol: "cm_gpu_f32_get")
+pub fn gpu_f32_get(buf: borrow Bytes, idx: Int): Float with Foreign[Gpu];
+
+fn _gpu_err(code: Int): GpuError {
+    if code == -1 { return GpuError::LibraryNotFound; }
+    if code == -2 { return GpuError::BackendUnavailable; }
+    if code == -3 { return GpuError::OutOfVram; }
+    if code == -4 { return GpuError::DeviceLost; }
+    if code == -5 { return GpuError::ShapeMismatch; }
+    if code == -6 { return GpuError::DTypeMismatch; }
+    if code == -7 { return GpuError::InvalidAlignment; }
+    if code == -8 { return GpuError::Timeout; }
+    if code == -9 { return GpuError::QueueFull; }
+    if code == -10 { return GpuError::Aborted; }
+    if code == -11 { return GpuError::ForeignCrashed; }
+    if code == -12 { return GpuError::AuditRefused; }
+    GpuError::InvalidInput
+}
+
+pub fn gpu_probe_backend(backend_id: Int): Result[GpuError, Int] with Foreign[Gpu] {
+    let rc = _gpu_probe(backend_id);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok(1) }
+}
+
+pub fn gpu_ctx_open(backend_id: Int, device_id: Int): Result[GpuError, DeviceContext] with Foreign[Gpu] {
+    match _gpu_ctx_open(backend_id, device_id) {
+        Some(c) => Ok(c),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_stream_new(ctx: borrow DeviceContext): Result[GpuError, DeviceStream] with Foreign[Gpu] {
+    match _gpu_stream_new(ctx) {
+        Some(s) => Ok(s),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_tensor_alloc_f32(ctx: borrow DeviceContext, n_elems: Int): Result[GpuError, DeviceTensor] with Foreign[Gpu] {
+    match _gpu_tensor_alloc(ctx, n_elems) {
+        Some(t) => Ok(t),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_tensor_freeze(own dev: DeviceTensor): Result[GpuError, ReadOnlyTensor] with Foreign[Gpu] {
+    match _gpu_ro_detach(dev) {
+        Some(ro) => {
+            discard dev.close();
+            Ok(ro)
+        },
+        None => {
+            let err = _gpu_err(_gpu_last_status());
+            discard dev.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn gpu_ro_clone(ro: borrow ReadOnlyTensor): Result[GpuError, ReadOnlyTensor] with Foreign[Gpu] {
+    match _gpu_ro_clone(ro) {
+        Some(c) => Ok(c),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_pinned_alloc(ctx: borrow DeviceContext, nbytes: Int): Result[GpuError, PinnedHostBuffer] with Foreign[Gpu] {
+    match _gpu_pinned_alloc(ctx, nbytes) {
+        Some(p) => Ok(p),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_pinned_write(p: borrow PinnedHostBuffer, src: borrow Bytes): Result[GpuError, Int] with Foreign[Gpu] {
+    let rc = _gpu_pinned_write(p, src);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok(rc) }
+}
+
+pub fn gpu_pinned_read(p: borrow PinnedHostBuffer, dst: var Bytes): Result[GpuError, Int] with Foreign[Gpu] {
+    let rc = _gpu_pinned_read(p, dst);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok(rc) }
+}
+
+pub fn gpu_classified_host_new(data: borrow Bytes, tag: Classified[Int]): ClassifiedHostTensor {
+    let n = bytes_len(data);
+    var cp = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(cp, i, 1, widen(bytes_get(data, i)));
+        i = i + 1;
+    }
+    ClassifiedHostTensor { buf: cp, audit_tag: tag }
+}
+
+pub fn gpu_classified_host_len(h: borrow ClassifiedHostTensor): Int {
+    bytes_len(h.buf)
+}
+
+pub fn gpu_classified_host_wipe(own h: ClassifiedHostTensor) with Foreign[Gpu] {
+    let ClassifiedHostTensor { buf, audit_tag } = h;
+    var b = buf;
+    _gpu_wipe_bytes(b);
+    let _ = audit_tag;
+}
+
+pub fn gpu_upload_classified(
+    ctx: borrow DeviceContext,
+    stream: borrow DeviceStream,
+    host: borrow ClassifiedHostTensor
+): Result[GpuError, ClassifiedDeviceTensor] with Foreign[Gpu] {
+    match _gpu_cls_upload(ctx, stream, host.buf) {
+        Some(t) => Ok(t),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_classified_reveal_sum_f32(
+    t: borrow ClassifiedDeviceTensor,
+    stream: borrow DeviceStream,
+    tag: borrow Classified[Int],
+    audit: Channel[RevealEntry],
+    principal: Int,
+    reason: Int
+): Result[GpuError, Float] with Foreign[Gpu], Suspend {
+    match cls_reveal_int(tag, audit, principal, 9, gpu_classified_len(t), reason) {
+        Err(_) => Err(GpuError::AuditRefused),
+        Ok(_) => {
+            var out = bytes_new(8);
+            let rc = _gpu_cls_sum(t, stream, out);
+            if rc < 0 { Err(_gpu_err(rc)) } else { Ok(float_from_bits(widen(bytes_get_i64(out, 0)))) }
+        },
+    }
+}
+
+pub fn gpu_batch_begin(stream: borrow DeviceStream, delay_ms: Int): Result[GpuError, CommandBatch] with Foreign[Gpu] {
+    match _gpu_batch_begin(stream, delay_ms) {
+        Some(b) => Ok(b),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_batch_bind_rw(batch: borrow CommandBatch, own dev: DeviceTensor): Result[GpuError, Int] with Foreign[Gpu] {
+    let slot = _gpu_batch_bind_rw(batch, dev);
+    discard dev.close();
+    if slot < 0 { Err(_gpu_err(slot)) } else { Ok(slot) }
+}
+
+pub fn gpu_batch_bind_pinned(batch: borrow CommandBatch, own host: PinnedHostBuffer): Result[GpuError, Int] with Foreign[Gpu] {
+    let slot = _gpu_batch_bind_pin(batch, host);
+    discard host.close();
+    if slot < 0 { Err(_gpu_err(slot)) } else { Ok(slot) }
+}
+
+pub fn gpu_batch_bind_ro(batch: borrow CommandBatch, ro: borrow ReadOnlyTensor): Result[GpuError, Int] with Foreign[Gpu] {
+    let slot = _gpu_batch_bind_ro(batch, ro);
+    if slot < 0 { Err(_gpu_err(slot)) } else { Ok(slot) }
+}
+
+pub fn gpu_batch_add_h2d(batch: borrow CommandBatch, pin_slot: Int, rw_slot: Int): Result[GpuError, Unit] with Foreign[Gpu] {
+    let rc = _gpu_batch_add_op(batch, 1, pin_slot, rw_slot, 0.0);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok({}) }
+}
+
+pub fn gpu_batch_add_d2h(batch: borrow CommandBatch, rw_slot: Int, pin_slot: Int): Result[GpuError, Unit] with Foreign[Gpu] {
+    let rc = _gpu_batch_add_op(batch, 2, rw_slot, pin_slot, 0.0);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok({}) }
+}
+
+pub fn gpu_batch_add_scale_f32(batch: borrow CommandBatch, rw_slot: Int, scale: Float): Result[GpuError, Unit] with Foreign[Gpu] {
+    let rc = _gpu_batch_add_op(batch, 3, rw_slot, 0, scale);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok({}) }
+}
+
+pub fn gpu_batch_add_axpy_f32(batch: borrow CommandBatch, rw_slot: Int, ro_slot: Int, alpha: Float): Result[GpuError, Unit] with Foreign[Gpu] {
+    let rc = _gpu_batch_add_op(batch, 4, rw_slot, ro_slot, alpha);
+    if rc < 0 { Err(_gpu_err(rc)) } else { Ok({}) }
+}
+
+pub fn gpu_batch_submit(own batch: CommandBatch): Result[GpuError, InFlightTicket] with Foreign[Gpu] {
+    match _gpu_batch_submit(batch) {
+        Some(t) => {
+            discard batch.close();
+            Ok(t)
+        },
+        None => {
+            let err = _gpu_err(_gpu_last_status());
+            discard batch.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn gpu_upload_async(
+    stream: borrow DeviceStream,
+    own host: PinnedHostBuffer,
+    own dev: DeviceTensor,
+    delay_ms: Int
+): Result[GpuError, InFlightTicket] with Foreign[Gpu] {
+    match gpu_batch_begin(stream, delay_ms) {
+        Err(e) => {
+            discard host.close();
+            discard dev.close();
+            Err(e)
+        },
+        Ok(batch) => {
+            let ps = _gpu_batch_bind_pin(batch, host);
+            let ds = _gpu_batch_bind_rw(batch, dev);
+            discard host.close();
+            discard dev.close();
+            if ps < 0 || ds < 0 {
+                discard batch.close();
+                return Err(GpuError::InvalidInput);
+            }
+            let rc = _gpu_batch_add_op(batch, 1, ps, ds, 0.0);
+            if rc < 0 {
+                discard batch.close();
+                return Err(_gpu_err(rc));
+            }
+            gpu_batch_submit(batch)
+        },
+    }
+}
+
+pub fn gpu_await_batch(own ticket: InFlightTicket, deadline_ms: Int): Result[GpuError, CommandBatch] with Foreign[Gpu], Suspend {
+    if deadline_ms <= 0 {
+        discard ticket.close();
+        return Err(GpuError::Timeout);
+    }
+    let tid = _gpu_ticket_ctrl(ticket, 0);
+    if tid <= 0 {
+        discard ticket.close();
+        return Err(GpuError::InvalidInput);
+    }
+    let wait_res = if deadline_ms <= 120 { _gpu_f3_await_150(tid, deadline_ms) } else { _gpu_f3_await_5000(tid, deadline_ms) };
+    match wait_res {
+        Ok(rc) => {
+            if rc == 0 {
+                match _gpu_ticket_claim(ticket) {
+                    Some(b) => {
+                        discard ticket.close();
+                        Ok(b)
+                    },
+                    None => {
+                        let err = _gpu_err(_gpu_last_status());
+                        discard ticket.close();
+                        Err(err)
+                    },
+                }
+            } else {
+                discard _gpu_ticket_ctrl(ticket, 1);
+                discard ticket.close();
+                Err(_gpu_err(rc))
+            }
+        },
+        Err(_) => {
+            discard _gpu_ticket_ctrl(ticket, 1);
+            discard ticket.close();
+            Err(GpuError::Timeout)
+        },
+    }
+}
+
+pub fn gpu_batch_take_dev(batch: borrow CommandBatch, slot: Int): Result[GpuError, DeviceTensor] with Foreign[Gpu] {
+    match _gpu_batch_take_dev(batch, slot) {
+        Some(d) => Ok(d),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_batch_take_pinned(batch: borrow CommandBatch, slot: Int): Result[GpuError, PinnedHostBuffer] with Foreign[Gpu] {
+    match _gpu_batch_take_pin(batch, slot) {
+        Some(p) => Ok(p),
+        None => Err(_gpu_err(_gpu_last_status())),
+    }
+}
+
+pub fn gpu_reclaim_drain(timeout_ms: Int): Result[GpuError, Int] with Foreign[Gpu], Suspend {
+    match _gpu_f3_drain_5000(timeout_ms) {
+        Ok(rem) => Ok(rem),
+        Err(_) => Err(GpuError::Timeout),
+    }
+}
+
+test "gpu pure error mapping and ClassifiedHostTensor construction" {
+    check _gpu_err(-1) is GpuError::LibraryNotFound;
+    check _gpu_err(-2) is GpuError::BackendUnavailable;
+    check _gpu_err(-8) is GpuError::Timeout;
+    check _gpu_err(-12) is GpuError::AuditRefused;
+    let raw = bytes_from_str("secret-embedding");
+    let ch = gpu_classified_host_new(raw, classify(77));
+    check gpu_classified_host_len(ch) == 16;
+}

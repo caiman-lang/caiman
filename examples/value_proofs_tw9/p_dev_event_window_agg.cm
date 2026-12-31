@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reference Service 3 (DECISIONS 66.2, P-dev):
+// Multi-Tenant API Usage Metering & SLA Anomaly Event-Window Aggregator built on std/stream.
+// Enforces a fixed 1-Bytes memory ceiling (`se_bytes_ceiling`), keyed hash-flooding protection
+// (`se_new_keyed`), event-time bucket windows, bounded out-of-order lateness, watermark ticks
+// (`se_tick_parse` / `se_advance`), idle-key eviction, velocity/outlier alerting, and strict
+// chunk-boundary invariance across concurrent riverflow pipeline stages.
+
+import std.data;
+import std.io;
+import std.stream;
+
+// ---------- Domain Types ----------
+
+enum EventClass { Applied, Late, Future, Bad, Refused }
+impl Eq for EventClass {}
+
+struct LineSpan { off: Int, len: Int, resume: Int }
+
+struct AlertRecord { key: Int, ts: Int, score: Int, wcount: Int, wsum: Int }
+impl Eq for AlertRecord {}
+
+struct AggMetrics {
+    ceiling_bytes: Int,
+    state_len_bytes: Int,
+    state_check_code: Int,
+    state_crc32c: Int,
+    read_count: Int,
+    applied_count: Int,
+    late_count: Int,
+    future_count: Int,
+    bad_count: Int,
+    refused_count: Int,
+    evicted_count: Int,
+    sweeps_count: Int,
+    alerts_count: Int,
+    saturated_count: Int,
+    live_keys: Int,
+    max_ts: Int,
+    watermark: Int,
+    resume_offset: Int,
+    alert_digest: Int,
+}
+impl Eq for AggMetrics {}
+
+// ---------- Pure Configuration & Classification Helpers ----------
+
+fn metering_cfg(max_keys: Int): SeCfg {
+    SeCfg {
+        window_ms: 60000,
+        bucket_ms: 10000,
+        lateness_ms: 20000,
+        idle_ms: 90000,
+        max_ahead_ms: 300000,
+        max_keys: max_keys,
+        sweep_every: max_keys,
+        vel_n: 5,
+        out_min_events: 4,
+        out_min_amount: 15000,
+        out_factor: 4,
+        cooldown_ms: 45000,
+    }
+}
+
+fn operator_hash_key(): SeKey {
+    // Deterministic 24-byte operator secret seed for SipHash-like multilinear table keying (lane 381).
+    se_key_from_bytes(bytes_from_str("caiman-tw9-stream-key-24"), 0)
+}
+
+fn classify_code(cls: Int): EventClass {
+    if cls == 1 {
+        EventClass::Applied
+    } else if cls == 2 {
+        EventClass::Late
+    } else if cls == 3 {
+        EventClass::Future
+    } else if cls == 4 {
+        EventClass::Bad
+    } else {
+        EventClass::Refused
+    }
+}
+
+fn fold_alert_digest(prev: Int, key: Int, ts: Int, score: Int): Int {
+    hash_mix(hash_mix(hash_mix(prev, key), ts), score)
+}
+
+// Applies a single framed line (`key,ts,amount` or trusted watermark tick `t,TS`) to the fixed-ceiling state.
+// Returns the updated rolling alert digest.
+fn apply_framed_line(cfg: borrow SeCfg, st: var Bytes, line: borrow Bytes, span: LineSpan, alert_dig: Int): Int {
+    match se_line_parse(line, span.off, span.len) {
+        Some(ev) => {
+            let out = se_apply(cfg, st, ev, span.resume);
+            if out.cls == 1 {
+                let score = se_decide_v1(cfg, out.feat);
+                if se_alert_ok_v1(cfg, out.feat, score) {
+                    se_mark_alert(st, ev.key, 0, ev.ts);
+                    return fold_alert_digest(alert_dig, ev.key, ev.ts, score);
+                }
+            }
+            alert_dig
+        },
+        None => {
+            match se_tick_parse(line, span.off, span.len) {
+                Some(to_ts) => {
+                    let ev_cnt = se_advance(cfg, st, to_ts, span.resume);
+                    if ev_cnt < -1 {
+                        return -1;
+                    }
+                    alert_dig
+                },
+                None => {
+                    se_note_bad(st, span.resume);
+                    alert_dig
+                },
+            }
+        },
+    }
+}
+
+fn snapshot_metrics(cfg: borrow SeCfg, st: borrow Bytes, alert_dig: Int): AggMetrics {
+    AggMetrics {
+        ceiling_bytes: se_bytes_ceiling(cfg),
+        state_len_bytes: bytes_len(st),
+        state_check_code: se_state_check(st),
+        state_crc32c: widen(crc32c(st, 0, bytes_len(st))),
+        read_count: se_stat(st, 0),
+        applied_count: se_stat(st, 1),
+        late_count: se_stat(st, 2),
+        future_count: se_stat(st, 3),
+        bad_count: se_stat(st, 4),
+        refused_count: se_stat(st, 5),
+        evicted_count: se_stat(st, 6),
+        sweeps_count: se_stat(st, 7),
+        alerts_count: se_stat(st, 8),
+        saturated_count: se_stat(st, 10),
+        live_keys: se_keys(st),
+        max_ts: se_max_ts(st),
+        watermark: se_watermark(st),
+        resume_offset: se_resume(st),
+        alert_digest: alert_dig,
+    }
+}
+
+// ---------- Chunk-Invariant Streaming Line Framer & Riverflow Pipeline ----------
+
+fn send_buf(ch: Channel[Bytes], b: Bytes): Bool with Suspend {
+    match send(ch, b) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// Stage 1: Slices raw stream into arbitrary `chunk_size`-byte network packets over a bounded Channel[Bytes].
+fn stage_chunk_source(payload: Bytes, chunk_size: Int, ch_chunks: Channel[Bytes]): Int with Suspend {
+    let step = if chunk_size < 1 { 1 } else { chunk_size };
+    let total = bytes_len(payload);
+    var pos = 0;
+    var chunks = 0;
+    while pos < total {
+        var n = step;
+        if pos + n > total {
+            n = total - pos;
+        }
+        let pkt = bd_sub(payload, pos, n);
+        if send_buf(ch_chunks, pkt) {
+            chunks = chunks + 1;
+        }
+        pos = pos + n;
+    }
+    if !send_buf(ch_chunks, bytes_new(0)) {
+        return -1;
+    }
+    chunks
+}
+
+// Stage 2 + 3: Reassembles newline-delimited frames across arbitrary chunk boundaries with bounded 256-byte
+// carry buffer (oversize lines >256 bytes skip to LF without unbounded growth) and updates the single fixed-size
+// `std/stream` state buffer, returning the final `AggMetrics` over `Channel[AggMetrics]`.
+fn carry_append_bounded(carry: var Bytes, skipping: Bool, chunk: borrow Bytes, off: Int, n: Int): Bool {
+    if skipping {
+        return true;
+    }
+    if bytes_len(carry) + n > 256 {
+        bytes_clear(carry);
+        return true;
+    }
+    bytes_push_copy(carry, chunk, off, n);
+    false
+}
+
+fn stage_window_aggregator(max_keys: Int, keyed: Bool, ch_chunks: Channel[Bytes]): AggMetrics with Suspend {
+    let cfg = metering_cfg(max_keys);
+    let hk = operator_hash_key();
+    var st = if keyed { se_new_keyed(cfg, hk) } else { se_new(cfg) };
+    var carry = bytes_with_cap(264);
+    var skipping = false;
+    var stream_off = 0;
+    var alert_dig = 17;
+    var going = true;
+    while going {
+        let chunk = recv(ch_chunks);
+        let clen = bytes_len(chunk);
+        if clen == 0 {
+            going = false;
+        } else {
+            var i = 0;
+            while i < clen {
+                var j = i;
+                while j < clen && widen(bytes_get(chunk, j)) != 10 {
+                    j = j + 1;
+                }
+                if j == clen {
+                    skipping = carry_append_bounded(carry, skipping, chunk, i, clen - i);
+                    i = clen;
+                } else {
+                    let resume = stream_off + j + 1;
+                    let seg_len = j - i;
+                    if skipping || bytes_len(carry) + seg_len > 256 {
+                        se_note_bad(st, resume);
+                    } else if bytes_len(carry) == 0 {
+                        let sp = LineSpan { off: i, len: seg_len, resume: resume };
+                        alert_dig = apply_framed_line(cfg, st, chunk, sp, alert_dig);
+                    } else {
+                        bytes_push_copy(carry, chunk, i, seg_len);
+                        let sp = LineSpan { off: 0, len: bytes_len(carry), resume: resume };
+                        alert_dig = apply_framed_line(cfg, st, carry, sp, alert_dig);
+                    }
+                    bytes_clear(carry);
+                    skipping = false;
+                    i = j + 1;
+                }
+            }
+            stream_off = stream_off + clen;
+        }
+    }
+    snapshot_metrics(cfg, st, alert_dig)
+}
+
+fn run_stream_pipeline(payload: Bytes, chunk_size: Int, max_keys: Int, keyed: Bool): AggMetrics with Spawn, Suspend {
+    let ch_chunks: Channel[Bytes] = channel(3, Block);
+    let h_src = spawn stage_chunk_source(payload, chunk_size, ch_chunks);
+    let h_agg = spawn stage_window_aggregator(max_keys, keyed, ch_chunks);
+    let sent = h_src.join();
+    let res = h_agg.join();
+    if sent < 0 {
+        return AggMetrics {
+            ceiling_bytes: -1, state_len_bytes: 0, state_check_code: -1, state_crc32c: 0,
+            read_count: 0, applied_count: 0, late_count: 0, future_count: 0, bad_count: 0,
+            refused_count: 0, evicted_count: 0, sweeps_count: 0, alerts_count: 0, saturated_count: 0,
+            live_keys: 0, max_ts: -1, watermark: 0, resume_offset: 0, alert_digest: 0,
+        };
+    }
+    res
+}
+
+// ---------- Deterministic Multi-Tenant Telemetry Workload Generator ----------
+
+fn append_ev(w: var Bytes, key: Int, ts: Int, amt: Int) {
+    io_w_int(w, key);
+    io_w_byte(w, 44);
+    io_w_int(w, ts);
+    io_w_byte(w, 44);
+    io_w_int(w, amt);
+    io_w_byte(w, 10);
+}
+
+fn append_tick(w: var Bytes, ts: Int) {
+    io_w_text(w, "t,");
+    io_w_int(w, ts);
+    io_w_byte(w, 10);
+}
+
+fn lcg_next(s: Int): Int {
+    (s * 1103515245 + 12345) % 2147483648
+}
+
+// Generates a realistic 300-line multi-tenant API metering stream containing:
+// - Normal in-order tenant events
+// - Out-of-order jitter within 20,000 ms lateness bound (applied)
+// - Late events behind watermark (`ts < max_ts - 20000`) -> LATE
+// - Far-future untrusted clock skew spikes (`ts > max_ts + 300000`) -> FUTURE
+// - Malformed lines & >256B oversize garbage lines -> BAD
+// - Trusted operator heartbeat tick (`t,TS`) across a quiet gap >300,000 ms -> advances watermark & evicts idle keys
+// - Velocity bursts (5+ calls in 60s window) & spend outliers -> ALERTS
+fn build_metering_stream(events: Int): Bytes {
+    var w = bytes_with_cap(events * 40 + 1024);
+    var seed = 662003;
+    var base_ts = 1000000;
+    var ephemeral_id = 5000;
+    var i = 0;
+    while i < events {
+        seed = lcg_next(seed);
+        let r1 = seed / 16;
+        seed = lcg_next(seed);
+        let r2 = seed / 16;
+        base_ts = base_ts + 1200 + (r1 % 2500);
+        let mode = i % 25;
+        if i == events / 2 {
+            // Operator heartbeat tick jumps quiet period cleanly by 400,000 ms (> max_ahead_ms 300,000)
+            base_ts = base_ts + 400000;
+            append_tick(w, base_ts);
+        }
+        if mode == 3 {
+            // Out-of-order within 20,000 ms lateness bound -> still APPLIED
+            append_ev(w, 100 + (r2 % 8), base_ts - 12000, 1500 + (r1 % 4000));
+        } else if mode == 7 {
+            // Late arrival > 20,000 ms behind max_ts -> LATE drop
+            append_ev(w, 100 + (r2 % 8), base_ts - 35000, 900);
+        } else if mode == 11 {
+            // Untrusted client timestamp > 300,000 ms ahead -> FUTURE drop
+            append_ev(w, 100 + (r2 % 8), base_ts + 450000, 1200);
+        } else if mode == 15 {
+            // Malformed frame -> BAD
+            io_w_text(w, "corrupt_frame,-99\n");
+        } else if mode == 19 {
+            // Ephemeral tenant key churn to exercise idle eviction under max_keys cap
+            ephemeral_id = ephemeral_id + 1;
+            append_ev(w, ephemeral_id, base_ts, 2000);
+        } else if mode == 23 {
+            // Velocity & outlier burst on hot tenant key -> triggers SLA alert
+            let hot_key = 101 + (i % 3);
+            var b = 0;
+            while b < 5 {
+                append_ev(w, hot_key, base_ts + b * 200, 25000);
+                b = b + 1;
+            }
+            base_ts = base_ts + 1000;
+        } else {
+            append_ev(w, 100 + (r2 % 12), base_ts, 1000 + (r1 % 5000));
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// ---------- Entry Point ----------
+
+pub fn main() with Spawn, Suspend {
+    let stream = build_metering_stream(200);
+    let m = run_stream_pipeline(stream, 47, 32, true);
+    print("p_dev_event_window_agg summary:");
+    print("ceiling_bytes", m.ceiling_bytes, "state_len", m.state_len_bytes, "state_check", m.state_check_code, "live_keys", m.live_keys);
+    print("read", m.read_count, "applied", m.applied_count, "late", m.late_count, "future", m.future_count, "bad", m.bad_count, "refused", m.refused_count);
+    print("evicted", m.evicted_count, "sweeps", m.sweeps_count, "alerts", m.alerts_count, "state_crc32c", m.state_crc32c, "alert_digest", m.alert_digest);
+}
+
+// ---------- Examples & Unit Tests (Both Engines: interp + c) ----------
+
+examples classify_code {
+    1 => EventClass::Applied;
+    2 => EventClass::Late;
+    3 => EventClass::Future;
+    4 => EventClass::Bad;
+    5 => EventClass::Refused;
+}
+
+fn check_cfg_valid(max_keys: Int): Int {
+    se_cfg_check(metering_cfg(max_keys))
+}
+
+examples check_cfg_valid {
+    0       => 3;
+    1       => 0;
+    32      => 0;
+    1024    => 0;
+    2000000 => 3;
+}
+
+test "in-order and out-of-order events within lateness aggregate accurately; late and future events drop" {
+    let cfg = metering_cfg(16);
+    var st = se_new(cfg);
+    // Fixed memory ceiling allocated upfront and never grown
+    let ceil = se_bytes_ceiling(cfg);
+    check bytes_len(st) == ceil;
+    check se_state_check(st) == 0;
+
+    // 1. First event at ts=100,000 sets max_ts=100,000, watermark=80,000
+    let o1 = se_apply(cfg, st, Ev { key: 42, ts: 100000, amount: 500 }, 10);
+    check classify_code(o1.cls) == EventClass::Applied;
+    check o1.feat.wcount == 1;
+    check o1.feat.wsum == 500;
+    check se_max_ts(st) == 100000;
+    check se_watermark(st) == 80000;
+
+    // 2. Out-of-order event at ts=85,000 (>= watermark 80,000) is APPLIED into earlier 10s bucket 8:
+    // its causal window [30,000..89,999] sees only bucket 8 (no future leakage from ts=100,000!),
+    // and a subsequent event at ts=105,000 sees BOTH bucket 8 (700) and bucket 10 (500 + 400 = 900) = 1600!
+    let o2 = se_apply(cfg, st, Ev { key: 42, ts: 85000, amount: 700 }, 20);
+    check classify_code(o2.cls) == EventClass::Applied;
+    check o2.feat.wcount == 1;
+    check o2.feat.wsum == 700;
+    check se_max_ts(st) == 100000;
+
+    let o2b = se_apply(cfg, st, Ev { key: 42, ts: 105000, amount: 400 }, 25);
+    check classify_code(o2b.cls) == EventClass::Applied;
+    check o2b.feat.wcount == 3;
+    check o2b.feat.wsum == 1600;
+    check se_max_ts(st) == 105000;
+    check se_watermark(st) == 85000;
+
+    // 3. Event at ts=84,999 (< watermark 85,000) is classified LATE with exact behind_ms = 1
+    let o3 = se_apply(cfg, st, Ev { key: 42, ts: 84999, amount: 999 }, 30);
+    check classify_code(o3.cls) == EventClass::Late;
+    check o3.behind_ms == 1;
+    check se_key_stat(st, 42, 3) == 1;
+    check se_key_stat(st, 42, 2) == 1600;
+
+    // 4. Event at ts=450,000 (> max_ts 105,000 + max_ahead_ms 300,000) is classified FUTURE
+    let o4 = se_apply(cfg, st, Ev { key: 42, ts: 450000, amount: 100 }, 40);
+    check classify_code(o4.cls) == EventClass::Future;
+    check se_stat(st, 3) == 1;
+
+    // 5. Event after window slides (ts=150,000 -> bucket 15; buckets 10..15 active, bucket 8 aged out!)
+    let o5 = se_apply(cfg, st, Ev { key: 42, ts: 150000, amount: 300 }, 50);
+    check classify_code(o5.cls) == EventClass::Applied;
+    // Bucket 8 (ts=85,000, amt=700) expired from 60s window [100,000..159,999], leaving 500 + 400 + 300 = 1200!
+    check o5.feat.wcount == 3;
+    check o5.feat.wsum == 1200;
+    // Lifetime prior totals (pcount=3, psum=1600 before o5) still preserve full history!
+    check o5.feat.pcount == 3;
+    check o5.feat.psum == 1600;
+    check bytes_len(st) == ceil;
+    check se_state_check(st) == 0;
+}
+
+test "max_keys memory cap refuses excess live keys, then evicts idle keys via operator watermark tick" {
+    let cfg = metering_cfg(4);
+    let hk = operator_hash_key();
+    var st = se_new_keyed(cfg, hk);
+    let ceil = se_bytes_ceiling(cfg);
+    check bytes_len(st) == ceil;
+
+    // Fill all 4 key slots at ts=100,000
+    var k = 1;
+    while k <= 4 {
+        let o = se_apply(cfg, st, Ev { key: k, ts: 100000, amount: 100 }, k * 10);
+        check classify_code(o.cls) == EventClass::Applied;
+        k = k + 1;
+    }
+    check se_keys(st) == 4;
+
+    // 5th distinct key at ts=105,000 (none idle yet; idle_ms=90,000) is REFUSED without growing memory!
+    let o_ref = se_apply(cfg, st, Ev { key: 99, ts: 105000, amount: 100 }, 50);
+    check classify_code(o_ref.cls) == EventClass::Refused;
+    check se_stat(st, 5) == 1;
+    check bytes_len(st) == ceil;
+
+    // Keep key 1 active at ts=200,000, then advance operator watermark tick to ts=350,000:
+    // watermark = 350,000 - 20,000 = 330,000; cutoff = 330,000 - 90,000 = 240,000 -> all 4 keys (<240,000) evicted!
+    let o_k1 = se_apply(cfg, st, Ev { key: 1, ts: 250000, amount: 100 }, 60);
+    check classify_code(o_k1.cls) == EventClass::Applied;
+    // At ts=250,000: watermark=230,000, cutoff=140,000 -> keys 2,3,4 (last seen 100,000) are now eligible for eviction!
+    let evicted = se_advance(cfg, st, 260000, 70);
+    check evicted == 3;
+    check se_keys(st) == 1;
+    check se_has(st, 1);
+    check !se_has(st, 2);
+
+    // Key 99 now allocates a recycled free-list row cleanly within the exact same Bytes ceiling!
+    let o_ok = se_apply(cfg, st, Ev { key: 99, ts: 260500, amount: 250 }, 80);
+    check classify_code(o_ok.cls) == EventClass::Applied;
+    check se_keys(st) == 2;
+    check bytes_len(st) == ceil;
+    check se_state_check(st) == 0;
+}
+
+test "malformed lines, negative fields, and >256-byte oversize frames increment bad counter safely" {
+    var payload = bytes_with_cap(512);
+    io_w_text(payload, "10,1000,500\n");
+    io_w_text(payload, "not_a_number\n");
+    io_w_text(payload, "-5,1000,100\n");
+    io_w_text(payload, "10,1000\n");
+    var z = 0;
+    while z < 300 {
+        io_w_byte(payload, 120);
+        z = z + 1;
+    }
+    io_w_byte(payload, 10);
+    io_w_text(payload, "10,2000,700\n");
+
+    let m = run_stream_pipeline(payload, 13, 8, true);
+    check m.applied_count == 2;
+    check m.bad_count == 4;
+    check m.read_count == 6;
+    check m.state_check_code == 0;
+}
+
+test "velocity and outlier anomaly detection fires alert and enforces cooldown window" {
+    let cfg = metering_cfg(8);
+    var st = se_new(cfg);
+    var fired = 0;
+    var i = 0;
+    // 6 rapid events within 5 seconds -> 5th event hits vel_n=5 (score 60 >= 50) and fires;
+    // 6th event also scores 60, but since_a (1000 ms) < cooldown_ms (45,000 ms), so cooldown suppresses duplicate alert!
+    while i < 6 {
+        let ts = 100000 + i * 1000;
+        let out = se_apply(cfg, st, Ev { key: 7, ts: ts, amount: 1000 }, (i + 1) * 10);
+        let sc = se_decide_v1(cfg, out.feat);
+        if se_alert_ok_v1(cfg, out.feat, sc) {
+            se_mark_alert(st, 7, 0, ts);
+            fired = fired + 1;
+        }
+        i = i + 1;
+    }
+    check fired == 1;
+    check se_stat(st, 8) == 1;
+
+    // After cooldown expires (ts = 155,000 >= 104,000 + 45,000) an outlier spike (50,000 >> 4x avg 1,000) fires a 2nd alert!
+    let out_spike = se_apply(cfg, st, Ev { key: 7, ts: 155000, amount: 50000 }, 90);
+    let sc_spike = se_decide_v1(cfg, out_spike.feat);
+    check sc_spike >= 50;
+    check se_alert_ok_v1(cfg, out_spike.feat, sc_spike);
+    se_mark_alert(st, 7, 0, 155000);
+    check se_stat(st, 8) == 2;
+}
+
+test "chunk-boundary invariance: 1-byte, 17-byte, 61-byte, and single-buffer runs produce byte-identical state" {
+    let s_1 = build_metering_stream(120);
+    let s_17 = build_metering_stream(120);
+    let s_61 = build_metering_stream(120);
+    let s_all = build_metering_stream(120);
+    let full_len = bytes_len(s_all);
+
+    let m_1 = run_stream_pipeline(s_1, 1, 24, true);
+    let m_17 = run_stream_pipeline(s_17, 17, 24, true);
+    let m_61 = run_stream_pipeline(s_61, 61, 24, true);
+    let m_all = run_stream_pipeline(s_all, full_len + 64, 24, true);
+
+    check m_1 == m_17;
+    check m_17 == m_61;
+    check m_61 == m_all;
+    check m_all.state_check_code == 0;
+    check m_all.state_len_bytes == m_all.ceiling_bytes;
+    check m_all.resume_offset == full_len;
+    check m_all.applied_count > 100;
+    check m_all.late_count > 0;
+    check m_all.future_count > 0;
+    check m_all.bad_count > 0;
+    check m_all.evicted_count > 0;
+    check m_all.alerts_count > 0;
+}

@@ -1,0 +1,299 @@
+// Example (lane 332, B-977): a typed JSON ETL. Writes a JSON array of 2,000 transactions with the js_w_* writers (account, ts as
+// text, amount in cents, country, an optional note, a nested meta object with a channel and a tags Int array; 19 rows are bad
+// on purpose: a string amount, a missing country, a duplicate key, an Int amount written 1e2, a null country; a few rows carry
+// an unknown extra key that is skipped), reads it back through std/jsondecode.cm one row at a time (jd_rows_next), reports the
+// rejected rows with their row number, field name, error code and byte offset, totals the good rows per account (an mi_ table)
+// and per country, and checks the totals and every rejected row against a model computed with plain loops while the body was
+// written. Runs in the interpreter and in C and prints the same text.
+import std.data;
+import std.io;
+import std.json;
+import std.jsondecode;
+
+fn tx_str(b: borrow Bytes): Str {
+    match str_from_bytes(b) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+}
+
+fn lcg(seed: var Bytes): Int {
+    let x = (bytes_get_be(seed, 0, 8) * 1103515245 + 12345) % 2147483648;
+    bytes_put_be(seed, 0, 8, x);
+    x / 65536
+}
+
+fn country_name(k: Int): Str {
+    if k == 0 {
+        "US"
+    } else if k == 1 {
+        "DE"
+    } else if k == 2 {
+        "FR"
+    } else if k == 3 {
+        "ES"
+    } else {
+        "GB"
+    }
+}
+
+fn channel_name(k: Int): Str {
+    if k == 0 {
+        "web"
+    } else if k == 1 {
+        "app"
+    } else {
+        "pos"
+    }
+}
+
+// Model words (8 bytes each): 0 to 49 cents per account, 50 to 54 cents per country, 55 good rows, 56 rejected rows,
+// 60 + 3 k: row, field and offset of rejected row k.
+fn madd(m: var Bytes, k: Int, v: Int) {
+    bytes_put_be(m, k * 8, 8, bytes_get_be(m, k * 8, 8) + v);
+}
+
+fn mget(m: borrow Bytes, k: Int): Int {
+    bytes_get_be(m, k * 8, 8)
+}
+
+fn mreject(m: var Bytes, row: Int, field: Int, off: Int) {
+    let k = mget(m, 56);
+    bytes_put_be(m, (60 + 3 * k) * 8, 8, row);
+    bytes_put_be(m, (61 + 3 * k) * 8, 8, field);
+    bytes_put_be(m, (62 + 3 * k) * 8, 8, off);
+    madd(m, 56, 1);
+}
+
+fn put2(w: var Bytes, v: Int) {
+    io_w_int_zpad(w, v, 2);
+}
+
+fn kstr(w: var Bytes, key: Str, v: Str) {
+    js_w_key(w, bytes_from_str(key));
+    js_w_str(w, bytes_from_str(v));
+}
+
+fn kint(w: var Bytes, key: Str, v: Int) {
+    js_w_key(w, bytes_from_str(key));
+    js_w_int(w, v);
+}
+
+// Writes the key of a member and answers the offset where its token starts (the separator is written first).
+fn kat(w: var Bytes, key: Str): Int {
+    js_w_sep(w);
+    let at = bytes_len(w);
+    js_w_str(w, bytes_from_str(key));
+    bytes_push_be(w, 1, 58);
+    at
+}
+
+// Which defect row i gets: 0 none, 1 string amount, 2 missing country, 3 duplicate account, 4 amount 1e2, 5 unknown extra
+// key (still a good row), 6 null country.
+fn kind_of(i: Int): Int {
+    if i % 400 == 17 {
+        1
+    } else if i % 500 == 123 {
+        2
+    } else if i % 700 == 300 {
+        3
+    } else if i % 450 == 211 {
+        4
+    } else if i % 300 == 50 {
+        5
+    } else if i % 600 == 299 {
+        6
+    } else {
+        0
+    }
+}
+
+fn write_ts(w: var Bytes, seed: var Bytes) {
+    var ts = io_w_new(24);
+    io_w_text(ts, "2024-");
+    put2(ts, 1 + lcg(seed) % 12);
+    io_w_text(ts, "-");
+    put2(ts, 1 + lcg(seed) % 28);
+    io_w_text(ts, "T");
+    put2(ts, lcg(seed) % 24);
+    io_w_text(ts, ":");
+    put2(ts, lcg(seed) % 60);
+    io_w_text(ts, ":");
+    put2(ts, lcg(seed) % 60);
+    io_w_text(ts, "Z");
+    js_w_key(w, bytes_from_str("ts"));
+    js_w_str(w, ts);
+}
+
+fn write_meta(w: var Bytes, i: Int) {
+    js_w_key(w, bytes_from_str("meta"));
+    js_w_open_obj(w);
+    kstr(w, "channel", channel_name(i % 3));
+    js_w_key(w, bytes_from_str("tags"));
+    js_w_open_arr(w);
+    js_w_sep(w);
+    js_w_int(w, i % 3);
+    js_w_sep(w);
+    js_w_int(w, i % 5);
+    js_w_sep(w);
+    js_w_int(w, i % 7);
+    js_w_close_arr(w);
+    js_w_close_obj(w);
+}
+
+// Writes the JSON text of 2,000 transactions and fills the model while doing it.
+fn generate(m: var Bytes): Bytes {
+    var seed = bytes_new(8);
+    bytes_put_be(seed, 0, 8, 2024);
+    var w = io_w_new(4096);
+    js_w_open_arr(w);
+    var i = 0;
+    while i < 2000 {
+        let acct = lcg(seed) % 50;
+        let cents = 1 + lcg(seed) % 99999;
+        let country = lcg(seed) % 5;
+        let kind = kind_of(i);
+        js_w_open_obj(w);
+        kint(w, "account", 1000 + acct);
+        write_ts(w, seed);
+        if kind == 3 {
+            let at = kat(w, "account");
+            js_w_int(w, 1000 + acct);
+            mreject(m, i, 0, at);
+        }
+        js_w_key(w, bytes_from_str("amount"));
+        if kind == 1 {
+            mreject(m, i, 2, bytes_len(w));
+            js_w_str(w, bytes_from_str("12.50"));
+        } else if kind == 4 {
+            mreject(m, i, 2, bytes_len(w));
+            io_w_text(w, "1e2");
+        } else {
+            js_w_int(w, cents);
+        }
+        if kind == 6 {
+            js_w_key(w, bytes_from_str("country"));
+            mreject(m, i, 3, bytes_len(w));
+            js_w_null(w);
+        } else if kind != 2 {
+            kstr(w, "country", country_name(country));
+        }
+        if i % 5 == 0 {
+            kstr(w, "note", "checked");
+        }
+        write_meta(w, i);
+        if kind == 5 {
+            js_w_key(w, bytes_from_str("promo"));
+            io_w_text(w, "{\"code\":\"X\",\"n\":[1,{\"q\":null}]}");
+        }
+        if kind == 2 {
+            mreject(m, i, 3, bytes_len(w));
+        }
+        js_w_close_obj(w);
+        if kind == 0 || kind == 5 {
+            madd(m, acct, cents);
+            madd(m, 50 + country, cents);
+            madd(m, 55, 1);
+        }
+        i = i + 1;
+    }
+    js_w_close_arr(w);
+    w
+}
+
+fn schema(): Bytes {
+    var sc = jd_schema(8);
+    discard jd_add_int(sc, -1, "account", 0);
+    discard jd_add_str(sc, -1, "ts", 0, 24);
+    discard jd_add_int(sc, -1, "amount", 0);
+    discard jd_add_str(sc, -1, "country", 0, 2);
+    discard jd_add_str(sc, -1, "note", 1, 16);
+    let meta = jd_add_obj(sc, -1, "meta", 0);
+    discard jd_add_str(sc, meta, "channel", 0, 8);
+    discard jd_add_ints(sc, meta, "tags", 0, 4);
+    sc
+}
+
+struct Txn { account: Int, amount: Int, country: Str, note: Str, channel: Str }
+
+// The constructor: the caller builds its struct from the slots after jd_ok (or a decoded row).
+fn txn_of(o: borrow Bytes): Txn {
+    Txn { account: jd_get_int(o, 0), amount: jd_get_int(o, 2), country: jd_get_str(o, 3), note: jd_get_str(o, 4), channel: jd_get_str(o, 6) }
+}
+
+// Two characters of the country name as one key.
+fn ckey(s: Str): Int {
+    let b = bytes_from_str(s);
+    widen(bytes_get(b, 0)) * 256 + widen(bytes_get(b, 1))
+}
+
+pub fn main() {
+    var m = bytes_new(8 * 300);
+    let body = generate(m);
+    let sc = schema();
+    print("body bytes", bytes_len(body), "rows written", 2000);
+    var r = jd_rows_open(body, false);
+    var o = bytes_new(0);
+    var accounts = mi_new(128);
+    var countries = mi_new(16);
+    var row = 0;
+    var good = 0;
+    var rejected = 0;
+    var bad = 0;
+    var tag_sum = 0;
+    var c = jd_rows_next(r, sc, o, 0);
+    while c > 0 {
+        if c == 1 {
+            good = good + 1;
+            if good == 1 {
+                let t = txn_of(o);
+                print("first good row", row, "account", t.account, "amount", t.amount, "country", t.country, "channel", t.channel, "note", len(t.note));
+            }
+            discard mi_add(accounts, jd_get_int(o, 0), jd_get_int(o, 2));
+            discard mi_add(countries, ckey(jd_get_str(o, 3)), jd_get_int(o, 2));
+            tag_sum = tag_sum + jd_arr_int(o, 7, 0) + jd_arr_int(o, 7, 1) + jd_arr_int(o, 7, 2);
+        } else {
+            var name = bytes_with_cap(16);
+            discard jd_err_name_into(sc, o, name);
+            print("rejected row", row, "field", tx_str(name), "code", jd_err(o), "offset", jd_err_offset(o));
+            let k = rejected;
+            if mget(m, 60 + 3 * k) != row || mget(m, 61 + 3 * k) != jd_err_field(o) || mget(m, 62 + 3 * k) != jd_err_offset(o) {
+                bad = bad + 1;
+            }
+            rejected = rejected + 1;
+        }
+        row = row + 1;
+        c = jd_rows_next(r, sc, o, 0);
+    }
+    print("end", c, "rows", row, "good", good, "rejected", rejected, "tag sum", tag_sum);
+    var k = 0;
+    while k < 5 {
+        let got = mi_get_or(countries, ckey(country_name(k)), 0);
+        if got != mget(m, 50 + k) {
+            bad = bad + 1;
+        }
+        print("country", country_name(k), "cents", got);
+        k = k + 1;
+    }
+    var total = 0;
+    var best = 0;
+    var best_acct = 0;
+    var a = 0;
+    while a < 50 {
+        let got = mi_get_or(accounts, 1000 + a, 0);
+        if got != mget(m, a) {
+            bad = bad + 1;
+        }
+        total = total + got;
+        if got > best {
+            best = got;
+            best_acct = 1000 + a;
+        }
+        a = a + 1;
+    }
+    print("accounts", mi_len(accounts), "total cents", total, "top account", best_acct, "cents", best);
+    if good != mget(m, 55) || rejected != mget(m, 56) {
+        bad = bad + 1;
+    }
+    print("model mismatches", bad);
+}

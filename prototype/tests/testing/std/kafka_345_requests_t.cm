@@ -1,0 +1,95 @@
+import std.data;
+import std.io;
+import std.kafka;
+
+fn hx(s: Str): Bytes {
+    tx_hex_decode(bytes_from_str(s))
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+// Lane 345 (B-989): the request builders of std/kafka.cm. The expected bytes come from kafka-subset/tests/client.py (header v1 and the
+// bodies of ApiVersions v0, Metadata v1, Produce v3 and Fetch v4), written down here as hex.
+
+test "an ApiVersions v0 request is the 4-byte size and header v1" {
+    var o = bytes_with_cap(16);
+    let at = kf_req_api_versions(o, 1, bytes_from_str("kafka-subset-test"));
+    check at == 0 && same(o, hx("0000001b001200000000000100116b61666b612d7375627365742d74657374"));
+}
+
+test "an empty client id is written as null (-1) and the start is where the frame begins" {
+    var o = bytes_with_cap(16);
+    bytes_push_be(o, 3, 7);
+    let at = kf_req_api_versions(o, 2147483647, bytes_new(0));
+    check at == 3 && bytes_len(o) == 3 + 14 && bytes_get_be(o, 3, 4) == 10 && bytes_get_be(o, 3 + 12, 2) == 65535;
+}
+
+test "a Metadata v1 request names one topic" {
+    var o = bytes_with_cap(16);
+    let at = kf_req_metadata(o, 10, bytes_from_str("kafka-subset-test"), bytes_from_str("events"));
+    check at == 0 && same(o, hx("00000027000300010000000a00116b61666b612d7375627365742d746573740000000100066576656e7473"));
+}
+
+test "a Produce v3 request carries the record set of the window [boff, boff + blen)" {
+    var batch = kf_batch_new(1700000000000);
+    discard kf_batch_add(batch, bytes_new(0), false, bytes_from_str("hello"), 0);
+    check kf_batch_finish(batch) == 1;
+    check same(batch, hx("00000000000000000000003dffffffff02e641a44b0000000000000000018bcfe568000000018bcfe56800ffffffffffffffffffffffffffff0000000116000000010a68656c6c6f00"));
+    var padded = bytes_new(3 + bytes_len(batch));
+    bytes_copy(padded, 3, batch, 0, bytes_len(batch));
+    var o = bytes_with_cap(16);
+    let at = kf_req_produce(o, 100, bytes_from_str("kafka-subset-test"), -1, 5000, bytes_from_str("events"), 0, padded, 3, bytes_len(batch));
+    check at == 0 && same(o, hx("00000084000000030000006400116b61666b612d7375627365742d74657374ffffffff000013880000000100066576656e747300000001000000000000004900000000000000000000003dffffffff02e641a44b0000000000000000018bcfe568000000018bcfe56800ffffffffffffffffffffffffffff0000000116000000010a68656c6c6f00"));
+}
+
+test "a Fetch v4 request has replica -1, min bytes 1, isolation 0 and max_bytes twice" {
+    var o = bytes_with_cap(16);
+    let at = kf_req_fetch(o, 1000, bytes_from_str("kafka-subset-test"), bytes_from_str("events"), 0, 1099511627776, 1048576, 500);
+    check at == 0 && same(o, hx("0000004c00010004000003e800116b61666b612d7375627365742d74657374ffffffff000001f40000000100100000000000000100066576656e74730000000100000000000001000000000000100000"));
+}
+
+test "a bad argument answers -1 and appends nothing" {
+    var o = bytes_with_cap(16);
+    bytes_push_be(o, 1, 9);
+    var long = bytes_new(250);
+    let b = bytes_new(10);
+    var bad = 0;
+    if kf_req_metadata(o, 1, bytes_new(0), long) != -1 { bad = bad + 1; }
+    if kf_req_produce(o, 1, bytes_new(0), -1, 5, long, 0, b, 0, 10) != -1 { bad = bad + 1; }
+    if kf_req_produce(o, 1, bytes_new(0), -1, 5, bytes_new(1), 0, b, 5, 6) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), long, 0, 0, 5, 0) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), bytes_new(1), 0, -1, 5, 0) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), bytes_new(1), 0, 0, 0, 0) != -1 { bad = bad + 1; }
+    check bad == 0 && bytes_len(o) == 1;
+}
+
+test "a topic of exactly 249 bytes is accepted" {
+    var o = bytes_with_cap(16);
+    check kf_req_metadata(o, 1, bytes_new(0), bytes_new(249)) == 0 && bytes_len(o) == 269;
+}
+
+test "kf_resp_corr reads the first four bytes of a body and answers -1 when there are fewer" {
+    let body = hx("0000002a0000");
+    check kf_resp_corr(body, 0, 6) == 42 && kf_resp_corr(body, 0, 3) == -1 && kf_resp_corr(body, 3, 3) == -1 && kf_resp_corr(body, 2, 4) == 2752512;
+}
+
+test "a value wider than its wire field is refused, not truncated, and nothing is appended" {
+    var o = bytes_with_cap(16);
+    let t = bytes_from_str("events");
+    let b = bytes_new(10);
+    var bad = 0;
+    if kf_req_api_versions(o, -1, bytes_new(0)) != -1 { bad = bad + 1; }
+    if kf_req_api_versions(o, 2147483648, bytes_new(0)) != -1 { bad = bad + 1; }
+    if kf_req_metadata(o, 4294967296, bytes_new(0), t) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), t, 1099511627776, 0, 5, 0) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), t, 0, 0, 9223372036854775807, 0) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), t, 0, 0, 2147483648, 0) != -1 { bad = bad + 1; }
+    if kf_req_fetch(o, 1, bytes_new(0), t, 0, 0, 5, 2147483648) != -1 { bad = bad + 1; }
+    if kf_req_produce(o, 1, bytes_new(0), 32768, 5, t, 0, b, 0, 10) != -1 { bad = bad + 1; }
+    if kf_req_produce(o, 1, bytes_new(0), -1, 2147483648, t, 0, b, 0, 10) != -1 { bad = bad + 1; }
+    if kf_req_produce(o, 1, bytes_new(0), -1, 5, t, 4294967296, b, 0, 10) != -1 { bad = bad + 1; }
+    check bad == 0 && bytes_len(o) == 0;
+    check kf_req_fetch(o, 2147483647, bytes_new(0), t, 2147483647, 0, 2147483647, 2147483647) == 0;
+}

@@ -1,0 +1,1185 @@
+// Recoverable stream example (lane 347, B-987 second part): the engine of std/stream.cm with snapshots, an effectively-once
+// sink and replay recovery from std/streamstore.cm.
+// No argument: an in-process crash demonstration over a generated input (both engines, the same text, main.expected): a
+//   reference run that is never stopped, then three runs that are stopped at stated lines and torn in a stated way
+//   (nothing, the sink tail cut, the newest snapshot slot deleted), recovered, and compared with the reference.
+// run INPUT STATE_DIR PARTITION SNAP_EVERY CHUNK (C backend only; the interpreter keeps files in memory): recovers from
+//   STATE_DIR when it holds a state, then reads INPUT from the resume point in chunks of CHUNK bytes, snapshots every
+//   SNAP_EVERY lines and at the end, prints progress lines (the kill-trial script reads them) and, at the end, the counters,
+//   `state crc32c=` and the number of sink records. An optional last argument CAP sets the record cap of the sink (default
+//   8,388,608; lane 381): when the sink holds CAP records and a further line is due, the run stops BEFORE the line, takes a last
+//   snapshot and exits 8. Exit codes: 0 done, 2 bad arguments or configuration, 3 pending tail too large, 4 sink corrupt,
+//   5 conflict with the pending records, 6 input changed, 7 I/O failure, 8 sink full, 9 a snapshot with a good CRC but a
+//   forged state (refused load), 10 partition mismatch (snapshot slot or sink record belongs to another partition).
+// The glue eng_loop is the one of prototype/tests/testing/std/streamstore_347_sim.cm (200 crash cases) plus progress lines.
+// A line `t,TS` in the input is a tick the operator trusts (lane 558, B-1437): se_advance moves the watermark after a silence, the tick
+//   writes no sink record and counts neither as read nor as bad, and a replay after a crash reproduces it. An event line never starts with `t,`.
+//   When the sink is full at CAP (no pending record left), a due tick line stops the run before the tick is consumed, takes a final snapshot, and exits 8.
+import std.streamstore;
+import std.stream;
+import std.rules;
+import std.audit;
+import std.acl;
+import std.data;
+import std.io;
+
+static MAX_TAIL: Int = 16384;
+
+fn app_cfg(max_keys: Int, idle_ms: Int): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: idle_ms, max_ahead_ms: 3600000,
+            max_keys: max_keys, sweep_every: max_keys, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+            out_factor: 5, cooldown_ms: 60000 }
+}
+
+// ---------- the generated input (the generator of examples/apps/stream_engine, seed 346) ----------
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// ---------- the input (the generator of examples/apps/stream_engine, seed 346) ----------
+
+fn emit(w: var Bytes, key: Int, ts: Int, amt: Int) {
+    io_w_int(w, key);
+    io_w_byte(w, 44);
+    io_w_int(w, ts);
+    io_w_byte(w, 44);
+    io_w_int(w, amt);
+    io_w_byte(w, 10);
+}
+
+fn emit_bad(w: var Bytes, shape: Int) {
+    if shape == 0 { io_w_byte(w, 10); }
+    if shape == 1 { io_w_text(w, "abc\n"); }
+    if shape == 2 { io_w_text(w, "1,2\n"); }
+    if shape == 3 { io_w_text(w, "-1,5,5\n"); }
+    if shape == 4 { io_w_repeat(w, 120, 300); io_w_byte(w, 10); }
+    if shape == 5 { io_w_text(w, "1,2,3,4\n"); }
+    if shape == 6 { io_w_text(w, "7,99999999999999,5\n"); }
+}
+
+fn gen_events(n: Int): Bytes {
+    var w = bytes_with_cap(n * 56 + 4096);
+    var seed = 346;
+    var base = 1000000;
+    var churn = 0;
+    var i = 0;
+    while i < n {
+        seed = lcg(seed);
+        let r1 = seed / 8;
+        seed = lcg(seed);
+        let r2 = seed / 8;
+        seed = lcg(seed);
+        let r3 = seed / 8;
+        base = base + r1 % 3000;
+        let kind = r2 % 100;
+        if kind < 2 {
+            emit_bad(w, i % 7);
+        } else {
+            var key = 1 + r3 % 60;
+            if kind >= 90 {
+                key = 100000 + churn;
+                churn = churn + 1;
+            }
+            var ts = base;
+            if kind < 7 {
+                ts = base - 60000 - r1 % 100000;
+            } else if kind == 7 {
+                ts = base + 3600000 + 5000 + r1 % 1000;
+            } else if kind < 30 {
+                ts = base - r1 % 50000;
+            }
+            var amt = 1000 + r3 % 9000;
+            if r1 % 50 == 0 {
+                amt = 20000 + r3 % 70000;
+            }
+            emit(w, key, ts, amt);
+            if i % 53 == 52 {
+                var j = 1;
+                while j <= 5 {
+                    emit(w, key, ts + 500 * j, amt);
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// ---------- file helpers ----------
+
+fn put_file(path: Str, b: borrow Bytes) with Disk {
+    match file_create(path) {
+        Ok(f) => {
+            discard file_append(f, b, 0, bytes_len(b));
+            discard f.close();
+        },
+        Err(_) => print("put_file failed"),
+    }
+}
+
+fn get_file(path: Str): Bytes with Disk {
+    match io_file_size_path(path) {
+        Ok(n) => {
+            if n == 0 {
+                return bytes_new(0);
+            }
+            match io_file_read_path(path, n) {
+                Ok(b) => b,
+                Err(_) => bytes_new(0),
+            }
+        },
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn fsize(path: Str): Int with Disk {
+    match io_file_size_path(path) {
+        Ok(n) => n,
+        Err(_) => 0 - 1,
+    }
+}
+
+fn truncate_to(path: Str, n: Int) with Disk {
+    match file_open_append(path) {
+        Ok(f) => {
+            discard file_truncate(f, n);
+            discard f.close();
+        },
+        Err(_) => print("truncate_to failed"),
+    }
+}
+
+// A copy of the file with one byte xor 1.
+fn flip_at(path: Str, pos: Int) with Disk {
+    let b = get_file(path);
+    if pos >= 0 && pos < bytes_len(b) {
+        var c = bytes_with_cap(bytes_len(b) + 1);
+        bytes_push_copy(c, b, 0, bytes_len(b));
+        bytes_put_be(c, pos, 1, widen(bytes_get(b, pos)) ^ 1);
+        put_file(path, c);
+    }
+}
+
+fn reset(d: borrow SsDir) with Disk {
+    discard dir_create(d.dir);
+    discard file_unlink(d.slot0);
+    discard file_unlink(d.slot1);
+    discard file_unlink(d.slot0 + ".tmp");
+    discard file_unlink(d.slot1 + ".tmp");
+    discard file_unlink(d.sink);
+    discard file_unlink(au_seg_path(d.dir, 1));
+    discard file_unlink(d.dir + "/rules.log");
+}
+
+// ---------- progress lines (no allocation per line: the labels are one Bytes made once) ----------
+
+// 0 "recover begin", 13 "recovered resume=", 30 " records=", 39 " resume=", 47 "snap begin gen=", 62 "snap done gen=",
+// 76 "final begin gen=", 92 "final done gen=", 107 "done".
+fn lab_new(): Bytes {
+    var l = bytes_with_cap(128);
+    let s = bytes_from_str("recover beginrecovered resume= records= resume=snap begin gen=snap done gen=final begin gen=final done gen=done");
+    bytes_push_copy(l, s, 0, bytes_len(s));
+    l
+}
+
+fn put_num(line: var Bytes, aux: var Bytes, n: Int) {
+    let used = bytes_put_text_int(aux, 8, n);
+    bytes_push_copy(line, aux, 8, used - 8);
+}
+
+// raw_line on a local `var` makes the MIR verifier treat the local as moved (FINDING in lanes/done/347-HANDOFF.md); a parameter is fine.
+fn print_line(line: var Bytes) {
+    raw_line(line);
+}
+
+fn say_text(line: var Bytes, lab: borrow Bytes, off: Int, n: Int) {
+    bytes_clear(line);
+    bytes_push_copy(line, lab, off, n);
+    raw_line(line);
+}
+
+// which 0 snapshot begins, 1 snapshot done, 2 final snapshot begins, 3 final snapshot done.
+fn say_snap(line: var Bytes, lab: borrow Bytes, aux: var Bytes, which: Int, gen: Int, resume: Int, recs: Int) {
+    bytes_clear(line);
+    if which == 0 { bytes_push_copy(line, lab, 47, 15); }
+    if which == 1 { bytes_push_copy(line, lab, 62, 14); }
+    if which == 2 { bytes_push_copy(line, lab, 76, 16); }
+    if which == 3 { bytes_push_copy(line, lab, 92, 15); }
+    put_num(line, aux, gen);
+    if which == 1 || which == 3 {
+        bytes_push_copy(line, lab, 39, 8);
+        put_num(line, aux, resume);
+        bytes_push_copy(line, lab, 30, 9);
+        put_num(line, aux, recs);
+    }
+    raw_line(line);
+}
+
+// ---------- audit entry before alerts & effective rule-offset replay (B-1233) ----------
+
+// Scans existing audit frames in bounded memory; returns good end offset (>= 0) or -1 on corruption.
+fn audit_scan(rf: borrow File, sz: Int, astate: var Bytes, abuf: var Bytes, achain: var Bytes): Int with Disk {
+    var next_seq = 1;
+    var prev_hash = 0;
+    var have_hdr = false;
+    var pos = 0;
+    var ok = true;
+    while ok && pos < sz {
+        if sz - pos < AU_FRAME_HDR {
+            ok = false;
+        } else {
+            bytes_clear(abuf);
+            var got_h = 0;
+            match file_read_at(rf, pos, abuf, 0, AU_FRAME_HDR) {
+                Ok(r) => { got_h = r; },
+                Err(_) => { return 0 - 1; },
+            }
+            if got_h < AU_FRAME_HDR {
+                ok = false;
+            } else {
+                let n = bytes_get_be(abuf, 0, 4);
+                let chk = bytes_get_be(abuf, 4, 4);
+                if widen(crc32c(abuf, 0, 4)) != chk || n < 1 || n > AU_MAX_BODY {
+                    return 0 - 1;
+                }
+                if sz - pos - AU_FRAME_HDR < n {
+                    ok = false;
+                } else {
+                    bytes_clear(achain);
+                    var got_b = 0;
+                    match file_read_at(rf, pos + AU_FRAME_HDR, achain, 0, n) {
+                        Ok(r) => { got_b = r; },
+                        Err(_) => { return 0 - 1; },
+                    }
+                    if got_b < n {
+                        ok = false;
+                    } else {
+                        let kind = au_rec_kind(achain, 0);
+                        if pos == 0 {
+                            if kind != AU_KIND_HEADER || n != AU_HEADER_LEN {
+                                return 0 - 1;
+                            }
+                            prev_hash = bytes_get_be(achain, 21, 8);
+                            have_hdr = true;
+                        } else {
+                            if kind != AU_KIND_ENTRY || n < AU_ENTRY_FIXED + 16 {
+                                return 0 - 1;
+                            }
+                            next_seq = au_rec_seq(achain, 0) + 1;
+                            prev_hash = au_rec_hash(achain, 0);
+                        }
+                        pos = pos + AU_FRAME_HDR + n;
+                    }
+                }
+            }
+        }
+    }
+    if !have_hdr {
+        return 0 - 1;
+    }
+    bytes_put_be(astate, 0, 8, next_seq);
+    bytes_put_be(astate, 8, 8, prev_hash);
+    bytes_put_be(astate, 16, 8, 0);
+    pos
+}
+
+// Opens (creating or repairing a torn tail on) audit-000001.log; astate[0..24) holds (next_seq, prev_hash, last_intent_seq).
+// Uses bounded chunked reads (AU_MAX_BODY = 512) so peak memory stays flat regardless of audit log size.
+fn audit_open(d: borrow SsDir, astate: var Bytes, abuf: var Bytes, achain: var Bytes): Option[File] with Disk {
+    let apath = au_seg_path(d.dir, 1);
+    let sz = fsize(apath);
+    if sz > 0 {
+        var pos = 0 - 1;
+        match file_open_read(apath) {
+            Err(_) => { return None; },
+            Ok(rf) => {
+                pos = audit_scan(rf, sz, astate, abuf, achain);
+                discard rf.close();
+            },
+        }
+        if pos < 0 {
+            return None;
+        }
+        match file_open_append(apath) {
+            Err(_) => None,
+            Ok(af) => {
+                if pos < sz {
+                    discard file_truncate(af, pos);
+                    discard file_sync(af);
+                }
+                Some(af)
+            },
+        }
+    } else {
+        match file_open_append(apath) {
+            Err(_) => None,
+            Ok(af) => {
+                let hb = au_header_body(AU_ALGO_CRC32C, 1, 0, 1);
+                let hf = au_frame(hb);
+                let hlen = bytes_len(hf);
+                var wrote = 0;
+                match file_append(af, hf, 0, hlen) {
+                    Ok(w) => { wrote = w; },
+                    Err(_) => { wrote = 0 - 1; },
+                }
+                if wrote != hlen {
+                    discard af.close();
+                    return None;
+                }
+                discard file_sync(af);
+                bytes_put_be(astate, 0, 8, 1);
+                bytes_put_be(astate, 8, 8, 0);
+                bytes_put_be(astate, 16, 8, 0);
+                Some(af)
+            },
+        }
+    }
+}
+
+// Zero-allocation audit record writer using caller-owned abuf (frame) and achain (prev || fields hash input).
+fn audit_write_rec(af: borrow File, astate: var Bytes, abuf: var Bytes, achain: var Bytes, seq: Int, ts: Int, part: Int, act_code: Int, key: Int, link: Int, outcome: Int, rule_dig: Int, off: Int, lab: borrow Bytes): Bool with Disk {
+    let prev = bytes_get_be(astate, 8, 8);
+    let llen = bytes_len(lab);
+    let flen = AU_ENTRY_FIXED + llen;
+    let blen = flen + 16;
+    bytes_clear(abuf);
+    bytes_push_be(abuf, 4, blen);
+    bytes_push_be(abuf, 4, widen(crc32c(abuf, 0, 4)));
+    bytes_push_be(abuf, 1, AU_KIND_ENTRY);
+    bytes_push_be(abuf, 8, seq);
+    bytes_push_be(abuf, 8, ts);
+    bytes_push_be(abuf, 8, part);
+    bytes_push_be(abuf, 1, act_code);
+    bytes_push_be(abuf, 8, key);
+    bytes_push_be(abuf, 8, link);
+    bytes_push_be(abuf, 8, outcome);
+    bytes_push_be(abuf, 8, rule_dig);
+    bytes_push_be(abuf, 8, off);
+    bytes_push_be(abuf, 2, llen);
+    bytes_push_copy(abuf, lab, 0, llen);
+    bytes_clear(achain);
+    bytes_push_be(achain, 8, prev);
+    bytes_push_copy(achain, abuf, AU_FRAME_HDR, flen);
+    let h = widen(crc32c(achain, 0, bytes_len(achain)));
+    bytes_push_be(abuf, 8, prev);
+    bytes_push_be(abuf, 8, h);
+    let tot = bytes_len(abuf);
+    var wrote = 0;
+    match file_append(af, abuf, 0, tot) {
+        Ok(w) => { wrote = w; },
+        Err(_) => { return false; },
+    }
+    if wrote != tot {
+        return false;
+    }
+    match file_sync(af) {
+        Ok(_) => {},
+        Err(_) => { return false; },
+    }
+    bytes_put_be(astate, 8, 8, h);
+    true
+}
+
+// Emits and syncs an audit Intent entry BEFORE an alert is written to sink.log.
+fn audit_before_alert(af: borrow File, astate: var Bytes, abuf: var Bytes, achain: var Bytes, lab: borrow Bytes, ts: Int, part: Int, key: Int, score: Int, mask: Int, rule_dig: Int, off: Int): Bool with Disk {
+    let seq = bytes_get_be(astate, 0, 8);
+    if !audit_write_rec(af, astate, abuf, achain, seq, ts, part, 8, key, score, mask, rule_dig, off, lab) {
+        return false;
+    }
+    bytes_put_be(astate, 0, 8, seq + 1);
+    bytes_put_be(astate, 16, 8, seq);
+    true
+}
+
+// Closes the Intent entry with an Outcome entry after ss_emit writes or skips the alert.
+fn audit_after_alert(af: borrow File, astate: var Bytes, abuf: var Bytes, achain: var Bytes, lab: borrow Bytes, ts: Int, part: Int, key: Int, res_code: Int, rule_dig: Int, off: Int): Bool with Disk {
+    let seq = bytes_get_be(astate, 0, 8);
+    let intent_seq = bytes_get_be(astate, 16, 8);
+    if !audit_write_rec(af, astate, abuf, achain, seq, ts, part, 9, key, intent_seq, res_code, rule_dig, off, lab) {
+        return false;
+    }
+    bytes_put_be(astate, 0, 8, seq + 1);
+    true
+}
+
+static RL_SLOT_CAP: Int = 8768;
+static RL_MAX_LOAD: Int = 16;
+
+// Loads STATE_DIR/rules.log (if present) and its rule_<dig>.tbl compiled rule tables.
+// Returns the number of loaded tables (0 when no rules.log exists), or -2 (bad table) / -4 (corrupt log).
+fn load_rules(d: borrow SsDir, rlog: var Bytes, rtables: var Bytes, rdigs: var Bytes): Int with Disk {
+    bytes_clear(rlog);
+    let rp = d.dir + "/rules.log";
+    let sz = fsize(rp);
+    if sz <= 0 {
+        return 0;
+    }
+    let raw = get_file(rp);
+    if bytes_len(raw) != sz || rl_log_check(raw, 0) != 0 - 1 {
+        return 0 - 4;
+    }
+    bytes_push_copy(rlog, raw, 0, sz);
+    var rcnt = 0;
+    let nrec = rl_log_count(rlog);
+    var i = 0;
+    while i < nrec {
+        let kind = rl_log_rec(rlog, i, 1);
+        if kind == 5 || kind == 6 {
+            let dig = rl_log_rec(rlog, i, 3);
+            var seen = false;
+            var j = 0;
+            while j < rcnt {
+                if bytes_get_be(rdigs, j * 24, 8) == dig {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                if rcnt >= RL_MAX_LOAD {
+                    return 0 - 2;
+                }
+                let tp = d.dir + "/rule_" + int_str(dig) + ".tbl";
+                let tsz = fsize(tp);
+                if tsz <= 0 || tsz > RL_SLOT_CAP {
+                    return 0 - 2;
+                }
+                let tbl = get_file(tp);
+                if bytes_len(tbl) != tsz || !rl_valid(tbl) || rl_digest(tbl) != dig {
+                    return 0 - 2;
+                }
+                let roff = bytes_len(rtables);
+                bytes_push_copy(rtables, tbl, 0, tsz);
+                bytes_put_be(rdigs, rcnt * 24, 8, dig);
+                bytes_put_be(rdigs, rcnt * 24 + 8, 8, roff);
+                bytes_put_be(rdigs, rcnt * 24 + 16, 8, tsz);
+                rcnt = rcnt + 1;
+            }
+        }
+        i = i + 1;
+    }
+    rcnt
+}
+
+fn eff_rule_at(rlog: borrow Bytes, off: Int, def_rule: Int): Int {
+    if bytes_len(rlog) == 0 {
+        return def_rule;
+    }
+    let a = rl_active_at(rlog, off);
+    if a != 0 { a } else { def_rule }
+}
+
+fn pick_rule_for_recovery(d: borrow SsDir, cfgd: Int, rlog: borrow Bytes, def_rule: Int): Int with Disk {
+    if bytes_len(rlog) == 0 {
+        return def_rule;
+    }
+    let sink_n = fsize(d.sink) / 80;
+    let a = ss_snap_decode(get_file(d.slot0), cfgd);
+    let b = ss_snap_decode(get_file(d.slot1), cfgd);
+    var best_gen = 0 - 1;
+    var best_nrec = 0 - 1;
+    var best_rule = eff_rule_at(rlog, 0, def_rule);
+    match a {
+        Some(s) => {
+            if s.nrec <= sink_n && s.rule_digest == eff_rule_at(rlog, s.resume, def_rule) {
+                best_gen = s.gen;
+                best_nrec = s.nrec;
+                best_rule = s.rule_digest;
+            }
+        },
+        None => {},
+    }
+    match b {
+        Some(s) => {
+            if s.nrec <= sink_n && s.rule_digest == eff_rule_at(rlog, s.resume, def_rule) {
+                if s.gen > best_gen || (s.gen == best_gen && s.nrec > best_nrec) {
+                    best_gen = s.gen;
+                    best_nrec = s.nrec;
+                    best_rule = s.rule_digest;
+                }
+            }
+        },
+        None => {},
+    }
+    best_rule
+}
+
+fn find_rule_idx(rdigs: borrow Bytes, rcnt: Int, dig: Int): Int {
+    var i = 0;
+    while i < rcnt {
+        if bytes_get_be(rdigs, i * 24, 8) == dig {
+            return i;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+// ---------- the engine glue ----------
+
+// Snapshot at resume: the input check from the input file, then ss_snapshot. 0 on success, 4 on failure.
+fn snap_now(d: borrow SsDir, f: borrow File, in_path: Str, ctl: var Bytes, frame: var Bytes, scr: var Bytes, st: borrow Bytes, part: Int, resume: Int, cfgd: Int, rule: Int): Int with Disk {
+    match ss_input_check_file(in_path, resume, scr) {
+        Ok(chk) => {
+            match ss_snapshot(d, f, ctl, frame, st, part, resume, chk, cfgd, rule) {
+                Ok(_) => 0,
+                Err(_) => 4,
+            }
+        },
+        Err(_) => 4,
+    }
+}
+
+fn snap_say(d: borrow SsDir, f: borrow File, in_path: Str, ctl: var Bytes, frame: var Bytes, scr: var Bytes, st: borrow Bytes, part: Int, resume: Int, cfgd: Int, rule: Int, line: var Bytes, lab: borrow Bytes, aux: var Bytes, verbose: Bool, final: Bool): Int with Disk {
+    let gen = ss_ctl_get(ctl, 5);
+    var b = 0;
+    var e = 1;
+    if final {
+        b = 2;
+        e = 3;
+    }
+    if verbose {
+        say_snap(line, lab, aux, b, gen, resume, 0);
+    }
+    let c = snap_now(d, f, in_path, ctl, frame, scr, st, part, resume, cfgd, rule);
+    if verbose && c == 0 {
+        say_snap(line, lab, aux, e, gen, resume, ss_count(ctl));
+    }
+    c
+}
+
+// Reads the input from `start`, applies every complete line, writes one sink record per line that is not a plain applied event
+// (kind 1 alert, 2 late, 3 refused, 4 rejected), snapshots every snap_every lines and, when final is true, at the end.
+// Answers 0 at the end of the input, 1 when `limit` lines were processed (the simulated crash), 2 on a conflict with the
+// pending records, 3 on a sink write failure, 4 on a snapshot failure, 5 on an input read failure, 6 when the sink is full (the
+// cap of the cursor is reached and no pending record is left): the loop stops before the next line, so the final snapshot is
+// consistent with the sink; 7 when ss_emit answered -3 anyway (a pending record of another digest was passed over): the event
+// is applied but its record is not written, so no final snapshot is taken and the last periodic one stands.
+fn sink_full(ctl: borrow Bytes): Bool {
+    let npend = ss_ctl_get(ctl, 1);
+    let cap = if ss_ctl_get(ctl, 6) < 1 { 8388608 } else { ss_ctl_get(ctl, 6) };
+    ss_ctl_get(ctl, 2) >= npend && ss_ctl_get(ctl, 0) + npend + ss_ctl_get(ctl, 3) >= cap
+}
+
+fn eng_loop(cfg: borrow SeCfg, d: borrow SsDir, f: borrow File, af: borrow File, astate: var Bytes, abuf: var Bytes, achain: var Bytes, alab: borrow Bytes, rlog: borrow Bytes, rtables: borrow Bytes, rdigs: borrow Bytes, rcnt: Int, cur_tbl: var Bytes, inf: borrow File, in_path: Str, st: var Bytes, tail: borrow Bytes, ctl: var Bytes, frame: var Bytes, rec: var Bytes, rb: var Bytes, scr: var Bytes, start: Int, limit: Int, snap_every: Int, final: Bool, part: Int, cfgd: Int, def_rule: Int, out: var Bytes, line: var Bytes, lab: borrow Bytes, aux: var Bytes, verbose: Bool): Int with Disk {
+    var fpos = start;
+    var lpos = 0;
+    var skipping = false;
+    let rcap = bytes_cap(rb);
+    var atend = false;
+    var lines = 0;
+    var since = 0;
+    var snaps = 0;
+    var code = 0;
+    var going = true;
+    var cur_dig = 0 - 1;
+    bytes_clear(rb);
+    while going {
+        let e = bd_find_byte(rb, lpos, 10);
+        if e >= 0 {
+            if limit >= 0 && lines >= limit {
+                code = 1;
+                going = false;
+            } else if sink_full(ctl) {
+                code = 6;
+                going = false;
+            } else {
+                let n = e - lpos;
+                let resume = fpos + e + 1;
+                let off = se_resume(st);
+                var kind = 0;
+                var key = 0;
+                var ts = 0;
+                var amt = 0;
+                var score = 0;
+                var mask = 0;
+                var rec_rule = eff_rule_at(rlog, off, def_rule);
+                if skipping || n > 256 {
+                    se_note_bad(st, resume);
+                    kind = 4;
+                    score = 9;
+                } else {
+                    match se_line_parse(rb, lpos, n) {
+                        Some(ev) => {
+                            key = ev.key;
+                            ts = ev.ts;
+                            amt = ev.amount;
+                            let o = se_apply(cfg, st, ev, resume);
+                            if o.cls == 1 {
+                                let ridx = if rcnt > 0 { find_rule_idx(rdigs, rcnt, rec_rule) } else { 0 - 1 };
+                                if ridx >= 0 {
+                                    if rec_rule != cur_dig {
+                                        let roff = bytes_get_be(rdigs, ridx * 24 + 8, 8);
+                                        let tlen = bytes_get_be(rdigs, ridx * 24 + 16, 8);
+                                        bytes_clear(cur_tbl);
+                                        bytes_push_copy(cur_tbl, rtables, roff, tlen);
+                                        cur_dig = rec_rule;
+                                    }
+                                    let ro = rl_eval(cur_tbl, o.feat, o.feat.since_a);
+                                    if ro.alert {
+                                        se_mark_alert(st, ev.key, 0, ev.ts);
+                                        kind = 1;
+                                        score = ro.score;
+                                        mask = ro.mask;
+                                    }
+                                } else {
+                                    let s = se_decide_v1(cfg, o.feat);
+                                    if se_alert_ok_v1(cfg, o.feat, s) {
+                                        se_mark_alert(st, ev.key, 0, ev.ts);
+                                        kind = 1;
+                                        score = s;
+                                        mask = 1;
+                                    }
+                                }
+                            } else if o.cls == 2 {
+                                kind = 2;
+                                score = o.behind_ms;
+                            } else if o.cls == 5 {
+                                kind = 3;
+                                score = 5;
+                            } else {
+                                kind = 4;
+                                score = o.cls;
+                            }
+                        },
+                        None => {
+                            // a tick line `t,TS` (lane 558, B-1437): the operator's time moves the watermark; no sink record, kind stays 0
+                            match se_tick_parse(rb, lpos, n) {
+                                Some(tts) => { discard se_advance(cfg, st, tts, resume); },
+                                None => {
+                                    se_note_bad(st, resume);
+                                    kind = 4;
+                                    score = 9;
+                                },
+                            }
+                        },
+                    }
+                }
+                skipping = false;
+                if kind != 0 {
+                    if kind == 1 {
+                        if !audit_before_alert(af, astate, abuf, achain, alab, ts, part, key, score, mask, rec_rule, off) {
+                            code = 3;
+                            going = false;
+                        }
+                    }
+                    if going {
+                        bytes_clear(rec);
+                        ss_rec_put(rec, kind, part, off, rec_rule, key, ts, amt, score, mask);
+                        let r = ss_emit(f, ctl, tail, rec);
+                        if r == 0 - 1 {
+                            code = 2;
+                            going = false;
+                        } else if r == 0 - 3 {
+                            code = 7;
+                            going = false;
+                        } else if r < 0 {
+                            code = 3;
+                            going = false;
+                        } else if kind == 1 {
+                            if !audit_after_alert(af, astate, abuf, achain, alab, ts, part, key, r, rec_rule, off) {
+                                code = 3;
+                                going = false;
+                            }
+                        }
+                    }
+                }
+                lpos = e + 1;
+                lines = lines + 1;
+                since = since + 1;
+                if going && snap_every > 0 && since >= snap_every {
+                    since = 0;
+                    let srule = eff_rule_at(rlog, resume, def_rule);
+                    let c = snap_say(d, f, in_path, ctl, frame, scr, st, part, resume, cfgd, srule, line, lab, aux, verbose, false);
+                    if c != 0 {
+                        code = c;
+                        going = false;
+                    } else {
+                        snaps = snaps + 1;
+                    }
+                }
+            }
+        } else if atend {
+            going = false;
+        } else {
+            if bytes_len(rb) - lpos > 256 {
+                skipping = true;
+                lpos = bytes_len(rb);
+            }
+            fpos = fpos + lpos;
+            lpos = 0;
+            bytes_clear(rb);
+            match file_read_at(inf, fpos, rb, 0, rcap) {
+                Ok(r) => {
+                    if r < rcap {
+                        atend = true;
+                    }
+                },
+                Err(_) => {
+                    code = 5;
+                    going = false;
+                },
+            }
+        }
+    }
+    if (code == 0 || code == 6) && final {
+        let srule = eff_rule_at(rlog, se_resume(st), def_rule);
+        let c = snap_say(d, f, in_path, ctl, frame, scr, st, part, se_resume(st), cfgd, srule, line, lab, aux, verbose, true);
+        if c != 0 {
+            code = c;
+        } else {
+            snaps = snaps + 1;
+        }
+    }
+    bytes_put_be(out, 0, 8, widen(crc32c(st, 0, bytes_len(st))));
+    bytes_put_be(out, 8, 8, se_resume(st));
+    bytes_put_be(out, 16, 8, ss_ctl_get(ctl, 4));
+    bytes_put_be(out, 24, 8, ss_ctl_get(ctl, 3));
+    bytes_put_be(out, 56, 8, snaps);
+    code
+}
+
+// One process of the demonstration: open the sink, recover, run the loop. t + name is the state directory, t + "input.txt" the
+// input. out slots: 0 state crc, 1 resume, 2 skipped, 3 appended, 4 snapshot base, 5 valid sink records at recovery, 6 pending
+// at recovery, 7 snapshots written, 8 slot loaded (0 cold, 1 or 2). Codes: those of eng_loop, or 100 plus the SsErr code.
+fn session(t: Str, name: Str, cfg: borrow SeCfg, limit: Int, snap_every: Int, final: Bool, out: var Bytes): Int with Disk {
+    let d = ss_dir(t + name);
+    match ss_sink_open(d) {
+        Err(e) => 100 + ss_err_code(e),
+        Ok(f) => {
+            let code = session_open(d, f, t + "input.txt", cfg, limit, snap_every, final, out);
+            discard f.close();
+            code
+        },
+    }
+}
+
+fn session_open(d: borrow SsDir, f: borrow File, inp: Str, cfg: borrow SeCfg, limit: Int, snap_every: Int, final: Bool, out: var Bytes): Int with Disk {
+    var st = se_new(cfg);
+    var tail = bytes_with_cap(MAX_TAIL * 80);
+    var ctl = ss_ctl_new();
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    var rec = bytes_with_cap(80);
+    var rb = bytes_with_cap(509);
+    var scr = bytes_with_cap(256);
+    var line = bytes_with_cap(160);
+    var aux = bytes_new(40);
+    let lab = lab_new();
+    let cfgd = ss_cfg_digest(st);
+    let def_rule = ss_rule_digest(cfg);
+    var rlog = bytes_new(0);
+    var rtables = bytes_new(0);
+    var rdigs = bytes_new(RL_MAX_LOAD * 24);
+    let rcnt = load_rules(d, rlog, rtables, rdigs);
+    if rcnt < 0 {
+        return 104;
+    }
+    let rec_rule = pick_rule_for_recovery(d, cfgd, rlog, def_rule);
+    bytes_put_be(ctl, 56, 8, 2);
+    match ss_recover(d, f, inp, cfgd, rec_rule, st, tail, ctl) {
+        Err(e) => 100 + ss_err_code(e),
+        Ok(r) => {
+            bytes_put_be(out, 32, 8, ss_ctl_get(ctl, 0));
+            bytes_put_be(out, 40, 8, r.nsink);
+            bytes_put_be(out, 48, 8, r.npend);
+            bytes_put_be(out, 64, 8, r.slot);
+            var astate = bytes_new(24);
+            var abuf = bytes_with_cap(512);
+            var achain = bytes_with_cap(512);
+            let alab = bytes_from_str("alert");
+            var cur_tbl = if rcnt > 0 { bytes_with_cap(RL_SLOT_CAP) } else { bytes_new(0) };
+            match audit_open(d, astate, abuf, achain) {
+                None => 107,
+                Some(af) => {
+                    let code = match file_open_read(inp) {
+                        Err(_) => 5,
+                        Ok(inf) => {
+                            let c = eng_loop(cfg, d, f, af, astate, abuf, achain, alab, rlog, rtables, rdigs, rcnt, cur_tbl, inf, inp, st, tail, ctl, frame, rec, rb, scr, r.resume, limit, snap_every, final, 1, cfgd, def_rule, out, line, lab, aux, false);
+                            discard inf.close();
+                            c
+                        },
+                    };
+                    discard af.close();
+                    code
+                },
+            }
+        },
+    }
+}
+
+// ---------- the demonstration ----------
+
+// Lower thresholds than the file mode, so that 36 generated events make a few alert records.
+fn demo_cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 120000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 3, out_min_events: 3, out_min_amount: 6000,
+            out_factor: 2, cooldown_ms: 20000 }
+}
+
+fn yes(b: Bool): Str { if b { "yes" } else { "NO" } }
+
+// Tear modes: 0 none, 1 sink tail cut by 33 bytes, 2 newest slot deleted.
+fn tear_text(mode: Int): Str {
+    if mode == 1 { return "sink tail cut by 33 bytes"; }
+    if mode == 2 { return "newest snapshot slot deleted"; }
+    "nothing"
+}
+
+fn newest_slot(d: borrow SsDir, cfgd: Int): Int with Disk {
+    let a = match ss_snap_decode(get_file(d.slot0), cfgd) { Some(s) => s.gen, None => 0 - 1 };
+    let b = match ss_snap_decode(get_file(d.slot1), cfgd) { Some(s) => s.gen, None => 0 - 1 };
+    if a < 0 && b < 0 { return 0; }
+    if b > a { return 2; }
+    1
+}
+
+// One crash: run until `crash` lines, tear, recover and finish. Prints one summary; answers 1 when the sink bytes, the state
+// checksum and the resume point equal the reference's.
+fn scenario(t: Str, n: Int, crash: Int, every: Int, mode: Int, ref_sink: borrow Bytes, ref_out: borrow Bytes): Int with Disk {
+    let cfg = demo_cfg();
+    let name = "crash" + int_str(n);
+    let d = ss_dir(t + name);
+    reset(d);
+    var oa = bytes_new(80);
+    var ob = bytes_new(80);
+    let ca = session(t, name, cfg, crash, every, false, oa);
+    let cfgd = ss_cfg_digest(se_new(cfg));
+    if mode == 1 { truncate_to(d.sink, fsize(d.sink) - 33); }
+    if mode == 2 {
+        let nw = newest_slot(d, cfgd);
+        if nw == 2 { discard file_unlink(d.slot1); }
+        if nw == 1 { discard file_unlink(d.slot0); }
+    }
+    let cb = session(t, name, cfg, 0 - 1, every, true, ob);
+    let sink = get_file(d.sink);
+    let same_sink = sink == ref_sink;
+    let same_crc = bytes_get_be(ob, 0, 8) == bytes_get_be(ref_out, 0, 8);
+    let same_resume = bytes_get_be(ob, 8, 8) == bytes_get_be(ref_out, 8, 8);
+    var from = "cold start";
+    if bytes_get_be(ob, 64, 8) != 0 {
+        from = "snapshot slot " + int_str(bytes_get_be(ob, 64, 8) - 1) + " at record " + int_str(bytes_get_be(ob, 32, 8));
+    }
+    print("crash " + int_str(n) + ": stopped at line " + int_str(crash) + " (first run " + (if ca == 1 { "killed" } else { "finished" }) + "), snapshot every " + int_str(every) + ", tear: " + tear_text(mode));
+    print("  recovered from " + from + ", sink had " + int_str(bytes_get_be(ob, 40, 8)) + " records, " + int_str(bytes_get_be(ob, 48, 8)) + " after the snapshot");
+    print("  replay skipped " + int_str(bytes_get_be(ob, 16, 8)) + " records, appended " + int_str(bytes_get_be(ob, 24, 8)) + ", second run exit " + int_str(cb));
+    print("  sink equals the reference: " + yes(same_sink) + ", state checksum: " + yes(same_crc) + ", resume point: " + yes(same_resume));
+    if cb == 0 && same_sink && same_crc && same_resume { 1 } else { 0 }
+}
+
+fn demo(): Int with Disk {
+    let t = "stream_recover_demo/";
+    discard dir_create(t);
+    put_file(t + "input.txt", gen_events(36));
+    let cfg = demo_cfg();
+    let d = ss_dir(t + "ref");
+    reset(d);
+    var ro = bytes_new(80);
+    let rc = session(t, "ref", cfg, 0 - 1, 8, true, ro);
+    let ref_sink = get_file(d.sink);
+    print("reference: exit " + int_str(rc) + ", " + int_str(bytes_len(ref_sink) / 80) + " sink records, resume " + int_str(bytes_get_be(ro, 8, 8)) + ", state crc32c=" + int_str(bytes_get_be(ro, 0, 8)));
+    var ok = scenario(t, 1, 14, 5, 0, ref_sink, ro);
+    ok = ok + scenario(t, 2, 22, 6, 1, ref_sink, ro);
+    ok = ok + scenario(t, 3, 28, 7, 2, ref_sink, ro);
+    print("ok " + int_str(ok) + " of 3");
+    if ok == 3 { 0 } else { 1 }
+}
+
+// ---------- the run command (C backend) ----------
+
+fn arg_int(i: Int, d: Int): Int {
+    if arg(i) == "" { return d; }
+    match parse_int(arg(i)) { Ok(k) => k, Err(e) => 0 - 1 }
+}
+
+fn usage(): Int {
+    print("usage: stream_recover  |  stream_recover run INPUT STATE_DIR PARTITION SNAP_EVERY CHUNK [CAP]  (C backend only; PARTITION 0 and up, SNAP_EVERY 1 and up, CHUNK 512 to 268435456, CAP 1 to 2^40 records)");
+    2
+}
+
+fn exit_code_of(e: SsErr): Int { ss_err_code(e) }
+
+fn run_cmd(): Int with Disk {
+    let part = arg_int(3, 0 - 1);
+    let every = arg_int(4, 0 - 1);
+    let chunk = arg_int(5, 0 - 1);
+    let cap = arg_int(6, 0);
+    if arg(1) == "" || arg(2) == "" || part < 0 || every < 1 || chunk < 512 || chunk > 268435456 || cap < 0 || cap > 1099511627776
+        || (arg(6) != "" && cap < 1) {
+        return usage();
+    }
+    let cfg = app_cfg(4096, 600000);
+    if se_cfg_check(cfg) != 0 {
+        print("bad configuration");
+        return 2;
+    }
+    let d = ss_dir(arg(2));
+    match ss_lock(d) {
+        Err(e) => {
+            print("cannot lock the state directory");
+            exit_code_of(e)
+        },
+        Ok(lk) => {
+            let code = run_locked(d, cfg, part, every, chunk, cap);
+            discard lk.close();
+            code
+        },
+    }
+}
+
+fn run_locked(d: borrow SsDir, cfg: borrow SeCfg, part: Int, every: Int, chunk: Int, cap: Int): Int with Disk {
+    match ss_sink_open(d) {
+        Err(e) => {
+            print("cannot open the sink");
+            exit_code_of(e)
+        },
+        Ok(f) => {
+            let code = run_open(d, f, cfg, part, every, chunk, cap);
+            discard f.close();
+            code
+        },
+    }
+}
+
+fn run_open(d: borrow SsDir, f: borrow File, cfg: borrow SeCfg, part: Int, every: Int, chunk: Int, cap: Int): Int with Disk {
+    if part < 0 {
+        return exit_code_of(SsErr::BadConfig);
+    }
+    var st = se_new(cfg);
+    var tail = bytes_with_cap(MAX_TAIL * 80);
+    var ctl = ss_ctl_new();
+    if cap > 0 {
+        discard ss_ctl_set_cap(ctl, cap);
+    }
+    bytes_put_be(ctl, 56, 8, part + 1);
+    var line = bytes_with_cap(160);
+    var aux = bytes_new(40);
+    let lab = lab_new();
+    let cfgd = ss_cfg_digest(st);
+    let def_rule = ss_rule_digest(cfg);
+    var rlog = bytes_new(0);
+    var rtables = bytes_new(0);
+    var rdigs = bytes_new(RL_MAX_LOAD * 24);
+    let rcnt = load_rules(d, rlog, rtables, rdigs);
+    if rcnt < 0 {
+        print("recovery failed");
+        return if rcnt == 0 - 4 { 4 } else { 2 };
+    }
+    let rec_rule = pick_rule_for_recovery(d, cfgd, rlog, def_rule);
+    say_text(line, lab, 0, 13);
+    match ss_recover(d, f, arg(1), cfgd, rec_rule, st, tail, ctl) {
+        Err(e) => {
+            match e {
+                SsErr::WrongPartition => {
+                    print("partition mismatch: state directory belongs to another partition (requested partition " + int_str(part) + "); use one state directory per partition");
+                },
+                _ => {
+                    print("recovery failed");
+                },
+            }
+            exit_code_of(e)
+        },
+        Ok(r) => {
+            bytes_clear(line);
+            bytes_push_copy(line, lab, 13, 17);
+            put_num(line, aux, r.resume);
+            bytes_push_copy(line, lab, 30, 9);
+            put_num(line, aux, r.nsink);
+            print_line(line);
+            run_replay(d, f, cfg, part, every, chunk, r.resume, cfgd, def_rule, rlog, rtables, rdigs, rcnt, st, tail, ctl, line, lab, aux)
+        },
+    }
+}
+
+// Opens the input and runs the loop from the resume point; prints the closing lines when it ends at the end of the input.
+fn run_replay(d: borrow SsDir, f: borrow File, cfg: borrow SeCfg, part: Int, every: Int, chunk: Int, resume: Int, cfgd: Int, def_rule: Int, rlog: borrow Bytes, rtables: borrow Bytes, rdigs: borrow Bytes, rcnt: Int, st: var Bytes, tail: borrow Bytes, ctl: var Bytes, line: var Bytes, lab: borrow Bytes, aux: var Bytes): Int with Disk {
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    var rec = bytes_with_cap(80);
+    var rb = bytes_with_cap(chunk);
+    var scr = bytes_with_cap(256);
+    var out = bytes_new(80);
+    var astate = bytes_new(24);
+    var abuf = bytes_with_cap(512);
+    var achain = bytes_with_cap(512);
+    let alab = bytes_from_str("alert");
+    var cur_tbl = if rcnt > 0 { bytes_with_cap(RL_SLOT_CAP) } else { bytes_new(0) };
+    match audit_open(d, astate, abuf, achain) {
+        None => {
+            print("cannot open the audit log");
+            7
+        },
+        Some(af) => {
+            let code = match file_open_read(arg(1)) {
+                Err(_) => {
+                    print("cannot read the input");
+                    7
+                },
+                Ok(inf) => {
+                    let c = eng_loop(cfg, d, f, af, astate, abuf, achain, alab, rlog, rtables, rdigs, rcnt, cur_tbl, inf, arg(1), st, tail, ctl, frame, rec, rb, scr, resume, 0 - 1, every, true, part, cfgd, def_rule, out, line, lab, aux, true);
+                    discard inf.close();
+                    c
+                },
+            };
+            discard af.close();
+            if code == 0 {
+                say_text(line, lab, 107, 4);
+                finish(cfg, st, ctl, line, aux);
+                0
+            } else if code == 2 {
+                print("conflict with the pending records");
+                5
+            } else if code == 6 {
+                print("sink full: " + int_str(ss_count(ctl)) + " records, last snapshot taken at resume " + int_str(se_resume(st)) + "; start a new state directory (docs/spec/STD_STREAMSTORE.md section 8)");
+                finish(cfg, st, ctl, line, aux);
+                8
+            } else if code == 7 {
+                print("sink full (no last snapshot: the last periodic one stands); start a new state directory (docs/spec/STD_STREAMSTORE.md section 8)");
+                8
+            } else {
+                print("failed, code " + int_str(code));
+                7
+            }
+        },
+    }
+}
+
+fn put_stat(line: var Bytes, aux: var Bytes, label: Str, n: Int) {
+    let b = bytes_from_str(label);
+    bytes_push_copy(line, b, 0, bytes_len(b));
+    put_num(line, aux, n);
+}
+
+fn finish(cfg: borrow SeCfg, st: borrow Bytes, ctl: borrow Bytes, line: var Bytes, aux: var Bytes) {
+    bytes_clear(line);
+    put_stat(line, aux, "counters read=", se_stat(st, 0));
+    put_stat(line, aux, " applied=", se_stat(st, 1));
+    put_stat(line, aux, " late=", se_stat(st, 2));
+    put_stat(line, aux, " future=", se_stat(st, 3));
+    put_stat(line, aux, " bad=", se_stat(st, 4));
+    put_stat(line, aux, " refused=", se_stat(st, 5));
+    put_stat(line, aux, " evicted=", se_stat(st, 6));
+    put_stat(line, aux, " alerts=", se_stat(st, 8));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "resume ", se_resume(st));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "records ", ss_count(ctl));
+    put_stat(line, aux, " skipped=", ss_ctl_get(ctl, 4));
+    put_stat(line, aux, " appended=", ss_ctl_get(ctl, 3));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "state crc32c=", widen(crc32c(st, 0, bytes_len(st))));
+    raw_line(line);
+}
+
+pub fn main() with Disk {
+    var code = 0;
+    if arg(0) == "run" {
+        code = run_cmd();
+    } else if arg(0) == "" {
+        code = demo();
+    } else {
+        code = usage();
+    }
+    if code != 0 {
+        exit(code);
+    }
+}
+
+enum B1233Perm { P, A, X, R }
+
+impl Permission for B1233Perm {
+    fn bit(self): Int {
+        match self {
+            B1233Perm::P => 0,
+            B1233Perm::A => 1,
+            B1233Perm::X => 2,
+            B1233Perm::R => 3,
+        }
+    }
+}
+
+fn b1233_pol(): Bytes {
+    var p = acl_policy_new();
+    discard acl_policy_allow(p, 0, 0);
+    discard acl_policy_allow(p, 1, 1);
+    discard acl_policy_allow(p, 2, 2);
+    p
+}
+
+fn b1233_pr(id: Int, roles: Int): Principal {
+    var t = acl_tab_new();
+    let s = bytes_from_str("p");
+    discard acl_tab_add(t, s, id, roles);
+    match acl_tab_find(t, s) { Some(p) => p, None => b1233_pr(id, roles) }
+}
+
+fn b1233_tbl(txt: Str): Bytes {
+    let b = bytes_from_str(txt);
+    var t = bytes_new(0);
+    discard rl_parse(b, 0, bytes_len(b), t);
+    t
+}
+
+fn b1233_write_rules(dir: Str, eff_off: Int) with Disk {
+    let p = b1233_pol();
+    let perms = rl_perms(B1233Perm::P, B1233Perm::A, B1233Perm::X, B1233Perm::R);
+    let ana = b1233_pr(1, 1);
+    let ben = b1233_pr(2, 6);
+    let t1 = b1233_tbl("ruleset version=1 name=r1 threshold=50 cooldown_ms=0\nrule vel weight=60 when wcount >= 3\nend\n");
+    let t2 = b1233_tbl("ruleset version=2 name=r2 threshold=50 cooldown_ms=60000\nrule vel weight=60 when wcount >= 99\nend\n");
+    let d1 = rl_digest(t1);
+    let d2 = rl_digest(t2);
+    var log = bytes_new(0);
+    discard rl_propose(p, ana, perms, t1, 0, log);
+    discard rl_shadow_start(p, ana, perms, d1, 0, log);
+    discard rl_shadow_stop(p, ana, perms, d1, 0, 10, 0, log);
+    discard rl_approve(p, ben, perms, d1, 0, 0, log);
+    discard rl_activate(p, ben, perms, d1, 0, log);
+    discard rl_propose(p, ana, perms, t2, eff_off, log);
+    discard rl_shadow_start(p, ana, perms, d2, eff_off, log);
+    discard rl_shadow_stop(p, ana, perms, d2, eff_off, 10, 0, log);
+    discard rl_approve(p, ben, perms, d2, eff_off, 0, log);
+    discard rl_activate(p, ben, perms, d2, eff_off, log);
+    put_file(dir + "/rules.log", log);
+    put_file(dir + "/rule_" + int_str(d1) + ".tbl", t1);
+    put_file(dir + "/rule_" + int_str(d2) + ".tbl", t2);
+}
+
+test "B-1233: crash recovery replays effective rule offsets and emits an audit entry before each alert" {
+    let base = "/tmp/stream_recover_b1233/";
+    discard dir_create(base);
+    let inp_str = "10,1000000,1000\n10,1001000,1000\n10,1002000,1000\n10,1003000,1000\n20,1100000,1000\n20,1101000,1000\n20,1102000,1000\n20,1103000,1000\n";
+    let eff_off = 64;
+    put_file(base + "input.txt", bytes_from_str(inp_str));
+    let cfg = demo_cfg();
+    let dr = ss_dir(base + "ref");
+    reset(dr);
+    b1233_write_rules(base + "ref", eff_off);
+    var ro = bytes_new(80);
+    let rc = session(base, "ref", cfg, 0 - 1, 2, true, ro);
+    check rc == 0;
+    let ref_sink = get_file(dr.sink);
+    // 2 alerts from key 10 before eff_off (R1: wcount >= 3), 0 alerts from key 20 after eff_off (R2: wcount >= 99)
+    check bytes_len(ref_sink) == 160;
+    // audit-000001.log has header + 2 Intent + 2 Outcome entries (4 entry frames), Intent emitted before Outcome for each alert
+    let abuf = get_file(au_seg_path(dr.dir, 1));
+    let alen = bytes_len(abuf);
+    check alen > 0;
+    var ast = au_vs_new(true);
+    var aopen = au_open_new();
+    check au_verify_image(ast, aopen, abuf, true) == AU_OK;
+    check au_finish(ast) == AU_OK;
+    check au_intents(ast) == 2 && au_outcomes(ast) == 2;
+
+    // Crash at line 3 (still under R1), lose snapshot if needed, recover and finish: matches ref byte for byte
+    let dc = ss_dir(base + "crash");
+    reset(dc);
+    b1233_write_rules(base + "crash", eff_off);
+    var oa = bytes_new(80);
+    var ob = bytes_new(80);
+    check session(base, "crash", cfg, 3, 2, false, oa) == 1;
+    check session(base, "crash", cfg, 0 - 1, 2, true, ob) == 0;
+    check get_file(dc.sink) == ref_sink;
+    check bytes_get_be(ob, 0, 8) == bytes_get_be(ro, 0, 8);
+    check bytes_get_be(ob, 8, 8) == bytes_get_be(ro, 8, 8);
+}

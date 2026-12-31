@@ -1,0 +1,524 @@
+// std/mlfraud/bandit.cm: Contextual LinUCB (d <= 32, L2 clip, symmetrization, trace cap) and Beta/Linear Thompson Sampling.
+import std.num;
+import types;
+
+fn _bn_init_lin_slab(st: var Bytes, cfg: borrow BanditCfg, magic: Int): Result[FraudErr, Int] {
+    let need = linucb_slab_bytes(cfg)?;
+    if bytes_len(st) < need { return Err(FraudErr::BadState); }
+    let stride = (cfg.d_ctx * cfg.d_ctx + 2 * cfg.d_ctx + 1) * 8;
+    mf_zero_words(st, 0, need / 8);
+    mf_hdr_init(st, magic, if cfg.seed == 0 { 88172645463325252 } else { cfg.seed }, cfg.n_arms, cfg.d_ctx, stride);
+    mf_wr_f64(st, 64, cfg.alpha_ucb);
+    mf_wr_f64(st, 72, cfg.lambda_reg);
+    mf_wr_f64(st, 80, cfg.decay);
+    mf_wr_i64(st, 88, 96 + cfg.n_arms * stride);
+    let inv_lam = 1.0 / cfg.lambda_reg;
+    var a = 0;
+    while a < cfg.n_arms {
+        let base = 96 + a * stride;
+        var i = 0;
+        while i < cfg.d_ctx {
+            mf_wr_f64(st, base + (i * cfg.d_ctx + i) * 8, inv_lam);
+            i = i + 1;
+        }
+        a = a + 1;
+    }
+    Ok(need)
+}
+
+/// Returns the required slab size in bytes for a Contextual LinUCB bandit (d_ctx <= 32).
+pub fn linucb_slab_bytes(cfg: borrow BanditCfg): Result[FraudErr, Int] {
+    if cfg.n_arms < 1 || cfg.n_arms > 16 || cfg.d_ctx < 1 || cfg.d_ctx > 32 { return Err(FraudErr::BadConfig); }
+    if !mf_is_finite(cfg.alpha_ucb) || cfg.alpha_ucb < 0.0 { return Err(FraudErr::BadConfig); }
+    if !mf_is_finite(cfg.lambda_reg) || cfg.lambda_reg < 1e-6 { return Err(FraudErr::BadConfig); }
+    if !mf_is_finite(cfg.decay) || cfg.decay <= 0.0 || cfg.decay > 1.0 { return Err(FraudErr::BadConfig); }
+    if cfg.seed < 0 || cfg.seed > MF_LIM { return Err(FraudErr::BadConfig); }
+    let total = 96 + cfg.n_arms * (cfg.d_ctx * cfg.d_ctx + 2 * cfg.d_ctx + 1) * 8 + 2 * cfg.d_ctx * 8;
+    if total > MF_MAX_SLAB { return Err(FraudErr::BadConfig); }
+    Ok(total)
+}
+
+/// Initializes a Contextual LinUCB bandit in-place inside a caller-allocated slab.
+pub fn linucb_init_in(st: var Bytes, cfg: borrow BanditCfg): Result[FraudErr, Int] {
+    _bn_init_lin_slab(st, cfg, mf_magic(6))
+}
+
+/// Allocates and initializes a single-slab Contextual LinUCB bandit.
+pub fn linucb_new(cfg: borrow BanditCfg): Result[FraudErr, Bytes] {
+    let need = linucb_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard linucb_init_in(st, cfg)?;
+    Ok(st)
+}
+
+fn _bn_lin_ok(st: borrow Bytes, magic: Int): Bool {
+    if !mf_hdr_ok(st, magic, 96) { return false; }
+    let na = mf_rd_i64(st, 16);
+    let d = mf_rd_i64(st, 24);
+    let stride = mf_rd_i64(st, 32);
+    let alpha = mf_rd_f64(st, 64);
+    let lam = mf_rd_f64(st, 72);
+    let dec = mf_rd_f64(st, 80);
+    let sc = mf_rd_i64(st, 88);
+    if na < 1 || na > 16 || d < 1 || d > 32 || stride != (d * d + 2 * d + 1) * 8 { return false; }
+    if !mf_is_finite(alpha) || alpha < 0.0 || !mf_is_finite(lam) || lam < 1e-6 { return false; }
+    if !mf_is_finite(dec) || dec <= 0.0 || dec > 1.0 || sc != 96 + na * stride { return false; }
+    bytes_len(st) >= sc + 2 * d * 8
+}
+
+// Copies and L2-clips x into slab scratch x_clip (offset sc_off), returning NonFinite if any component or norm is non-finite.
+fn _bn_clip_vec(st: var Bytes, sc_off: Int, d: Int, x: borrow Vec[Float]): Result[FraudErr, Unit] {
+    if vec_len(x) != d { return Err(FraudErr::ShapeMismatch); }
+    var n2 = 0.0;
+    var i = 0;
+    while i < d {
+        if !mf_is_finite(x[i]) { return Err(FraudErr::NonFinite); }
+        n2 = n2 + x[i] * x[i];
+        i = i + 1;
+    }
+    if !mf_is_finite(n2) { return Err(FraudErr::NonFinite); }
+    let scale = if n2 > 256.0 { 16.0 / sqrt(n2) } else { 1.0 };
+    i = 0;
+    while i < d {
+        mf_wr_f64(st, sc_off + i * 8, x[i] * scale);
+        i = i + 1;
+    }
+    Ok({})
+}
+
+fn _bn_clip_be(st: var Bytes, sc_off: Int, d: Int, ctx_be: borrow Bytes, n_ctx: Int): Result[FraudErr, Unit] {
+    if n_ctx != d || bytes_len(ctx_be) < d * 8 { return Err(FraudErr::ShapeMismatch); }
+    var n2 = 0.0;
+    var i = 0;
+    while i < d {
+        let xi = mf_rd_f64(ctx_be, i * 8);
+        if !mf_is_finite(xi) { return Err(FraudErr::NonFinite); }
+        n2 = n2 + xi * xi;
+        i = i + 1;
+    }
+    if !mf_is_finite(n2) { return Err(FraudErr::NonFinite); }
+    let scale = if n2 > 256.0 { 16.0 / sqrt(n2) } else { 1.0 };
+    i = 0;
+    while i < d {
+        mf_wr_f64(st, sc_off + i * 8, mf_rd_f64(ctx_be, i * 8) * scale);
+        i = i + 1;
+    }
+    Ok({})
+}
+
+// Computes v_tmp = A_inv * x_clip and returns (x^T v_tmp) into scratch v_off = sc_off + d*8.
+fn _bn_matvec_xv(st: var Bytes, a_off: Int, sc_off: Int, d: Int): Float {
+    let v_off = sc_off + d * 8;
+    var xv = 0.0;
+    var i = 0;
+    while i < d {
+        var acc = 0.0;
+        let row = a_off + i * d * 8;
+        var j = 0;
+        while j < d {
+            acc = acc + mf_rd_f64(st, row + j * 8) * mf_rd_f64(st, sc_off + j * 8);
+            j = j + 1;
+        }
+        mf_wr_f64(st, v_off + i * 8, acc);
+        xv = xv + mf_rd_f64(st, sc_off + i * 8) * acc;
+        i = i + 1;
+    }
+    xv
+}
+
+fn _bn_dot_slab(st: borrow Bytes, off_a: Int, off_b: Int, d: Int): Float {
+    var acc = 0.0;
+    var i = 0;
+    while i < d {
+        acc = acc + mf_rd_f64(st, off_a + i * 8) * mf_rd_f64(st, off_b + i * 8);
+        i = i + 1;
+    }
+    acc
+}
+
+fn _bn_select_loaded(st: var Bytes): Result[FraudErr, BanditOut] {
+    let na = mf_rd_i64(st, 16);
+    let d = mf_rd_i64(st, 24);
+    let stride = mf_rd_i64(st, 32);
+    let alpha = mf_rd_f64(st, 64);
+    let sc = mf_rd_i64(st, 88);
+    var best_arm = 0;
+    var best_ucb = -1e300;
+    var best_mean = 0.0;
+    var best_unc = 0.0;
+    var a = 0;
+    while a < na {
+        let base = 96 + a * stride;
+        let th_off = base + (d * d + d) * 8;
+        let mean = _bn_dot_slab(st, th_off, sc, d);
+        let raw_v = _bn_matvec_xv(st, base, sc, d);
+        if !mf_is_finite(mean) || !mf_is_finite(raw_v) { return Err(FraudErr::NonFinite); }
+        let unc = sqrt(if raw_v > 0.0 { raw_v } else { 0.0 });
+        let ucb = mean + alpha * unc;
+        if a == 0 || ucb > best_ucb {
+            best_arm = a;
+            best_ucb = ucb;
+            best_mean = mean;
+            best_unc = unc;
+        }
+        a = a + 1;
+    }
+    Ok(BanditOut { arm: best_arm, ucb_score: best_ucb, mean_est: best_mean, uncertainty: best_unc })
+}
+
+/// Selects the highest-UCB arm for context x (pure Caiman, zero allocs, d <= 32).
+pub fn linucb_select(st: var Bytes, x: borrow Vec[Float]): Result[FraudErr, BanditOut] {
+    if !_bn_lin_ok(st, mf_magic(6)) { return Err(FraudErr::BadState); }
+    let sc = mf_rd_i64(st, 88);
+    let d = mf_rd_i64(st, 24);
+    _bn_clip_vec(st, sc, d, x)?;
+    _bn_select_loaded(st)
+}
+
+/// Zero-alloc LinUCB selection reading big-endian f64 context directly from ctx_be.
+pub fn linucb_select_be(st: var Bytes, ctx_be: borrow Bytes, n_ctx: Int): Result[FraudErr, BanditOut] {
+    if !_bn_lin_ok(st, mf_magic(6)) { return Err(FraudErr::BadState); }
+    let sc = mf_rd_i64(st, 88);
+    let d = mf_rd_i64(st, 24);
+    _bn_clip_be(st, sc, d, ctx_be, n_ctx)?;
+    _bn_select_loaded(st)
+}
+
+fn _bn_apply_decay(st: var Bytes, base: Int, d: Int, decay: Float, lam: Float) {
+    if decay >= 1.0 { return {}; }
+    let diag_cap = 10000.0 / lam;
+    var max_d = 1e-12;
+    var i = 0;
+    while i < d {
+        let dg = mf_rd_f64(st, base + (i * d + i) * 8);
+        if dg > max_d { max_d = dg; }
+        i = i + 1;
+    }
+    let inv_dec = 1.0 / decay;
+    let eff = if max_d * inv_dec > diag_cap { diag_cap / max_d } else { inv_dec };
+    let n2 = d * d;
+    i = 0;
+    while i < n2 {
+        let v = mf_rd_f64(st, base + i * 8) * eff;
+        mf_wr_f64(st, base + i * 8, v);
+        i = i + 1;
+    }
+    let b_off = base + n2 * 8;
+    i = 0;
+    while i < d {
+        let bv = mf_rd_f64(st, b_off + i * 8) * decay;
+        mf_wr_f64(st, b_off + i * 8, bv);
+        i = i + 1;
+    }
+}
+
+fn _bn_sym_and_theta(st: var Bytes, base: Int, d: Int) {
+    var i = 0;
+    while i < d {
+        let dg_off = base + (i * d + i) * 8;
+        let dg = mf_rd_f64(st, dg_off);
+        if dg < 1e-12 { mf_wr_f64(st, dg_off, 1e-9); }
+        var j = i + 1;
+        while j < d {
+            let ij = base + (i * d + j) * 8;
+            let ji = base + (j * d + i) * 8;
+            let m = 0.5 * (mf_rd_f64(st, ij) + mf_rd_f64(st, ji));
+            mf_wr_f64(st, ij, m);
+            mf_wr_f64(st, ji, m);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let b_off = base + d * d * 8;
+    let th_off = b_off + d * 8;
+    i = 0;
+    while i < d {
+        let tv = _bn_dot_slab(st, base + i * d * 8, b_off, d);
+        mf_wr_f64(st, th_off + i * 8, tv);
+        i = i + 1;
+    }
+}
+
+fn _bn_update_loaded(st: var Bytes, arm: Int, reward: Float): Result[FraudErr, Unit] {
+    let na = mf_rd_i64(st, 16);
+    if arm < 0 || arm >= na { return Err(FraudErr::OutOfRange); }
+    if !mf_is_finite(reward) { return Err(FraudErr::NonFinite); }
+    let d = mf_rd_i64(st, 24);
+    let stride = mf_rd_i64(st, 32);
+    let sc = mf_rd_i64(st, 88);
+    let v_off = sc + d * 8;
+    let base = 96 + arm * stride;
+    let xv_pre = _bn_matvec_xv(st, base, sc, d);
+    let decay = mf_rd_f64(st, 80);
+    let lam = mf_rd_f64(st, 72);
+    if !mf_is_finite(xv_pre) { return Err(FraudErr::NonFinite); }
+    let scale_est = if decay < 1.0 { 1.0 / decay } else { 1.0 };
+    if 1.0 + xv_pre * scale_est <= 1e-12 { return Err(FraudErr::NonFinite); }
+    _bn_apply_decay(st, base, d, decay, lam);
+    let xv = _bn_matvec_xv(st, base, sc, d);
+    let gamma = 1.0 + xv;
+    if !mf_is_finite(gamma) || gamma <= 1e-12 { return Err(FraudErr::NonFinite); }
+    let inv_g = 1.0 / gamma;
+    var i = 0;
+    while i < d {
+        let vi = mf_rd_f64(st, v_off + i * 8);
+        var j = 0;
+        while j < d {
+            let off = base + (i * d + j) * 8;
+            let nv = mf_rd_f64(st, off) - vi * mf_rd_f64(st, v_off + j * 8) * inv_g;
+            mf_wr_f64(st, off, nv);
+            j = j + 1;
+        }
+        let bo = base + (d * d + i) * 8;
+        let nb = mf_rd_f64(st, bo) + reward * mf_rd_f64(st, sc + i * 8);
+        mf_wr_f64(st, bo, nb);
+        i = i + 1;
+    }
+    _bn_sym_and_theta(st, base, d);
+    let u_off = base + (d * d + 2 * d) * 8;
+    let nu = mf_sat_add(mf_rd_i64(st, u_off), 1);
+    mf_wr_i64(st, u_off, nu);
+    let ne = mf_sat_add(mf_rd_i64(st, 40), 1);
+    mf_wr_i64(st, 40, ne);
+    Ok({})
+}
+
+/// Updates LinUCB covariance and weights for (arm, x, reward) with singularity, symmetry, and trace-cap guards.
+pub fn linucb_update(st: var Bytes, arm: Int, x: borrow Vec[Float], reward: Float): Result[FraudErr, Unit] {
+    if !_bn_lin_ok(st, mf_magic(6)) { return Err(FraudErr::BadState); }
+    let sc = mf_rd_i64(st, 88);
+    let d = mf_rd_i64(st, 24);
+    _bn_clip_vec(st, sc, d, x)?;
+    _bn_update_loaded(st, arm, reward)
+}
+
+/// Zero-alloc LinUCB update reading big-endian f64 context directly from ctx_be.
+pub fn linucb_update_be(st: var Bytes, arm: Int, ctx_be: borrow Bytes, n_ctx: Int, reward: Float): Result[FraudErr, Unit] {
+    if !_bn_lin_ok(st, mf_magic(6)) { return Err(FraudErr::BadState); }
+    let sc = mf_rd_i64(st, 88);
+    let d = mf_rd_i64(st, 24);
+    _bn_clip_be(st, sc, d, ctx_be, n_ctx)?;
+    _bn_update_loaded(st, arm, reward)
+}
+
+// ---------- Deterministic Bounded Polar Normal + Marsaglia-Tsang Gamma ----------
+
+fn _ts_rng_u01(st: var Bytes): Float {
+    let nxt = mf_xorshift64(mf_rd_i64(st, 8));
+    mf_wr_i64(st, 8, nxt);
+    mf_u01(nxt)
+}
+
+fn _ts_normal(st: var Bytes): Float {
+    var iter = 0;
+    while iter < 64 {
+        let u1 = 2.0 * _ts_rng_u01(st) - 1.0;
+        let u2 = 2.0 * _ts_rng_u01(st) - 1.0;
+        let s = u1 * u1 + u2 * u2;
+        if s > 0.0 && s < 1.0 {
+            return u1 * sqrt(-2.0 * num_ln(s) / s);
+        }
+        iter = iter + 1;
+    }
+    0.0
+}
+
+fn _ts_gamma_ge1(st: var Bytes, alpha: Float): Float {
+    let d = alpha - 0.3333333333333333;
+    let c = 1.0 / sqrt(9.0 * d);
+    var iter = 0;
+    while iter < 64 {
+        let z = _ts_normal(st);
+        let v = 1.0 + c * z;
+        if v > 0.0 {
+            let v3 = v * v * v;
+            let z2 = z * z;
+            let u_raw = _ts_rng_u01(st);
+            let u = if u_raw < 1e-15 { 1e-15 } else { u_raw };
+            if u < 1.0 - 0.0331 * z2 * z2 || num_ln(u) < 0.5 * z2 + d * (1.0 - v3 + num_ln(v3)) {
+                return d * v3;
+            }
+        }
+        iter = iter + 1;
+    }
+    alpha
+}
+
+fn _ts_gamma(st: var Bytes, alpha_in: Float): Float {
+    let alpha = if alpha_in < 1e-3 { 1e-3 } else { alpha_in };
+    if alpha >= 1.0 { return _ts_gamma_ge1(st, alpha); }
+    let g = _ts_gamma_ge1(st, alpha + 1.0);
+    let u_raw = _ts_rng_u01(st);
+    let u = if u_raw < 1e-15 { 1e-15 } else { u_raw };
+    g * num_pow(u, 1.0 / alpha)
+}
+
+// ---------- Beta-Bernoulli Thompson Sampling ----------
+
+/// Returns the required slab size in bytes for Beta-Bernoulli Thompson Sampling.
+pub fn ts_beta_slab_bytes(n_arms: Int): Result[FraudErr, Int] {
+    if n_arms < 1 || n_arms > 32 { return Err(FraudErr::BadConfig); }
+    Ok(72 + n_arms * 16)
+}
+
+/// Allocates and initializes a single-slab Beta-Bernoulli Thompson Sampling bandit.
+pub fn ts_beta_new(n_arms: Int, decay: Float, seed: Int): Result[FraudErr, Bytes] {
+    let need = ts_beta_slab_bytes(n_arms)?;
+    if !mf_is_finite(decay) || decay <= 0.0 || decay > 1.0 || seed < 0 || seed > MF_LIM { return Err(FraudErr::BadConfig); }
+    var st = bytes_new(need);
+    mf_hdr_init(st, mf_magic(7), if seed == 0 { 88172645463325252 } else { seed }, n_arms, 0, 0);
+    mf_wr_f64(st, 64, decay);
+    var a = 0;
+    while a < n_arms {
+        mf_wr_f64(st, 72 + a * 16, 1.0);
+        mf_wr_f64(st, 72 + a * 16 + 8, 1.0);
+        a = a + 1;
+    }
+    Ok(st)
+}
+
+/// Samples posterior Beta(alpha, beta) for each arm and selects the maximum (0 trig calls).
+pub fn ts_beta_select(st: var Bytes): Result[FraudErr, BanditOut] {
+    if !mf_hdr_ok(st, mf_magic(7), 72) { return Err(FraudErr::BadState); }
+    let na = mf_rd_i64(st, 16);
+    if na < 1 || na > 32 || bytes_len(st) < 72 + na * 16 { return Err(FraudErr::BadState); }
+    var best_a = 0;
+    var best_s = -1.0;
+    var best_m = 0.0;
+    var best_u = 0.0;
+    var a = 0;
+    while a < na {
+        let al = mf_rd_f64(st, 72 + a * 16);
+        let be = mf_rd_f64(st, 72 + a * 16 + 8);
+        let ga = _ts_gamma(st, al);
+        let gb = _ts_gamma(st, be);
+        let s = if ga + gb > 0.0 { ga / (ga + gb) } else { 0.5 };
+        if a == 0 || s > best_s {
+            best_a = a;
+            best_s = s;
+            let tot = al + be;
+            best_m = al / tot;
+            best_u = sqrt((al * be) / (tot * tot * (tot + 1.0)));
+        }
+        a = a + 1;
+    }
+    Ok(BanditOut { arm: best_a, ucb_score: best_s, mean_est: best_m, uncertainty: best_u })
+}
+
+/// Updates Beta-Bernoulli posterior for arm with reward in [0.0, 1.0].
+pub fn ts_beta_update(st: var Bytes, arm: Int, reward: Float): Result[FraudErr, Unit] {
+    if !mf_hdr_ok(st, mf_magic(7), 72) { return Err(FraudErr::BadState); }
+    let na = mf_rd_i64(st, 16);
+    if na < 1 || na > 32 || bytes_len(st) < 72 + na * 16 { return Err(FraudErr::BadState); }
+    if arm < 0 || arm >= na { return Err(FraudErr::OutOfRange); }
+    if !mf_is_finite(reward) || reward < 0.0 || reward > 1.0 { return Err(FraudErr::InvalidParam); }
+    let dec = mf_rd_f64(st, 64);
+    let off = 72 + arm * 16;
+    let al = 1.0 + (mf_rd_f64(st, off) - 1.0) * dec + reward;
+    let be = 1.0 + (mf_rd_f64(st, off + 8) - 1.0) * dec + (1.0 - reward);
+    mf_wr_f64(st, off, al);
+    mf_wr_f64(st, off + 8, be);
+    let ev_n = mf_sat_add(mf_rd_i64(st, 40), 1);
+    mf_wr_i64(st, 40, ev_n);
+    Ok({})
+}
+
+// ---------- Linear Gaussian Thompson Sampling ----------
+
+/// Returns the required slab size in bytes for Linear Gaussian Thompson Sampling (d_ctx <= 32).
+pub fn ts_lin_slab_bytes(cfg: borrow BanditCfg): Result[FraudErr, Int] {
+    linucb_slab_bytes(cfg)
+}
+
+/// Allocates and initializes a single-slab Linear Gaussian Thompson Sampling bandit.
+pub fn ts_lin_new(cfg: borrow BanditCfg): Result[FraudErr, Bytes] {
+    let need = linucb_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard _bn_init_lin_slab(st, cfg, mf_magic(8))?;
+    Ok(st)
+}
+
+/// Samples linear Gaussian predictive reward N(x^T theta_a, alpha^2 x^T A_a^-1 x) per arm.
+pub fn ts_lin_select(st: var Bytes, x: borrow Vec[Float]): Result[FraudErr, BanditOut] {
+    if !_bn_lin_ok(st, mf_magic(8)) { return Err(FraudErr::BadState); }
+    let na = mf_rd_i64(st, 16);
+    let d = mf_rd_i64(st, 24);
+    let stride = mf_rd_i64(st, 32);
+    let alpha = mf_rd_f64(st, 64);
+    let sc = mf_rd_i64(st, 88);
+    _bn_clip_vec(st, sc, d, x)?;
+    var best_a = 0;
+    var best_s = -1e300;
+    var best_m = 0.0;
+    var best_u = 0.0;
+    var a = 0;
+    while a < na {
+        let base = 96 + a * stride;
+        let mean = _bn_dot_slab(st, base + (d * d + d) * 8, sc, d);
+        let raw_v = _bn_matvec_xv(st, base, sc, d);
+        if !mf_is_finite(mean) || !mf_is_finite(raw_v) { return Err(FraudErr::NonFinite); }
+        let unc = sqrt(if raw_v > 0.0 { raw_v } else { 0.0 });
+        let sample = mean + alpha * unc * _ts_normal(st);
+        if a == 0 || sample > best_s {
+            best_a = a; best_s = sample; best_m = mean; best_u = unc;
+        }
+        a = a + 1;
+    }
+    Ok(BanditOut { arm: best_a, ucb_score: best_s, mean_est: best_m, uncertainty: best_u })
+}
+
+/// Updates Linear Gaussian Thompson Sampling posterior for (arm, x, reward).
+pub fn ts_lin_update(st: var Bytes, arm: Int, x: borrow Vec[Float], reward: Float): Result[FraudErr, Unit] {
+    if !_bn_lin_ok(st, mf_magic(8)) { return Err(FraudErr::BadState); }
+    let sc = mf_rd_i64(st, 88);
+    let d = mf_rd_i64(st, 24);
+    _bn_clip_vec(st, sc, d, x)?;
+    _bn_update_loaded(st, arm, reward)
+}
+
+test "bandit: LinUCB learning + stability + NaN guard, Beta TS, and Linear Gaussian TS" {
+    let cfg = BanditCfg { n_arms: 3, d_ctx: 4, alpha_ucb: 0.5, lambda_reg: 1.0, decay: 0.99, seed: 7 };
+    var st = match linucb_new(cfg) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let x: Vec[Float] = [1.0, 0.5, -0.25, 0.1];
+    var i = 0;
+    while i < 20 {
+        check linucb_update(st, 0, x, 0.1) is Ok(_);
+        check linucb_update(st, 1, x, 0.95) is Ok(_);
+        check linucb_update(st, 2, x, 0.2) is Ok(_);
+        i = i + 1;
+    }
+    let out = match linucb_select(st, x) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check out.arm == 1 && out.mean_est > 0.7 && out.uncertainty >= 0.0;
+
+    // NaN rejected without mutating event_count
+    let ev0 = mf_rd_i64(st, 40);
+    check linucb_update(st, 1, [0.0 / 0.0, 0.0, 0.0, 0.0], 1.0) is Err(NonFinite);
+    check mf_rd_i64(st, 40) == ev0;
+
+    // d > 32 rejected with BadConfig
+    let bad = BanditCfg { n_arms: 2, d_ctx: 33, alpha_ucb: 1.0, lambda_reg: 1.0, decay: 1.0, seed: 1 };
+    check linucb_new(bad) is Err(BadConfig);
+
+    // Beta TS prefers high-reward arm 2
+    var bts = match ts_beta_new(3, 1.0, 19) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    i = 0;
+    while i < 30 {
+        check ts_beta_update(bts, 0, 0.1) is Ok(_);
+        check ts_beta_update(bts, 1, 0.2) is Ok(_);
+        check ts_beta_update(bts, 2, 0.95) is Ok(_);
+        i = i + 1;
+    }
+    let bo = match ts_beta_select(bts) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check bo.arm == 2 && bo.mean_est > 0.8;
+
+    // Linear Gaussian TS prefers arm 1
+    var lts = match ts_lin_new(cfg) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    i = 0;
+    while i < 20 {
+        check ts_lin_update(lts, 0, x, 0.0) is Ok(_);
+        check ts_lin_update(lts, 1, x, 1.0) is Ok(_);
+        i = i + 1;
+    }
+    let lo = match ts_lin_select(lts, x) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check lo.arm == 1;
+}

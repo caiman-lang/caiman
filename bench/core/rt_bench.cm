@@ -1,0 +1,208 @@
+// Lane 463 (B-714, owner option 2 for flag L404): bench rows that call the runtime pieces no first row of the other files
+// calls, so lane 404's tool (bench/rt_self_cost.py, core_map.py baselines --from-self) can number them from the callgrind
+// self cost: frame release (rt_frame_release_slow, rt_frame_free), failure and message building (rt_fail_b, rt_fail_s,
+// rt_logbuf, rt_rf, rt_b_str, rt_b_int) and the task scheduler (rt_spawn, rt_dispatch, rt_run_task, rt_begin_unwind,
+// rt_reclaim_all, rt_enqueue, rt_suspend_on, rt_wl_add, rt_chain_base) and rt_crc_hw.
+//
+// One file on purpose: gcc decides per unit binary which `static inline` runtime functions stay out of line, from the
+// callers the file keeps live. The same failing task alone in a file got rt_fail_b, rt_b_bytes and rt_frame_free inlined
+// into rt_fail_s and rt_begin_unwind, so the failing shapes live together here and must not be split (or moved into a
+// file with other blocks) without running the extraction again.
+//
+// These rows carry no `// core:` piece, so `core_map.py baselines --from` skips them and no baseline is written here;
+// the numbers come only from lane 404's writer, run by the train. Each block has exactly one row (the tool reads the
+// first row of a block). The rows assert nothing about instruction counts.
+//
+// Four runtime pieces no row can call (rt_b_bytes: gcc always inlines it here, no number), and the reason:
+//   rt_exit, rt_stats_report, rt_stats_json  run only when the process ends (rt_exit, rt_main after main, the SIGTERM
+//                                            handler); a row that reached them would end the unit (syscall-bound)
+//   rt_crc_zeros_tab                         runs twice inside rt_crc_hw_setup, which rt_crc_select calls from
+//                                            rt_init_process before main (not benchable)
+//   (rt_rf is called by every failure; the trace path alone needs CAIMAN_TRACE, which a row cannot set)
+//
+//
+// A failing task other than main ends only itself (lane 284); the scheduler goes on. Each failing task prints one
+// `error: runtime error in riverflow N` line on stderr: expected output of the unit, not a failure of the row. A failure
+// in main would end the process, so no row fails main.
+import std.sync;
+import std.data;
+
+// a task that divides by its argument; the argument is 0 in every row, so the division fails
+fn rb_div(z: Int): Int {
+    10 / z
+}
+
+// a task that indexes a one-element Vec at k, past its end
+fn rb_idx(k: Int): Int {
+    var v: Vec[Int] = vec_new();
+    vec_push(v, 1);
+    v[k]
+}
+
+// a task that converts a Float outside the range of Int
+fn rb_conv(x: Float): Int {
+    to_int(x)
+}
+
+// a task that spawns a failing task, lets it run and joins it: the join of a failed task fails this one too
+fn rb_joiner(z: Int): Int with Spawn, Suspend {
+    let h = spawn rb_div(z);
+    yield();
+    h.join()
+}
+
+// a task that waits on a channel and then divides by what it received (0): a failing task that has been suspended
+fn rb_wait_div(c: Channel[Int]): Int with Suspend {
+    let v = recv(c);
+    10 / v
+}
+
+// a task that waits for one value and returns it
+fn rb_wait(c: Channel[Int]): Int with Suspend {
+    recv(c)
+}
+
+// n riverflows that each divide by zero; one yield lets the scheduler run and end them all
+fn rb_fail_div(n: Int): Int with Spawn, Suspend {
+    var i = 0;
+    while i < n {
+        let h = spawn rb_div(i - i);
+        i = i + 1;
+    }
+    yield();
+    n
+}
+
+// n riverflows that each index a Vec past its end
+fn rb_fail_idx(n: Int): Int with Spawn, Suspend {
+    var i = 0;
+    while i < n {
+        let h = spawn rb_idx(5 + i);
+        i = i + 1;
+    }
+    yield();
+    n
+}
+
+// n riverflows that each convert 1.0e19 (out of range) with to_int
+fn rb_fail_conv(n: Int): Int with Spawn, Suspend {
+    var i = 0;
+    while i < n {
+        let h = spawn rb_conv(1.0e19);
+        i = i + 1;
+    }
+    yield();
+    n
+}
+
+// n riverflows that each join a failed riverflow
+fn rb_fail_join(n: Int): Int with Spawn, Suspend {
+    var i = 0;
+    while i < n {
+        let h = spawn rb_joiner(i - i);
+        i = i + 1;
+    }
+    yield();
+    yield();
+    yield();
+    n
+}
+
+// n riverflows that wait on a channel and fail after they are woken
+fn rb_fail_wake(n: Int): Int with Spawn, Suspend {
+    let c = channel(n, Block);
+    var i = 0;
+    while i < n {
+        let h = spawn rb_wait_div(c);
+        i = i + 1;
+    }
+    yield();
+    var j = 0;
+    while j < n {
+        discard send(c, 0);
+        j = j + 1;
+    }
+    yield();
+    yield();
+    n
+}
+
+// n riverflows that wait on one channel, then are released by n sends. More frames than RT_FPOOL_KEEP (128 in
+// runtime/rt_alloc.h) of one size class are alive at once, so the frames over the constant go to rt_frame_release_slow
+// and a finished riverflow frees its frames with rt_frame_free. n is more than twice the constant: if the constant
+// changes, change the 300 in the row.
+fn rb_frame_pool(n: Int): Int with Spawn, Suspend {
+    let c = channel(n, Block);
+    var i = 0;
+    while i < n {
+        let h = spawn rb_wait(c);
+        i = i + 1;
+    }
+    yield();
+    var j = 0;
+    while j < n {
+        discard send(c, j);
+        j = j + 1;
+    }
+    yield();
+    n
+}
+
+// n riverflows that wait forever and are cancelled after one yield: cancel and unwind of a suspended riverflow
+fn rb_cancel_wait(n: Int): Int with Spawn, Suspend {
+    let c = channel(n, Block);
+    var i = 0;
+    while i < n {
+        let h = spawn rb_wait(c);
+        yield();
+        cancel(h);
+        i = i + 1;
+    }
+    yield();
+    n
+}
+
+// a task that waits one frame deeper, so cancelling it unwinds two frames
+fn rb_wait_deep(c: Channel[Int]): Int with Suspend {
+    rb_wait(c) + 1
+}
+
+// n riverflows, two frames deep, that wait forever and are cancelled after one yield
+fn rb_cancel_deep(n: Int): Int with Spawn, Suspend {
+    let c = channel(n, Block);
+    var i = 0;
+    while i < n {
+        let h = spawn rb_wait_deep(c);
+        yield();
+        cancel(h);
+        i = i + 1;
+    }
+    yield();
+    n
+}
+
+// 32 Ints, 256 bytes, in a std/data.cm vector
+fn rb_bytes256(): Bytes {
+    var v = vi_new(32);
+    var i = 0;
+    while i < 32 {
+        vi_push(v, i * 7919);
+        i = i + 1;
+    }
+    v
+}
+
+// crc32c of all of p
+fn rb_crc(p: borrow Bytes): Int {
+    widen(crc32c(p, 0, bytes_len(p)))
+}
+
+bench rb_fail_div { 4; }
+bench rb_fail_idx { 4; }
+bench rb_fail_conv { 4; }
+bench rb_fail_join { 4; }
+bench rb_fail_wake { 4; }
+bench rb_frame_pool { 300; }
+bench rb_cancel_wait { 4; }
+bench rb_cancel_deep { 4; }
+bench rb_crc { rb_bytes256(); }

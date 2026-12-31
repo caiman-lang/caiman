@@ -1,0 +1,294 @@
+// std/cspark/lease_rpc.cm: Real TCP CSPK LeaseMsg (kinds 16..23) voter server and 2-of-3 quorum client.
+import std.data;
+import std.io;
+import std.sync;
+import plan_proto;
+import lease;
+
+fn _parse_one_voter(addrs: borrow Bytes, lo0: Int, hi0: Int, hosts: var Vec[Str], ports: var Vec[Int]) {
+    var lo = lo0; var hi = hi0;
+    while lo < hi && widen(bytes_get(addrs, lo)) <= 32 { lo = lo + 1; }
+    while hi > lo && widen(bytes_get(addrs, hi - 1)) <= 32 { hi = hi - 1; }
+    if hi > lo {
+        var colon = -1; var j = hi - 1;
+        while j >= lo { if widen(bytes_get(addrs, j)) == 58 { colon = j; break; } j = j - 1; }
+        let h_hi = if colon > lo { colon } else { hi };
+        var hb = bytes_with_cap(h_hi - lo); bytes_push_copy(hb, addrs, lo, h_hi - lo);
+        let hstr = match str_from_bytes(hb) { Ok(s) => s, Err(_) => "127.0.0.1" };
+        var port = 9000;
+        if colon > lo && colon + 1 < hi {
+            var pb = bytes_with_cap(hi - colon - 1); bytes_push_copy(pb, addrs, colon + 1, hi - colon - 1);
+            let pstr = match str_from_bytes(pb) { Ok(s) => s, Err(_) => "9000" };
+            port = match parse_int(pstr) { Ok(pv) => pv, Err(_) => 9000 };
+        }
+        vec_push(hosts, hstr); vec_push(ports, port);
+    }
+}
+
+/// Parses comma-separated `host:port` voter addresses into parallel hosts and ports lists.
+pub fn lease_parse_voters(addrs: borrow Bytes, hosts: var Vec[Str], ports: var Vec[Int]) {
+    let n = bytes_len(addrs); var start = 0; var i = 0;
+    while i <= n {
+        if i == n || widen(bytes_get(addrs, i)) == 44 {
+            _parse_one_voter(addrs, start, i, hosts, ports);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn _voter_all_committed(st: borrow Bytes, nc: Int): Bool {
+    var c = 0;
+    while c < nc {
+        if widen(bytes_get_i64(st, 16 + c * 72 + 48)) == 0 { return false; }
+        c = c + 1;
+    }
+    true
+}
+
+fn _voter_actor(num_chunks: Int, req_ch: Channel[Bytes], rep_ch: Channel[Bytes], done_ch: Channel[Int]) with Clock, Suspend {
+    let nc = if num_chunks < 1 { 1 } else { num_chunks };
+    var st = lease_voter_new(nc); var done_sent = false;
+    while true {
+        let req = recv(req_ch);
+        if bytes_len(req) == 0 { break; }
+        var out = bytes_with_cap(96);
+        match lease_msg_decode(req, 0) {
+            Ok(msg) => {
+                match lease_voter_step(st, msg, monotonic_ms()) {
+                    Some(rep) => lease_msg_encode(rep, out),
+                    None => {},
+                }
+            },
+            Err(_) => {},
+        }
+        if !done_sent && _voter_all_committed(st, nc) { done_sent = true; discard send(done_ch, 1); }
+        discard send(rep_ch, out);
+    }
+}
+
+fn _voter_read_frame(c: borrow Conn, frame: var Bytes): Bool with Net, Suspend, Clock {
+    bytes_clear(frame);
+    net_deadline(5000);
+    let r1 = io_tcp_read_exact(c, frame, 8);
+    net_deadline(0);
+    match r1 { Ok(_) => {}, Err(_) => { return false; } }
+    let flen = bytes_get_be(frame, 0, 4);
+    if flen < 4 || flen > 4096 { return false; }
+    net_deadline(2000);
+    let r2 = io_tcp_read_exact(c, frame, flen);
+    net_deadline(0);
+    match r2 { Ok(_) => true, Err(_) => false }
+}
+
+fn _voter_conn(c: Conn, req_ch: Channel[Bytes], rep_ch: Channel[Bytes], tok: Channel[Int], permits: Channel[Int]) with Net, Suspend, Clock {
+    var frame = bytes_with_cap(512);
+    while _voter_read_frame(c, frame) {
+        var req = bytes_new(bytes_len(frame));
+        bytes_copy(req, 0, frame, 0, bytes_len(frame));
+        discard recv(tok);
+        discard send(req_ch, req);
+        let rep = recv(rep_ch);
+        discard send(tok, 1);
+        if bytes_len(rep) > 0 {
+            net_deadline(1000);
+            let wr = io_tcp_write_all(c, rep);
+            net_deadline(0);
+            match wr { Ok(_) => {}, Err(_) => { break; } }
+        }
+    }
+    discard c.close();
+    discard send(permits, 1);
+}
+
+fn _voter_accept_loop(l: Listener, req_ch: Channel[Bytes], rep_ch: Channel[Bytes], tok: Channel[Int], permits: Channel[Int]) with Net, Suspend, Spawn, Clock {
+    while true {
+        match tcp_accept(l) {
+            Ok(c) => {
+                discard recv(permits);
+                discard spawn _voter_conn(c, req_ch.clone(), rep_ch.clone(), tok.clone(), permits.clone());
+            },
+            Err(_) => yield(),
+        }
+    }
+    discard l.close();
+}
+
+/// Listens on `bind_host:port` serving CSPK LeaseMsg frames until `stop_ch` signals; notifies `done_ch` when all chunks commit.
+pub fn lease_voter_serve_port(bind_host: Str, port: Int, num_chunks: Int, stop_ch: Channel[Int], done_ch: Channel[Int]): Int with Net, Suspend, Spawn, Clock {
+    match tcp_listen_at(bind_host, port) {
+        Err(_) => -1,
+        Ok(l) => {
+            let req_ch = ch_bytes_new(8); let rep_ch = ch_bytes_new(8);
+            let tok = channel(1, Block); discard send(tok, 1);
+            let permits = channel(32, Block); var p = 0; while p < 32 { discard send(permits, 1); p = p + 1; }
+            let act = spawn _voter_actor(num_chunks, req_ch.clone(), rep_ch.clone(), done_ch);
+            let acc = spawn _voter_accept_loop(l, req_ch.clone(), rep_ch, tok, permits.clone());
+            discard recv(stop_ch);
+            cancel(acc);
+            discard send(req_ch, bytes_new(0));
+            discard act;
+            0
+        },
+    }
+}
+
+fn _lease_rpc_one(host: Str, port: Int, wire: borrow Bytes, timeout_ms: Int): Option[LeaseMsg] with Net, Suspend, Clock {
+    net_deadline(timeout_ms);
+    let c = match tcp_connect_to(host, port) { Ok(ch) => ch, Err(_) => { net_deadline(0); return None; } };
+    net_deadline(timeout_ms);
+    match io_tcp_write_all(c, wire) { Ok(_) => {}, Err(_) => { net_deadline(0); discard c.close(); return None; } }
+    var buf = bytes_with_cap(512);
+    net_deadline(timeout_ms);
+    let r1 = io_tcp_read_exact(c, buf, 8);
+    net_deadline(0);
+    match r1 { Ok(_) => {}, Err(_) => { discard c.close(); return None; } }
+    let flen = bytes_get_be(buf, 0, 4);
+    if flen < 4 || flen > 4096 { discard c.close(); return None; }
+    net_deadline(timeout_ms);
+    let r2 = io_tcp_read_exact(c, buf, flen);
+    net_deadline(0);
+    discard c.close();
+    match r2 { Ok(_) => {}, Err(_) => { return None; } }
+    match lease_msg_decode(buf, 0) { Ok(m) => Some(m), Err(_) => None }
+}
+
+fn _lease_quorum_need(nv: Int): Int { if nv >= 3 { (nv / 2) + 1 } else { 1 } }
+
+/// Sends Prepare(chunk, 0) read-only probe; returns 1 if committed, 0 if uncommitted with quorum reachable, -1 if unreachable.
+pub fn lease_probe_chunk(hosts: borrow Vec[Str], ports: borrow Vec[Int], chunk: Int, timeout_ms: Int): Int with Net, Suspend, Clock {
+    let nv = vec_len(hosts); let need = _lease_quorum_need(nv);
+    var wire = bytes_with_cap(64); lease_msg_encode(LeaseMsg::Prepare(LeasePrepare { chunk: chunk, epoch: 0 }), wire);
+    var reach = 0; var com = 0; var i = 0;
+    while i < nv {
+        match _lease_rpc_one(hosts[i], ports[i], wire, timeout_ms) {
+            Some(LeaseMsg::Promise(pr)) => { reach = reach + 1; if pr.com_epoch > 0 { com = com + 1; } },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    if com >= need || com > 0 { 1 } else if reach < need { -1 } else { 0 }
+}
+
+fn _lease_tally_ep(eps: var Vec[Int], cnts: var Vec[Int], ep: Int) {
+    var j = 0; var found = false;
+    while j < vec_len(eps) {
+        if eps[j] == ep { cnts[j] = cnts[j] + 1; found = true; break; }
+        j = j + 1;
+    }
+    if !found { vec_push(eps, ep); vec_push(cnts, 1); }
+}
+
+/// Returns the committed epoch (> 0) for `chunk` reported by voters, or -1 if uncommitted.
+pub fn lease_chunk_epoch(hosts: borrow Vec[Str], ports: borrow Vec[Int], chunk: Int, timeout_ms: Int): Int with Net, Suspend, Clock {
+    let nv = vec_len(hosts);
+    var wire = bytes_with_cap(64);
+    lease_msg_encode(LeaseMsg::Prepare(LeasePrepare { chunk: chunk, epoch: 0 }), wire);
+    var eps: Vec[Int] = []; var cnts: Vec[Int] = []; var i = 0;
+    while i < nv {
+        match _lease_rpc_one(hosts[i], ports[i], wire, timeout_ms) {
+            Some(LeaseMsg::Promise(pr)) => if pr.com_epoch > 0 { _lease_tally_ep(eps, cnts, pr.com_epoch); },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    var best_ep = -1; var best_cnt = 0; var k = 0;
+    while k < vec_len(eps) {
+        if cnts[k] > best_cnt || (cnts[k] == best_cnt && eps[k] > best_ep) { best_cnt = cnts[k]; best_ep = eps[k]; }
+        k = k + 1;
+    }
+    best_ep
+}
+
+fn _lease_prepare_round(hosts: borrow Vec[Str], ports: borrow Vec[Int], chunk: Int, ep: Int, out_info: var Vec[Int]): Int with Net, Suspend, Clock {
+    let nv = vec_len(hosts); var wire = bytes_with_cap(64);
+    lease_msg_encode(LeaseMsg::Prepare(LeasePrepare { chunk: chunk, epoch: ep }), wire);
+    var reach = 0; var oks = 0; var com = 0; var maxp = 0; var i = 0;
+    while i < nv {
+        match _lease_rpc_one(hosts[i], ports[i], wire, 120) {
+            Some(LeaseMsg::Promise(pr)) => {
+                reach = reach + 1; if pr.promised > maxp { maxp = pr.promised; }
+                if pr.com_epoch > 0 { com = com + 1; }
+                if pr.ok { oks = oks + 1; }
+            },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    out_info[0] = reach; out_info[1] = oks; out_info[2] = com; out_info[3] = maxp;
+    oks
+}
+
+/// Acquires a majority quorum lease on `chunk`; returns 1 if acquired (out_ep_vu=[ep, valid_until]), 2 if committed, 0 if held, -1 if fenced/unreachable.
+pub fn lease_acquire_chunk(hosts: borrow Vec[Str], ports: borrow Vec[Int], chunk: Int, holder: Int, ttl_ms: Int, out_ep_vu: var Vec[Int]): Int with Net, Suspend, Clock {
+    let nv = vec_len(hosts); let need = _lease_quorum_need(nv);
+    var info: Vec[Int] = [0, 0, 0, 0];
+    discard _lease_prepare_round(hosts, ports, chunk, 0, info);
+    if info[2] > 0 { return 2; }
+    if info[0] < need { return -1; }
+    let ep = (info[3] / 64 + 1) * 64 + (holder % 64) + 1;
+    discard _lease_prepare_round(hosts, ports, chunk, ep, info);
+    if info[2] > 0 { return 2; }
+    if info[0] < need { return -1; }
+    if info[1] < need { return 0; }
+    let t_send = monotonic_ms(); var awire = bytes_with_cap(64);
+    lease_msg_encode(LeaseMsg::Accept(LeaseAccept { chunk: chunk, epoch: ep, holder: holder, ttl_ms: ttl_ms }), awire);
+    var acc_ok = 0; var reach = 0; var i = 0;
+    while i < nv {
+        match _lease_rpc_one(hosts[i], ports[i], awire, 120) {
+            Some(LeaseMsg::Accepted(ac)) => { reach = reach + 1; if ac.ok { acc_ok = acc_ok + 1; } },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    let vu = lease_client_valid_until(t_send, ttl_ms);
+    if acc_ok >= need && lease_client_is_valid(monotonic_ms(), vu) { out_ep_vu[0] = ep; out_ep_vu[1] = vu; return 1; }
+    if reach < need { -1 } else { 0 }
+}
+
+fn _lease_commit_pass(hosts: borrow Vec[Str], ports: borrow Vec[Int], wire: borrow Bytes, acked: var Vec[Bool]): Int with Net, Suspend, Clock {
+    let nv = vec_len(hosts); var oks = 0; var i = 0;
+    while i < nv {
+        if acked[i] { oks = oks + 1; }
+        else {
+            match _lease_rpc_one(hosts[i], ports[i], wire, 120) {
+                Some(LeaseMsg::Committed(cm)) => { if cm.ok { acked[i] = true; oks = oks + 1; } },
+                _ => {},
+            }
+        }
+        i = i + 1;
+    }
+    oks
+}
+
+/// Commits `chunk` with `digest` across voters; returns 1 on majority commit, -1 if partial (>0 voters), -2 if 0 committed / fenced early.
+pub fn lease_commit_chunk(hosts: borrow Vec[Str], ports: borrow Vec[Int], chunk: Int, ep: Int, digest: Int, valid_until: Int): Int with Net, Suspend, Clock {
+    if !lease_client_is_valid(monotonic_ms(), valid_until) { return -2; }
+    let nv = vec_len(hosts); let need = _lease_quorum_need(nv);
+    var wire = bytes_with_cap(64);
+    lease_msg_encode(LeaseMsg::Commit(LeaseCommit { chunk: chunk, epoch: ep, digest: digest }), wire);
+    var acked: Vec[Bool] = []; var i = 0; while i < nv { vec_push(acked, false); i = i + 1; }
+    var oks = _lease_commit_pass(hosts, ports, wire, acked);
+    if oks > 0 && oks < need && lease_client_is_valid(monotonic_ms(), valid_until) {
+        yield();
+        oks = _lease_commit_pass(hosts, ports, wire, acked);
+    }
+    if oks >= need && lease_client_is_valid(monotonic_ms(), valid_until) { 1 }
+    else if oks == 0 { -2 }
+    else { -1 }
+}
+
+/// Best-effort lease release on shutdown or drain.
+pub fn lease_release_chunk(hosts: borrow Vec[Str], ports: borrow Vec[Int], chunk: Int, ep: Int, holder: Int) with Net, Suspend, Clock {
+    var wire = bytes_with_cap(64);
+    lease_msg_encode(LeaseMsg::Release(LeaseRelease { chunk: chunk, epoch: ep, holder: holder }), wire);
+    var i = 0;
+    while i < vec_len(hosts) {
+        net_deadline(200);
+        match tcp_connect_to(hosts[i], ports[i]) {
+            Ok(c) => { net_deadline(200); discard io_tcp_write_all(c, wire); net_deadline(0); discard c.close(); },
+            Err(_) => net_deadline(0),
+        }
+        i = i + 1;
+    }
+}

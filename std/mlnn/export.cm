@@ -1,0 +1,494 @@
+import std.num;
+import layers;
+import transformer;
+
+unique type MlnnBundle { enc: MlnnBiEncoder, ranker: MlnnResRanker }
+
+static EX_M32: Int = 4294967295;
+static EX_CMODEL_LIMIT: Int = 65536;
+
+fn _ex_rotr32(x: Int, n: Int): Int { let u = x & EX_M32; ((u >> n) | ((u << (32 - n)) & EX_M32)) & EX_M32 }
+
+fn _ex_sha_k(): Vec[Int] {
+    [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+     0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+     0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+     0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+}
+
+fn _ex_sha_block(pad: borrow Bytes, off: Int, ktab: borrow Vec[Int], h: var Vec[Int]) {
+    var w: Vec[Int] = [];
+    var i = 0;
+    while i < 16 { vec_push(w, bytes_get_be(pad, off + i * 4, 4) & EX_M32); i = i + 1; }
+    while i < 64 {
+        let s0 = _ex_rotr32(w[i - 15], 7) ^ _ex_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1 = _ex_rotr32(w[i - 2], 17) ^ _ex_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        let nw = (w[i - 16] + s0 + w[i - 7] + s1) & EX_M32;
+        vec_push(w, nw);
+        i = i + 1;
+    }
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
+    var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7];
+    i = 0;
+    while i < 64 {
+        let S1 = _ex_rotr32(e, 6) ^ _ex_rotr32(e, 11) ^ _ex_rotr32(e, 25);
+        let ch = (e & f) ^ ((EX_M32 ^ e) & g);
+        let t1 = (hv + S1 + ch + ktab[i] + w[i]) & EX_M32;
+        let S0 = _ex_rotr32(a, 2) ^ _ex_rotr32(a, 13) ^ _ex_rotr32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (S0 + maj) & EX_M32;
+        hv = g; g = f; f = e; e = (d + t1) & EX_M32;
+        d = c; c = b; b = a; a = (t1 + t2) & EX_M32;
+        i = i + 1;
+    }
+    h[0] = (h[0] + a) & EX_M32; h[1] = (h[1] + b) & EX_M32;
+    h[2] = (h[2] + c) & EX_M32; h[3] = (h[3] + d) & EX_M32;
+    h[4] = (h[4] + e) & EX_M32; h[5] = (h[5] + f) & EX_M32;
+    h[6] = (h[6] + g) & EX_M32; h[7] = (h[7] + hv) & EX_M32;
+}
+
+/// Pure-Caiman FIPS 180-4 SHA-256 returning a 32-byte digest.
+pub fn mlnn_sha256(data: borrow Bytes): Bytes {
+    let n = bytes_len(data);
+    let rem = (n + 9) % 64;
+    let pad_len = n + 9 + (if rem == 0 { 0 } else { 64 - rem });
+    var pad = bytes_new(pad_len);
+    if n > 0 { bytes_copy(pad, 0, data, 0, n); }
+    bytes_put_be(pad, n, 1, 0x80);
+    bytes_put_be(pad, pad_len - 8, 8, n * 8);
+    var h: Vec[Int] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let ktab = _ex_sha_k();
+    var off = 0;
+    while off < pad_len { _ex_sha_block(pad, off, ktab, h); off = off + 64; }
+    var out = bytes_new(32);
+    var i = 0;
+    while i < 8 { bytes_put_be(out, i * 4, 4, h[i]); i = i + 1; }
+    out
+}
+
+fn _ex_push_i16v(dst: var Bytes, v: borrow Vec[Int]) {
+    var i = 0; while i < vec_len(v) {
+        var x = v[i]; if x < -32768 { x = -32768; } if x > 32767 { x = 32767; }
+        bytes_push_be(dst, 2, x & 65535); i = i + 1;
+    }
+}
+fn _ex_push_i32v(dst: var Bytes, v: borrow Vec[Int]) { var i = 0; while i < vec_len(v) { bytes_push_be(dst, 4, v[i] & EX_M32); i = i + 1; } }
+fn _ex_push_fv(dst: var Bytes, v: borrow Vec[Float]): Bool {
+    var i = 0; while i < vec_len(v) { if v[i] - v[i] != 0.0 { return false; } bytes_push_be(dst, 8, float_bits(v[i])); i = i + 1; } true
+}
+fn _ex_read_i16v(src: borrow Bytes, off: Int, len: Int): Vec[Int] { var v: Vec[Int] = []; var i = 0; while i < len { vec_push(v, widen(bytes_get_i16(src, off + i * 2))); i = i + 1; } v }
+fn _ex_read_i32v(src: borrow Bytes, off: Int, len: Int): Vec[Int] { var v: Vec[Int] = []; var i = 0; while i < len { vec_push(v, widen(bytes_get_i32(src, off + i * 4))); i = i + 1; } v }
+fn _ex_read_fv(src: borrow Bytes, off: Int, len: Int): Option[Vec[Float]] {
+    var v: Vec[Float] = []; var i = 0;
+    while i < len { let f = float_from_bits(bytes_get_be(src, off + i * 8, 8)); if f - f != 0.0 { return None; } vec_push(v, f); i = i + 1; }
+    Some(v)
+}
+
+fn _ex_enc_valid(e: borrow MlnnBiEncoder): Bool {
+    vec_len(e.cnn.char_emb) == 512 && vec_len(e.cnn.conv3_w) == 528 && vec_len(e.cnn.conv4_w) == 672
+        && vec_len(e.cnn.conv5_w) == 840 && vec_len(e.cnn.conv_b) == 64
+        && vec_len(e.ln1_g) == 64 && vec_len(e.ln1_b) == 64
+        && vec_len(e.wq) == 4096 && vec_len(e.wk) == 4096 && vec_len(e.wv) == 4096 && vec_len(e.wo) == 4096
+        && vec_len(e.ln2_g) == 64 && vec_len(e.ln2_b) == 64
+        && vec_len(e.ffn_w1) == 2048 && vec_len(e.ffn_b1) == 32 && vec_len(e.ffn_w2) == 2048 && vec_len(e.ffn_b2) == 64
+        && vec_len(e.attn_pool_w) == 64
+}
+
+fn _ex_rk_valid(r: borrow MlnnResRanker): Bool {
+    let d = r.d_feat;
+    d >= 1 && d <= 16 && vec_len(r.w1) == 32 * d && vec_len(r.b1) == 32
+        && vec_len(r.w2) == 512 && vec_len(r.b2) == 16 && vec_len(r.w3) == 256 && vec_len(r.b3) == 16
+        && vec_len(r.w_deep_out) == 16 && vec_len(r.w_wide) == d
+}
+
+fn _ex_vfin(v: borrow Vec[Float]): Bool {
+    var i = 0; while i < vec_len(v) { if v[i] - v[i] != 0.0 { return false; } i = i + 1; } true
+}
+
+fn _ex_all_fin(e: borrow MlnnBiEncoder, r: borrow MlnnResRanker): Bool {
+    _ex_vfin(e.ln1_g) && _ex_vfin(e.ln1_b) && _ex_vfin(e.ln2_g) && _ex_vfin(e.ln2_b) && _ex_vfin(e.attn_pool_w)
+        && _ex_vfin(r.w1) && _ex_vfin(r.b1) && _ex_vfin(r.w2) && _ex_vfin(r.b2)
+        && _ex_vfin(r.w3) && _ex_vfin(r.b3) && _ex_vfin(r.w_deep_out) && _ex_vfin(r.w_wide)
+        && r.b_deep_out - r.b_deep_out == 0.0 && r.b_wide - r.b_wide == 0.0
+        && r.null_logit - r.null_logit == 0.0 && r.temp - r.temp == 0.0
+}
+
+/// Serializes encoder + ranker (0 DAE bytes) into < 64 KB `.cmodel` sealed with SHA-256.
+pub fn mlnn_export_cmodel(enc: borrow MlnnBiEncoder, ranker: borrow MlnnResRanker): Result[MlnnError, Bytes] {
+    if !_ex_enc_valid(enc) || !_ex_rk_valid(ranker) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(enc) { return Err(MlnnError::InvalidParam); }
+    if !_ex_all_fin(enc, ranker) { return Err(MlnnError::NonFinite); }
+    if ranker.temp <= 0.0 { return Err(MlnnError::InvalidParam); }
+    var out = bytes_with_cap(EX_CMODEL_LIMIT);
+    bytes_push_copy(out, bytes_from_str("CMNN"), 0, 4);
+    bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 4, ranker.d_feat);
+    bytes_push_be(out, 4, if enc.cnn.use_gelu { 1 } else { 0 });
+    _ex_push_i16v(out, enc.cnn.char_emb); _ex_push_i16v(out, enc.cnn.conv3_w);
+    _ex_push_i16v(out, enc.cnn.conv4_w); _ex_push_i16v(out, enc.cnn.conv5_w);
+    _ex_push_i32v(out, enc.cnn.conv_b);
+    _ex_push_i16v(out, enc.wq); _ex_push_i16v(out, enc.wk); _ex_push_i16v(out, enc.wv); _ex_push_i16v(out, enc.wo);
+    _ex_push_i16v(out, enc.ffn_w1); _ex_push_i32v(out, enc.ffn_b1);
+    _ex_push_i16v(out, enc.ffn_w2); _ex_push_i32v(out, enc.ffn_b2);
+    let ok_f = _ex_push_fv(out, enc.ln1_g) && _ex_push_fv(out, enc.ln1_b)
+        && _ex_push_fv(out, enc.ln2_g) && _ex_push_fv(out, enc.ln2_b)
+        && _ex_push_fv(out, enc.attn_pool_w) && _ex_push_fv(out, ranker.w1) && _ex_push_fv(out, ranker.b1)
+        && _ex_push_fv(out, ranker.w2) && _ex_push_fv(out, ranker.b2) && _ex_push_fv(out, ranker.w3)
+        && _ex_push_fv(out, ranker.b3) && _ex_push_fv(out, ranker.w_deep_out) && _ex_push_fv(out, ranker.w_wide);
+    if !ok_f { return Err(MlnnError::NonFinite); }
+    bytes_push_be(out, 8, float_bits(ranker.b_deep_out)); bytes_push_be(out, 8, float_bits(ranker.b_wide));
+    bytes_push_be(out, 8, float_bits(ranker.null_logit)); bytes_push_be(out, 8, float_bits(ranker.temp));
+    if bytes_len(out) + 32 >= EX_CMODEL_LIMIT { return Err(MlnnError::SizeLimit); }
+    let digest = mlnn_sha256(out);
+    bytes_push_copy(out, digest, 0, 32);
+    Ok(out)
+}
+
+fn _ex_load_enc(b: borrow Bytes, use_gelu: Bool): MlnnBiEncoder {
+    let cnn = MlnnCharCnn {
+        char_emb: _ex_read_i16v(b, 16, 512), conv3_w: _ex_read_i16v(b, 1040, 528),
+        conv4_w: _ex_read_i16v(b, 2096, 672), conv5_w: _ex_read_i16v(b, 3440, 840),
+        conv_b: _ex_read_i32v(b, 5120, 64), use_gelu: use_gelu,
+    };
+    let ln1_g = match _ex_read_fv(b, 46720, 64) { Some(v) => v, None => [] };
+    let ln1_b = match _ex_read_fv(b, 47232, 64) { Some(v) => v, None => [] };
+    let ln2_g = match _ex_read_fv(b, 47744, 64) { Some(v) => v, None => [] };
+    let ln2_b = match _ex_read_fv(b, 48256, 64) { Some(v) => v, None => [] };
+    let apool = match _ex_read_fv(b, 48768, 64) { Some(v) => v, None => [] };
+    MlnnBiEncoder {
+        cnn: cnn, ln1_g: ln1_g, ln1_b: ln1_b,
+        wq: _ex_read_i16v(b, 5376, 4096), wk: _ex_read_i16v(b, 13568, 4096),
+        wv: _ex_read_i16v(b, 21760, 4096), wo: _ex_read_i16v(b, 29952, 4096),
+        ln2_g: ln2_g, ln2_b: ln2_b,
+        ffn_w1: _ex_read_i16v(b, 38144, 2048), ffn_b1: _ex_read_i32v(b, 42240, 32),
+        ffn_w2: _ex_read_i16v(b, 42368, 2048), ffn_b2: _ex_read_i32v(b, 46464, 64),
+        attn_pool_w: apool,
+    }
+}
+
+/// Verifies `.cmodel` magic, size < 64 KB, SHA-256 digest (`BadHash`), and finiteness.
+pub fn mlnn_load_cmodel(blob: borrow Bytes): Result[MlnnError, MlnnBundle] {
+    let n = bytes_len(blob);
+    if n < 49312 || n >= EX_CMODEL_LIMIT { return Err(MlnnError::InvalidShape); }
+    if !bytes_eq(blob, 0, bytes_from_str("CMNN"), 0, 4) { return Err(MlnnError::InvalidShape); }
+    let ver = bytes_get_be(blob, 4, 4); let d = bytes_get_be(blob, 8, 4); let gelu = bytes_get_be(blob, 12, 4) != 0;
+    if ver != 1 || d < 1 || d > 16 { return Err(MlnnError::InvalidShape); }
+    let rk_floats = 32 * d + 32 + 512 + 16 + 256 + 16 + 16 + d + 4;
+    if n != 49280 + rk_floats * 8 + 32 { return Err(MlnnError::InvalidShape); }
+    var body = bytes_new(n - 32);
+    bytes_copy(body, 0, blob, 0, n - 32);
+    let want = mlnn_sha256(body);
+    if !bytes_eq(blob, n - 32, want, 0, 32) { return Err(MlnnError::BadHash); }
+    let enc = _ex_load_enc(body, gelu);
+    if vec_len(enc.ln1_g) != 64 || vec_len(enc.ln1_b) != 64 || vec_len(enc.ln2_g) != 64 || vec_len(enc.ln2_b) != 64 || vec_len(enc.attn_pool_w) != 64 { return Err(MlnnError::NonFinite); }
+    let off = 49280;
+    let rf = match _ex_read_fv(body, off, rk_floats) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    let o_w2 = 32 * d + 32; let o_w3 = o_w2 + 528; let o_do = o_w3 + 272; let o_wd = o_do + 16; let o_sc = o_wd + d;
+    let ranker = MlnnResRanker {
+        d_feat: d, w1: _ex_slice_f(rf, 0, 32 * d), b1: _ex_slice_f(rf, 32 * d, 32),
+        w2: _ex_slice_f(rf, o_w2, 512), b2: _ex_slice_f(rf, o_w2 + 512, 16),
+        w3: _ex_slice_f(rf, o_w3, 256), b3: _ex_slice_f(rf, o_w3 + 256, 16),
+        w_deep_out: _ex_slice_f(rf, o_do, 16), b_deep_out: rf[o_sc],
+        w_wide: _ex_slice_f(rf, o_wd, d), b_wide: rf[o_sc + 1],
+        null_logit: rf[o_sc + 2], temp: rf[o_sc + 3],
+    };
+    if ranker.temp <= 0.0 { return Err(MlnnError::InvalidParam); }
+    Ok(MlnnBundle { enc: enc, ranker: ranker })
+}
+
+fn _ex_slice_f(src: borrow Vec[Float], off: Int, len: Int): Vec[Float] {
+    var out: Vec[Float] = []; var i = 0;
+    while i < len { vec_push(out, src[off + i]); i = i + 1; }
+    out
+}
+
+fn _ex_valid_ident(s: borrow Str): Bool {
+    let b = bytes_from_str(s); let n = bytes_len(b);
+    if n == 0 || n > 64 { return false; }
+    if bytes_eq_str(b, "main") { return false; }
+    if n >= 3 && bytes_eq(b, 0, bytes_from_str("rt_"), 0, 3) { return false; }
+    if n >= 10 && bytes_eq(b, 0, bytes_from_str("cm_runtime"), 0, 10) { return false; }
+    let c0 = widen(bytes_get(b, 0));
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) { return false; }
+    var i = 1; while i < n {
+        let c = widen(bytes_get(b, i));
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _ex_w_str(w: var Bytes, s: Str) { let b = bytes_from_str(s); bytes_push_copy(w, b, 0, bytes_len(b)); }
+fn _ex_w_int(w: var Bytes, n: Int) {
+    if n == (-9223372036854775807 - 1) { _ex_w_str(w, "(-9223372036854775807 - 1)"); return {}; }
+    let at = bytes_len(w); var i = 0;
+    while i < 24 { bytes_push_be(w, 1, 0); i = i + 1; }
+    let end = bytes_put_text_int(w, at, n); bytes_truncate(w, end);
+}
+
+fn _ex_emit_pack4_items(w: var Bytes, v: borrow Vec[Int], first: Bool): Bool {
+    var f = first; var i = 0; let n = vec_len(v);
+    while i < n {
+        let w0 = v[i] & 65535;
+        let w1 = if i + 1 < n { v[i + 1] & 65535 } else { 0 };
+        let w2 = if i + 2 < n { v[i + 2] & 65535 } else { 0 };
+        let w3 = if i + 3 < n { v[i + 3] & 65535 } else { 0 };
+        let packed = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+        if !f { _ex_w_str(w, ","); if (i / 4) % 16 == 0 { _ex_w_str(w, "\n     "); } }
+        f = false; _ex_w_int(w, packed); i = i + 4;
+    }
+    f
+}
+
+fn _ex_emit_ivec_items(w: var Bytes, v: borrow Vec[Int], first: Bool): Bool {
+    var f = first; var i = 0;
+    while i < vec_len(v) { if !f { _ex_w_str(w, ","); } f = false; _ex_w_int(w, v[i]); i = i + 1; }
+    f
+}
+
+fn _ex_emit_fbits_items(w: var Bytes, v: borrow Vec[Float], first: Bool): Bool {
+    var f = first; var i = 0;
+    while i < vec_len(v) {
+        if !f { _ex_w_str(w, ","); if i % 8 == 0 { _ex_w_str(w, "\n     "); } }
+        f = false; let x = v[i];
+        if float_bits(x) == 0 { _ex_w_str(w, "0.0"); } else {
+            _ex_w_str(w, "float_from_bits("); _ex_w_int(w, float_bits(x)); _ex_w_str(w, ")");
+        }
+        i = i + 1;
+    }
+    f
+}
+
+fn _ex_emit_pack4(w: var Bytes, name: Str, v: borrow Vec[Int]) {
+    _ex_w_str(w, "fn " + name + "(): Vec[Int] {\n    [");
+    discard _ex_emit_pack4_items(w, v, true);
+    _ex_w_str(w, "]\n}\n");
+}
+
+fn _ex_emit_fbits(w: var Bytes, name: Str, v: borrow Vec[Float]) {
+    _ex_w_str(w, "fn " + name + "(): Vec[Float] {\n    [");
+    discard _ex_emit_fbits_items(w, v, true);
+    _ex_w_str(w, "]\n}\n");
+}
+
+fn _ex_emit_enc_tables(w: var Bytes, enc: borrow MlnnBiEncoder) {
+    _ex_w_str(w, "fn _aot_iw0(): Vec[Int] {\n    [");
+    var f = _ex_emit_pack4_items(w, enc.cnn.char_emb, true);
+    f = _ex_emit_pack4_items(w, enc.cnn.conv3_w, f); f = _ex_emit_pack4_items(w, enc.cnn.conv4_w, f); f = _ex_emit_pack4_items(w, enc.cnn.conv5_w, f);
+    f = _ex_emit_ivec_items(w, enc.cnn.conv_b, f); f = _ex_emit_ivec_items(w, enc.ffn_b1, f);
+    discard _ex_emit_ivec_items(w, enc.ffn_b2, f);
+    _ex_w_str(w, "]\n}\n");
+    _ex_emit_pack4(w, "_aot_wq", enc.wq); _ex_emit_pack4(w, "_aot_wk", enc.wk);
+    _ex_emit_pack4(w, "_aot_wv", enc.wv); _ex_emit_pack4(w, "_aot_wo", enc.wo);
+    _ex_w_str(w, "fn _aot_fw12(): Vec[Int] {\n    [");
+    f = _ex_emit_pack4_items(w, enc.ffn_w1, true); discard _ex_emit_pack4_items(w, enc.ffn_w2, f);
+    _ex_w_str(w, "]\n}\nfn _aot_fw(): Vec[Float] {\n    [");
+    f = _ex_emit_fbits_items(w, enc.ln1_g, true); f = _ex_emit_fbits_items(w, enc.ln1_b, f);
+    f = _ex_emit_fbits_items(w, enc.ln2_g, f); f = _ex_emit_fbits_items(w, enc.ln2_b, f);
+    discard _ex_emit_fbits_items(w, enc.attn_pool_w, f);
+    _ex_w_str(w, "]\n}\n");
+}
+
+fn _ex_emit_rk_tables(w: var Bytes, rk: borrow MlnnResRanker) {
+    _ex_emit_fbits(w, "_aot_rk_w1", rk.w1); _ex_emit_fbits(w, "_aot_rk_b1", rk.b1);
+    _ex_emit_fbits(w, "_aot_rk_w2", rk.w2); _ex_emit_fbits(w, "_aot_rk_b2", rk.b2);
+    _ex_emit_fbits(w, "_aot_rk_w3", rk.w3); _ex_emit_fbits(w, "_aot_rk_b3", rk.b3);
+    _ex_emit_fbits(w, "_aot_rk_do", rk.w_deep_out); _ex_emit_fbits(w, "_aot_rk_wd", rk.w_wide);
+}
+
+fn _ex_emit_aot_rt1(w: var Bytes) {
+    _ex_w_str(w, "fn _aot_zi844(): Vec[Int] {\n    [");
+    var z = 0; while z < 844 { if z > 0 { _ex_w_str(w, ","); } _ex_w_str(w, "0"); z = z + 1; }
+    _ex_w_str(w, "]\n}\nfn _aot_zf1036(): Vec[Float] {\n    [");
+    z = 0; while z < 1036 { if z > 0 { _ex_w_str(w, ","); } _ex_w_str(w, "0.0"); z = z + 1; }
+    _ex_w_str(w, "]\n}\n");
+    _ex_w_str(w, "fn _aot_gelu(x: Float): Float { if x > 10.0 { return x; } if x < -10.0 { return 0.0; } 0.5 * x * (1.0 + num_tanh(0.7978845608028654 * (x + 0.044715 * x * x * x))) }\n");
+    _ex_w_str(w, "fn _aot_mv4(w: borrow Vec[Int], wo: Int, ib: var Vec[Int], xo: Int, c4: Int, rows: Int) {\n");
+    _ex_w_str(w, "    var r = 0; while r < rows { var a0 = 0; var a1 = 0; var a2 = 0; var a3 = 0; var c = 0;\n");
+    _ex_w_str(w, "        let r0 = wrapping_add(wo, wrapping_mul(r, c4)); let r1 = wrapping_add(r0, c4); let r2 = wrapping_add(r1, c4); let r3 = wrapping_add(r2, c4);\n");
+    _ex_w_str(w, "        while c < c4 { let j = wrapping_add(xo, c << 2); let x0 = ib[j]; let x1 = ib[wrapping_add(j, 1)]; let x2 = ib[wrapping_add(j, 2)]; let x3 = ib[wrapping_add(j, 3)];\n");
+    _ex_w_str(w, "            let p0 = w[wrapping_add(r0, c)]; let p1 = w[wrapping_add(r1, c)]; let p2 = w[wrapping_add(r2, c)]; let p3 = w[wrapping_add(r3, c)];\n");
+    _ex_w_str(w, "            a0 = wrapping_add(a0, wrapping_add(wrapping_add(wrapping_mul((p0 << 48) >> 48, x0), wrapping_mul((p0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p0 << 16) >> 48, x2), wrapping_mul(p0 >> 48, x3))));\n");
+    _ex_w_str(w, "            a1 = wrapping_add(a1, wrapping_add(wrapping_add(wrapping_mul((p1 << 48) >> 48, x0), wrapping_mul((p1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p1 << 16) >> 48, x2), wrapping_mul(p1 >> 48, x3))));\n");
+    _ex_w_str(w, "            a2 = wrapping_add(a2, wrapping_add(wrapping_add(wrapping_mul((p2 << 48) >> 48, x0), wrapping_mul((p2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p2 << 16) >> 48, x2), wrapping_mul(p2 >> 48, x3))));\n");
+    _ex_w_str(w, "            a3 = wrapping_add(a3, wrapping_add(wrapping_add(wrapping_mul((p3 << 48) >> 48, x0), wrapping_mul((p3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p3 << 16) >> 48, x2), wrapping_mul(p3 >> 48, x3)))); c = wrapping_add(c, 1); }\n");
+    _ex_w_str(w, "        ib[wrapping_add(780, r)] = a0; ib[wrapping_add(781, r)] = a1; ib[wrapping_add(782, r)] = a2; ib[wrapping_add(783, r)] = a3; r = wrapping_add(r, 4); }\n}\n");
+    _ex_w_str(w, "fn _aot_qkv2(wq: borrow Vec[Int], wk: borrow Vec[Int], wv: borrow Vec[Int], ib: borrow Vec[Int], fb: var Vec[Float], qb: Int) {\n");
+    _ex_w_str(w, "    var r = 0; while r < 64 {\n");
+    _ex_w_str(w, "        var q0 = 0; var q1 = 0; var q2 = 0; var q3 = 0; var k0 = 0; var k1 = 0; var k2 = 0; var k3 = 0; var v0 = 0; var v1 = 0; var v2 = 0; var v3 = 0;\n");
+    _ex_w_str(w, "        let r0 = r << 4; let r1 = wrapping_add(r0, 16); let r2 = wrapping_add(r0, 32); let r3 = wrapping_add(r0, 48); var c = 0;\n");
+    _ex_w_str(w, "        while c < 16 { let j = wrapping_add(716, c << 2); let x0 = ib[j]; let x1 = ib[wrapping_add(j, 1)]; let x2 = ib[wrapping_add(j, 2)]; let x3 = ib[wrapping_add(j, 3)];\n");
+    _ex_w_str(w, "            let i0 = wrapping_add(r0, c); let i1 = wrapping_add(r1, c); let i2 = wrapping_add(r2, c); let i3 = wrapping_add(r3, c);\n");
+    _ex_w_str(w, "            let pq0 = wq[i0]; let pq1 = wq[i1]; let pq2 = wq[i2]; let pq3 = wq[i3];\n");
+    _ex_w_str(w, "            let pk0 = wk[i0]; let pk1 = wk[i1]; let pk2 = wk[i2]; let pk3 = wk[i3];\n");
+    _ex_w_str(w, "            let pv0 = wv[i0]; let pv1 = wv[i1]; let pv2 = wv[i2]; let pv3 = wv[i3];\n");
+    _ex_w_str(w, "            q0 = wrapping_add(q0, wrapping_add(wrapping_add(wrapping_mul((pq0 << 48) >> 48, x0), wrapping_mul((pq0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq0 << 16) >> 48, x2), wrapping_mul(pq0 >> 48, x3))));\n");
+    _ex_w_str(w, "            q1 = wrapping_add(q1, wrapping_add(wrapping_add(wrapping_mul((pq1 << 48) >> 48, x0), wrapping_mul((pq1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq1 << 16) >> 48, x2), wrapping_mul(pq1 >> 48, x3))));\n");
+    _ex_w_str(w, "            q2 = wrapping_add(q2, wrapping_add(wrapping_add(wrapping_mul((pq2 << 48) >> 48, x0), wrapping_mul((pq2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq2 << 16) >> 48, x2), wrapping_mul(pq2 >> 48, x3))));\n");
+    _ex_w_str(w, "            q3 = wrapping_add(q3, wrapping_add(wrapping_add(wrapping_mul((pq3 << 48) >> 48, x0), wrapping_mul((pq3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq3 << 16) >> 48, x2), wrapping_mul(pq3 >> 48, x3))));\n");
+    _ex_w_str(w, "            k0 = wrapping_add(k0, wrapping_add(wrapping_add(wrapping_mul((pk0 << 48) >> 48, x0), wrapping_mul((pk0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk0 << 16) >> 48, x2), wrapping_mul(pk0 >> 48, x3))));\n");
+    _ex_w_str(w, "            k1 = wrapping_add(k1, wrapping_add(wrapping_add(wrapping_mul((pk1 << 48) >> 48, x0), wrapping_mul((pk1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk1 << 16) >> 48, x2), wrapping_mul(pk1 >> 48, x3))));\n");
+    _ex_w_str(w, "            k2 = wrapping_add(k2, wrapping_add(wrapping_add(wrapping_mul((pk2 << 48) >> 48, x0), wrapping_mul((pk2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk2 << 16) >> 48, x2), wrapping_mul(pk2 >> 48, x3))));\n");
+    _ex_w_str(w, "            k3 = wrapping_add(k3, wrapping_add(wrapping_add(wrapping_mul((pk3 << 48) >> 48, x0), wrapping_mul((pk3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk3 << 16) >> 48, x2), wrapping_mul(pk3 >> 48, x3))));\n");
+    _ex_w_str(w, "            v0 = wrapping_add(v0, wrapping_add(wrapping_add(wrapping_mul((pv0 << 48) >> 48, x0), wrapping_mul((pv0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv0 << 16) >> 48, x2), wrapping_mul(pv0 >> 48, x3))));\n");
+    _ex_w_str(w, "            v1 = wrapping_add(v1, wrapping_add(wrapping_add(wrapping_mul((pv1 << 48) >> 48, x0), wrapping_mul((pv1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv1 << 16) >> 48, x2), wrapping_mul(pv1 >> 48, x3))));\n");
+    _ex_w_str(w, "            v2 = wrapping_add(v2, wrapping_add(wrapping_add(wrapping_mul((pv2 << 48) >> 48, x0), wrapping_mul((pv2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv2 << 16) >> 48, x2), wrapping_mul(pv2 >> 48, x3))));\n");
+    _ex_w_str(w, "            v3 = wrapping_add(v3, wrapping_add(wrapping_add(wrapping_mul((pv3 << 48) >> 48, x0), wrapping_mul((pv3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv3 << 16) >> 48, x2), wrapping_mul(pv3 >> 48, x3)))); c = wrapping_add(c, 1); }\n");
+    _ex_w_str(w, "        let qr = wrapping_add(qb, r); fb[qr] = float(q0) / 8192.0; fb[wrapping_add(qr, 1)] = float(q1) / 8192.0; fb[wrapping_add(qr, 2)] = float(q2) / 8192.0; fb[wrapping_add(qr, 3)] = float(q3) / 8192.0;\n");
+    _ex_w_str(w, "        fb[wrapping_add(qr, 64)] = float(k0) / 8192.0; fb[wrapping_add(qr, 65)] = float(k1) / 8192.0; fb[wrapping_add(qr, 66)] = float(k2) / 8192.0; fb[wrapping_add(qr, 67)] = float(k3) / 8192.0;\n");
+    _ex_w_str(w, "        fb[wrapping_add(qr, 128)] = float(v0) / 8192.0; fb[wrapping_add(qr, 129)] = float(v1) / 8192.0; fb[wrapping_add(qr, 130)] = float(v2) / 8192.0; fb[wrapping_add(qr, 131)] = float(v3) / 8192.0; r = wrapping_add(r, 4); }\n}\n");
+    _ex_w_str(w, "fn _aot_ln(fb: var Vec[Float], so: Int, doff: Int, fw: borrow Vec[Float], go: Int, bo: Int) {\n");
+    _ex_w_str(w, "    var mu = 0.0; var d = 0; while d < 64 { mu = mu + fb[wrapping_add(so, d)]; d = wrapping_add(d, 1); } mu = mu / 64.0;\n"); _ex_w_str(w, "    var vs = 0.0; d = 0; while d < 64 { let df = fb[wrapping_add(so, d)] - mu; vs = vs + df * df; d = wrapping_add(d, 1); }\n");
+    _ex_w_str(w, "    let inv = 1.0 / sqrt(vs / 64.0 + 1e-5); d = 0; while d < 64 { fb[wrapping_add(doff, d)] = ((fb[wrapping_add(so, d)] - mu) * inv) * fw[wrapping_add(go, d)] + fw[wrapping_add(bo, d)]; d = wrapping_add(d, 1); } }\n");
+    _ex_w_str(w, "fn _aot_qx(fb: borrow Vec[Float], so: Int, cols: Int, ib: var Vec[Int], xo: Int) {\n");
+    _ex_w_str(w, "    var i = 0; while i < cols { let v = fb[wrapping_add(so, i)] * 64.0; ib[wrapping_add(xo, i)] = if v - v != 0.0 { 0 } else if v <= -256.0 { -256 } else if v >= 256.0 { 256 } else { to_int(round(v)) }; i = wrapping_add(i, 1); } }\n");
+}
+
+fn _ex_emit_aot_rt2(w: var Bytes) {
+    _ex_w_str(w, "fn _aot_tok(src: borrow Bytes, ib: var Vec[Int]): Int {\n");
+    _ex_w_str(w, "    let n = bytes_len(src); var nt = 0; var i = 0;\n");
+    _ex_w_str(w, "    while i < n && nt < 12 {\n");
+    _ex_w_str(w, "        while i < n { let c = widen(bytes_get(src, i)); if c != 32 && c != 9 && c != 10 && c != 13 { break; } i = wrapping_add(i, 1); }\n");
+    _ex_w_str(w, "        if i >= n { break; } var len = 0;\n");
+    _ex_w_str(w, "        while i < n { let c = widen(bytes_get(src, i)); if c == 32 || c == 9 || c == 10 || c == 13 { break; }\n");
+    _ex_w_str(w, "            if len < 32 { let fc = if c >= 97 && c <= 122 { wrapping_sub(c, 32) } else { c }; ib[wrapping_add(nt << 5, len)] = (fc ^ (fc >> 6)) & 63; len = wrapping_add(len, 1); } i = wrapping_add(i, 1); }\n");
+    _ex_w_str(w, "        ib[wrapping_add(384, nt)] = len; nt = wrapping_add(nt, 1);\n    }\n    nt\n}\n");
+    _ex_w_str(w, "fn _aot_cnn_bank(iw0: borrow Vec[Int], k: Int, len: Int, ib: var Vec[Int]) {\n");
+    _ex_w_str(w, "    let nf = if k == 3 { 22 } else { 21 }; let co = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };\n");
+    _ex_w_str(w, "    let wo = if k == 3 { 128 } else if k == 4 { 260 } else { 428 };\n");
+    _ex_w_str(w, "    let c4 = k << 1; let span = if len >= k { wrapping_add(wrapping_sub(len, k), 1) } else { 1 }; var f = 0;\n");
+    _ex_w_str(w, "    while f < nf { var best = 0; let fo = wrapping_add(wo, wrapping_mul(f, c4)); var p = 0;\n");
+    _ex_w_str(w, "        while p < span { var acc = 0; let bo = wrapping_add(396, p << 3); var c = 0;\n");
+    _ex_w_str(w, "            while c < c4 { let q0 = iw0[wrapping_add(fo, c)]; let q1 = iw0[wrapping_add(wrapping_add(fo, c), 1)]; let j = wrapping_add(bo, c << 2);\n");
+    _ex_w_str(w, "                acc = wrapping_add(acc, wrapping_add(wrapping_add(wrapping_mul((q0 << 48) >> 48, ib[j]), wrapping_mul((q0 << 32) >> 48, ib[wrapping_add(j, 1)])), wrapping_add(wrapping_mul((q0 << 16) >> 48, ib[wrapping_add(j, 2)]), wrapping_mul(q0 >> 48, ib[wrapping_add(j, 3)]))));\n");
+    _ex_w_str(w, "                acc = wrapping_add(acc, wrapping_add(wrapping_add(wrapping_mul((q1 << 48) >> 48, ib[wrapping_add(j, 4)]), wrapping_mul((q1 << 32) >> 48, ib[wrapping_add(j, 5)])), wrapping_add(wrapping_mul((q1 << 16) >> 48, ib[wrapping_add(j, 6)]), wrapping_mul(q1 >> 48, ib[wrapping_add(j, 7)])))); c = wrapping_add(c, 2); }\n");
+    _ex_w_str(w, "            if p == 0 || acc > best { best = acc; } p = wrapping_add(p, 1); }\n        ib[wrapping_add(wrapping_add(652, co), f)] = best; f = wrapping_add(f, 1); }\n}\n");
+    _ex_w_str(w, "fn _aot_fill_cbuf(ib: var Vec[Int], t: Int, len: Int, iw0: borrow Vec[Int]) {\n");
+    _ex_w_str(w, "    var p = 0; while p < len {\n");
+    _ex_w_str(w, "        let cid = ib[wrapping_add(t << 5, p)]; let p0 = iw0[cid << 1]; let p1 = iw0[wrapping_add(cid << 1, 1)]; let bo = wrapping_add(396, p << 3);\n");
+    _ex_w_str(w, "        ib[bo] = (p0 << 48) >> 48; ib[wrapping_add(bo, 1)] = (p0 << 32) >> 48; ib[wrapping_add(bo, 2)] = (p0 << 16) >> 48; ib[wrapping_add(bo, 3)] = p0 >> 48;\n");
+    _ex_w_str(w, "        ib[wrapping_add(bo, 4)] = (p1 << 48) >> 48; ib[wrapping_add(bo, 5)] = (p1 << 32) >> 48; ib[wrapping_add(bo, 6)] = (p1 << 16) >> 48; ib[wrapping_add(bo, 7)] = p1 >> 48; p = wrapping_add(p, 1); }\n");
+    _ex_w_str(w, "    let ze = if len < 5 { 40 } else { len << 3 }; var z = len << 3; while z < ze { ib[wrapping_add(396, z)] = 0; z = wrapping_add(z, 1); }\n}\n");
+}
+
+fn _ex_emit_aot_rt3(w: var Bytes) {
+    _ex_w_str(w, "fn _aot_attn(fb: var Vec[Float], qo: Int, ao: Int, po: Int, nt: Int) {\n");
+    _ex_w_str(w, "    var h = 0; while h < 4 { let ho = h << 4; var qi = 0;\n");
+    _ex_w_str(w, "        while qi < nt { var mx = -1e30; var kj = 0; let qb = wrapping_add(qo, wrapping_add(wrapping_mul(qi, 192), ho));\n");
+    _ex_w_str(w, "            while kj < nt { var dot = 0.0; var d = 0; let kb = wrapping_add(qo, wrapping_add(wrapping_mul(kj, 192), wrapping_add(64, ho)));\n");
+    _ex_w_str(w, "                while d < 16 { dot = dot + fb[wrapping_add(qb, d)] * fb[wrapping_add(kb, d)]; d = wrapping_add(d, 1); }\n");
+    _ex_w_str(w, "                let s = dot * 0.25; fb[wrapping_add(po, kj)] = s; if s > mx { mx = s; } kj = wrapping_add(kj, 1); }\n");
+    _ex_w_str(w, "            var den = 0.0; kj = 0;\n");
+    _ex_w_str(w, "            while kj < nt { let e = num_exp(fb[wrapping_add(po, kj)] - mx); fb[wrapping_add(po, kj)] = e; den = den + e; kj = wrapping_add(kj, 1); }\n");
+    _ex_w_str(w, "            kj = 0; while kj < nt { fb[wrapping_add(po, kj)] = fb[wrapping_add(po, kj)] / den; kj = wrapping_add(kj, 1); }\n");
+    _ex_w_str(w, "            var d = 0; let ab = wrapping_add(ao, wrapping_add(qi << 6, ho));\n");
+    _ex_w_str(w, "            while d < 16 { var sm = 0.0; kj = 0; let vd = wrapping_add(128, wrapping_add(ho, d));\n");
+    _ex_w_str(w, "                while kj < nt { sm = sm + fb[wrapping_add(po, kj)] * fb[wrapping_add(qo, wrapping_add(wrapping_mul(kj, 192), vd))]; kj = wrapping_add(kj, 1); }\n");
+    _ex_w_str(w, "                fb[wrapping_add(ab, d)] = sm; d = wrapping_add(d, 1); }\n");
+    _ex_w_str(w, "            qi = wrapping_add(qi, 1); }\n        h = wrapping_add(h, 1); }\n}\n");
+}
+
+fn _ex_emit_aot_encode(w: var Bytes, pkg_name: borrow Str) {
+    _ex_w_str(w, "@export(symbol: \"" + pkg_name + "_encode_i8x64\")\n");
+    _ex_w_str(w, "pub fn " + pkg_name + "_encode_i8x64(tokens: borrow Bytes, out_i8x64: var Bytes): Int {\n");
+    _ex_w_str(w, "    if bytes_len(out_i8x64) != 64 { return -2; }\n");
+    _ex_w_str(w, "    var ib = _aot_zi844(); let nt = _aot_tok(tokens, ib); if nt == 0 { return -1; }\n");
+    _ex_w_str(w, "    let iw0 = _aot_iw0(); let fw = _aot_fw(); let wq = _aot_wq(); let wk = _aot_wk(); let wv = _aot_wv(); let wo = _aot_wo(); let fw12 = _aot_fw12();\n");
+    _ex_w_str(w, "    let o_lnb = nt * 64; let o_qkv = nt * 128; let o_pl = nt * 320; let o_pool = o_pl + 12;\n");
+    _ex_w_str(w, "    var fb = if nt <= 3 { _aot_zf1036() } else { vec_fill(o_pool + 64, 0.0) }; var t = 0;\n");
+    _ex_w_str(w, "    while t < nt { let tl = ib[384 + t]; _aot_fill_cbuf(ib, t, tl, iw0);\n");
+    _ex_w_str(w, "        _aot_cnn_bank(iw0, 3, tl, ib); _aot_cnn_bank(iw0, 4, tl, ib); _aot_cnn_bank(iw0, 5, tl, ib);\n");
+    _ex_w_str(w, "        var c = 0; while c < 64 { let r = ib[652 + c] + iw0[638 + c];\n");
+    _ex_w_str(w, "            fb[t * 64 + c] = if AOT_GELU { _aot_gelu(float(r) / 8192.0) } else { float(if r < 0 { r >> 6 } else { r }) / 8192.0 }; c = c + 1; }\n        t = t + 1; }\n    t = 0;\n");
+    _ex_w_str(w, "    while t < nt { _aot_ln(fb, t * 64, o_lnb + t * 64, fw, 0, 64); _aot_qx(fb, o_lnb + t * 64, 64, ib, 716); _aot_qkv2(wq, wk, wv, ib, fb, o_qkv + t * 192); t = t + 1; }\n");
+    _ex_w_str(w, "    _aot_attn(fb, o_qkv, o_lnb, o_pl, nt); var mx = -1e30; t = 0;\n");
+    _ex_w_str(w, "    while t < nt { _aot_qx(fb, o_lnb + t * 64, 64, ib, 716); _aot_mv4(wo, 0, ib, 716, 16, 64); var r = 0;\n");
+    _ex_w_str(w, "        while r < 64 { fb[t * 64 + r] = float(ib[780 + r]) / 8192.0 + fb[t * 64 + r]; r = r + 1; }\n");
+    _ex_w_str(w, "        _aot_ln(fb, t * 64, o_lnb + t * 64, fw, 128, 192); _aot_qx(fb, o_lnb + t * 64, 64, ib, 716); _aot_mv4(fw12, 0, ib, 716, 16, 32); r = 0;\n");
+    _ex_w_str(w, "        while r < 32 { let ac = ib[780 + r] + iw0[702 + r];\n");
+    _ex_w_str(w, "            var hq = if AOT_GELU { let gv = _aot_gelu(float(ac) / 8192.0) * 64.0; if gv - gv != 0.0 { 0 } else if gv <= -256.0 { -256 } else if gv >= 256.0 { 256 } else { to_int(round(gv)) } } else { (if ac < 0 { ac >> 6 } else { ac }) >> 7 };\n");
+    _ex_w_str(w, "            if hq < -256 { hq = -256; } if hq > 256 { hq = 256; } ib[652 + r] = hq; r = r + 1; }\n");
+    _ex_w_str(w, "        _aot_mv4(fw12, 512, ib, 652, 8, 64); var pls = 0.0; r = 0;\n");
+    _ex_w_str(w, "        while r < 64 { let v = fb[t * 64 + r] + float(ib[780 + r] + iw0[734 + r]) / 8192.0;\n");
+    _ex_w_str(w, "            fb[t * 64 + r] = v; pls = pls + v * fw[256 + r]; r = r + 1; } fb[o_pl + t] = pls; if pls > mx { mx = pls; } t = t + 1; }\n");
+    _ex_w_str(w, "    var den = 0.0; t = 0; while t < nt { let e = num_exp(fb[o_pl + t] - mx); fb[o_pl + t] = e; den = den + e; t = t + 1; }\n");
+    _ex_w_str(w, "    t = 0; while t < nt { fb[o_pl + t] = fb[o_pl + t] / den; t = t + 1; } var n2 = 1e-12; var d = 0;\n");
+    _ex_w_str(w, "    while d < 64 { var s = 0.0; t = 0; while t < nt { s = s + fb[o_pl + t] * fb[t * 64 + d]; t = t + 1; } fb[o_pool + d] = s; n2 = n2 + s * s; d = d + 1; }\n");
+    _ex_w_str(w, "    let nm = sqrt(n2); d = 0;\n");
+    _ex_w_str(w, "    while d < 64 { let qv = 127.0 * (fb[o_pool + d] / nm); let q = if qv - qv != 0.0 { 0 } else if qv <= -127.0 { -127 } else if qv >= 127.0 { 127 } else { to_int(round(qv)) };\n");
+    _ex_w_str(w, "        bytes_put_be(out_i8x64, d, 1, q & 255); d = d + 1; }\n    0\n}\n");
+}
+
+fn _ex_emit_aot_rank(w: var Bytes, pkg_name: borrow Str, rk: borrow MlnnResRanker) {
+    _ex_w_str(w, "@export(symbol: \"" + pkg_name + "_rank_score\")\n");
+    _ex_w_str(w, "pub fn " + pkg_name + "_rank_score(cands_be: borrow Bytes, n_cands: Int, d_feat: Int, out_probs_be: var Bytes): Int {\n");
+    _ex_w_str(w, "    if n_cands < 1 || n_cands > 4096 || d_feat != AOT_DFEAT { return -1; }\n");
+    _ex_w_str(w, "    if bytes_len(cands_be) != n_cands * d_feat * 8 || bytes_len(out_probs_be) < (n_cands + 1) * 8 { return -2; }\n");
+    _ex_w_str(w, "    let w1 = _aot_rk_w1(); let b1 = _aot_rk_b1(); let w2 = _aot_rk_w2(); let b2 = _aot_rk_b2();\n");
+    _ex_w_str(w, "    let w3 = _aot_rk_w3(); let b3 = _aot_rk_b3(); let wdo = _aot_rk_do(); let wwd = _aot_rk_wd();\n");
+    _ex_w_str(w, "    let bdo = float_from_bits("); _ex_w_int(w, float_bits(rk.b_deep_out));
+    _ex_w_str(w, "); let bwd = float_from_bits("); _ex_w_int(w, float_bits(rk.b_wide));
+    _ex_w_str(w, "); let nl = float_from_bits("); _ex_w_int(w, float_bits(rk.null_logit));
+    _ex_w_str(w, "); let tmp = float_from_bits("); _ex_w_int(w, float_bits(rk.temp)); _ex_w_str(w, ");\n");
+    _ex_w_str(w, "    var rb = vec_fill(64 + n_cands + 1, 0.0); var mx = nl / tmp; if mx - mx != 0.0 { return -3; } var k = 0;\n");
+    _ex_w_str(w, "    while k < n_cands {\n");
+    _ex_w_str(w, "        var i = 0; while i < 32 { var s = b1[i]; var j = 0;\n");
+    _ex_w_str(w, "            while j < d_feat { let x = float_from_bits(bytes_get_be(cands_be, (k * d_feat + j) * 8, 8));\n");
+    _ex_w_str(w, "                if x - x != 0.0 { return -3; } s = s + w1[i * d_feat + j] * x; j = j + 1; }\n");
+    _ex_w_str(w, "            let sk = if i < d_feat { float_from_bits(bytes_get_be(cands_be, (k * d_feat + i) * 8, 8)) } else { 0.0 };\n");
+    _ex_w_str(w, "            rb[i] = _aot_gelu(s) + sk; i = i + 1; }\n");
+    _ex_w_str(w, "        i = 0; while i < 16 { var s = b2[i]; var j = 0; while j < 32 { s = s + w2[i * 32 + j] * rb[j]; j = j + 1; }\n");
+    _ex_w_str(w, "            rb[32 + i] = _aot_gelu(s) + 0.5 * (rb[2 * i] + rb[2 * i + 1]); i = i + 1; }\n");
+    _ex_w_str(w, "        var deep = bdo; i = 0; while i < 16 { var s = b3[i]; var j = 0; while j < 16 { s = s + w3[i * 16 + j] * rb[32 + j]; j = j + 1; }\n");
+    _ex_w_str(w, "            rb[48 + i] = _aot_gelu(s) + rb[32 + i]; deep = deep + wdo[i] * rb[48 + i]; i = i + 1; }\n");
+    _ex_w_str(w, "        var wide = bwd; i = 0; while i < d_feat { wide = wide + wwd[i] * float_from_bits(bytes_get_be(cands_be, (k * d_feat + i) * 8, 8)); i = i + 1; }\n");
+    _ex_w_str(w, "        let z = (deep + wide) / tmp; if z - z != 0.0 { return -3; } rb[64 + k] = z; if z > mx { mx = z; } k = k + 1; }\n");
+    _ex_w_str(w, "    rb[64 + n_cands] = nl / tmp; var den = 0.0; k = 0;\n");
+    _ex_w_str(w, "    while k <= n_cands { let df = rb[64 + k] - mx; if df - df != 0.0 { return -3; }\n");
+    _ex_w_str(w, "        let e = num_exp(df); if e - e != 0.0 { return -3; } rb[64 + k] = e; den = den + e; k = k + 1; }\n");
+    _ex_w_str(w, "    if den <= 0.0 || den - den != 0.0 { return -3; }\n");
+    _ex_w_str(w, "    k = 0; while k <= n_cands { let p = rb[64 + k] / den; if p - p != 0.0 { return -3; } bytes_put_be(out_probs_be, k * 8, 8, float_bits(p)); k = k + 1; }\n    0\n}\n");
+}
+
+/// Emits a standalone pure-Caiman `.cm` module with embedded static weight tables and `@export` symbols.
+pub fn mlnn_emit_aot_cm(enc: borrow MlnnBiEncoder, ranker: borrow MlnnResRanker, pkg_name: borrow Str): Result[MlnnError, Str] {
+    if !_ex_valid_ident(pkg_name) { return Err(MlnnError::InvalidParam); }
+    if !_ex_enc_valid(enc) || !_ex_rk_valid(ranker) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(enc) { return Err(MlnnError::InvalidParam); }
+    if !_ex_all_fin(enc, ranker) { return Err(MlnnError::NonFinite); }
+    if ranker.temp <= 0.0 { return Err(MlnnError::InvalidParam); }
+    var w = bytes_with_cap(131072);
+    _ex_w_str(w, "// @generated by std/mlnn/export.cm (zero DAE, bit-exact AOT model)\nimport std.num;\n");
+    _ex_w_str(w, "static AOT_GELU: Bool = " + (if enc.cnn.use_gelu { "true" } else { "false" }) + ";\n");
+    _ex_w_str(w, "static AOT_DFEAT: Int = "); _ex_w_int(w, ranker.d_feat); _ex_w_str(w, ";\n");
+    _ex_emit_enc_tables(w, enc);
+    _ex_emit_rk_tables(w, ranker);
+    _ex_emit_aot_rt1(w); _ex_emit_aot_rt2(w); _ex_emit_aot_rt3(w);
+    _ex_emit_aot_encode(w, pkg_name); _ex_emit_aot_rank(w, pkg_name, ranker);
+    match str_from_bytes(w) { Ok(s) => Ok(s), Err(_) => Err(MlnnError::InvalidParam) }
+}
+
+fn _ex_test_zf(n: Int, v: Float): Vec[Float] { var r: Vec[Float] = []; var i = 0; while i < n { vec_push(r, v); i = i + 1; } r }
+fn _ex_test_zi(n: Int, v: Int): Vec[Int] { var r: Vec[Int] = []; var i = 0; while i < n { vec_push(r, v); i = i + 1; } r }
+
+test "export: NIST SHA-256 vectors, cmodel < 64KB + tamper BadHash, and aot emit" {
+    let h_empty = mlnn_sha256(bytes_new(0)); check bytes_get_be(h_empty, 0, 4) == 0xe3b0c442;
+    let h_abc = mlnn_sha256(bytes_from_str("abc")); check bytes_get_be(h_abc, 0, 4) == 0xba7816bf && bytes_get_be(h_abc, 28, 4) == 0xf20015ad;
+    let cnn = MlnnCharCnn { char_emb: _ex_test_zi(512, 8), conv3_w: _ex_test_zi(528, 4), conv4_w: _ex_test_zi(672, 3), conv5_w: _ex_test_zi(840, 2), conv_b: _ex_test_zi(64, 0), use_gelu: false };
+    let enc = MlnnBiEncoder { cnn: cnn, ln1_g: _ex_test_zf(64, 1.0), ln1_b: _ex_test_zf(64, 0.0), wq: _ex_test_zi(4096, 2), wk: _ex_test_zi(4096, 2), wv: _ex_test_zi(4096, 2), wo: _ex_test_zi(4096, 2), ln2_g: _ex_test_zf(64, 1.0), ln2_b: _ex_test_zf(64, 0.0), ffn_w1: _ex_test_zi(2048, 2), ffn_b1: _ex_test_zi(32, 0), ffn_w2: _ex_test_zi(2048, 2), ffn_b2: _ex_test_zi(64, 0), attn_pool_w: _ex_test_zf(64, 0.125) };
+    let rk = MlnnResRanker { d_feat: 4, w1: _ex_test_zf(128, 0.1), b1: _ex_test_zf(32, 0.0), w2: _ex_test_zf(512, 0.05), b2: _ex_test_zf(16, 0.0), w3: _ex_test_zf(256, 0.05), b3: _ex_test_zf(16, 0.0), w_deep_out: _ex_test_zf(16, 0.1), b_deep_out: 0.0, w_wide: _ex_test_zf(4, 0.2), b_wide: 0.0, null_logit: -0.5, temp: 1.0 };
+    let blob = match mlnn_export_cmodel(enc, rk) { Ok(b) => b, Err(_) => { check false; return {}; } };
+    check bytes_len(blob) < 65536 && mlnn_load_cmodel(blob) is Ok(_);
+    var bad = bytes_new(0); bytes_push_copy(bad, blob, 0, bytes_len(blob)); bytes_put_be(bad, 20, 1, (widen(bytes_get(bad, 20)) ^ 1) & 255);
+    check mlnn_load_cmodel(bad) is Err(BadHash);
+    check mlnn_emit_aot_cm(enc, rk, "1bad") is Err(InvalidParam) && mlnn_emit_aot_cm(enc, rk, "rt_bad") is Err(InvalidParam);
+    check mlnn_emit_aot_cm(enc, rk, "cm_runtime_x") is Err(InvalidParam) && mlnn_emit_aot_cm(enc, rk, "main") is Err(InvalidParam) && mlnn_emit_aot_cm(enc, rk, "good_pkg") is Ok(_);
+    var rk_nan = MlnnResRanker { d_feat: 4, w1: _ex_test_zf(128, 0.1), b1: _ex_test_zf(32, 0.0), w2: _ex_test_zf(512, 0.05), b2: _ex_test_zf(16, 0.0), w3: _ex_test_zf(256, 0.05), b3: _ex_test_zf(16, 0.0), w_deep_out: _ex_test_zf(16, 0.1), b_deep_out: 0.0, w_wide: _ex_test_zf(4, 0.2), b_wide: 0.0, null_logit: -0.5, temp: 1.0 };
+    rk_nan.w1[0] = 0.0 / 0.0; check mlnn_emit_aot_cm(enc, rk_nan, "good_pkg") is Err(NonFinite);
+}
+
+

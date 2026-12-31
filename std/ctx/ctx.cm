@@ -1,0 +1,381 @@
+// std/ctx/ctx.cm: 64-byte pointer-free Context POD, TraceCtx, linear DeadlineScope/CancelScope, and 0-alloc W3C traceparent codecs.
+
+static _CTX_RF_MASK: Int = 281474976710655; // 48-bit riverflow number mask
+static _CTX_MAX_TIMEOUT_MS: Int = 1000000000000; // 10^12 ms (~31 years), fits 64-bit ns
+static _CTX_I64_MAX: Int = 9223372036854775807;
+
+enum CtxErr {
+    DeadlineExceeded,
+    Canceled,
+    InvalidTimeout,
+    CancelTableFull,
+}
+impl Error for CtxErr { code: "E_CTX", retryable: true, personal: false }
+
+struct CancelToken {
+    handle: Int,
+}
+
+struct TraceCtx {
+    trace_hi: Int,
+    trace_lo: Int,
+    span_id: Int,
+    apm_packed: Int,
+}
+
+struct Context {
+    deadline_ns: Int,
+    cancel_tok: CancelToken,
+    trace: TraceCtx,
+    tenant_principal_hash: Int,
+    scope_epoch: Int,
+}
+
+resource type DeadlineScope closes CtxErr {
+    child_ctx: Context,
+    stack_serial: Int,
+    owned_cancel_handle: Int,
+    on_unwind(self) deadline 16 {
+        let DeadlineScope { child_ctx, stack_serial, owned_cancel_handle } = self;
+        discard child_ctx;
+        __rt_ctx_scope_exit(stack_serial, owned_cancel_handle);
+    }
+}
+
+resource type CancelScope closes CtxErr {
+    child_ctx: Context,
+    stack_serial: Int,
+    owned_cancel_handle: Int,
+    on_unwind(self) deadline 16 {
+        let CancelScope { child_ctx, stack_serial, owned_cancel_handle } = self;
+        discard child_ctx;
+        __rt_ctx_scope_exit(stack_serial, owned_cancel_handle);
+    }
+}
+
+// ---------- internal helpers ----------
+
+fn _ctx_min_nonzero(a: Int, b: Int): Int {
+    if a <= 0 { b }
+    else if b <= 0 { a }
+    else if a < b { a }
+    else { b }
+}
+
+fn _ctx_next_epoch(parent_epoch: Int): Int {
+    let depth = ((parent_epoch >> 48) + 1) & 65535;
+    let rf = __rt_ctx_cur_rf_num() & _CTX_RF_MASK;
+    (depth << 48) | rf
+}
+
+fn _ctx_zero_trace(): TraceCtx {
+    TraceCtx { trace_hi: 0, trace_lo: 0, span_id: 0, apm_packed: 0 }
+}
+
+fn _ctx_u8(b: borrow Bytes, off: Int): Int {
+    widen(bytes_get(b, off))
+}
+
+fn _ctx_hex_nibble(c: Int): Int {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { -1 }
+}
+
+fn _ctx_parse_hex(b: borrow Bytes, off: Int, digits: Int): Option[Int] {
+    var acc = 0;
+    var i = 0;
+    while i < digits {
+        let d = _ctx_hex_nibble(_ctx_u8(b, off + i));
+        if d < 0 { return None; }
+        acc = (acc << 4) | d;
+        i = i + 1;
+    }
+    Some(acc)
+}
+
+fn _ctx_hex_digit(v: Int): Int {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+fn _ctx_push_hex(out: var Bytes, val: Int, digits: Int) {
+    var shift = (digits - 1) * 4;
+    while shift >= 0 {
+        bytes_push_be(out, 1, _ctx_hex_digit((val >> shift) & 15));
+        shift = shift - 4;
+    }
+}
+
+fn _ctx_parse_tp(raw: borrow Bytes): Option[TraceCtx] {
+    if bytes_len(raw) != 55 { return None; }
+    if _ctx_u8(raw, 0) != 48 || _ctx_u8(raw, 1) != 48 { return None; }
+    if _ctx_u8(raw, 2) != 45 || _ctx_u8(raw, 35) != 45 || _ctx_u8(raw, 52) != 45 { return None; }
+    let thi = match _ctx_parse_hex(raw, 3, 16) { Some(v) => v, None => { return None; } };
+    let tlo = match _ctx_parse_hex(raw, 19, 16) { Some(v) => v, None => { return None; } };
+    let sid = match _ctx_parse_hex(raw, 36, 16) { Some(v) => v, None => { return None; } };
+    let fl = match _ctx_parse_hex(raw, 53, 2) { Some(v) => v, None => { return None; } };
+    if (thi == 0 && tlo == 0) || sid == 0 { return None; }
+    Some(TraceCtx { trace_hi: thi, trace_lo: tlo, span_id: sid, apm_packed: fl & 255 })
+}
+
+// ---------- root & audited detachment ----------
+
+pub fn ctx_background(): Context {
+    Context {
+        deadline_ns: 0,
+        cancel_tok: CancelToken { handle: 0 },
+        trace: _ctx_zero_trace(),
+        tenant_principal_hash: 0,
+        scope_epoch: __rt_ctx_cur_rf_num() & _CTX_RF_MASK,
+    }
+}
+
+pub fn ctx_detach(parent: borrow Context, reason: Str): Context {
+    discard reason;
+    Context {
+        deadline_ns: 0,
+        cancel_tok: CancelToken { handle: 0 },
+        trace: parent.trace,
+        tenant_principal_hash: parent.tenant_principal_hash,
+        scope_epoch: __rt_ctx_cur_rf_num() & _CTX_RF_MASK,
+    }
+}
+
+// ---------- scoped deadline narrowing & cancellation trees ----------
+
+pub fn ctx_timeout(parent: borrow Context, timeout_ms: Int): Result[CtxErr, DeadlineScope] with Clock {
+    if timeout_ms < 0 { return Err(CtxErr::InvalidTimeout); }
+    let ms = if timeout_ms > _CTX_MAX_TIMEOUT_MS { _CTX_MAX_TIMEOUT_MS } else { timeout_ms };
+    let now = __rt_ctx_clock_ns();
+    let add = ms * 1000000;
+    var cand = if now > _CTX_I64_MAX - add { _CTX_I64_MAX } else { now + add };
+    if cand <= 0 { cand = 1; }
+    let eff_dl = _ctx_min_nonzero(parent.deadline_ns, cand);
+    let tok_h = parent.cancel_tok.handle;
+    let serial = __rt_ctx_scope_enter(eff_dl, tok_h);
+    let child = Context {
+        deadline_ns: eff_dl,
+        cancel_tok: CancelToken { handle: tok_h },
+        trace: parent.trace,
+        tenant_principal_hash: parent.tenant_principal_hash,
+        scope_epoch: _ctx_next_epoch(parent.scope_epoch),
+    };
+    Ok(DeadlineScope { child_ctx: child, stack_serial: serial, owned_cancel_handle: 0 })
+}
+
+pub fn ctx_deadline_at(parent: borrow Context, abs_deadline_ns: Int): Result[CtxErr, DeadlineScope] with Clock {
+    if abs_deadline_ns <= 0 { return Err(CtxErr::InvalidTimeout); }
+    let _now = __rt_ctx_clock_ns();
+    let eff_dl = _ctx_min_nonzero(parent.deadline_ns, abs_deadline_ns);
+    let tok_h = parent.cancel_tok.handle;
+    let serial = __rt_ctx_scope_enter(eff_dl, tok_h);
+    let child = Context {
+        deadline_ns: eff_dl,
+        cancel_tok: CancelToken { handle: tok_h },
+        trace: parent.trace,
+        tenant_principal_hash: parent.tenant_principal_hash,
+        scope_epoch: _ctx_next_epoch(parent.scope_epoch),
+    };
+    Ok(DeadlineScope { child_ctx: child, stack_serial: serial, owned_cancel_handle: 0 })
+}
+
+pub fn ctx_with_cancel(parent: borrow Context): Result[CtxErr, CancelScope] {
+    let child_h = __rt_ctx_cancel_new(parent.cancel_tok.handle);
+    if child_h < 0 { return Err(CtxErr::CancelTableFull); }
+    let serial = __rt_ctx_scope_enter(parent.deadline_ns, child_h);
+    let child = Context {
+        deadline_ns: parent.deadline_ns,
+        cancel_tok: CancelToken { handle: child_h },
+        trace: parent.trace,
+        tenant_principal_hash: parent.tenant_principal_hash,
+        scope_epoch: _ctx_next_epoch(parent.scope_epoch),
+    };
+    Ok(CancelScope { child_ctx: child, stack_serial: serial, owned_cancel_handle: child_h })
+}
+
+pub fn ctx_cancel(parent: borrow Context): Result[CtxErr, CancelScope] {
+    ctx_with_cancel(parent)
+}
+
+// ---------- scope accessors, explicit trigger & closers ----------
+
+pub fn scope_ctx(s: borrow DeadlineScope): Context {
+    s.child_ctx
+}
+
+pub fn cancel_scope_ctx(s: borrow CancelScope): Context {
+    s.child_ctx
+}
+
+pub fn cancel_scope_trigger(s: borrow CancelScope) {
+    __rt_ctx_cancel_fire(s.owned_cancel_handle);
+}
+
+pub fn deadline_scope_close(own s: DeadlineScope): Result[CtxErr, Unit] {
+    let DeadlineScope { child_ctx, stack_serial, owned_cancel_handle } = s;
+    discard child_ctx;
+    __rt_ctx_scope_exit(stack_serial, owned_cancel_handle);
+    Ok({})
+}
+
+pub fn cancel_scope_close(own s: CancelScope): Result[CtxErr, Unit] {
+    let CancelScope { child_ctx, stack_serial, owned_cancel_handle } = s;
+    discard child_ctx;
+    __rt_ctx_scope_exit(stack_serial, owned_cancel_handle);
+    Ok({})
+}
+
+// ---------- non-suspending queries & metadata projections ----------
+
+pub fn ctx_check(ctx: borrow Context): Result[CtxErr, Unit] with Clock {
+    if ctx.cancel_tok.handle != 0 && __rt_ctx_cancel_is_fired(ctx.cancel_tok.handle) {
+        return Err(CtxErr::Canceled);
+    }
+    if ctx.deadline_ns > 0 && __rt_ctx_clock_ns() >= ctx.deadline_ns {
+        return Err(CtxErr::DeadlineExceeded);
+    }
+    Ok({})
+}
+
+pub fn ctx_is_done(ctx: borrow Context): Bool with Clock {
+    match ctx_check(ctx) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+pub fn ctx_was_canceled(): Bool {
+    __rt_ctx_was_canceled()
+}
+
+pub fn ctx_remaining_ms(ctx: borrow Context): Option[Int] with Clock {
+    if ctx.deadline_ns <= 0 { return None; }
+    let now = __rt_ctx_clock_ns();
+    if ctx.deadline_ns <= now { return Some(0); }
+    Some((ctx.deadline_ns - now) / 1000000)
+}
+
+pub fn ctx_deadline_ns(ctx: borrow Context): Int {
+    ctx.deadline_ns
+}
+
+pub fn ctx_tenant_hash(ctx: borrow Context): Int {
+    ctx.tenant_principal_hash
+}
+
+pub fn ctx_with_tenant_hash(parent: borrow Context, tenant_hash: Int): Context {
+    Context {
+        deadline_ns: parent.deadline_ns,
+        cancel_tok: parent.cancel_tok,
+        trace: parent.trace,
+        tenant_principal_hash: tenant_hash,
+        scope_epoch: parent.scope_epoch,
+    }
+}
+
+pub fn ctx_siphash(key0: Int, key1: Int, a: Int, b: Int): Int {
+    __rt_ctx_siphash(key0, key1, a, b)
+}
+
+pub fn ctx_trace(ctx: borrow Context): TraceCtx {
+    ctx.trace
+}
+
+pub fn ctx_with_trace(parent: borrow Context, trace: TraceCtx, tenant_hash: Int): Context {
+    Context {
+        deadline_ns: parent.deadline_ns,
+        cancel_tok: parent.cancel_tok,
+        trace: trace,
+        tenant_principal_hash: tenant_hash,
+        scope_epoch: parent.scope_epoch,
+    }
+}
+
+pub fn ctx_with_child_span(parent: borrow Context, new_span_id: Int): Context {
+    let tr = TraceCtx {
+        trace_hi: parent.trace.trace_hi,
+        trace_lo: parent.trace.trace_lo,
+        span_id: new_span_id,
+        apm_packed: parent.trace.apm_packed,
+    };
+    Context {
+        deadline_ns: parent.deadline_ns,
+        cancel_tok: parent.cancel_tok,
+        trace: tr,
+        tenant_principal_hash: parent.tenant_principal_hash,
+        scope_epoch: parent.scope_epoch,
+    }
+}
+
+// ---------- W3C traceparent & x-caiman-apm 0-alloc codecs + std/apm interop ----------
+
+pub fn trace_ctx_new(trace_hi: Int, trace_lo: Int, span_id: Int, apm_packed: Int): TraceCtx {
+    TraceCtx { trace_hi: trace_hi, trace_lo: trace_lo, span_id: span_id, apm_packed: apm_packed }
+}
+
+pub fn trace_ctx_trace_hi(t: borrow TraceCtx): Int { t.trace_hi }
+pub fn trace_ctx_trace_lo(t: borrow TraceCtx): Int { t.trace_lo }
+pub fn trace_ctx_span_id(t: borrow TraceCtx): Int { t.span_id }
+pub fn trace_ctx_flags(t: borrow TraceCtx): Int { t.apm_packed & 255 }
+pub fn trace_ctx_apm_packed(t: borrow TraceCtx): Int { t.apm_packed }
+
+pub fn ctx_parse_headers(parent: borrow Context, traceparent: borrow Bytes, x_caiman_apm: borrow Bytes, tenant_hash: Int): Context {
+    var tr = match _ctx_parse_tp(traceparent) {
+        Some(parsed) => parsed,
+        None => parent.trace,
+    };
+    let xn = bytes_len(x_caiman_apm);
+    if xn == 16 {
+        match _ctx_parse_hex(x_caiman_apm, 0, 16) {
+            Some(packed) => {
+                tr = TraceCtx {
+                    trace_hi: tr.trace_hi,
+                    trace_lo: tr.trace_lo,
+                    span_id: tr.span_id,
+                    apm_packed: (packed & (-256)) | (tr.apm_packed & 255),
+                };
+            },
+            None => {},
+        }
+    } else if xn == 2 {
+        match _ctx_parse_hex(x_caiman_apm, 0, 2) {
+            Some(flags) => {
+                tr = TraceCtx {
+                    trace_hi: tr.trace_hi,
+                    trace_lo: tr.trace_lo,
+                    span_id: tr.span_id,
+                    apm_packed: (tr.apm_packed & (-65281)) | ((flags & 255) << 8),
+                };
+            },
+            None => {},
+        }
+    }
+    let th = if tenant_hash != 0 { tenant_hash } else { parent.tenant_principal_hash };
+    Context {
+        deadline_ns: parent.deadline_ns,
+        cancel_tok: parent.cancel_tok,
+        trace: tr,
+        tenant_principal_hash: th,
+        scope_epoch: parent.scope_epoch,
+    }
+}
+
+pub fn ctx_format_traceparent(ctx: borrow Context, out: var Bytes): Bool {
+    let tr = ctx.trace;
+    if (tr.trace_hi == 0 && tr.trace_lo == 0) || tr.span_id == 0 { return false; }
+    if bytes_cap(out) - bytes_len(out) < 55 { return false; }
+    bytes_push_be(out, 3, 3158061); // "00-"
+    _ctx_push_hex(out, tr.trace_hi, 16);
+    _ctx_push_hex(out, tr.trace_lo, 16);
+    bytes_push_be(out, 1, 45);
+    _ctx_push_hex(out, tr.span_id, 16);
+    bytes_push_be(out, 1, 45);
+    _ctx_push_hex(out, tr.apm_packed & 255, 2);
+    true
+}
+
+pub fn ctx_format_x_caiman_apm(ctx: borrow Context, out: var Bytes): Bool {
+    if bytes_cap(out) - bytes_len(out) < 16 { return false; }
+    _ctx_push_hex(out, ctx.trace.apm_packed, 16);
+    true
+}

@@ -1,0 +1,976 @@
+// std/apm/apm.cm: nanosecond CLOCK_MONOTONIC & CPU-time spans, runtime_stat(0..6) alloc/byte/leak deltas,
+// W3C traceparent, deterministic OTLP-JSON & compact binary export, and sub-microsecond std/obs histogram updates.
+// allow: file_too_long reason="single-file std/apm package combining clock FFI, ring buffer, traceparent, OTLP-JSON, binary codec, and obs histogram"
+import std.data;
+import std.obs;
+
+static _APM_MAGIC: Int = 4707341573026607153;     // "APMREC01"
+static _APM_BIN_MAGIC: Int = 1095781698;          // "APMB"
+static _APM_HDR_BYTES: Int = 64;
+static _APM_SLOT_BYTES: Int = 512;
+static _APM_NAME_MAX: Int = 64;
+static _APM_TAGS_MAX: Int = 192;
+static _APM_DEF_TRACE_HI: Int = 5474458697274379686;  // 0x4bf92f3577b34da6
+static _APM_DEF_TRACE_LO: Int = 2580157723487323958;  // 0x23ce929d0e0e4736
+
+struct ApmRecorder {
+    cap_spans: Int,
+    total_started: Int,
+    total_finished: Int,
+    retained: Int,
+}
+
+struct ApmTraceparent {
+    trace_hi: Int,
+    trace_lo: Int,
+    span_id: Int,
+    flags: Int,
+}
+
+struct ApmSpanSummary {
+    handle: Int,
+    parent_handle: Int,
+    trace_hi: Int,
+    trace_lo: Int,
+    span_id: Int,
+    parent_span_id: Int,
+    flags: Int,
+    start_ns: Int,
+    end_ns: Int,
+    duration_ns: Int,
+    cpu_user_ns_delta: Int,
+    cpu_sys_ns_delta: Int,
+    allocs_delta: Int,
+    frees_delta: Int,
+    live_delta: Int,
+    bytes_new_delta: Int,
+    peak_live_bytes: Int,
+    peak_live_bytes_delta: Int,
+    bytes_copied_delta: Int,
+    bytes_zeroed_delta: Int,
+    tag_count: Int,
+    finished: Bool,
+}
+
+@foreign(lib: ApmClock, reason: "reads CLOCK_MONOTONIC into local struct timespec; keeps nothing", symbol: "cm_apm_now_ns")
+pub fn apm_now_ns(): Int with Foreign[ApmClock] {
+    1000
+}
+
+@foreign(lib: ApmClock, reason: "reads RUSAGE_SELF user time via getrusage; keeps nothing", symbol: "cm_apm_cpu_user_ns")
+pub fn apm_cpu_user_ns(): Int with Foreign[ApmClock] {
+    0
+}
+
+@foreign(lib: ApmClock, reason: "reads RUSAGE_SELF system time via getrusage; keeps nothing", symbol: "cm_apm_cpu_sys_ns")
+pub fn apm_cpu_sys_ns(): Int with Foreign[ApmClock] {
+    0
+}
+
+// ---------- internal byte & hex helpers (0 heap allocations) ----------
+
+fn _apm_rd(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _apm_wr(b: var Bytes, off: Int, val: Int) { bytes_put_be(b, off, 8, val); }
+fn _apm_u8(b: borrow Bytes, off: Int): Int { widen(bytes_get(b, off)) }
+fn _apm_slot_off(cap: Int, seq: Int): Int { _APM_HDR_BYTES + (seq % cap) * _APM_SLOT_BYTES }
+
+fn _apm_valid_rec(rec: borrow Bytes): Bool {
+    if bytes_len(rec) < _APM_HDR_BYTES { return false; }
+    if _apm_rd(rec, 0) != _APM_MAGIC { return false; }
+    let cap = _apm_rd(rec, 8);
+    cap >= 1 && cap <= 4096 && bytes_len(rec) >= _APM_HDR_BYTES + cap * _APM_SLOT_BYTES
+}
+
+fn _apm_hex_digit(v: Int): Int {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+fn _apm_parse_hex_nibble(c: Int): Int {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { -1 }
+}
+
+fn _apm_parse_hex_word(b: borrow Bytes, off: Int, digits: Int): Option[Int] {
+    var acc = 0;
+    var i = 0;
+    while i < digits {
+        let d = _apm_parse_hex_nibble(_apm_u8(b, off + i));
+        if d < 0 { return None; }
+        acc = (acc << 4) | d;
+        i = i + 1;
+    }
+    Some(acc)
+}
+
+fn _apm_push_hex_word(w: var Bytes, val: Int, digits: Int) {
+    var shift = (digits - 1) * 4;
+    while shift >= 0 {
+        bytes_push_be(w, 1, _apm_hex_digit((val >> shift) & 15));
+        shift = shift - 4;
+    }
+}
+
+fn _apm_push_int(w: var Bytes, n: Int) {
+    let at = bytes_len(w);
+    var i = 0;
+    while i < 21 {
+        bytes_push_be(w, 1, 0);
+        i = i + 1;
+    }
+    let end = bytes_put_text_int(w, at, n);
+    bytes_truncate(w, end);
+}
+
+fn _apm_gen_span_id(seq: Int): Int {
+    let mixed = ((seq + 1) * 2654435761) & 9223372036854775807;
+    if mixed == 0 { 1 } else { mixed }
+}
+
+// ---------- recorder & span lifecycle ----------
+
+pub fn apm_recorder_new(cap_spans: Int): Bytes {
+    var cap = cap_spans;
+    if cap < 1 { cap = 1; }
+    if cap > 4096 { cap = 4096; }
+    var rec = bytes_new(_APM_HDR_BYTES + cap * _APM_SLOT_BYTES);
+    _apm_wr(rec, 0, _APM_MAGIC);
+    _apm_wr(rec, 8, cap);
+    _apm_wr(rec, 16, 0);
+    _apm_wr(rec, 24, 0);
+    _apm_wr(rec, 32, _APM_DEF_TRACE_HI);
+    _apm_wr(rec, 40, _APM_DEF_TRACE_LO);
+    _apm_wr(rec, 48, 0);
+    _apm_wr(rec, 56, 1);
+    rec
+}
+
+pub fn apm_recorder_stats(rec: borrow Bytes): ApmRecorder {
+    if !_apm_valid_rec(rec) {
+        return ApmRecorder { cap_spans: 0, total_started: 0, total_finished: 0, retained: 0 };
+    }
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let fin = _apm_rd(rec, 24);
+    let ret = if total > cap { cap } else { total };
+    ApmRecorder { cap_spans: cap, total_started: total, total_finished: fin, retained: ret }
+}
+
+pub fn apm_recorder_set_trace(rec: var Bytes, tp: ApmTraceparent): Bool {
+    if !_apm_valid_rec(rec) { return false; }
+    if tp.trace_hi == 0 && tp.trace_lo == 0 { return false; }
+    if tp.flags < 0 || tp.flags > 255 { return false; }
+    _apm_wr(rec, 32, tp.trace_hi);
+    _apm_wr(rec, 40, tp.trace_lo);
+    _apm_wr(rec, 48, tp.span_id);
+    _apm_wr(rec, 56, tp.flags);
+    true
+}
+
+pub fn apm_span_count(rec: borrow Bytes): Int {
+    if !_apm_valid_rec(rec) { return 0; }
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    if total > cap { cap } else { total }
+}
+
+pub fn apm_span_total(rec: borrow Bytes): Int {
+    if !_apm_valid_rec(rec) { return 0; }
+    _apm_rd(rec, 16)
+}
+
+fn _apm_find_slot(rec: borrow Bytes, seq: Int): Int {
+    if seq < 0 || !_apm_valid_rec(rec) { return -1; }
+    let cap = _apm_rd(rec, 8);
+    let off = _apm_slot_off(cap, seq);
+    if _apm_rd(rec, off) != seq || _apm_rd(rec, off + 8) == 0 { return -1; }
+    off
+}
+
+fn _apm_init_slot(rec: var Bytes, parent_handle: Int, thi: Int, tlo: Int, psid: Int, fl: Int): Int {
+    let cap = _apm_rd(rec, 8);
+    let seq = _apm_rd(rec, 16);
+    _apm_wr(rec, 16, seq + 1);
+    let off = _apm_slot_off(cap, seq);
+    _apm_wr(rec, off, seq);
+    _apm_wr(rec, off + 8, 1);
+    _apm_wr(rec, off + 16, parent_handle);
+    _apm_wr(rec, off + 24, thi);
+    _apm_wr(rec, off + 32, tlo);
+    _apm_wr(rec, off + 40, _apm_gen_span_id(seq));
+    _apm_wr(rec, off + 48, psid);
+    _apm_wr(rec, off + 56, fl);
+    _apm_wr(rec, off + 224, 0);
+    _apm_wr(rec, off + 232, 0);
+    _apm_wr(rec, off + 240, 0);
+    seq
+}
+
+fn _apm_write_name(rec: var Bytes, seq: Int, name: borrow Bytes) {
+    let cap = _apm_rd(rec, 8);
+    let off = _apm_slot_off(cap, seq);
+    var n = bytes_len(name);
+    if n > _APM_NAME_MAX { n = _APM_NAME_MAX; }
+    _apm_wr(rec, off + 224, n);
+    if n > 0 { bytes_copy(rec, off + 256, name, 0, n); }
+}
+
+fn _apm_stamp_begin(rec: var Bytes, seq: Int) with Foreign[ApmClock], Clock {
+    let cap = _apm_rd(rec, 8);
+    let off = _apm_slot_off(cap, seq);
+    _apm_wr(rec, off + 112, runtime_stat(0));
+    _apm_wr(rec, off + 128, runtime_stat(1));
+    _apm_wr(rec, off + 144, runtime_stat(2));
+    _apm_wr(rec, off + 160, runtime_stat(3));
+    _apm_wr(rec, off + 176, runtime_stat(4));
+    _apm_wr(rec, off + 192, runtime_stat(5));
+    _apm_wr(rec, off + 208, runtime_stat(6));
+    _apm_wr(rec, off + 80, apm_cpu_user_ns());
+    _apm_wr(rec, off + 96, apm_cpu_sys_ns());
+    _apm_wr(rec, off + 64, apm_now_ns());
+}
+
+fn _apm_resolve_parent(rec: borrow Bytes, parent_handle: Int, use_tp: Bool, tp: ApmTraceparent): ApmTraceparent {
+    if use_tp { return tp; }
+    let poff = _apm_find_slot(rec, parent_handle);
+    if poff >= 0 {
+        return ApmTraceparent {
+            trace_hi: _apm_rd(rec, poff + 24),
+            trace_lo: _apm_rd(rec, poff + 32),
+            span_id: _apm_rd(rec, poff + 40),
+            flags: _apm_rd(rec, poff + 56),
+        };
+    }
+    ApmTraceparent {
+        trace_hi: _apm_rd(rec, 32),
+        trace_lo: _apm_rd(rec, 40),
+        span_id: _apm_rd(rec, 48),
+        flags: _apm_rd(rec, 56),
+    }
+}
+
+pub fn apm_span_begin(rec: var Bytes, parent_handle: Int, name: borrow Bytes): Int with Foreign[ApmClock], Clock {
+    if !_apm_valid_rec(rec) { return -1; }
+    let ctx = _apm_resolve_parent(rec, parent_handle, false, ApmTraceparent { trace_hi: 0, trace_lo: 0, span_id: 0, flags: 1 });
+    let ph = if _apm_find_slot(rec, parent_handle) >= 0 { parent_handle } else { -1 };
+    let seq = _apm_init_slot(rec, ph, ctx.trace_hi, ctx.trace_lo, ctx.span_id, ctx.flags);
+    _apm_write_name(rec, seq, name);
+    _apm_stamp_begin(rec, seq);
+    seq
+}
+
+pub fn apm_span_begin_str(rec: var Bytes, parent_handle: Int, name: Str): Int with Foreign[ApmClock], Clock {
+    if !_apm_valid_rec(rec) { return -1; }
+    let ctx = _apm_resolve_parent(rec, parent_handle, false, ApmTraceparent { trace_hi: 0, trace_lo: 0, span_id: 0, flags: 1 });
+    let ph = if _apm_find_slot(rec, parent_handle) >= 0 { parent_handle } else { -1 };
+    let seq = _apm_init_slot(rec, ph, ctx.trace_hi, ctx.trace_lo, ctx.span_id, ctx.flags);
+    {
+        let b = bytes_from_str(name);
+        _apm_write_name(rec, seq, b);
+    }
+    _apm_stamp_begin(rec, seq);
+    seq
+}
+
+pub fn apm_span_begin_trace(rec: var Bytes, tp: ApmTraceparent, name: borrow Bytes): Int with Foreign[ApmClock], Clock {
+    if !_apm_valid_rec(rec) { return -1; }
+    if (tp.trace_hi == 0 && tp.trace_lo == 0) || tp.span_id == 0 { return -1; }
+    let seq = _apm_init_slot(rec, -1, tp.trace_hi, tp.trace_lo, tp.span_id, tp.flags);
+    _apm_write_name(rec, seq, name);
+    _apm_stamp_begin(rec, seq);
+    seq
+}
+
+pub fn apm_span_tag_b(rec: var Bytes, span_handle: Int, key: borrow Bytes, val: borrow Bytes): Bool {
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 || _apm_rd(rec, off + 8) != 1 { return false; }
+    let kn = bytes_len(key);
+    let vn = bytes_len(val);
+    if kn < 1 || kn > 64 || vn > 128 { return false; }
+    let tlen = _apm_rd(rec, off + 232);
+    if tlen + 2 + kn + vn > _APM_TAGS_MAX { return false; }
+    let dst = off + 320 + tlen;
+    bytes_put_be(rec, dst, 1, kn);
+    bytes_put_be(rec, dst + 1, 1, vn);
+    bytes_copy(rec, dst + 2, key, 0, kn);
+    if vn > 0 { bytes_copy(rec, dst + 2 + kn, val, 0, vn); }
+    let tcnt = _apm_rd(rec, off + 240);
+    _apm_wr(rec, off + 232, tlen + 2 + kn + vn);
+    _apm_wr(rec, off + 240, tcnt + 1);
+    true
+}
+
+pub fn apm_span_tag_str(rec: var Bytes, span_handle: Int, key: Str, val: Str): Bool {
+    let kb = bytes_from_str(key);
+    let vb = bytes_from_str(val);
+    apm_span_tag_b(rec, span_handle, kb, vb)
+}
+
+pub fn apm_span_end(rec: var Bytes, span_handle: Int): Bool with Foreign[ApmClock], Clock {
+    let t_ns = apm_now_ns();
+    let u_ns = apm_cpu_user_ns();
+    let s_ns = apm_cpu_sys_ns();
+    let r0 = runtime_stat(0);
+    let r1 = runtime_stat(1);
+    let r2 = runtime_stat(2);
+    let r3 = runtime_stat(3);
+    let r4 = runtime_stat(4);
+    let r5 = runtime_stat(5);
+    let r6 = runtime_stat(6);
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 || _apm_rd(rec, off + 8) != 1 { return false; }
+    _apm_wr(rec, off + 72, t_ns);
+    _apm_wr(rec, off + 88, u_ns);
+    _apm_wr(rec, off + 104, s_ns);
+    _apm_wr(rec, off + 120, r0);
+    _apm_wr(rec, off + 136, r1);
+    _apm_wr(rec, off + 152, r2);
+    _apm_wr(rec, off + 168, r3);
+    _apm_wr(rec, off + 184, r4);
+    _apm_wr(rec, off + 200, r5);
+    _apm_wr(rec, off + 216, r6);
+    let tfin = _apm_rd(rec, 24);
+    _apm_wr(rec, off + 8, 2);
+    _apm_wr(rec, 24, tfin + 1);
+    true
+}
+
+fn _apm_summary_at_off(rec: borrow Bytes, off: Int): ApmSpanSummary {
+    let st = _apm_rd(rec, off + 8);
+    let s_ns = _apm_rd(rec, off + 64);
+    let e_ns = _apm_rd(rec, off + 72);
+    let dur = if st == 2 && e_ns >= s_ns { e_ns - s_ns } else { 0 };
+    let cu0 = _apm_rd(rec, off + 80);
+    let cu1 = _apm_rd(rec, off + 88);
+    let cs0 = _apm_rd(rec, off + 96);
+    let cs1 = _apm_rd(rec, off + 104);
+    let p0 = _apm_rd(rec, off + 176);
+    let p1 = _apm_rd(rec, off + 184);
+    ApmSpanSummary {
+        handle: _apm_rd(rec, off),
+        parent_handle: _apm_rd(rec, off + 16),
+        trace_hi: _apm_rd(rec, off + 24),
+        trace_lo: _apm_rd(rec, off + 32),
+        span_id: _apm_rd(rec, off + 40),
+        parent_span_id: _apm_rd(rec, off + 48),
+        flags: _apm_rd(rec, off + 56),
+        start_ns: s_ns,
+        end_ns: e_ns,
+        duration_ns: dur,
+        cpu_user_ns_delta: if st == 2 && cu1 >= cu0 { cu1 - cu0 } else { 0 },
+        cpu_sys_ns_delta: if st == 2 && cs1 >= cs0 { cs1 - cs0 } else { 0 },
+        allocs_delta: if st == 2 { _apm_rd(rec, off + 120) - _apm_rd(rec, off + 112) } else { 0 },
+        frees_delta: if st == 2 { _apm_rd(rec, off + 136) - _apm_rd(rec, off + 128) } else { 0 },
+        live_delta: if st == 2 { _apm_rd(rec, off + 152) - _apm_rd(rec, off + 144) } else { 0 },
+        bytes_new_delta: if st == 2 { _apm_rd(rec, off + 168) - _apm_rd(rec, off + 160) } else { 0 },
+        peak_live_bytes: if st == 2 { p1 } else { 0 },
+        peak_live_bytes_delta: if st == 2 && p1 >= p0 { p1 - p0 } else { 0 },
+        bytes_copied_delta: if st == 2 { _apm_rd(rec, off + 200) - _apm_rd(rec, off + 192) } else { 0 },
+        bytes_zeroed_delta: if st == 2 { _apm_rd(rec, off + 216) - _apm_rd(rec, off + 208) } else { 0 },
+        tag_count: _apm_rd(rec, off + 240),
+        finished: st == 2,
+    }
+}
+
+pub fn apm_span_summary(rec: borrow Bytes, span_handle: Int): Option[ApmSpanSummary] {
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 { None } else { Some(_apm_summary_at_off(rec, off)) }
+}
+
+pub fn apm_span_at(rec: borrow Bytes, idx: Int): Option[ApmSpanSummary] {
+    if idx < 0 || !_apm_valid_rec(rec) { return None; }
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let ret = if total > cap { cap } else { total };
+    if idx >= ret { return None; }
+    let first = if total > cap { total - cap } else { 0 };
+    apm_span_summary(rec, first + idx)
+}
+
+pub fn apm_span_name_into(out: var Bytes, rec: borrow Bytes, span_handle: Int): Bool {
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 { return false; }
+    let n = _apm_rd(rec, off + 224);
+    if bytes_cap(out) < n { return false; }
+    bytes_clear(out);
+    if n > 0 { bytes_push_copy(out, rec, off + 256, n); }
+    true
+}
+
+pub fn apm_span_name(rec: borrow Bytes, span_handle: Int): Str {
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 { return ""; }
+    let n = _apm_rd(rec, off + 224);
+    match str_from_bytes(slice(rec, off + 256, n)) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}
+
+pub fn apm_span_traceparent(rec: borrow Bytes, span_handle: Int): Option[ApmTraceparent] {
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 { return None; }
+    Some(ApmTraceparent {
+        trace_hi: _apm_rd(rec, off + 24),
+        trace_lo: _apm_rd(rec, off + 32),
+        span_id: _apm_rd(rec, off + 40),
+        flags: _apm_rd(rec, off + 56),
+    })
+}
+
+// ---------- W3C traceparent (00-<32hex>-<16hex>-<2hex>) ----------
+
+pub fn apm_parse_traceparent(raw: borrow Bytes): Option[ApmTraceparent] {
+    if bytes_len(raw) != 55 { return None; }
+    if _apm_u8(raw, 0) != 48 || _apm_u8(raw, 1) != 48 { return None; }
+    if _apm_u8(raw, 2) != 45 || _apm_u8(raw, 35) != 45 || _apm_u8(raw, 52) != 45 { return None; }
+    let thi = match _apm_parse_hex_word(raw, 3, 16) { Some(v) => v, None => { return None; } };
+    let tlo = match _apm_parse_hex_word(raw, 19, 16) { Some(v) => v, None => { return None; } };
+    let sid = match _apm_parse_hex_word(raw, 36, 16) { Some(v) => v, None => { return None; } };
+    let fl = match _apm_parse_hex_word(raw, 53, 2) { Some(v) => v, None => { return None; } };
+    if (thi == 0 && tlo == 0) || sid == 0 { return None; }
+    Some(ApmTraceparent { trace_hi: thi, trace_lo: tlo, span_id: sid, flags: fl })
+}
+
+pub fn apm_parse_traceparent_str(s: Str): Option[ApmTraceparent] {
+    apm_parse_traceparent(bytes_from_str(s))
+}
+
+pub fn apm_format_traceparent(out: var Bytes, tp: ApmTraceparent): Bool {
+    if (tp.trace_hi == 0 && tp.trace_lo == 0) || tp.span_id == 0 { return false; }
+    if tp.flags < 0 || tp.flags > 255 { return false; }
+    if bytes_cap(out) - bytes_len(out) < 55 { return false; }
+    bytes_push_be(out, 3, 3158061);  // "00-"
+    _apm_push_hex_word(out, tp.trace_hi, 16);
+    _apm_push_hex_word(out, tp.trace_lo, 16);
+    bytes_push_be(out, 1, 45);
+    _apm_push_hex_word(out, tp.span_id, 16);
+    bytes_push_be(out, 1, 45);
+    _apm_push_hex_word(out, tp.flags, 2);
+    true
+}
+
+pub fn apm_format_traceparent_str(tp: ApmTraceparent): Str {
+    var b = bytes_with_cap(56);
+    if !apm_format_traceparent(b, tp) { return ""; }
+    match str_from_bytes(b) { Ok(s) => s, Err(_) => "" }
+}
+
+// ---------- zero-alloc OTLP-JSON line export ----------
+
+fn _apm_w_json_slice(w: var Bytes, src: borrow Bytes, off: Int, n: Int) {
+    bytes_push_be(w, 1, 34);
+    var i = 0;
+    while i < n {
+        let c = _apm_u8(src, off + i);
+        if c == 34 || c == 92 {
+            bytes_push_be(w, 1, 92);
+            bytes_push_be(w, 1, c);
+        } else if c == 10 { bytes_push_be(w, 2, 23662); }
+        else if c == 13 { bytes_push_be(w, 2, 23666); }
+        else if c == 9 { bytes_push_be(w, 2, 23668); }
+        else if c < 32 {
+            bytes_push_be(w, 4, 1551175728);  // "\u00"
+            bytes_push_be(w, 1, _apm_hex_digit(c >> 4));
+            bytes_push_be(w, 1, _apm_hex_digit(c & 15));
+        } else {
+            bytes_push_be(w, 1, c);
+        }
+        i = i + 1;
+    }
+    bytes_push_be(w, 1, 34);
+}
+
+fn _apm_j_hdr(w: var Bytes) {
+    bytes_push_be(w, 8, 8872779995927246194);
+    bytes_push_be(w, 8, 7162222524538712866);
+    bytes_push_be(w, 8, 4205090064958845807);
+    bytes_push_be(w, 8, 8462935935799687970);
+    bytes_push_be(w, 8, 7022365753720599924);
+    bytes_push_be(w, 8, 7310224254188748076);
+    bytes_push_be(w, 8, 2482437149889483632);
+    bytes_push_be(w, 8, 7020675459962338082);
+    bytes_push_be(w, 8, 8314611865579829883);
+    bytes_push_be(w, 8, 2481027567203793442);
+    bytes_push_be(w, 8, 7161120801002761825);
+    bytes_push_be(w, 8, 8101169225716102000);
+    bytes_push_be(w, 6, 107127005919835);
+}
+
+fn _apm_j_kv_int(w: var Bytes, k1: Int, k2: Int, k3_len: Int, k3: Int, val: Int) {
+    bytes_push_be(w, 7, 34659266794693178);
+    bytes_push_be(w, 8, k1);
+    bytes_push_be(w, 8, k2);
+    if k3_len > 0 { bytes_push_be(w, k3_len, k3); }
+    bytes_push_be(w, 8, 3180234447680529698);
+    bytes_push_be(w, 8, 4213999712555259489);
+    bytes_push_be(w, 6, 119251463715362);
+    _apm_push_int(w, val);
+    bytes_push_be(w, 3, 2260349);
+}
+
+fn _apm_j_span_tags(w: var Bytes, rec: borrow Bytes, off: Int): Bool {
+    let tlen = _apm_rd(rec, off + 232);
+    var p = 0;
+    var any = false;
+    while p + 2 <= tlen {
+        let kn = _apm_u8(rec, off + 320 + p);
+        let vn = _apm_u8(rec, off + 320 + p + 1);
+        if p + 2 + kn + vn > tlen { return any; }
+        if any { bytes_push_be(w, 1, 44); }
+        bytes_push_be(w, 7, 34659266794693178);
+        _apm_w_json_slice(w, rec, off + 320 + p + 2, kn);
+        bytes_push_be(w, 8, 3180234447680529698);
+        bytes_push_be(w, 8, 4213999755605469550);
+        bytes_push_be(w, 8, 7446246152357618234);
+        _apm_w_json_slice(w, rec, off + 320 + p + 2 + kn, vn);
+        bytes_push_be(w, 2, 32125);
+        any = true;
+        p = p + 2 + kn + vn;
+    }
+    any
+}
+
+fn _apm_j_span(w: var Bytes, rec: borrow Bytes, off: Int) {
+    let s = _apm_summary_at_off(rec, off);
+    bytes_push_be(w, 8, 8872782250482296137);
+    bytes_push_be(w, 4, 1679964706);
+    _apm_push_hex_word(w, s.trace_hi, 16);
+    _apm_push_hex_word(w, s.trace_lo, 16);
+    bytes_push_be(w, 8, 2462380975466835529);
+    bytes_push_be(w, 4, 1679964706);
+    _apm_push_hex_word(w, s.span_id, 16);
+    if s.parent_span_id != 0 {
+        bytes_push_be(w, 8, 2462380962331387246);
+        bytes_push_be(w, 8, 8382166895231067170);
+        bytes_push_be(w, 2, 14882);
+        _apm_push_hex_word(w, s.parent_span_id, 16);
+    }
+    bytes_push_be(w, 8, 2462380953741124898);
+    bytes_push_be(w, 1, 58);
+    _apm_w_json_slice(w, rec, off + 256, _apm_rd(rec, off + 224));
+    bytes_push_be(w, 8, 3180222387444785722);
+    bytes_push_be(w, 8, 3543244886102864500);
+    bytes_push_be(w, 8, 6082513053732989304);
+    bytes_push_be(w, 7, 22062175122242082);
+    _apm_push_int(w, s.start_ns);
+    bytes_push_be(w, 8, 2462380915303928937);
+    bytes_push_be(w, 8, 7882800655486176865);
+    bytes_push_be(w, 5, 474310916642);
+    _apm_push_int(w, s.end_ns);
+    bytes_push_be(w, 8, 2462380898225779305);
+    bytes_push_be(w, 8, 7094704767064226395);
+    if _apm_j_span_tags(w, rec, off) { bytes_push_be(w, 1, 44); }
+    _apm_j_kv_int(w, 2477384884262565234, 7022353646291480179, 1, 34, s.duration_ns);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884262498421, 6878530885426048627, 1, 34, s.cpu_user_ns_delta);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884262498421, 6877974592354153250, 0, 0, s.cpu_sys_ns_delta);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884262366316, 8026385814447811700, 2, 24866, s.allocs_delta);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884262695525, 7310291504955421793, 1, 34, s.frees_delta);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884263086454, 7304667507392274722, 0, 0, s.live_delta);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884262435188, 7310291547905810276, 5, 435611263266, s.bytes_new_delta);
+    bytes_push_be(w, 1, 44);
+    _apm_j_kv_int(w, 2477384884263347553, 7737021885059522402, 5, 521643848482, s.peak_live_bytes);
+    bytes_push_be(w, 8, 6713779023771694197);
+    bytes_push_be(w, 8, 8296257764102205284);
+    bytes_push_be(w, 6, 111197679615357);
+}
+
+pub fn apm_otlp_json_room(rec: borrow Bytes): Int {
+    if !_apm_valid_rec(rec) { return 128; }
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let first = if total > cap { total - cap } else { 0 };
+    var room = 160;
+    var seq = first;
+    while seq < total {
+        let off = _apm_slot_off(cap, seq);
+        if _apm_rd(rec, off) == seq && _apm_rd(rec, off + 8) == 2 {
+            room = room + 820 + _apm_rd(rec, off + 224) * 6 + _apm_rd(rec, off + 232) * 6 + _apm_rd(rec, off + 240) * 40;
+        }
+        seq = seq + 1;
+    }
+    room
+}
+
+pub fn apm_export_otlp_json(out: var Bytes, rec: borrow Bytes): Bool {
+    if !_apm_valid_rec(rec) || bytes_cap(out) < apm_otlp_json_room(rec) { return false; }
+    bytes_clear(out);
+    _apm_j_hdr(out);
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let first = if total > cap { total - cap } else { 0 };
+    var seq = first;
+    var first_span = true;
+    while seq < total {
+        let off = _apm_slot_off(cap, seq);
+        if _apm_rd(rec, off) == seq && _apm_rd(rec, off + 8) == 2 {
+            if !first_span { bytes_push_be(out, 1, 44); }
+            _apm_j_span(out, rec, off);
+            first_span = false;
+        }
+        seq = seq + 1;
+    }
+    bytes_push_be(out, 6, 102793020792189);
+    true
+}
+
+// ---------- compact binary span summary encode / decode ----------
+
+pub fn apm_binary_room(rec: borrow Bytes): Int {
+    if !_apm_valid_rec(rec) { return 12; }
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let first = if total > cap { total - cap } else { 0 };
+    var room = 12;
+    var seq = first;
+    while seq < total {
+        let off = _apm_slot_off(cap, seq);
+        if _apm_rd(rec, off) == seq && _apm_rd(rec, off + 8) == 2 {
+            room = room + 160 + _apm_rd(rec, off + 224) + _apm_rd(rec, off + 232);
+        }
+        seq = seq + 1;
+    }
+    room
+}
+
+fn _apm_bin_push_span(out: var Bytes, rec: borrow Bytes, off: Int) {
+    let s = _apm_summary_at_off(rec, off);
+    bytes_push_be(out, 8, s.trace_hi);
+    bytes_push_be(out, 8, s.trace_lo);
+    bytes_push_be(out, 8, s.span_id);
+    bytes_push_be(out, 8, s.parent_span_id);
+    bytes_push_be(out, 8, s.flags);
+    bytes_push_be(out, 8, s.start_ns);
+    bytes_push_be(out, 8, s.end_ns);
+    bytes_push_be(out, 8, _apm_rd(rec, off + 80));
+    bytes_push_be(out, 8, _apm_rd(rec, off + 88));
+    bytes_push_be(out, 8, _apm_rd(rec, off + 96));
+    bytes_push_be(out, 8, _apm_rd(rec, off + 104));
+    bytes_push_be(out, 8, s.allocs_delta);
+    bytes_push_be(out, 8, s.frees_delta);
+    bytes_push_be(out, 8, s.live_delta);
+    bytes_push_be(out, 8, s.bytes_new_delta);
+    bytes_push_be(out, 8, s.peak_live_bytes);
+    bytes_push_be(out, 8, s.peak_live_bytes_delta);
+    bytes_push_be(out, 8, s.bytes_copied_delta);
+    bytes_push_be(out, 8, s.bytes_zeroed_delta);
+    let nl = _apm_rd(rec, off + 224);
+    let tl = _apm_rd(rec, off + 232);
+    bytes_push_be(out, 2, nl);
+    bytes_push_be(out, 2, tl);
+    bytes_push_be(out, 2, s.tag_count);
+    bytes_push_be(out, 2, 0);
+    if nl > 0 { bytes_push_copy(out, rec, off + 256, nl); }
+    if tl > 0 { bytes_push_copy(out, rec, off + 320, tl); }
+}
+
+pub fn apm_export_binary(out: var Bytes, rec: borrow Bytes): Bool {
+    if !_apm_valid_rec(rec) || bytes_cap(out) < apm_binary_room(rec) { return false; }
+    bytes_clear(out);
+    bytes_push_be(out, 4, _APM_BIN_MAGIC);
+    bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 4, 0);
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let first = if total > cap { total - cap } else { 0 };
+    var count = 0;
+    var seq = first;
+    while seq < total {
+        let off = _apm_slot_off(cap, seq);
+        if _apm_rd(rec, off) == seq && _apm_rd(rec, off + 8) == 2 {
+            _apm_bin_push_span(out, rec, off);
+            count = count + 1;
+        }
+        seq = seq + 1;
+    }
+    bytes_put_be(out, 8, 4, count);
+    true
+}
+
+fn _apm_bin_tags_ok(buf: borrow Bytes, off: Int, tl: Int): Bool {
+    var p = 0;
+    while p < tl {
+        if p + 2 > tl { return false; }
+        let kn = _apm_u8(buf, off + p);
+        let vn = _apm_u8(buf, off + p + 1);
+        if kn < 1 || kn > 64 || vn > 128 || p + 2 + kn + vn > tl { return false; }
+        p = p + 2 + kn + vn;
+    }
+    p == tl
+}
+
+fn _apm_bin_load_slot(rec: var Bytes, buf: borrow Bytes, pos: Int, nl: Int, tl: Int) {
+    let seq = _apm_init_slot(rec, -1, _apm_rd(buf, pos), _apm_rd(buf, pos + 8), _apm_rd(buf, pos + 24), _apm_rd(buf, pos + 32));
+    let off = _apm_slot_off(_apm_rd(rec, 8), seq);
+    _apm_wr(rec, off + 40, _apm_rd(buf, pos + 16));
+    _apm_wr(rec, off + 64, _apm_rd(buf, pos + 40));
+    _apm_wr(rec, off + 72, _apm_rd(buf, pos + 48));
+    _apm_wr(rec, off + 80, _apm_rd(buf, pos + 56));
+    _apm_wr(rec, off + 88, _apm_rd(buf, pos + 64));
+    _apm_wr(rec, off + 96, _apm_rd(buf, pos + 72));
+    _apm_wr(rec, off + 104, _apm_rd(buf, pos + 80));
+    _apm_wr(rec, off + 112, 0);
+    _apm_wr(rec, off + 120, _apm_rd(buf, pos + 88));
+    _apm_wr(rec, off + 128, 0);
+    _apm_wr(rec, off + 136, _apm_rd(buf, pos + 96));
+    _apm_wr(rec, off + 144, 0);
+    _apm_wr(rec, off + 152, _apm_rd(buf, pos + 104));
+    _apm_wr(rec, off + 160, 0);
+    _apm_wr(rec, off + 168, _apm_rd(buf, pos + 112));
+    _apm_wr(rec, off + 176, _apm_rd(buf, pos + 120) - _apm_rd(buf, pos + 128));
+    _apm_wr(rec, off + 184, _apm_rd(buf, pos + 120));
+    _apm_wr(rec, off + 192, 0);
+    _apm_wr(rec, off + 200, _apm_rd(buf, pos + 136));
+    _apm_wr(rec, off + 208, 0);
+    _apm_wr(rec, off + 216, _apm_rd(buf, pos + 144));
+    _apm_wr(rec, off + 224, nl);
+    _apm_wr(rec, off + 232, tl);
+    _apm_wr(rec, off + 240, widen(bytes_get_u16(buf, pos + 156)));
+    if nl > 0 { bytes_copy(rec, off + 256, buf, pos + 160, nl); }
+    if tl > 0 { bytes_copy(rec, off + 320, buf, pos + 160 + nl, tl); }
+    let tfin = _apm_rd(rec, 24);
+    _apm_wr(rec, off + 8, 2);
+    _apm_wr(rec, 24, tfin + 1);
+}
+
+fn _apm_bin_validate(buf: borrow Bytes): Int {
+    let n = bytes_len(buf);
+    if n < 12 { return -1; }
+    if bytes_get_be(buf, 0, 4) != _APM_BIN_MAGIC || bytes_get_be(buf, 4, 4) != 1 { return -1; }
+    let count = bytes_get_be(buf, 8, 4);
+    var pos = 12;
+    var i = 0;
+    while i < count {
+        if pos + 160 > n { return -1; }
+        let nl = widen(bytes_get_u16(buf, pos + 152));
+        let tl = widen(bytes_get_u16(buf, pos + 154));
+        if nl > _APM_NAME_MAX || tl > _APM_TAGS_MAX || pos + 160 + nl + tl > n { return -1; }
+        if !_apm_bin_tags_ok(buf, pos + 160 + nl, tl) { return -1; }
+        pos = pos + 160 + nl + tl;
+        i = i + 1;
+    }
+    if pos == n { count } else { -1 }
+}
+
+pub fn apm_import_binary(buf: borrow Bytes, dst_rec: var Bytes): Int {
+    if !_apm_valid_rec(dst_rec) { return -1; }
+    let count = _apm_bin_validate(buf);
+    if count < 0 { return -1; }
+    var pos = 12;
+    var i = 0;
+    while i < count {
+        let nl = widen(bytes_get_u16(buf, pos + 152));
+        let tl = widen(bytes_get_u16(buf, pos + 154));
+        _apm_bin_load_slot(dst_rec, buf, pos, nl, tl);
+        pos = pos + 160 + nl + tl;
+        i = i + 1;
+    }
+    count
+}
+
+pub fn apm_import_binary_summary(buf: borrow Bytes, span_idx: Int): Option[ApmSpanSummary] {
+    let count = _apm_bin_validate(buf);
+    if count < 0 || span_idx < 0 || span_idx >= count { return None; }
+    var pos = 12;
+    var i = 0;
+    while i < span_idx {
+        pos = pos + 160 + widen(bytes_get_u16(buf, pos + 152)) + widen(bytes_get_u16(buf, pos + 154));
+        i = i + 1;
+    }
+    let s0 = _apm_rd(buf, pos + 40);
+    let e0 = _apm_rd(buf, pos + 48);
+    let cu0 = _apm_rd(buf, pos + 56);
+    let cu1 = _apm_rd(buf, pos + 64);
+    let cs0 = _apm_rd(buf, pos + 72);
+    let cs1 = _apm_rd(buf, pos + 80);
+    Some(ApmSpanSummary {
+        handle: span_idx,
+        parent_handle: -1,
+        trace_hi: _apm_rd(buf, pos),
+        trace_lo: _apm_rd(buf, pos + 8),
+        span_id: _apm_rd(buf, pos + 16),
+        parent_span_id: _apm_rd(buf, pos + 24),
+        flags: _apm_rd(buf, pos + 32),
+        start_ns: s0,
+        end_ns: e0,
+        duration_ns: if e0 >= s0 { e0 - s0 } else { 0 },
+        cpu_user_ns_delta: if cu1 >= cu0 { cu1 - cu0 } else { 0 },
+        cpu_sys_ns_delta: if cs1 >= cs0 { cs1 - cs0 } else { 0 },
+        allocs_delta: _apm_rd(buf, pos + 88),
+        frees_delta: _apm_rd(buf, pos + 96),
+        live_delta: _apm_rd(buf, pos + 104),
+        bytes_new_delta: _apm_rd(buf, pos + 112),
+        peak_live_bytes: _apm_rd(buf, pos + 120),
+        peak_live_bytes_delta: _apm_rd(buf, pos + 128),
+        bytes_copied_delta: _apm_rd(buf, pos + 136),
+        bytes_zeroed_delta: _apm_rd(buf, pos + 144),
+        tag_count: widen(bytes_get_u16(buf, pos + 156)),
+        finished: true,
+    })
+}
+
+// ---------- sub-microsecond (ns/us) histogram integration with std/obs ----------
+
+pub fn apm_obs_bounds_ns(): Bytes {
+    var v = vi_new(16);
+    discard vi_push(v, 100);
+    discard vi_push(v, 250);
+    discard vi_push(v, 500);
+    discard vi_push(v, 1000);
+    discard vi_push(v, 2500);
+    discard vi_push(v, 5000);
+    discard vi_push(v, 10000);
+    discard vi_push(v, 25000);
+    discard vi_push(v, 50000);
+    discard vi_push(v, 100000);
+    discard vi_push(v, 250000);
+    discard vi_push(v, 500000);
+    discard vi_push(v, 1000000);
+    discard vi_push(v, 5000000);
+    discard vi_push(v, 10000000);
+    discard vi_push(v, 100000000);
+    v
+}
+
+pub fn apm_record_obs_ns(reg: var Bytes, hist_id: Int, rec: borrow Bytes, span_handle: Int): Bool {
+    let off = _apm_find_slot(rec, span_handle);
+    if off < 0 || _apm_rd(rec, off + 8) != 2 { return false; }
+    let s = _apm_rd(rec, off + 64);
+    let e = _apm_rd(rec, off + 72);
+    let dur = if e >= s { e - s } else { 0 };
+    obs_observe(reg, hist_id, dur);
+    true
+}
+
+pub fn apm_record_all_obs_ns(reg: var Bytes, hist_id: Int, rec: borrow Bytes): Int {
+    if !_apm_valid_rec(rec) { return 0; }
+    let cap = _apm_rd(rec, 8);
+    let total = _apm_rd(rec, 16);
+    let first = if total > cap { total - cap } else { 0 };
+    var n = 0;
+    var seq = first;
+    while seq < total {
+        let off = _apm_slot_off(cap, seq);
+        if _apm_rd(rec, off) == seq && _apm_rd(rec, off + 8) == 2 {
+            let s = _apm_rd(rec, off + 64);
+            let e = _apm_rd(rec, off + 72);
+            obs_observe(reg, hist_id, if e >= s { e - s } else { 0 });
+            n = n + 1;
+        }
+        seq = seq + 1;
+    }
+    n
+}
+
+// ---------- unit tests (interp + c, and c-only runtime_stat checks) ----------
+
+test "clock wrappers return non-negative values" {
+    let t1 = apm_now_ns();
+    let t2 = apm_now_ns();
+    let cu = apm_cpu_user_ns();
+    let cs = apm_cpu_sys_ns();
+    check t1 >= 0;
+    check t2 >= t1;
+    check cu >= 0;
+    check cs >= 0;
+}
+
+test "W3C traceparent parse and format round-trip and validation" {
+    let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    match apm_parse_traceparent_str(raw) {
+        Some(tp) => {
+            check tp.flags == 1;
+            check apm_format_traceparent_str(tp) == raw;
+        },
+        None => { check false; },
+    }
+    // High bit set in trace_hi, trace_lo, span_id
+    let hi = "00-ffffffffffffffffffffffffffffffff-8000000000000001-ff";
+    match apm_parse_traceparent_str(hi) {
+        Some(tp2) => {
+            check tp2.flags == 255;
+            check apm_format_traceparent_str(tp2) == hi;
+        },
+        None => { check false; },
+    }
+    check apm_parse_traceparent_str("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is None;
+    check apm_parse_traceparent_str("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is None;
+    check apm_parse_traceparent_str("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is None;
+    check apm_parse_traceparent_str("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is None;
+    check apm_parse_traceparent_str("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01") is None;
+    check apm_parse_traceparent_str("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1") is None;
+}
+
+test "ring buffer wraps cleanly without losing valid latest spans" {
+    var rec = apm_recorder_new(2);
+    let s0 = apm_span_begin_str(rec, -1, "s0");
+    check apm_span_end(rec, s0);
+    let s1 = apm_span_begin_str(rec, -1, "s1");
+    check apm_span_end(rec, s1);
+    let s2 = apm_span_begin_str(rec, s1, "s2");
+    check apm_span_end(rec, s2);
+    check apm_span_count(rec) == 2;
+    check apm_span_total(rec) == 3;
+    check apm_span_summary(rec, s0) is None;
+    check apm_span_summary(rec, s1) is Some(_);
+    check apm_span_summary(rec, s2) is Some(_);
+    check apm_span_name(rec, s2) == "s2";
+}
+
+test "nested spans, OTLP-JSON, binary round-trip, and std/obs ns histogram" {
+    var rec = apm_recorder_new(4);
+    let root = apm_span_begin_str(rec, -1, "root");
+    check apm_span_tag_str(rec, root, "env", "prod");
+    let child = apm_span_begin_str(rec, root, "child");
+    check apm_span_end(rec, child);
+    check apm_span_end(rec, root);
+
+    var j1 = bytes_with_cap(4096);
+    check apm_export_otlp_json(j1, rec);
+    var bin = bytes_with_cap(2048);
+    check apm_export_binary(bin, rec);
+    var rec2 = apm_recorder_new(4);
+    check apm_import_binary(bin, rec2) == 2;
+    var j2 = bytes_with_cap(4096);
+    check apm_export_otlp_json(j2, rec2);
+    check j1 == j2;
+
+    match apm_import_binary_summary(bin, 1) {
+        Some(sum) => { check sum.finished && sum.duration_ns >= 0; },
+        None => { check false; },
+    }
+    var truncated = bytes_with_cap(16);
+    bytes_push_copy(truncated, bin, 0, 10);
+    check apm_import_binary(truncated, rec2) == -1;
+
+    var obs = obs_reg_new(4);
+    let hid = obs_histogram(obs, "span_ns", apm_obs_bounds_ns());
+    check apm_record_all_obs_ns(obs, hid, rec) == 2;
+    check obs_hist_count(obs, hid) == 2;
+}
+
+// expect: engine c
+test "C engine span detects live allocation and transient alloc deltas" {
+    var rec = apm_recorder_new(4);
+    let span_name = bytes_from_str("alloc");
+    let s = apm_span_begin(rec, -1, span_name);
+    let buf = bytes_new(128);
+    check bytes_len(buf) == 128;
+    check apm_span_end(rec, s);
+    match apm_span_summary(rec, s) {
+        Some(sum) => {
+            check sum.live_delta > 0;
+            check sum.bytes_new_delta > 0;
+            check sum.allocs_delta > 0;
+            check sum.peak_live_bytes > 0;
+            check sum.duration_ns >= 0;
+        },
+        None => { check false; },
+    }
+}

@@ -1,0 +1,113 @@
+// Lane 335 (DECISIONS 117.335), check C4: 5,000 sessions opened, handshaken in process and closed leave the peak memory of the
+// process (VmHWM in /proc/self/status) within 2 MiB of its value after 500 sessions. No socket. The numbers are printed in kB.
+import std.tls.tls;
+
+fn ctx_id(r: Result[TlsError, Int]): Int {
+    match r {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+}
+
+fn move_some(from: borrow TlsSession, to: borrow TlsSession, buf: var Bytes): Int with Foreign[Tls] {
+    let n = tls_mem_out(from, buf, 16384);
+    if n > 0 {
+        discard tls_mem_feed(to, buf, 0, n);
+    }
+    n
+}
+
+// One full handshake and one message each way; true when all of it worked.
+fn cycle(srv: Int, cli: Int, buf: var Bytes, rb: var Bytes, msg: borrow Bytes): Bool with Foreign[Tls] {
+    var ok = false;
+    match tls_session_new(cli, "localhost") {
+        Some(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    var cd = false;
+                    var sd = false;
+                    var round = 0;
+                    while round < 20 && !(cd && sd) {
+                        if !cd {
+                            match tls_mem_handshake(c, false) { Ok(d) => { cd = d; }, Err(_) => { round = 99; }, }
+                        }
+                        if !sd {
+                            match tls_mem_handshake(s, false) { Ok(d) => { sd = d; }, Err(_) => { round = 99; }, }
+                        }
+                        discard move_some(c, s, buf);
+                        discard move_some(s, c, buf);
+                        round = round + 1;
+                    }
+                    if cd && sd {
+                        discard tls_mem_send(c, msg, 0, 16);
+                        discard move_some(c, s, buf);
+                        match tls_mem_recv(s, rb, false) { Ok(k) => { ok = k == 16; }, Err(_) => {}, }
+                    }
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+        },
+        None => {},
+    }
+    ok
+}
+
+// The VmHWM line of /proc/self/status in kB, or -1.
+fn hwm_kb(): Int with Disk {
+    var res = -1;
+    match file_open_read("/proc/self/status") {
+        Ok(f) => {
+            var b = bytes_new(4096);
+            match file_read_at(f, 0, b, 0, 4096) {
+                Ok(n) => {
+                    var i = 0;
+                    while i + 8 < n {
+                        if widen(bytes_get(b, i)) == 86 && widen(bytes_get(b, i + 1)) == 109 && widen(bytes_get(b, i + 2)) == 72 && widen(bytes_get(b, i + 3)) == 87 && widen(bytes_get(b, i + 4)) == 77 && widen(bytes_get(b, i + 5)) == 58 {
+                            var j = i + 6;
+                            while widen(bytes_get(b, j)) == 32 || widen(bytes_get(b, j)) == 9 {
+                                j = j + 1;
+                            }
+                            var v = 0;
+                            while widen(bytes_get(b, j)) >= 48 && widen(bytes_get(b, j)) <= 57 {
+                                v = v * 10 + widen(bytes_get(b, j)) - 48;
+                                j = j + 1;
+                            }
+                            res = v;
+                            i = n;
+                        }
+                        i = i + 1;
+                    }
+                },
+                Err(_) => {},
+            }
+            discard f.close();
+        },
+        Err(_) => {},
+    }
+    res
+}
+
+pub fn main() with Foreign[Tls], Disk {
+    let srv = ctx_id(tls_ctx_server("cert.pem", "key.pem"));
+    let cli = ctx_id(tls_ctx_client("ca.pem"));
+    var buf = bytes_new(16384);
+    var rb = bytes_new(64);
+    let msg = bytes_from_str("0123456789abcdef");
+    var good = 0;
+    var i = 0;
+    while i < 500 {
+        if cycle(srv, cli, buf, rb, msg) { good = good + 1; }
+        i = i + 1;
+    }
+    let at500 = hwm_kb();
+    while i < 5000 {
+        if cycle(srv, cli, buf, rb, msg) { good = good + 1; }
+        i = i + 1;
+    }
+    let at5000 = hwm_kb();
+    print("cycles ok", good, "sessions live", tls_sessions_live());
+    print("VmHWM kB after 500", at500 > 0, "after 5000", at5000 > 0, "growth within 2 MiB", at5000 - at500 <= 2048);
+    print("hwm_kb", at500, at5000);
+}

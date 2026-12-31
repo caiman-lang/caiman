@@ -1,0 +1,407 @@
+// std/sse/hub.cm: Flat-ring SSE fan-out hub, slow-consumer resync/close, and HTTP/1.1 writer (B-2399).
+
+import std.data;
+import std.http;
+import codec;
+
+static SSE_META_STRIDE: Int = 32;
+static SSE_RESYNC_WINDOW_MS: Int = 30000;
+static SSE_MAX_RESYNCS: Int = 3;
+static SSE_SUB_RING_CAP: Int = 16;
+
+struct SseHub {
+    sub_reg: Channel[Channel[Bytes]],
+    bcast_ch: Channel[Bytes],
+    resync_ch: Channel[Bytes],
+    ctrl_ch: Channel[Int],
+    done_ch: Channel[Int],
+    max_subs: Int,
+}
+
+fn _sse_meta_get(meta: borrow Bytes, slot: Int, field: Int): Int {
+    bytes_get_be(meta, slot * SSE_META_STRIDE + field * 8, 8)
+}
+
+fn _sse_meta_set(meta: var Bytes, slot: Int, field: Int, v: Int) {
+    bytes_put_be(meta, slot * SSE_META_STRIDE + field * 8, 8, v);
+}
+
+fn _sse_clone_bytes(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    if n == 0 {
+        return bytes_new(0);
+    }
+    var copy = bytes_with_cap(n);
+    bytes_push_copy(copy, src, 0, n);
+    copy
+}
+
+fn _sse_drain_chan(ch: Channel[Bytes]) {
+    var draining = true;
+    while draining {
+        match try_recv(ch) {
+            Some(_) => {},
+            None => {
+                draining = false;
+            },
+        }
+    }
+}
+
+fn _sse_send_sentinel(ch: Channel[Bytes]) with Suspend {
+    match send(ch, bytes_new(0)) {
+        Ok(_) => {},
+        Err(_) => {
+            _sse_drain_chan(ch);
+            discard send(ch, bytes_new(0));
+        },
+    }
+}
+
+fn _sse_find_free_slot(meta: borrow Bytes, max_subs: Int): Int {
+    var i = 0;
+    while i < max_subs {
+        if _sse_meta_get(meta, i, 3) == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _sse_register_sub(
+    sub_reg: Channel[Channel[Bytes]],
+    ring: Channel[Channel[Bytes]],
+    slot_ring: Channel[Int],
+    meta: var Bytes,
+    cfg: var Bytes
+) with Suspend {
+    let max_subs = bytes_get_be(cfg, 0, 8);
+    let active = bytes_get_be(cfg, 8, 8);
+    let next_id = bytes_get_be(cfg, 16, 8);
+    let sub_ch = recv(sub_reg);
+    let slot = _sse_find_free_slot(meta, max_subs);
+    if slot < 0 {
+        _sse_send_sentinel(sub_ch);
+    } else {
+        _sse_meta_set(meta, slot, 0, next_id);
+        _sse_meta_set(meta, slot, 1, 0);
+        _sse_meta_set(meta, slot, 2, 0);
+        _sse_meta_set(meta, slot, 3, 1);
+        discard send(ring, sub_ch);
+        discard send(slot_ring, slot);
+        bytes_put_be(cfg, 8, 8, active + 1);
+        bytes_put_be(cfg, 16, 8, next_id + 1);
+    }
+}
+
+fn _sse_handle_lag(
+    sub_ch: Channel[Bytes],
+    slot: Int,
+    meta: var Bytes,
+    resync_frame: borrow Bytes
+) : Bool with Suspend, Clock {
+    _sse_drain_chan(sub_ch);
+    let now = monotonic_ms();
+    let prev_win = _sse_meta_get(meta, slot, 2);
+    var resyncs = _sse_meta_get(meta, slot, 1);
+    if prev_win == 0 || now - prev_win > SSE_RESYNC_WINDOW_MS {
+        _sse_meta_set(meta, slot, 2, now);
+        resyncs = 1;
+    } else {
+        resyncs = resyncs + 1;
+    }
+    _sse_meta_set(meta, slot, 1, resyncs);
+    if resyncs >= SSE_MAX_RESYNCS {
+        _sse_meta_set(meta, slot, 3, 0);
+        match sse_chunk_encode(-1, bytes_from_str("close"), bytes_from_str("lagging")) {
+            Ok(cf) => { discard send(sub_ch, cf); },
+            Err(_) => {},
+        }
+        discard send(sub_ch, bytes_new(0));
+        return false;
+    }
+    if bytes_len(resync_frame) > 0 {
+        discard send(sub_ch, _sse_clone_bytes(resync_frame));
+    } else {
+        match sse_chunk_encode(-1, bytes_from_str("resync"), bytes_new(0)) {
+            Ok(rf) => { discard send(sub_ch, rf); },
+            Err(_) => {},
+        }
+    }
+    true
+}
+
+fn _sse_deliver_last(
+    ring: Channel[Channel[Bytes]],
+    slot_ring: Channel[Int],
+    meta: var Bytes,
+    frame: Bytes,
+    resync_frame: borrow Bytes
+) : Int with Suspend, Clock {
+    let sub_ch = recv(ring);
+    let slot = recv(slot_ring);
+    let ok = match send(sub_ch, frame) {
+        Ok(_) => true,
+        Err(_) => _sse_handle_lag(sub_ch, slot, meta, resync_frame),
+    };
+    if ok {
+        discard send(ring, sub_ch);
+        discard send(slot_ring, slot);
+        return 1;
+    }
+    0
+}
+
+fn _sse_fanout(
+    ring: Channel[Channel[Bytes]],
+    slot_ring: Channel[Int],
+    meta: var Bytes,
+    active: Int,
+    frame: Bytes,
+    resync_frame: borrow Bytes
+) : Int with Suspend, Clock {
+    if active <= 0 {
+        return 0;
+    }
+    var kept = 0;
+    var i = 0;
+    while i < active - 1 {
+        let sub_ch = recv(ring);
+        let slot = recv(slot_ring);
+        let msg = _sse_clone_bytes(frame);
+        let ok = match send(sub_ch, msg) {
+            Ok(_) => true,
+            Err(_) => _sse_handle_lag(sub_ch, slot, meta, resync_frame),
+        };
+        if ok {
+            discard send(ring, sub_ch);
+            discard send(slot_ring, slot);
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    kept + _sse_deliver_last(ring, slot_ring, meta, frame, resync_frame)
+}
+
+fn _sse_shutdown_ring(ring: Channel[Channel[Bytes]], slot_ring: Channel[Int], active: Int) with Suspend {
+    var i = 0;
+    while i < active {
+        let sub_ch = recv(ring);
+        discard recv(slot_ring);
+        _sse_send_sentinel(sub_ch);
+        i = i + 1;
+    }
+}
+
+fn _sse_hub_loop(
+    sub_reg: Channel[Channel[Bytes]],
+    bcast_ch: Channel[Bytes],
+    resync_ch: Channel[Bytes],
+    ctrl_ch: Channel[Int],
+    done_ch: Channel[Int],
+    max_subs: Int
+) with Suspend, Clock {
+    let ring = channel(max_subs, Block);
+    let slot_ring = channel(max_subs, Block);
+    var meta = bytes_new(max_subs * SSE_META_STRIDE);
+    var cfg = bytes_new(24);
+    bytes_put_be(cfg, 0, 8, max_subs);
+    bytes_put_be(cfg, 8, 8, 0);
+    bytes_put_be(cfg, 16, 8, 1);
+    var resync_frame = bytes_new(0);
+    var running = true;
+    while running {
+        let op = recv(ctrl_ch);
+        if op == 0 {
+            _sse_shutdown_ring(ring, slot_ring, bytes_get_be(cfg, 8, 8));
+            running = false;
+        } else if op == 1 {
+            _sse_register_sub(sub_reg, ring, slot_ring, meta, cfg);
+        } else if op == 2 {
+            let frame = recv(bcast_ch);
+            let kept = _sse_fanout(ring, slot_ring, meta, bytes_get_be(cfg, 8, 8), frame, resync_frame);
+            bytes_put_be(cfg, 8, 8, kept);
+        } else if op == 3 {
+            resync_frame = recv(resync_ch);
+        }
+    }
+    discard send(done_ch, 1);
+}
+
+/// Creates an SSE hub with flat subscriber ring capacity `max_subs` and starts its hub riverflow.
+pub fn sse_hub_new(max_subs: Int): SseHub with Suspend, Clock, Spawn {
+    let cap = if max_subs >= 1 && max_subs <= 4096 { max_subs } else { 64 };
+    let sub_reg = channel(cap, Fail);
+    let bcast_ch = channel(64, Block);
+    let resync_ch = channel(16, Block);
+    let ctrl_ch = channel(128, Block);
+    let done_ch = channel(1, Block);
+    discard spawn _sse_hub_loop(sub_reg, bcast_ch, resync_ch, ctrl_ch, done_ch, cap);
+    SseHub {
+        sub_reg: sub_reg,
+        bcast_ch: bcast_ch,
+        resync_ch: resync_ch,
+        ctrl_ch: ctrl_ch,
+        done_ch: done_ch,
+        max_subs: cap,
+    }
+}
+
+/// Registers a new subscriber with a bounded 16-slot Fail channel.
+pub fn sse_hub_subscribe(hub: borrow SseHub): Result[SseError, Channel[Bytes]] with Suspend {
+    let sub_ch = channel(SSE_SUB_RING_CAP, Fail);
+    match send(hub.sub_reg, sub_ch) {
+        Ok(_) => {
+            discard send(hub.ctrl_ch, 1);
+            Ok(sub_ch)
+        },
+        Err(_) => Err(SseError::Lagging),
+    }
+}
+
+/// Updates the latest snapshot frame emitted on slow-consumer resync.
+pub fn sse_hub_set_resync(hub: borrow SseHub, id: Int, event: borrow Bytes, data: borrow Bytes): Result[SseError, Unit] with Suspend {
+    let frame = sse_chunk_encode(id, event, data)?;
+    discard send(hub.resync_ch, frame);
+    discard send(hub.ctrl_ch, 3);
+    Ok({})
+}
+
+/// Encodes one SSE chunk frame and broadcasts it to all active subscribers.
+pub fn sse_hub_broadcast(hub: borrow SseHub, id: Int, event: borrow Bytes, data: borrow Bytes): Result[SseError, Unit] with Suspend {
+    let frame = sse_chunk_encode(id, event, data)?;
+    discard send(hub.bcast_ch, frame);
+    discard send(hub.ctrl_ch, 2);
+    Ok({})
+}
+
+/// Gracefully stops the hub riverflow and notifies all active subscribers to close.
+pub fn sse_hub_stop(hub: borrow SseHub) with Suspend {
+    discard send(hub.ctrl_ch, 0);
+    discard recv(hub.done_ch);
+}
+
+fn _sse_write_all(c: borrow Conn, b: borrow Bytes, write_ms: Int): Result[SseError, Unit] with Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        net_deadline(write_ms);
+        let r = tcp_write(c, b, sent, n - sent);
+        net_deadline(0);
+        match r {
+            Ok(k) => {
+                if k <= 0 {
+                    return Err(SseError::Closed);
+                }
+                sent = sent + k;
+            },
+            Err(IoError::TimedOut) => { return Err(SseError::Timeout); },
+            Err(IoError::Closed) => { return Err(SseError::Closed); },
+            Err(_) => { return Err(SseError::Io); },
+        }
+    }
+    Ok({})
+}
+
+/// Writes the HTTP/1.1 chunked SSE response head bounded by `write_ms`.
+pub fn sse_write_head(c: borrow Conn, write_ms: Int): Result[SseError, Unit] with Net, Suspend, Clock {
+    let head = bytes_from_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n");
+    _sse_write_all(c, head, write_ms)
+}
+
+/// Streams pre-encoded chunked SSE frames from `rx` to `c`, bounding each socket write by `write_ms`.
+pub fn sse_serve_sub(c: borrow Conn, rx: Channel[Bytes], write_ms: Int): Result[SseError, Unit] with Net, Suspend, Clock {
+    var active = true;
+    while active {
+        let frame = recv(rx);
+        if bytes_len(frame) == 0 {
+            let end_chunk = bytes_from_str("0\r\n\r\n");
+            _sse_write_all(c, end_chunk, write_ms)?;
+            active = false;
+        } else {
+            _sse_write_all(c, frame, write_ms)?;
+        }
+    }
+    Ok({})
+}
+
+fn _sse_parse_nonneg_int(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    if n <= 0 || n > 18 {
+        return -1;
+    }
+    var acc = 0;
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        acc = acc * 10 + (c - 48);
+        i = i + 1;
+    }
+    acc
+}
+
+/// Parses `Last-Event-ID` from a completed `http_new` request parser state (`-1` if absent or non-numeric).
+pub fn sse_parse_last_event_id(http_st: borrow Bytes): Int {
+    var val = bytes_with_cap(64);
+    if !http_header_get(http_st, bytes_from_str("last-event-id"), val) {
+        return -1;
+    }
+    _sse_parse_nonneg_int(val)
+}
+
+/// Extracts compact `<= 64 B` idle subscriber state (`16 B`: `[has_id, last_id]`) so the `http_new` parser window can be dropped (P-A3).
+pub fn sse_extract_idle_state(http_st: borrow Bytes): Result[SseError, Bytes] {
+    var val = bytes_with_cap(65);
+    let found = http_header_get(http_st, bytes_from_str("last-event-id"), val);
+    if found && bytes_len(val) > 64 {
+        return Err(SseError::TooLarge);
+    }
+    var idle = bytes_new(16);
+    if found {
+        bytes_put_be(idle, 0, 8, 1);
+        bytes_put_be(idle, 8, 8, _sse_parse_nonneg_int(val));
+    } else {
+        bytes_put_be(idle, 0, 8, 0);
+        bytes_put_be(idle, 8, 8, -1);
+    }
+    Ok(idle)
+}
+
+fn _sse_feed_sock(c: borrow Conn, st: var Bytes, rbuf: var Bytes, read_ms: Int): Result[SseError, Unit] with Net, Suspend, Clock {
+    net_deadline(read_ms);
+    let r = tcp_read(c, rbuf, 0, 1024);
+    net_deadline(0);
+    match r {
+        Ok(n) => {
+            if n == 0 {
+                return Err(SseError::Closed);
+            }
+            discard http_feed(st, rbuf, 0, n);
+            Ok({})
+        },
+        Err(IoError::TimedOut) => Err(SseError::Timeout),
+        Err(_) => Err(SseError::Io),
+    }
+}
+
+/// Reads an HTTP/1.1 handshake request, extracts `<= 64 B` `Last-Event-ID` state, and drops the `http_new` parser window before returning (P-A3).
+pub fn sse_handshake_read(c: borrow Conn, read_ms: Int): Result[SseError, Bytes] with Net, Suspend, Clock {
+    var st = http_new(0, 1024, 4096, 32, 0, 0);
+    var rbuf = bytes_new(1024);
+    var done = false;
+    while !done {
+        let ev = http_next(st);
+        if ev == 0 {
+            _sse_feed_sock(c, st, rbuf, read_ms)?;
+        } else if ev == 3 || ev == 5 {
+            done = true;
+        } else if ev < 0 {
+            return Err(SseError::InvalidField);
+        }
+    }
+    sse_extract_idle_state(st)
+}

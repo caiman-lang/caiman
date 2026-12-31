@@ -1,0 +1,1330 @@
+// allow: file_too_long reason="Kafka subset server, owner loop dispatcher, and replication peer workers"
+// broker/s1/main.cm: Multi-partition Kafka-subset broker over shared WAL, sparse indexes,
+// windowed crash recovery, smart-batching group commit, fencing, CMSNAP01 snapshots, and 2-of-3 repl.
+import std.data;
+import std.io;
+import std.lease.lease;
+import std.lease.voter;
+import wal;
+import index;
+import fencing;
+import snapshots;
+import repl;
+import recovery;
+import election;
+import commit;
+
+struct FetchScanArg { pid: Int, start_pos: Int, req_off: Int, max_bytes: Int, hw_off: Int }
+struct TopicCursor { base: Int, acks: Int, p: Int, n: Int }
+
+enum BErr { Bad }
+impl Error for BErr { code: "E_BROKER_S1", retryable: false, personal: false }
+impl Convert[IoError, BErr] for IoError { fn convert(self): BErr { BErr::Bad } }
+impl Convert[IoErr, BErr] for IoErr { fn convert(self): BErr { BErr::Bad } }
+
+fn _take_data(r: Reply): Bytes { let Reply { err, base, hw, n, data } = r; data }
+
+fn _frame(corr: Int, body: borrow Bytes): Bytes {
+    var w = io_w_new(8 + bytes_len(body));
+    io_w_u32(w, bytes_len(body) + 4);
+    io_w_u32(w, corr);
+    io_w_bytes(w, body);
+    w
+}
+
+// ---------- WAL Fetch & Metadata helpers ----------
+
+fn _read_exact_at(f: borrow File, off: Int, dst: var Bytes, len: Int): Bool with Disk {
+    var got = 0;
+    while got < len {
+        match file_read_at(f, off + got, dst, got, len - got) {
+            Ok(r) => { if r <= 0 { return false; } got = got + r; },
+            Err(_) => { return false; },
+        }
+    }
+    true
+}
+
+fn _scan_fetch_file(fh: borrow File, arg: FetchScanArg, out: var Bytes): Int with Disk {
+    let fsize = match file_size(fh) { Ok(s) => s, Err(_) => { return -1; } };
+    var pos = arg.start_pos;
+    var hdr = bytes_new(WAL_REC_HDR);
+    var bhdr = bytes_new(27);
+    while pos + WAL_REC_HDR <= fsize {
+        if !_read_exact_at(fh, pos, hdr, WAL_REC_HDR) { return -1; }
+        let plen = wal_rec_hdr_ok(hdr, 0, WAL_REC_HDR);
+        if plen < 85 || pos + WAL_HDR_PREFIX + plen > fsize { return 1; }
+        let boff = wal_rec_base(hdr, 0);
+        let blen = plen - 24;
+        if wal_rec_part(hdr, 0) == arg.pid {
+            if boff >= arg.hw_off { return 1; }
+            if !_read_exact_at(fh, pos + WAL_REC_HDR, bhdr, 27) { return -1; }
+            let last_off = boff + wal_batch_last_delta(bhdr, 0);
+            if last_off >= arg.req_off {
+                if bytes_len(out) > 0 && bytes_len(out) + blen > arg.max_bytes { return 1; }
+                var bbuf = bytes_new(blen);
+                if !_read_exact_at(fh, pos + WAL_REC_HDR, bbuf, blen) { return -1; }
+                bytes_push_copy(out, bbuf, 0, blen);
+                if last_off + 1 >= arg.hw_off { return 1; }
+            }
+        }
+        pos = pos + WAL_HDR_PREFIX + plen;
+    }
+    0
+}
+
+fn _fetch_rolled_seg(data_dir: Str, seg: Int, farg: FetchScanArg, out: var Bytes): Int with Disk {
+    match file_open_read(wal_seg_path(data_dir, seg)) {
+        Ok(fh) => { let st = _scan_fetch_file(fh, farg, out); discard fh.close(); st },
+        Err(_) => 1,
+    }
+}
+
+fn _owner_fetch_segs(f: borrow File, cfg: S1Cfg, loc: IxLoc, arg: FetchScanArg): Bytes with Disk {
+    var out = bytes_with_cap(if arg.max_bytes > 65536 { 65536 } else { arg.max_bytes });
+    let cur_seg = arg.start_pos;
+    if loc.seg_seq == cur_seg {
+        discard _scan_fetch_file(f, FetchScanArg { pid: arg.pid, start_pos: loc.wal_pos, req_off: arg.req_off, max_bytes: arg.max_bytes, hw_off: arg.hw_off }, out);
+        return out;
+    }
+    let segs = match wal_list_segments(cfg.data_dir) { Ok(s) => s, Err(_) => { return out; } };
+    let n = bytes_len(segs) / 8;
+    var i = 0;
+    var done = false;
+    while i < n && !done {
+        let s = widen(bytes_get_i64(segs, i * 8));
+        if s >= loc.seg_seq {
+            let sp = if s == loc.seg_seq { loc.wal_pos } else { 0 };
+            let farg = FetchScanArg { pid: arg.pid, start_pos: sp, req_off: arg.req_off, max_bytes: arg.max_bytes, hw_off: arg.hw_off };
+            if s == cur_seg { discard _scan_fetch_file(f, farg, out); done = true; }
+            else if _fetch_rolled_seg(cfg.data_dir, s, farg, out) != 0 { done = true; }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// allow: too_many_params reason="serves Fetch using sparse index bounded strictly by HW, drain, and lease check"
+fn _owner_handle_fetch(f: borrow File, ctx: borrow CommitCtx, ix: borrow Bytes, groups: borrow Bytes, rstate: borrow Bytes, grants: var Bytes, req: Req) with Disk, Suspend, Clock {
+    let Req { kind, a, b, c, data, aux, reply } = req;
+    if commit_ost_get(groups, 11) != 0 { commit_reply_empty(reply, 6, -1, -1); return {}; }
+    let cur_seg = commit_ost_get(groups, 0);
+    let pid = part_reg_find(ctx.reg, aux, 0, bytes_len(aux), c);
+    if pid < 0 { commit_reply_empty(reply, 3, -1, -1); }
+    else if !elec_is_leader_valid(ctx.ecfg, rstate, grants, pid % REC_NUM_GROUPS) {
+        commit_reply_empty(reply, 6, -1, -1);
+    } else {
+        let gid = pid % REC_NUM_GROUPS;
+        let now_ms = monotonic_ms();
+        if ctx.ecfg.lease_mode && elec_needs_renew(grants, gid, now_ms) {
+            elec_mark_renew_sent(grants, gid, now_ms);
+            let g = elec_grant_get(grants, gid);
+            discard send(ctx.elec_ch, Req { kind: 2, a: gid, b: g.epoch, c: g.valid_until_ms, data: bytes_new(0), aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() });
+        }
+        let hw = ix_hw(ix, pid);
+        if a < 0 || a > hw { commit_reply_empty(reply, 1, -1, hw); }
+        else if a == hw { commit_reply_empty(reply, 0, -1, hw); }
+        else {
+            let loc = ix_seek(ix, pid, a);
+            if !loc.found { commit_reply_empty(reply, 0, -1, hw); }
+            else {
+                let fetched = _owner_fetch_segs(f, ctx.cfg, loc, FetchScanArg { pid: pid, start_pos: cur_seg, req_off: a, max_bytes: b, hw_off: hw });
+                discard send(reply, Reply { err: 0, base: 0, hw: hw, n: bytes_len(fetched), data: fetched });
+            }
+        }
+    }
+}
+
+// ---------- Owner loop (group commit + Fetch/Metadata/Snapshot/Cleaner/Shutdown) ----------
+
+fn _build_probe_frame(groups: borrow Bytes, rstate: borrow Bytes, gid: Int): Bytes {
+    let lep = repl_group_promised(rstate, gid);
+    let lend = rec_group_next(groups, gid) - 1;
+    let plep = repl_group_last_epoch(rstate, gid);
+    let lhw = repl_group_hw(rstate, gid);
+    var out = bytes_with_cap(48);
+    discard repl_encode_append(ReplAppendMsg {
+        group_id: gid, leader_epoch: lep, prev_group_seq: lend,
+        prev_leader_epoch: plep, leader_hw: lhw, rec_count: 0, records: bytes_new(0),
+    }, out);
+    out
+}
+
+fn _send_probe_peers(ctx: borrow CommitCtx, probe: borrow Bytes, gen: Int): Int with Suspend {
+    var sent = 0;
+    if ctx.repl.p0_port > 0 {
+        let w0 = bd_sub(probe, 0, bytes_len(probe));
+        if match send(ctx.peer0_ch, Req { kind: 1, a: gen, b: 0, c: 0, data: w0, aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() }) { Ok(_) => true, Err(_) => false } { sent = sent + 1; }
+    }
+    if ctx.repl.p1_port > 0 {
+        let w1 = bd_sub(probe, 0, bytes_len(probe));
+        if match send(ctx.peer1_ch, Req { kind: 1, a: gen, b: 0, c: 0, data: w1, aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() }) { Ok(_) => true, Err(_) => false } { sent = sent + 1; }
+    }
+    sent
+}
+
+// allow: too_many_params reason="waits for one peer worker to finish in-flight work and complete a probe roundtrip"
+fn _sync_one_peer(f: borrow File, ctx: borrow CommitCtx, groups: var Bytes, rstate: var Bytes, peer_ch: Channel[Req], peer_id: Int, gid: Int) with Disk, Suspend, Clock {
+    var done = false;
+    while !done {
+        let gen = commit_ost_get(groups, 9) + 1;
+        commit_ost_set(groups, 9, gen);
+        let probe = _build_probe_frame(groups, rstate, gid);
+        let sent = match send(peer_ch, Req { kind: 1, a: gen, b: 0, c: 0, data: probe, aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() }) {
+            Ok(_) => true, Err(_) => false,
+        };
+        var got_done = false;
+        while !got_done {
+            let msg = recv(ctx.ch);
+            if msg.kind == 33 {
+                let Req { kind, a, b, c, data, aux, reply } = msg;
+                discard repl_record_durable(rstate, b, c, widen(bytes_get_i64(data, 0)), monotonic_ms());
+            } else if msg.kind == 35 {
+                if msg.b == peer_id && (!sent || msg.a == gen) { got_done = true; }
+            } else if msg.kind == 12 || msg.kind == 13 {
+                commit_answer_repl_help(f, ctx, groups, rstate, msg);
+            } else {
+                discard send(ctx.pend_ch, msg);
+            }
+        }
+        if sent { done = true; }
+    }
+}
+
+// allow: too_many_params reason="runs probe sync across peers while servicing catchup/truncation"
+fn _sync_probe_peers(f: borrow File, ctx: borrow CommitCtx, groups: var Bytes, rstate: var Bytes, gid: Int) with Disk, Suspend, Clock {
+    if ctx.repl.p0_port > 0 { _sync_one_peer(f, ctx, groups, rstate, ctx.peer0_ch, ctx.repl.p0_id, gid); }
+    if ctx.repl.p1_port > 0 { _sync_one_peer(f, ctx, groups, rstate, ctx.peer1_ch, ctx.repl.p1_id, gid); }
+}
+
+// allow: too_many_params reason="runs parallel tail-sync replication barrier on election win and propagates leader_hw"
+fn _sync_tail_quorum(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, rstate: var Bytes, gid: Int) with Disk, Suspend, Clock {
+    let nid = repl_node_id(rstate);
+    if nid < 0 { return {}; }
+    let last_seq = rec_group_next(groups, gid) - 1;
+    let old_hw = repl_group_hw(rstate, gid);
+    let gen = commit_ost_get(groups, 9) + 1;
+    commit_ost_set(groups, 9, gen);
+    if last_seq <= old_hw {
+        discard _send_probe_peers(ctx, _build_probe_frame(groups, rstate, gid), gen);
+        return {};
+    }
+    discard repl_record_durable(rstate, gid, nid, last_seq, monotonic_ms());
+    let sent = _send_probe_peers(ctx, _build_probe_frame(groups, rstate, gid), gen);
+    var done = 0;
+    while repl_group_hw(rstate, gid) < last_seq && done < sent {
+        let msg = recv(ctx.ch);
+        if msg.kind == 33 {
+            let Req { kind, a, b, c, data, aux, reply } = msg;
+            discard repl_record_durable(rstate, b, c, widen(bytes_get_i64(data, 0)), monotonic_ms());
+        } else if msg.kind == 35 {
+            if msg.a == gen { done = done + 1; }
+        } else if msg.kind == 12 || msg.kind == 13 {
+            commit_answer_repl_help(f, ctx, groups, rstate, msg);
+        } else {
+            discard send(ctx.pend_ch, msg);
+        }
+    }
+    let new_hw = repl_group_hw(rstate, gid);
+    if new_hw > old_hw {
+        let cur_seg = commit_ost_get(groups, 0);
+        let span = RecHwSpan {
+            gid: gid, old_hw: old_hw, new_hw: new_hw,
+            start_seg: commit_grp_hw_seg(groups, gid), start_pos: commit_grp_hw_pos(groups, gid),
+        };
+        let np = rec_replay_group_hw(f, ctx.cfg.data_dir, cur_seg, ix, ftab, span);
+        commit_grp_hw_set(groups, gid, np.seg, np.pos);
+        rec_group_set(groups, gid, repl_group_promised(rstate, gid), new_hw, last_seq + 1);
+        let gen2 = commit_ost_get(groups, 9) + 1;
+        commit_ost_set(groups, 9, gen2);
+        discard _send_probe_peers(ctx, _build_probe_frame(groups, rstate, gid), gen2);
+    }
+}
+
+// allow: too_many_params reason="handles lease-grant, lease-loss, and voter epoch notifications"
+fn _owner_ctrl_lease(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, rstate: var Bytes, grants: var Bytes, req: Req): Int with Disk, Suspend, Clock {
+    let Req { kind, a, b, c, data, aux, reply } = req;
+    if kind == 17 {
+        repl_group_set_promised(rstate, a, c);
+        if b >= 0 {
+            repl_group_set_leader(rstate, a, b, c);
+            if b != repl_node_id(rstate) { elec_grant_clear(grants, a); }
+        }
+        return 0;
+    }
+    if kind == 18 {
+        let ts = widen(bytes_get_i64(data, 0));
+        let nid = repl_node_id(rstate);
+        elec_grant_set(grants, a, LeaseGrant { epoch: b, valid_until_ms: c, t_send_ms: ts });
+        repl_group_set_leader(rstate, a, nid, b);
+        let old_hw = rec_group_hw(groups, a);
+        let old_nx = rec_group_next(groups, a);
+        rec_group_set(groups, a, b, old_hw, old_nx);
+        if commit_ost_get(groups, 11) == 0 { commit_ost_set(groups, 10, 1); }
+        _sync_tail_quorum(f, ctx, ix, groups, ftab, rstate, a);
+        if bytes_len(aux) > 0 {
+            var w = io_w_new(32);
+            io_w_text(w, "OK leader="); io_w_int(w, nid);
+            io_w_text(w, " epoch="); io_w_int(w, b);
+            discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: w });
+        }
+        return 0;
+    }
+    if kind == 19 {
+        if b == 1 || b == 3 { elec_grant_clear(grants, a); }
+        if b == 1 { repl_group_set_leader(rstate, a, -1, c); }
+        if bytes_len(aux) > 0 {
+            var w = io_w_new(24);
+            io_w_text(w, "ERR code="); io_w_int(w, b);
+            discard send(reply, Reply { err: 1, base: 0, hw: 0, n: 0, data: w });
+        }
+        return 0;
+    }
+    let lep = repl_group_last_epoch(rstate, a);
+    let log_ep = if lep < 0 { 0 } else { lep };
+    let log_end = rec_group_next(groups, a);
+    discard send(ctx.elec_ch, Req { kind: 1, a: a, b: log_ep, c: log_end, data: bytes_new(0), aux: bytes_from_str("W"), reply: reply });
+    0
+}
+
+// allow: too_many_params reason="handles replication and admin promotion/sync control commands"
+fn _owner_ctrl_repl(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, grants: var Bytes, req: Req): Int with Disk, Suspend, Clock {
+    if req.kind >= 17 && req.kind <= 20 { return _owner_ctrl_lease(f, ctx, ix, groups, ftab, rstate, grants, req); }
+    if req.kind == 10 {
+        var rep_buf = bytes_with_cap(48);
+        let rc = commit_handle_repl_append(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, req.data, rep_buf);
+        if rc == 1 { discard send(ctx.roll_ch, req); return 1; }
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        discard send(reply, Reply { err: if rc < 0 { 7 } else { 0 }, base: 0, hw: 0, n: 0, data: rep_buf });
+        return 0;
+    }
+    if req.kind == 11 { discard send(ctx.roll_ch, req); return 4; }
+    if req.kind == 12 || req.kind == 13 { commit_answer_repl_help(f, ctx, groups, rstate, req); return 0; }
+    if req.kind == 33 {
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        discard repl_record_durable(rstate, b, c, widen(bytes_get_i64(data, 0)), monotonic_ms());
+        return 0;
+    }
+    if req.kind == 35 { return 0; }
+    if req.kind == 14 {
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        repl_group_set_leader(rstate, a, b, c);
+        let old_hw = rec_group_hw(groups, a);
+        let old_nx = rec_group_next(groups, a);
+        rec_group_set(groups, a, c, old_hw, old_nx);
+        if b == repl_node_id(rstate) { _sync_tail_quorum(f, ctx, ix, groups, ftab, rstate, a); }
+        discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: bytes_from_str("OK") });
+        return 0;
+    }
+    let Req { kind, a, b, c, data, aux, reply } = req;
+    let old_hw = repl_group_hw(rstate, a);
+    _sync_probe_peers(f, ctx, groups, rstate, a);
+    let new_hw = repl_group_hw(rstate, a);
+    if new_hw > old_hw {
+        let gnx = rec_group_next(groups, a);
+        let cur_seg = commit_ost_get(groups, 0);
+        let span = RecHwSpan {
+            gid: a, old_hw: old_hw, new_hw: new_hw,
+            start_seg: commit_grp_hw_seg(groups, a), start_pos: commit_grp_hw_pos(groups, a),
+        };
+        let np = rec_replay_group_hw(f, ctx.cfg.data_dir, cur_seg, ix, ftab, span);
+        commit_grp_hw_set(groups, a, np.seg, np.pos);
+        rec_group_set(groups, a, repl_group_promised(rstate, a), new_hw, gnx);
+        let gen2 = commit_ost_get(groups, 9) + 1;
+        commit_ost_set(groups, 9, gen2);
+        discard _send_probe_peers(ctx, _build_probe_frame(groups, rstate, a), gen2);
+    }
+    if commit_ost_get(groups, 11) == 0 { commit_ost_set(groups, 10, 1); }
+    var w = io_w_new(24);
+    io_w_text(w, "OK hw="); io_w_int(w, new_hw);
+    discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: w });
+    0
+}
+
+fn _renew_due_groups(ctx: borrow CommitCtx, grants: var Bytes, now_ms: Int) with Suspend {
+    if ctx.ecfg.lease_mode {
+        var g = 0;
+        while g < ELEC_NUM_GROUPS {
+            if elec_needs_renew(grants, g, now_ms) {
+                elec_mark_renew_sent(grants, g, now_ms);
+                let gr = elec_grant_get(grants, g);
+                discard send(ctx.elec_ch, Req { kind: 2, a: g, b: gr.epoch, c: gr.valid_until_ms, data: bytes_new(0), aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() });
+            }
+            g = g + 1;
+        }
+    }
+}
+
+fn _release_owned_leases(ctx: borrow CommitCtx, rstate: var Bytes, grants: var Bytes): Int with Suspend, Clock {
+    var released = 0;
+    if !ctx.ecfg.lease_mode { return 0; }
+    let rel_rep = channel(1, Block);
+    let now_ms = monotonic_ms();
+    var g = 0;
+    while g < ELEC_NUM_GROUPS {
+        if elec_grant_valid_at(grants, g, now_ms) {
+            let gr = elec_grant_get(grants, g);
+            elec_grant_clear(grants, g);
+            repl_group_set_leader(rstate, g, -1, gr.epoch);
+            discard send(ctx.elec_ch, Req { kind: 3, a: g, b: gr.epoch, c: gr.valid_until_ms, data: bytes_new(0), aux: bytes_new(0), reply: rel_rep.clone() });
+            discard recv(rel_rep);
+            released = released + 1;
+        }
+        g = g + 1;
+    }
+    released
+}
+
+// allow: too_many_params reason="drains broker cleanly by releasing owned leases first, writing checkpoint and clean.marker"
+fn _owner_do_drain(f: borrow File, ctx: borrow CommitCtx, ix: borrow Bytes, groups: var Bytes, ftab: borrow Bytes, sk_map: borrow Bytes, sk_vals: borrow Bytes, rstate: var Bytes, grants: var Bytes, req: Req): Int with Disk, Suspend, Clock {
+    let Req { kind, a, b, c, data, aux, reply } = req;
+    commit_ost_set(groups, 11, 1);
+    commit_ost_set(groups, 10, 0);
+    let released = _release_owned_leases(ctx, rstate, grants);
+    if !ctx.cfg.sync { discard file_sync(f); }
+    let seg = commit_ost_get(groups, 0);
+    let wpos = commit_ost_get(groups, 1);
+    let ck = RecCkpt { gen: commit_ost_get(groups, 2), wal_seg: seg, wal_pos: wpos };
+    discard rec_write_checkpoint(ctx.cfg.data_dir, ix, groups, ftab, sk_map, sk_vals, rstate, ck);
+    discard rec_write_clean_marker(ctx.cfg.data_dir, seg, wpos);
+    var w = io_w_new(32);
+    io_w_text(w, "OK drained="); io_w_int(w, released);
+    discard send(reply, Reply { err: 0, base: 0, hw: 0, n: released, data: w });
+    2
+}
+
+// allow: too_many_params reason="handles Fetch, Metadata, SnapLatest, Ready, Drain, Repl, Clean, and Shutdown owner commands"
+fn _owner_ctrl(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, grants: var Bytes, req: Req): Int with Disk, Suspend, Clock {
+    if req.kind == 2 { _owner_handle_fetch(f, ctx, ix, groups, rstate, grants, req); return 0; }
+    if req.kind == 5 {
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        let now_ms = monotonic_ms();
+        _renew_due_groups(ctx, grants, now_ms);
+        let mb = elec_build_metadata(ctx.ecfg, ctx.reg, rstate, grants, data, ctx.cfg.port, now_ms);
+        discard send(reply, Reply { err: if bytes_len(mb) == 0 { 1 } else { 0 }, base: 0, hw: 0, n: 0, data: mb });
+        return 0;
+    }
+    if req.kind == 6 {
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        let pid = part_reg_find(ctx.reg, aux, 0, bytes_len(aux), c);
+        var out = io_w_new(16);
+        match snap_fetch_latest(f, ctx.cfg.data_dir, SnapQuery { cur_seg: commit_ost_get(groups, 0), pid: pid }, sk_map, sk_vals, data) {
+            Some(v) => { io_w_u32(out, bytes_len(v)); io_w_bytes(out, v); },
+            None => { io_w_u32(out, 0); },
+        }
+        discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: out });
+        return 0;
+    }
+    if req.kind == 7 { discard send(ctx.roll_ch, req); return 3; }
+    if req.kind == 8 {
+        let Req { kind, a, b, c, data, aux, reply } = req;
+        let is_rdy = commit_ost_get(groups, 10) == 1 && commit_ost_get(groups, 11) == 0;
+        let msg = if is_rdy { bytes_from_str("READY") } else { bytes_from_str("NOT_READY") };
+        discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: msg });
+        return 0;
+    }
+    if req.kind == 9 { return _owner_do_drain(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, req); }
+    if req.kind >= 10 { return _owner_ctrl_repl(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, req); }
+    let Req { kind, a, b, c, data, aux, reply } = req;
+    discard file_sync(f);
+    let seg = commit_ost_get(groups, 0);
+    let wpos = commit_ost_get(groups, 1);
+    let ck = RecCkpt { gen: commit_ost_get(groups, 2), wal_seg: seg, wal_pos: wpos };
+    discard rec_write_checkpoint(ctx.cfg.data_dir, ix, groups, ftab, sk_map, sk_vals, rstate, ck);
+    discard rec_write_clean_marker(ctx.cfg.data_dir, seg, wpos);
+    discard dir_sync(ctx.cfg.data_dir);
+    discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: commit_stats_bytes(groups) });
+    2
+}
+
+// allow: too_many_params reason="drains deferred control commands across state buffers"
+fn _drain_ctrl_q(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, grants: var Bytes): Int with Disk, Suspend, Clock {
+    var done = false;
+    while !done {
+        match try_recv(ctx.ctrl_ch) {
+            None => { done = true; },
+            Some(r) => {
+                let st = _owner_ctrl(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, r);
+                if st != 0 { return st; }
+            },
+        }
+    }
+    0
+}
+
+// allow: too_many_params reason="dispatches Produce or control request across owner state buffers"
+fn _dispatch_one(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, grants: var Bytes, req: Req): Int with Disk, Suspend, Clock {
+    if req.kind == 1 {
+        let st = commit_run_group(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, req);
+        if st != 0 { return st; }
+        return _drain_ctrl_q(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants);
+    }
+    _owner_ctrl(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, req)
+}
+
+fn _next_owner_req(ctx: borrow CommitCtx): Req with Suspend {
+    match try_recv(ctx.pend_ch) {
+        Some(r) => r,
+        None => match try_recv(ctx.ch) { Some(r) => r, None => recv(ctx.ch) },
+    }
+}
+
+// allow: too_many_params reason="runs event loop for active WAL segment"
+fn _owner_seg_loop(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, grants: var Bytes): Int with Disk, Suspend, Clock {
+    match try_recv(ctx.roll_ch) {
+        Some(r0) => {
+            let st0 = _dispatch_one(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, r0);
+            if st0 != 0 { return st0; }
+        },
+        None => {},
+    }
+    while true {
+        let req = _next_owner_req(ctx);
+        let st = _dispatch_one(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, grants, req);
+        if st != 0 { return st; }
+    }
+    2
+}
+
+fn _next_wal_seg(data_dir: Str, cur_seg: Int, groups: borrow Bytes): Int with Disk {
+    var mx = cur_seg;
+    match wal_list_segments(data_dir) {
+        Ok(segs) => {
+            let n = bytes_len(segs) / 8;
+            var i = 0;
+            while i < n {
+                let s = widen(bytes_get_i64(segs, i * 8));
+                if s > mx { mx = s; }
+                i = i + 1;
+            }
+        },
+        Err(_) => {},
+    }
+    let nx = mx + 1;
+    let rmx = rec_max_next_seq(groups);
+    if rmx > nx { rmx } else { nx }
+}
+
+// allow: too_many_params reason="runs KIP-101 WAL truncation and rebuilds state for one TruncateReply(35)"
+fn _owner_do_trunc_req(ctx: borrow CommitCtx, vix: var Bytes, vgrp: var Bytes, vftab: var Bytes, vsmap: var Bytes, vsvals: var Bytes, vrstate: var Bytes, tr_req: Req) with Disk, Suspend, Clock {
+    let Req { kind, a, b, c, data, aux, reply } = tr_req;
+    match repl_decode_trunc_reply(data, 0) {
+        None => { commit_reply_empty(reply, 1, 0, 0); },
+        Some(tr) => {
+            let gid = tr.group_id;
+            let lend = rec_group_next(vgrp, gid) - 1;
+            let lep = repl_group_last_epoch(vrstate, gid);
+            let need_tr = lend > tr.end_seq || (tr.matched_epoch >= 0 && lep > tr.matched_epoch) || (tr.matched_epoch >= 0 && lend == tr.end_seq && lep != tr.matched_epoch);
+            if need_tr {
+                let spec = RecTruncSpec { gid: gid, matched_epoch: tr.matched_epoch, end_seq: tr.end_seq, leader_hw: tr.leader_hw };
+                match rec_truncate_group(ctx.cfg.data_dir, ctx.reg, vix, vgrp, vftab, vsmap, vsvals, vrstate, spec) {
+                    Ok(st2) => {
+                        if st2.wal_seg >= 0 {
+                            commit_ost_set(vgrp, 0, st2.wal_seg);
+                            commit_ost_set(vgrp, 1, st2.wal_pos);
+                            commit_grp_hw_set(vgrp, gid, 0, 0);
+                            let mx2 = _next_wal_seg(ctx.cfg.data_dir, st2.wal_seg, vgrp);
+                            commit_ost_set(vgrp, 3, mx2);
+                            discard rec_write_checkpoint(ctx.cfg.data_dir, vix, vgrp, vftab, vsmap, vsvals, vrstate, RecCkpt { gen: commit_ost_get(vgrp, 2), wal_seg: st2.wal_seg, wal_pos: st2.wal_pos });
+                        }
+                    },
+                    Err(_) => {},
+                }
+            }
+            let lep2 = repl_group_last_epoch(vrstate, gid);
+            let nx = rec_group_next(vgrp, gid);
+            if ctx.ecfg.lease_mode {
+                let ep_wm = if lep2 < 0 { 0 } else { lep2 };
+                discard send(ctx.voter_ch, Req { kind: 2, a: gid, b: ep_wm, c: nx, data: bytes_new(0), aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() });
+            }
+            let new_end = nx - 1;
+            var ack_b = bytes_with_cap(48);
+            discard repl_encode_ack(ReplAckMsg { group_id: gid, leader_epoch: tr.leader_epoch, follower_id: repl_node_id(vrstate), durable_seq: new_end, ts_ms: monotonic_ms() }, ack_b);
+            discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: ack_b });
+        },
+    }
+}
+
+// allow: too_many_params reason="handles post-close WAL truncation and rebuild for KIP-101"
+fn _owner_do_truncate(ctx: borrow CommitCtx, vix: var Bytes, vgrp: var Bytes, vftab: var Bytes, vsmap: var Bytes, vsvals: var Bytes, vrstate: var Bytes) with Disk, Suspend, Clock {
+    match try_recv(ctx.roll_ch) {
+        Some(tr_req) => { _owner_do_trunc_req(ctx, vix, vgrp, vftab, vsmap, vsvals, vrstate, tr_req); },
+        None => {},
+    }
+}
+
+// allow: too_many_params reason="initializes owner context and drives active WAL segment lifecycle"
+fn _owner_run(cfg: S1Cfg, reg: PartRegistry, rcfg: ReplPeerCfg, ecfg: ElecCfg, os: OwnerState, ch: Channel[Req], peer0_ch: Channel[Req], peer1_ch: Channel[Req], voter_ch: Channel[Req], elec_ch: Channel[Req]): Result[BErr, Int] with Disk, Suspend, Clock {
+    let OwnerState { ix, groups, ftab, sk_map, sk_vals, rstate, grants, st } = os;
+    var vix = ix;
+    var vftab = ftab;
+    var vsmap = sk_map;
+    var vsvals = sk_vals;
+    var vrstate = rstate;
+    var vgrants = grants;
+    var vgrp = bytes_with_cap(OST_BYTES);
+    bytes_push_copy(vgrp, groups, 0, OST_OFF);
+    let mx_seq = _next_wal_seg(cfg.data_dir, st.wal_seg, vgrp);
+    bytes_push_be(vgrp, 8, st.wal_seg); bytes_push_be(vgrp, 8, st.wal_pos);
+    bytes_push_be(vgrp, 8, st.gen); bytes_push_be(vgrp, 8, mx_seq);
+    bytes_push_be(vgrp, 8, monotonic_ms());
+    var k = 0;
+    while k < 71 { bytes_push_be(vgrp, 8, 0); k = k + 1; }
+    let needs_rejoin = ecfg.lease_mode && !st.clean_hit && (st.wal_seg > 0 || st.wal_pos > 0);
+    commit_ost_set(vgrp, 10, if needs_rejoin { 0 } else { 1 });
+    commit_ost_set(vgrp, 11, 0);
+    let ctx = CommitCtx {
+        cfg: cfg, reg: reg, repl: rcfg, ecfg: ecfg, ch: ch, roll_ch: channel(1, Block),
+        ctrl_ch: channel(1024, Block), grp_ch: channel(1024, Block), rep_ch: channel(1024, Block),
+        pend_ch: channel(2048, Block), peer0_ch: peer0_ch, peer1_ch: peer1_ch, voter_ch: voter_ch, elec_ch: elec_ch, peer_rep_ch: channel(1, Fail),
+    };
+    var running = true;
+    var first_seg = true;
+    while running {
+        let seg_num = commit_ost_get(vgrp, 0);
+        let f = if first_seg { file_open_append(wal_seg_path(ctx.cfg.data_dir, seg_num))? } else { wal_create_segment(ctx.cfg.data_dir, seg_num)? };
+        first_seg = false;
+        let out = _owner_seg_loop(f, ctx, vix, vgrp, vftab, vsmap, vsvals, vrstate, vgrants);
+        discard file_sync(f);
+        discard f.close();
+        if out == 1 {
+            let nseg = commit_ost_get(vgrp, 3);
+            let cur = commit_ost_get(vgrp, 0);
+            let safe_nseg = if nseg <= cur { cur + 1 } else { nseg };
+            commit_ost_set(vgrp, 0, safe_nseg);
+            commit_ost_set(vgrp, 1, 0);
+            commit_ost_set(vgrp, 3, safe_nseg + 1);
+        } else if out == 3 {
+            match try_recv(ctx.roll_ch) {
+                Some(cr) => {
+                    let Req { kind, a, b, c, data, aux, reply } = cr;
+                    let cleaned = commit_clean_closed(ctx, vix, vgrp, vftab, vsmap, vsvals, vrstate, a)?;
+                    var w = io_w_new(32);
+                    io_w_text(w, "OK cleaned="); io_w_int(w, cleaned);
+                    discard send(reply, Reply { err: 0, base: 0, hw: 0, n: cleaned, data: w });
+                },
+                None => {},
+            }
+        } else if out == 4 {
+            _owner_do_truncate(ctx, vix, vgrp, vftab, vsmap, vsvals, vrstate);
+        } else { running = false; }
+    }
+    Ok(0)
+}
+
+// allow: too_many_params reason="entry point for owner riverflow"
+fn owner(cfg: S1Cfg, reg: PartRegistry, rcfg: ReplPeerCfg, ecfg: ElecCfg, os: OwnerState, ch: Channel[Req], peer0_ch: Channel[Req], peer1_ch: Channel[Req], voter_ch: Channel[Req], elec_ch: Channel[Req]) with Disk, Suspend, Clock {
+    match _owner_run(cfg, reg, rcfg, ecfg, os, ch, peer0_ch, peer1_ch, voter_ch, elec_ch) { Ok(_) => {}, Err(_) => { exit(2); } }
+}
+
+// ---------- Kafka wire server ----------
+
+fn _call_owner(ch: Channel[Req], rep: Channel[Reply], hd: ReqHead, data: Bytes, aux: Bytes): Reply with Suspend {
+    discard send(ch, Req { kind: hd.kind, a: hd.a, b: hd.b, c: hd.c, data: data, aux: aux, reply: rep.clone() });
+    recv(rep)
+}
+
+fn _versions_body(): Bytes {
+    var w = io_w_new(32);
+    io_w_u16(w, 0); io_w_u32(w, 4);
+    io_w_u16(w, 0); io_w_u16(w, 3); io_w_u16(w, 3);
+    io_w_u16(w, 1); io_w_u16(w, 4); io_w_u16(w, 4);
+    io_w_u16(w, 3); io_w_u16(w, 1); io_w_u16(w, 1);
+    io_w_u16(w, 18); io_w_u16(w, 0); io_w_u16(w, 0);
+    w
+}
+
+fn _produce_topic(msg: borrow Bytes, cur: TopicCursor, ch: Channel[Req], rep: Channel[Reply], w: var Bytes): Result[BErr, Int] with Suspend {
+    var p = cur.p;
+    if p + 2 > cur.n { return Err(BErr::Bad); }
+    let nl = bytes_get_be(msg, cur.base + p, 2);
+    if p + 2 + nl + 4 > cur.n { return Err(BErr::Bad); }
+    let name = bd_sub(msg, cur.base + p + 2, nl);
+    let np = widen(bytes_get_i32(msg, cur.base + p + 2 + nl));
+    if np < 0 { return Err(BErr::Bad); }
+    p = p + 2 + nl + 4;
+    io_w_u16(w, nl); io_w_bytes(w, name); io_w_u32(w, np);
+    var q = 0;
+    while q < np {
+        if p + 8 > cur.n { return Err(BErr::Bad); }
+        let part = widen(bytes_get_i32(msg, cur.base + p));
+        let rl = widen(bytes_get_i32(msg, cur.base + p + 4));
+        if rl < 0 || p + 8 + rl > cur.n { return Err(BErr::Bad); }
+        if rl > MAX_PRODUCE_BATCH_BYTES {
+            p = p + 8 + rl;
+            io_w_u32(w, part); io_w_u16(w, 10); io_w_u64(w, -1); io_w_u64(w, -1);
+        } else {
+            let recs = bd_sub(msg, cur.base + p + 8, rl);
+            p = p + 8 + rl;
+            let r = _call_owner(ch, rep, ReqHead { kind: 1, a: cur.acks, b: 0, c: part }, recs, bd_sub(name, 0, nl));
+            io_w_u32(w, part); io_w_u16(w, r.err); io_w_u64(w, r.base); io_w_u64(w, -1);
+            discard _take_data(r);
+        }
+        q = q + 1;
+    }
+    Ok(p)
+}
+
+fn _produce_body(msg: borrow Bytes, base: Int, corr: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg) - base;
+    if n < 10 { return Err(BErr::Bad); }
+    let tl = widen(bytes_get_i16(msg, base));
+    var p = if tl >= 0 { 2 + tl } else { 2 };
+    if p + 10 > n { return Err(BErr::Bad); }
+    let acks = widen(bytes_get_i16(msg, base + p));
+    if acks != 1 && acks != -1 { return Err(BErr::Bad); }
+    let nt = widen(bytes_get_i32(msg, base + p + 6));
+    if nt < 0 { return Err(BErr::Bad); }
+    p = p + 10;
+    var w = io_w_new(128);
+    io_w_u32(w, nt);
+    var t = 0;
+    while t < nt {
+        p = _produce_topic(msg, TopicCursor { base: base, acks: acks, p: p, n: n }, ch, rep, w)?;
+        t = t + 1;
+    }
+    io_w_u32(w, 0);
+    Ok(_frame(corr, w))
+}
+
+fn _fetch_topic(msg: borrow Bytes, cur: TopicCursor, ch: Channel[Req], rep: Channel[Reply], w: var Bytes): Result[BErr, Int] with Suspend {
+    var p = cur.p;
+    if p + 2 > cur.n { return Err(BErr::Bad); }
+    let nl = bytes_get_be(msg, cur.base + p, 2);
+    if p + 2 + nl + 4 > cur.n { return Err(BErr::Bad); }
+    let name = bd_sub(msg, cur.base + p + 2, nl);
+    let np = widen(bytes_get_i32(msg, cur.base + p + 2 + nl));
+    if np < 0 { return Err(BErr::Bad); }
+    p = p + 2 + nl + 4;
+    io_w_u16(w, nl); io_w_bytes(w, name); io_w_u32(w, np);
+    var q = 0;
+    while q < np {
+        if p + 16 > cur.n { return Err(BErr::Bad); }
+        let part = widen(bytes_get_i32(msg, cur.base + p));
+        let off = widen(bytes_get_i64(msg, cur.base + p + 4));
+        let pmax = widen(bytes_get_i32(msg, cur.base + p + 12));
+        p = p + 16;
+        let r = _call_owner(ch, rep, ReqHead { kind: 2, a: off, b: pmax, c: part }, bytes_new(0), bd_sub(name, 0, nl));
+        io_w_u32(w, part); io_w_u16(w, r.err); io_w_u64(w, r.hw); io_w_u64(w, r.hw); io_w_u32(w, -1);
+        let rdata = _take_data(r);
+        io_w_u32(w, bytes_len(rdata)); io_w_bytes(w, rdata);
+        q = q + 1;
+    }
+    Ok(p)
+}
+
+fn _fetch_body(msg: borrow Bytes, base: Int, corr: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg) - base;
+    if n < 21 { return Err(BErr::Bad); }
+    let nt = widen(bytes_get_i32(msg, base + 17));
+    if nt < 0 { return Err(BErr::Bad); }
+    var w = io_w_new(256);
+    io_w_u32(w, 0); io_w_u32(w, nt);
+    var p = 21;
+    var t = 0;
+    while t < nt {
+        p = _fetch_topic(msg, TopicCursor { base: base, acks: 0, p: p, n: n }, ch, rep, w)?;
+        t = t + 1;
+    }
+    Ok(_frame(corr, w))
+}
+
+fn _snap_latest_body(msg: borrow Bytes, start: Int, corr: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg);
+    if start + 2 > n { return Err(BErr::Bad); }
+    let tl = bytes_get_be(msg, start, 2);
+    if start + 2 + tl + 6 > n { return Err(BErr::Bad); }
+    let topic = bd_sub(msg, start + 2, tl);
+    let part = widen(bytes_get_i32(msg, start + 2 + tl));
+    let kl = bytes_get_be(msg, start + 6 + tl, 2);
+    if start + 8 + tl + kl > n { return Err(BErr::Bad); }
+    let key = bd_sub(msg, start + 8 + tl, kl);
+    let r = _call_owner(ch, rep, ReqHead { kind: 6, a: 0, b: 0, c: part }, key, topic);
+    Ok(_frame(corr, _take_data(r)))
+}
+
+fn _handle(msg: borrow Bytes, port: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Bytes] with Suspend {
+    let n = bytes_len(msg);
+    if n < 10 { return Err(BErr::Bad); }
+    let api = widen(bytes_get_i16(msg, 0));
+    let ver = widen(bytes_get_i16(msg, 2));
+    let corr = widen(bytes_get_i32(msg, 4));
+    let cl = widen(bytes_get_i16(msg, 8));
+    let start = if cl >= 0 { 10 + cl } else { 10 };
+    if start > n { return Err(BErr::Bad); }
+    if api == 18 && ver == 0 { return Ok(_frame(corr, _versions_body())); }
+    if api == 3 && ver == 1 {
+        let r = _call_owner(ch, rep, ReqHead { kind: 5, a: port, b: 0, c: 0 }, bd_sub(msg, start, n - start), bytes_new(0));
+        if r.err != 0 { return Err(BErr::Bad); }
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 0 && ver == 3 { return _produce_body(msg, start, corr, ch, rep); }
+    if api == 1 && ver == 4 { return _fetch_body(msg, start, corr, ch, rep); }
+    if api == 32007 && ver == 0 && n - start == 8 && bytes_eq(msg, start, bytes_from_str("CMDRAIN1"), 0, 8) {
+        let r = _call_owner(ch, rep, ReqHead { kind: 9, a: 0, b: 0, c: 0 }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 32006 && ver == 0 && n - start == 8 && bytes_eq(msg, start, bytes_from_str("CMREADY1"), 0, 8) {
+        let r = _call_owner(ch, rep, ReqHead { kind: 8, a: 0, b: 0, c: 0 }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 32005 && ver == 0 && n - start >= 12 && bytes_eq(msg, start, bytes_from_str("CMELEC01"), 0, 8) {
+        let gid = widen(bytes_get_i32(msg, start + 8));
+        let r = _call_owner(ch, rep, ReqHead { kind: 20, a: gid, b: 0, c: 0 }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 32004 && ver == 0 && n - start >= 12 && bytes_eq(msg, start, bytes_from_str("CMSYNC01"), 0, 8) {
+        let gid = widen(bytes_get_i32(msg, start + 8));
+        let r = _call_owner(ch, rep, ReqHead { kind: 15, a: gid, b: 0, c: 0 }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 32003 && ver == 0 && n - start >= 20 && bytes_eq(msg, start, bytes_from_str("CMPROM01"), 0, 8) {
+        let gid = widen(bytes_get_i32(msg, start + 8));
+        let nldr = widen(bytes_get_i32(msg, start + 12));
+        let nep = widen(bytes_get_i32(msg, start + 16));
+        let r = _call_owner(ch, rep, ReqHead { kind: 14, a: gid, b: nldr, c: nep }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 32002 && ver == 0 { return _snap_latest_body(msg, start, corr, ch, rep); }
+    if api == 32001 && ver == 0 && n - start >= 16 && bytes_eq(msg, start, bytes_from_str("CMCLEAN1"), 0, 8) {
+        let r = _call_owner(ch, rep, ReqHead { kind: 7, a: widen(bytes_get_i64(msg, start + 8)), b: 0, c: 0 }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    if api == 32000 && ver == 0 && n - start == 8 && bytes_eq(msg, start, bytes_from_str("CMSTOP01"), 0, 8) {
+        let r = _call_owner(ch, rep, ReqHead { kind: 3, a: 0, b: 0, c: 0 }, bytes_new(0), bytes_new(0));
+        return Ok(_frame(corr, _take_data(r)));
+    }
+    Err(BErr::Bad)
+}
+
+fn _read_tcp_exact(c: borrow Conn, buf: var Bytes, want: Int): Result[BErr, Int] with Net, Suspend {
+    var got = 0;
+    while got < want {
+        let r = tcp_read(c, buf, got, want - got)?;
+        if r == 0 { return Err(BErr::Bad); }
+        got = got + r;
+    }
+    Ok(got)
+}
+
+fn _serve(c: borrow Conn, port: Int, ch: Channel[Req], rep: Channel[Reply]): Result[BErr, Int] with Net, Suspend {
+    var hb = bytes_new(4);
+    var rb = bytes_new(0);
+    while true {
+        discard _read_tcp_exact(c, hb, 4)?;
+        let size = bytes_get_be(hb, 0, 4);
+        if size < 8 || size > 67108864 { return Err(BErr::Bad); }
+        if bytes_len(rb) != size { rb = bytes_new(size); }
+        discard _read_tcp_exact(c, rb, size)?;
+        let resp = _handle(rb, port, ch, rep)?;
+        let acode = widen(bytes_get_i16(rb, 0));
+        let stop = acode == 32000 || acode == 32007;
+        if bytes_len(resp) > 0 { discard io_tcp_write_all(c, resp)?; }
+        if stop { return Ok(1); }
+    }
+    Ok(0)
+}
+
+fn _session(c: Conn, port: Int, ch: Channel[Req]): Int with Net, Suspend {
+    let rep = channel(1, Block);
+    let r = _serve(c, port, ch, rep);
+    discard c.close();
+    match r { Ok(v) => { if v == 1 { exit(0); } 0 }, Err(_) => 0 }
+}
+
+fn _parse_opt_int(s: Str, def_val: Int): Int {
+    if s == "" || s == "0" { return def_val; }
+    let b = bytes_from_str(s);
+    var acc = 0;
+    var i = 0;
+    while i < bytes_len(b) {
+        let ch = widen(bytes_get(b, i));
+        if ch < 48 || ch > 57 { return -1; }
+        acc = acc * 10 + (ch - 48);
+        i = i + 1;
+    }
+    acc
+}
+
+fn _parse_fault_mode(s: Str): Int {
+    if s == "fault_leader" { return 1; }
+    if s == "fault_follower" { return 2; }
+    if s == "fault_clean_before_unlink" { return 3; }
+    0
+}
+
+fn _ready_line(port: Int, sync: Bool, np: Int, clean: Bool): Bytes {
+    var w = io_w_new(96);
+    io_w_text(w, "READY port="); io_w_int(w, port);
+    io_w_text(w, " policy="); if sync { io_w_text(w, "fsync"); } else { io_w_text(w, "none"); }
+    io_w_text(w, " partitions="); io_w_int(w, np);
+    io_w_text(w, " clean="); io_w_bool(w, clean);
+    w
+}
+
+fn _accept_loop(l: borrow Listener, port: Int, ch: Channel[Req]): Result[BErr, Int] with Net, Suspend, Spawn {
+    while true {
+        let c = tcp_accept(l)?;
+        spawn _session(c, port, ch.clone());
+    }
+    Ok(0)
+}
+
+fn _repl_read_exact(c: borrow Conn, buf: var Bytes, want: Int, ms: Int): Bool with Net, Suspend {
+    var got = 0;
+    while got < want {
+        if ms > 0 { net_deadline(ms); }
+        let res = tcp_read(c, buf, got, want - got);
+        if ms > 0 { net_deadline(0); }
+        match res {
+            Ok(r) => { if r <= 0 { return false; } got = got + r; },
+            Err(_) => { return false; },
+        }
+    }
+    true
+}
+
+fn _repl_read_frame(c: borrow Conn, ms: Int): Bytes with Net, Suspend {
+    var hdr = bytes_new(8);
+    if !_repl_read_exact(c, hdr, 8, ms) { return bytes_new(0); }
+    let flen = bytes_get_be(hdr, 0, 4);
+    if flen < 4 || flen > REPL_MAX_FRAME { return bytes_new(0); }
+    var full = bytes_new(8 + flen);
+    bytes_copy(full, 0, hdr, 0, 8);
+    var body = bytes_new(flen);
+    if !_repl_read_exact(c, body, flen, ms) { return bytes_new(0); }
+    bytes_copy(full, 8, body, 0, flen);
+    if repl_frame_peek(full, 0) != 8 + flen { return bytes_new(0); }
+    full
+}
+
+fn _repl_write_all(c: borrow Conn, b: borrow Bytes, ms: Int): Bool with Net, Suspend {
+    if ms > 0 { net_deadline(ms); }
+    let res = io_tcp_write_all(c, b);
+    if ms > 0 { net_deadline(0); }
+    match res { Ok(_) => true, Err(_) => false }
+}
+
+fn _repl_conn_serve(c: borrow Conn, ch: Channel[Req]): Int with Net, Suspend {
+    let rep = channel(1, Block);
+    while true {
+        let frm = _repl_read_frame(c, 0);
+        if bytes_len(frm) == 0 { return 0; }
+        let k = repl_frame_kind(frm, 0);
+        if k == REPL_KIND_APPEND || k == REPL_KIND_TRUNCATE_REPLY {
+            let rk = if k == REPL_KIND_APPEND { 10 } else { 11 };
+            let r = _call_owner(ch, rep, ReqHead { kind: rk, a: 0, b: 0, c: 0 }, frm, bytes_new(0));
+            let rerr = r.err;
+            let rdata = _take_data(r);
+            if rerr != 0 || bytes_len(rdata) == 0 { return 0; }
+            if !_repl_write_all(c, rdata, 1500) { return 0; }
+        } else { return 0; }
+    }
+    0
+}
+
+fn _repl_session(c: Conn, ch: Channel[Req]) with Net, Suspend {
+    discard _repl_conn_serve(c, ch);
+    discard c.close();
+}
+
+fn _repl_accept_loop(l: Listener, ch: Channel[Req]) with Net, Suspend, Spawn {
+    var alive = true;
+    while alive {
+        match tcp_accept(l) {
+            Ok(c) => { spawn _repl_session(c, ch.clone()); },
+            Err(_) => { alive = false; },
+        }
+    }
+    discard l.close();
+}
+
+// allow: too_many_params reason="streams missing group WAL records to lagging follower over TCP"
+fn _peer_catchup_loop(c: borrow Conn, peer_id: Int, owner_ch: Channel[Req], sub_rep: Channel[Reply], gen: Int, gid: Int, from_seq: Int, target_seq: Int): Bool with Net, Suspend {
+    var cur = from_seq;
+    while cur <= target_seq {
+        let cr = _call_owner(owner_ch, sub_rep, ReqHead { kind: 13, a: gid, b: cur, c: 0 }, bytes_new(0), bytes_new(0));
+        let cdata = _take_data(cr);
+        if bytes_len(cdata) == 0 { return true; }
+        if !_repl_write_all(c, cdata, 1500) { return false; }
+        let rf = _repl_read_frame(c, 2500);
+        match repl_decode_ack(rf, 0) {
+            Some(ack) => {
+                var sb = bytes_new(8);
+                bytes_put_be(sb, 0, 8, ack.durable_seq);
+                discard send(owner_ch, Req { kind: 33, a: gen, b: ack.group_id, c: peer_id, data: sb, aux: bytes_new(0), reply: sub_rep.clone() });
+                if ack.durable_seq < cur { return true; }
+                cur = ack.durable_seq + 1;
+            },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+fn _peer_handle_ack(owner_ch: Channel[Req], sub_rep: Channel[Reply], gen: Int, peer_id: Int, gid: Int, dseq: Int) with Suspend {
+    var sb = bytes_new(8);
+    bytes_put_be(sb, 0, 8, dseq);
+    discard send(owner_ch, Req { kind: 33, a: gen, b: gid, c: peer_id, data: sb, aux: bytes_new(0), reply: sub_rep.clone() });
+}
+
+// allow: too_many_params reason="processes one Append frame reply including KIP-101 truncation and catchup"
+fn _peer_send_frame(c: borrow Conn, peer_id: Int, owner_ch: Channel[Req], sub_rep: Channel[Reply], gen: Int, frame: borrow Bytes): Bool with Net, Suspend {
+    let gid = repl_append_gid(frame);
+    let lep = repl_append_epoch(frame);
+    let target_seq = repl_append_target_seq(frame);
+    let rf = _repl_read_frame(c, 1500);
+    if bytes_len(rf) == 0 { return false; }
+    let k = repl_frame_kind(rf, 0);
+    if k == REPL_KIND_ACK {
+        match repl_decode_ack(rf, 0) {
+            Some(ack) => {
+                _peer_handle_ack(owner_ch, sub_rep, gen, peer_id, ack.group_id, ack.durable_seq);
+                if ack.durable_seq < target_seq && ack.leader_epoch >= lep {
+                    return _peer_catchup_loop(c, peer_id, owner_ch, sub_rep, gen, gid, ack.durable_seq + 1, target_seq);
+                }
+                return true;
+            },
+            None => { return false; },
+        }
+    }
+    if k == REPL_KIND_TRUNCATE {
+        let tr = match repl_decode_trunc(rf, 0) { Some(v) => v, None => { return false; } };
+        if tr.is_reply != 0 { return false; }
+        let tans = _call_owner(owner_ch, sub_rep, ReqHead { kind: 12, a: 0, b: 0, c: 0 }, rf, bytes_new(0));
+        let tdata = _take_data(tans);
+        if bytes_len(tdata) == 0 || !_repl_write_all(c, tdata, 1500) { return false; }
+        let rf2 = _repl_read_frame(c, 2500);
+        match repl_decode_ack(rf2, 0) {
+            Some(ack2) => {
+                _peer_handle_ack(owner_ch, sub_rep, gen, peer_id, ack2.group_id, ack2.durable_seq);
+                if ack2.durable_seq < target_seq {
+                    return _peer_catchup_loop(c, peer_id, owner_ch, sub_rep, gen, ack2.group_id, ack2.durable_seq + 1, target_seq);
+                }
+                return true;
+            },
+            None => { return false; },
+        }
+    }
+    false
+}
+
+// allow: too_many_params reason="sends all REPL frames in one payload over an active peer connection"
+fn _peer_try_send_data(conn: borrow Conn, peer_id: Int, owner_ch: Channel[Req], sub_rep: Channel[Reply], gen: Int, data: borrow Bytes): Bool with Net, Suspend {
+    var ok = _repl_write_all(conn, data, 1500);
+    var p = 0;
+    while ok && p < bytes_len(data) {
+        let fl = repl_frame_peek(data, p);
+        if fl <= 0 { ok = false; }
+        else {
+            ok = _peer_send_frame(conn, peer_id, owner_ch, sub_rep, gen, bd_sub(data, p, fl));
+            p = p + fl;
+        }
+    }
+    ok
+}
+
+// allow: too_many_params reason="runs persistent peer TCP session, re-queuing one failed write on a stale cached socket"
+fn _peer_conn_session(conn: borrow Conn, peer_id: Int, owner_ch: Channel[Req], sub_rep: Channel[Reply], my_ch: Channel[Req], retry_ch: Channel[Req], first: Req) with Net, Suspend {
+    let Req { kind, a, b, c, data, aux, reply } = first;
+    let _ = kind; let _ = b; let _ = c; let _ = aux; let _ = reply;
+    var ok = _peer_try_send_data(conn, peer_id, owner_ch, sub_rep, a, data);
+    discard send(owner_ch, Req { kind: 35, a: a, b: peer_id, c: 0, data: bytes_new(0), aux: bytes_new(0), reply: sub_rep.clone() });
+    while ok {
+        let nxt = recv(my_ch);
+        if _peer_try_send_data(conn, peer_id, owner_ch, sub_rep, nxt.a, nxt.data) {
+            let na = nxt.a;
+            discard send(owner_ch, Req { kind: 35, a: na, b: peer_id, c: 0, data: bytes_new(0), aux: bytes_new(0), reply: sub_rep.clone() });
+        } else {
+            discard send(retry_ch, nxt);
+            ok = false;
+        }
+    }
+}
+
+fn _peer_worker(peer_id: Int, peer_port: Int, owner_ch: Channel[Req], my_ch: Channel[Req]) with Net, Suspend {
+    let sub_rep = channel(1, Block);
+    let retry_ch: Channel[Req] = channel(1, Block);
+    while true {
+        let first = match try_recv(retry_ch) { Some(r) => r, None => recv(my_ch) };
+        net_deadline(300);
+        let cres = tcp_connect_to("127.0.0.1", peer_port);
+        net_deadline(0);
+        match cres {
+            Ok(c) => {
+                _peer_conn_session(c, peer_id, owner_ch, sub_rep, my_ch, retry_ch, first);
+                discard c.close();
+            },
+            Err(_) => {
+                let Req { kind, a, b, c, data, aux, reply } = first;
+                discard send(owner_ch, Req { kind: 35, a: a, b: peer_id, c: 0, data: bytes_new(0), aux: bytes_new(0), reply: sub_rep.clone() });
+            },
+        }
+    }
+}
+
+fn _parse_signed_opt(s: Str, def_val: Int): Int {
+    if s == "" { return def_val; }
+    if s == "none" { return -1; }
+    if s == "mod3" { return -2; }
+    let b = bytes_from_str(s);
+    var acc = 0;
+    var i = 0;
+    while i < bytes_len(b) {
+        let ch = widen(bytes_get(b, i));
+        if ch < 48 || ch > 57 { return -9; }
+        acc = acc * 10 + (ch - 48);
+        i = i + 1;
+    }
+    acc
+}
+
+fn _lease_read_frame(c: borrow Conn): Bytes with Net, Suspend {
+    var hdr = bytes_new(8);
+    if !_repl_read_exact(c, hdr, 8, 500) { return bytes_new(0); }
+    let flen = bytes_get_be(hdr, 0, 4);
+    if flen < 14 || flen > LEASE_MAX_FRAME { return bytes_new(0); }
+    var full = bytes_new(8 + flen);
+    bytes_copy(full, 0, hdr, 0, 8);
+    var body = bytes_new(flen);
+    if !_repl_read_exact(c, body, flen, 500) { return bytes_new(0); }
+    bytes_copy(full, 8, body, 0, flen);
+    full
+}
+
+fn _lease_conn_serve(c: borrow Conn, voter_ch: Channel[Req]) with Net, Suspend {
+    let rep = channel(1, Block);
+    var alive = true;
+    while alive {
+        let frm = _lease_read_frame(c);
+        if bytes_len(frm) == 0 { alive = false; }
+        else {
+            let r = _call_owner(voter_ch, rep, ReqHead { kind: 1, a: 0, b: 0, c: 0 }, frm, bytes_new(0));
+            let rerr = r.err;
+            let rdata = _take_data(r);
+            if rerr != 0 || bytes_len(rdata) == 0 || !_repl_write_all(c, rdata, 500) { alive = false; }
+        }
+    }
+}
+
+fn _lease_session(c: Conn, voter_ch: Channel[Req]) with Net, Suspend {
+    _lease_conn_serve(c, voter_ch);
+    discard c.close();
+}
+
+fn _lease_accept_loop(l: Listener, voter_ch: Channel[Req]) with Net, Suspend, Spawn {
+    var alive = true;
+    while alive {
+        match tcp_accept(l) {
+            Ok(c) => { spawn _lease_session(c, voter_ch.clone()); },
+            Err(_) => { alive = false; },
+        }
+    }
+    discard l.close();
+}
+
+// allow: too_many_params reason="applies durable lease message and forwards promised/leader epoch to owner"
+fn _voter_dispatch_msg(st: var Bytes, vf: borrow File, owner_ch: Channel[Req], dummy_rep: Channel[Reply], msg: LeaseMsg, reply: Channel[Reply]) with Disk, Suspend, Clock {
+    match voter_handle_durable(st, vf, msg, monotonic_ms()) {
+        Err(_) => { commit_reply_empty(reply, 1, 0, 0); },
+        Ok(rep) => {
+            if (msg.kind == LEASE_KIND_PREPARE || msg.kind == LEASE_KIND_ACCEPT) && rep.ok {
+                let gid = elec_key_to_gid(msg.key);
+                if gid >= 0 {
+                    let ldr = if msg.kind == LEASE_KIND_ACCEPT { msg.holder } else { -1 };
+                    discard send(owner_ch, Req { kind: 17, a: gid, b: ldr, c: rep.promised, data: bytes_new(0), aux: bytes_new(0), reply: dummy_rep.clone() });
+                }
+            }
+            var out = bytes_with_cap(128);
+            discard lease_msg_encode(out, rep);
+            discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: out });
+        },
+    }
+}
+
+fn _voter_handle_nack(owner_ch: Channel[Req], dummy_rep: Channel[Reply], data: borrow Bytes, reply: Channel[Reply]) with Suspend {
+    match elec_decode_nack(data, 0) {
+        None => { commit_reply_empty(reply, 1, 0, 0); },
+        Some(nack) => {
+            let key = elec_nack_key(data, 0);
+            let gid = elec_key_to_gid(key);
+            if gid >= 0 && nack.promised > 0 {
+                discard send(owner_ch, Req { kind: 17, a: gid, b: -1, c: nack.promised, data: bytes_new(0), aux: bytes_new(0), reply: dummy_rep.clone() });
+            }
+            var out = bytes_with_cap(64);
+            discard elec_encode_nack(key, nack.epoch, nack.promised, out);
+            discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: out });
+        },
+    }
+}
+
+fn _voter_handle_req(st: var Bytes, vf: borrow File, owner_ch: Channel[Req], dummy_rep: Channel[Reply], req: Req) with Disk, Suspend, Clock {
+    let Req { kind, a, b, c, data, aux, reply } = req;
+    if kind == 2 {
+        voter_set_watermark(st, elec_group_key(a), b, c);
+    } else if bytes_len(data) >= 12 && bytes_get_be(data, 8, 2) == LEASE_KIND_NACK {
+        _voter_handle_nack(owner_ch, dummy_rep, data, reply);
+    } else {
+        match lease_msg_decode(data, 0) {
+            Err(_) => { commit_reply_empty(reply, 1, 0, 0); },
+            Ok(msg) => { _voter_dispatch_msg(st, vf, owner_ch, dummy_rep, msg, reply); },
+        }
+    }
+}
+
+fn _voter_owner(data_dir: Str, init_st: unique Bytes, owner_ch: Channel[Req], voter_ch: Channel[Req]) with Disk, Suspend, Clock {
+    let lpath = data_dir + "/lease_voter.log";
+    var st = init_st;
+    let dummy = channel(1, Fail);
+    match file_open_append(lpath) {
+        Ok(vf) => {
+            while true { _voter_handle_req(st, vf, owner_ch, dummy, recv(voter_ch)); }
+            discard vf.close();
+        },
+        Err(_) => { exit(2); },
+    }
+}
+
+fn _elec_worker(ecfg: ElecCfg, owner_ch: Channel[Req], elec_ch: Channel[Req]) with Net, Suspend, Clock {
+    var cl = elec_build_client(ecfg);
+    while true {
+        let Req { kind, a, b, c, data, aux, reply } = recv(elec_ch);
+        if kind == 1 {
+            let hint = elec_hint_bytes(b, c);
+            var res = lease_acquire(cl, elec_group_key(a), hint, 1500);
+            if res is Err(Contended(_)) {
+                res = lease_acquire(cl, elec_group_key(a), hint, 1500);
+            }
+            match res {
+                Ok(g) => {
+                    var tb = bytes_new(8);
+                    bytes_put_be(tb, 0, 8, g.t_send_ms);
+                    discard send(owner_ch, Req { kind: 18, a: a, b: g.epoch, c: g.valid_until_ms, data: tb, aux: aux, reply: reply });
+                },
+                Err(e) => {
+                    let code = match e { LeaseError::Contended(_) => 1, _ => 3 };
+                    discard send(owner_ch, Req { kind: 19, a: a, b: code, c: 0, data: bytes_new(0), aux: aux, reply: reply });
+                },
+            }
+        } else if kind == 3 {
+            let old = LeaseGrant { epoch: b, valid_until_ms: c, t_send_ms: monotonic_ms() };
+            let rcode = match lease_release(cl, elec_group_key(a), old, 500) { Ok(_) => 0, Err(_) => 1 };
+            discard send(reply, Reply { err: rcode, base: 0, hw: 0, n: 0, data: bytes_new(0) });
+        } else {
+            let old = LeaseGrant { epoch: b, valid_until_ms: c, t_send_ms: monotonic_ms() };
+            match lease_renew(cl, elec_group_key(a), old, 800) {
+                Ok(g) => {
+                    var tb = bytes_new(8);
+                    bytes_put_be(tb, 0, 8, g.t_send_ms);
+                    discard send(owner_ch, Req { kind: 18, a: a, b: g.epoch, c: g.valid_until_ms, data: tb, aux: aux, reply: reply });
+                },
+                Err(e) => {
+                    let code = match e { LeaseError::Contended(_) => 1, _ => 2 };
+                    discard send(owner_ch, Req { kind: 19, a: a, b: code, c: 0, data: bytes_new(0), aux: aux, reply: reply });
+                },
+            }
+        }
+    }
+}
+
+fn _recover_voter(data_dir: Str, groups: borrow Bytes, rstate: var Bytes): Bytes with Disk {
+    let lpath = data_dir + "/lease_voter.log";
+    var st = voter_new(lpath, lease_config_default());
+    let rec_cnt = match voter_recover(st, lpath) { Ok(c) => c, Err(_) => 0 };
+    var g = 0;
+    while g < ELEC_NUM_GROUPS {
+        let gk = elec_group_key(g);
+        if rec_cnt > 0 {
+            let pr = voter_handle_mem(st, lease_msg_release(gk, -1, -1), 0);
+            if pr.promised > repl_group_promised(rstate, g) {
+                repl_group_set_promised(rstate, g, pr.promised);
+            }
+        }
+        let ep = repl_group_last_epoch(rstate, g);
+        let nx = rec_group_next(groups, g);
+        if ep >= 0 || nx > 0 {
+            voter_set_watermark(st, gk, if ep < 0 { 0 } else { ep }, nx);
+        }
+        g = g + 1;
+    }
+    st
+}
+
+fn _start(cfg: S1Cfg, rcfg: ReplPeerCfg, ecfg: ElecCfg, spec: Str): Result[BErr, Int] with Disk, Net, Suspend, Spawn, Clock {
+    dir_create(cfg.data_dir)?;
+    var reg = part_reg_load(cfg.data_dir)?;
+    let before_cnt = part_reg_count(reg);
+    reg = part_reg_ensure_spec(reg, spec)?;
+    if part_reg_count(reg) != before_cnt { discard part_reg_save(reg, cfg.data_dir)?; }
+    var ix = ix_new(part_reg_count(reg));
+    var groups = rec_groups_new();
+    var ftab = fence_new();
+    var smap = snap_map_new();
+    var svals = snap_vals_new();
+    var rstate = repl_state_new(rcfg.node_id, rcfg.init_leader);
+    var grants = elec_grants_new();
+    let st = rec_startup(cfg.data_dir, reg, ix, groups, ftab, smap, svals, rstate)?;
+    let vst = if ecfg.lease_mode { _recover_voter(cfg.data_dir, groups, rstate) } else { bytes_new(0) };
+    let line = _ready_line(cfg.port, cfg.sync, part_reg_count(reg), st.clean_hit);
+    let ch = channel(1024, Block);
+    let p0_ch = channel(8, Fail);
+    let p1_ch = channel(8, Fail);
+    let voter_ch = channel(1024, Block);
+    let elec_ch = channel(64, Block);
+    if rcfg.node_id >= 0 {
+        let rl = tcp_listen(rcfg.repl_port)?;
+        spawn _repl_accept_loop(rl, ch.clone());
+        if rcfg.p0_port > 0 { spawn _peer_worker(rcfg.p0_id, rcfg.p0_port, ch.clone(), p0_ch.clone()); }
+        if rcfg.p1_port > 0 { spawn _peer_worker(rcfg.p1_id, rcfg.p1_port, ch.clone(), p1_ch.clone()); }
+    }
+    if ecfg.lease_mode {
+        spawn _voter_owner(cfg.data_dir, vst, ch.clone(), voter_ch.clone());
+        let ll = tcp_listen(ecfg.lease_port)?;
+        spawn _lease_accept_loop(ll, voter_ch.clone());
+        spawn _elec_worker(ecfg, ch.clone(), elec_ch.clone());
+    }
+    let l = tcp_listen(cfg.port)?;
+    raw_line(line);
+    spawn owner(cfg, reg, rcfg, ecfg, OwnerState { ix: ix, groups: groups, ftab: ftab, sk_map: smap, sk_vals: svals, rstate: rstate, grants: grants, st: st }, ch.clone(), p0_ch, p1_ch, voter_ch, elec_ch);
+    let r = _accept_loop(l, cfg.port, ch);
+    discard l.close();
+    r
+}
+
+pub fn main() with Disk, Net, Suspend, Spawn, Clock {
+    let data_dir = arg(0);
+    let port = _parse_opt_int(arg(1), -1);
+    let policy = arg(2);
+    let roll_raw = _parse_opt_int(arg(5), WAL_ROLL_DEFAULT);
+    let fault = _parse_fault_mode(arg(6));
+    let nid = _parse_signed_opt(arg(7), -1);
+    let rport = _parse_opt_int(arg(8), -1);
+    let il = _parse_signed_opt(arg(10), 0);
+    let lport = _parse_opt_int(arg(11), -1);
+    if data_dir == "" || port < 0 || port > 65535 || roll_raw < 256 || nid < -1 || nid > 2 { exit(2); }
+    if policy != "fsync" && policy != "none" { exit(64); }
+    let rcfg = repl_parse_peers(nid, rport, arg(9), il);
+    let ecfg = elec_parse_cfg(nid, lport, arg(12), arg(13));
+    let cfg = S1Cfg { data_dir: data_dir, port: port, sync: policy == "fsync", roll_bytes: roll_raw, fault_mode: fault };
+    match _start(cfg, rcfg, ecfg, arg(4)) { Ok(_) => {}, Err(_) => { exit(2); } }
+}
+
+test "broker_s1 config parser and metadata builder" {
+    check _parse_opt_int("", 67108864) == 67108864;
+    check _parse_opt_int("4096", 67108864) == 4096;
+    check _parse_opt_int("bad", 0) == -1;
+    check _parse_fault_mode("fault_leader") == 1;
+    check _parse_fault_mode("fault_follower") == 2;
+    check _parse_fault_mode("fault_clean_before_unlink") == 3;
+    var reg = part_reg_new();
+    match part_reg_ensure_spec(reg, "events:2") {
+        Ok(r2) => {
+            var req = bytes_new(4);
+            bytes_put_be(req, 0, 4, -1);
+            let ecfg = elec_parse_cfg(-1, -1, "", "");
+            let mb = elec_build_metadata(ecfg, r2, repl_state_new(-1, 0), elec_grants_new(), req, 9092, 0);
+            check bytes_len(mb) > 20;
+        },
+        Err(_) => { check false; },
+    }
+}

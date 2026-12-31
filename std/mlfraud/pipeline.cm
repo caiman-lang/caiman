@@ -1,0 +1,186 @@
+// std/mlfraud/pipeline.cm: Zero-alloc end-to-end antifraud pipeline integrating std/stream, std/rules, std/classified, and std/mlfraud.
+import std.num;
+import std.stream;
+import std.rules;
+import std.classified;
+import types;
+import hstree;
+import sketch;
+import drift;
+import bandit;
+import conformal;
+
+struct FraudEvent {
+    key_id: Int,
+    ts_ms: Int,
+    amount_minor: Int,
+    rule_since_ms: Int,
+    resume: Int,
+}
+
+struct FraudFeats {
+    stream_cls: Int,
+    rule_score: Int,
+    rule_alert: Bool,
+    cms_vel: Int,
+    hll_card: Float,
+    hst_anom: Float,
+    drift_alert: Bool,
+    max_psi: Float,
+}
+
+/// Audits and hashes a Classified[Str] identifier into a keyed 62-bit entity ID (returns AuditRefused if audit channel rejects).
+pub fn fraud_hash_classified_id(
+    id: borrow Classified[Str],
+    audit: Channel[RevealEntry],
+    principal: Int,
+    object: Int,
+    reason: Int,
+    key: borrow SeKey
+): Result[FraudErr, Int] with Suspend {
+    if key.a1 < 1 || key.a1 >= 2147483629 || key.a2 < 1 || key.a2 >= 2147483629 || key.b < 0 || key.b >= 2147483629 {
+        return Err(FraudErr::InvalidParam);
+    }
+    let raw = match cls_reveal_str(id, audit, principal, 1, object, reason) {
+        Ok(s) => s,
+        Err(_) => { return Err(FraudErr::AuditRefused); },
+    };
+    let h = str_hash64(raw);
+    let m1 = mf_mix64(h ^ wrapping_mul(key.a1, 2654435761));
+    let m2 = mf_mix64(m1 ^ wrapping_add(wrapping_mul(key.a2, 40503), key.b));
+    Ok(m2 & (MF_LIM - 1))
+}
+
+/// Stage 1: runs std/stream (se_apply), std/rules (rl_eval), sliding CMS, and sliding HLL++ (0 post-init allocations).
+pub fn fraud_stage_stream_sketch(
+    ev: borrow FraudEvent,
+    se_cfg: borrow SeCfg,
+    se_st: var Bytes,
+    rules_tab: borrow Bytes,
+    cms_st: var Bytes,
+    hll_st: var Bytes
+): Result[FraudErr, FraudFeats] {
+    let se_ev = Ev { key: ev.key_id, ts: ev.ts_ms, amount: ev.amount_minor };
+    let sout = se_apply(se_cfg, se_st, se_ev, ev.resume);
+    let rout = rl_eval(rules_tab, sout.feat, ev.rule_since_ms);
+    let cout = cms_observe_cu(cms_st, 0, ev.key_id, ev.ts_ms, 1)?;
+    hll_observe(hll_st, 0, ev.key_id, ev.ts_ms)?;
+    let hout = hll_estimate(hll_st)?;
+    Ok(FraudFeats {
+        stream_cls: sout.cls,
+        rule_score: rout.score,
+        rule_alert: rout.alert,
+        cms_vel: cout.estimate,
+        hll_card: hout.cardinality,
+        hst_anom: 0.0,
+        drift_alert: false,
+        max_psi: 0.0,
+    })
+}
+
+/// Stage 2: packs normalized features into pre-allocated feat_be and updates HSTree and Online Drift (0 allocations).
+pub fn fraud_extract_features(
+    base: borrow FraudFeats,
+    amount_minor: Int,
+    hst_st: var Bytes,
+    drift_st: var Bytes,
+    eval_drift: Bool,
+    feat_be: var Bytes
+): Result[FraudErr, FraudFeats] {
+    if bytes_len(feat_be) < 32 { return Err(FraudErr::ShapeMismatch); }
+    let amt_n = num_sigmoid(num_ln(1.0 + float(if amount_minor < 0 { 0 } else { amount_minor })) * 0.25 - 1.5);
+    let vel_n = num_sigmoid(float(base.cms_vel) * 0.1 - 1.0);
+    let rsc_n = num_clamp(float(base.rule_score) / 1000.0, 0.0, 1.0);
+    let crd_n = num_sigmoid(num_ln(1.0 + base.hll_card) * 0.25 - 1.0);
+    mf_wr_f64(feat_be, 0, amt_n);
+    mf_wr_f64(feat_be, 8, vel_n);
+    mf_wr_f64(feat_be, 16, rsc_n);
+    mf_wr_f64(feat_be, 24, crd_n);
+    let hst_o = hst_score_update_be(hst_st, feat_be, 4)?;
+    drift_observe_be(drift_st, feat_be, 4)?;
+    var d_alert = false;
+    var m_psi = 0.0;
+    if eval_drift {
+        let do_out = drift_evaluate(drift_st)?;
+        d_alert = do_out.drifted;
+        m_psi = do_out.max_psi;
+    }
+    Ok(FraudFeats {
+        stream_cls: base.stream_cls,
+        rule_score: base.rule_score,
+        rule_alert: base.rule_alert,
+        cms_vel: base.cms_vel,
+        hll_card: base.hll_card,
+        hst_anom: hst_o.score,
+        drift_alert: d_alert,
+        max_psi: m_psi,
+    })
+}
+
+/// Stage 3: combines supervised probability p_sup, features, LinUCB bandit, and Conformal Risk Control into FraudDecision.
+pub fn fraud_score_and_act(
+    feats: borrow FraudFeats,
+    p_sup: Float,
+    bandit_st: var Bytes,
+    conf_st: borrow Bytes,
+    ctx_be: borrow Bytes
+): Result[FraudErr, FraudDecision] {
+    if !mf_is_finite(p_sup) || p_sup < 0.0 || p_sup > 1.0 { return Err(FraudErr::InvalidParam); }
+    if bytes_len(bandit_st) < 96 { return Err(FraudErr::BadState); }
+    let d_ctx = mf_rd_i64(bandit_st, 24);
+    let b_out = linucb_select_be(bandit_st, ctx_be, d_ctx)?;
+    let rule_boost = if feats.rule_alert { 0.35 } else { 0.0 };
+    let drift_boost = if feats.drift_alert { 0.1 } else { 0.0 };
+    let risk = num_clamp(0.55 * p_sup + 0.35 * feats.hst_anom + rule_boost + drift_boost, 0.0, 1.0);
+    let p_allow = num_clamp(1.0 - risk, 0.0, 1.0);
+    let p_block = num_clamp(risk * risk, 0.0, 1.0);
+    let rem = num_clamp(1.0 - p_allow - p_block, 0.0, 1.0);
+    let p_step = rem * 0.7;
+    let p_rev = rem * 0.3;
+    let cout = riskctrl_decide4(conf_st, p_allow, p_step, p_rev, p_block)?;
+    Ok(FraudDecision {
+        action: cout.action,
+        risk_score: risk,
+        hst_anomaly: feats.hst_anom,
+        cms_velocity: feats.cms_vel,
+        hll_cardinality: feats.hll_card,
+        drift_alert: feats.drift_alert,
+        bandit_arm: b_out.arm,
+        conformal_margin: cout.margin,
+    })
+}
+
+test "pipeline: audited Classified[Str] hash, AuditRefused on full DropNewest, and full 3-stage pipeline" {
+    let key = SeKey { a1: 12345, a2: 67891, b: 42 };
+    let pan = classify("4111111111111111");
+    let audit_ok = channel(4, DropNewest);
+    let kid = match fraud_hash_classified_id(pan, audit_ok, 1, 100, 2, key) { Ok(k) => k, Err(_) => { check false; return {}; } };
+    check kid >= 0 && kid < MF_LIM;
+    // Full DropNewest audit channel -> AuditRefused
+    let audit_full = channel(1, DropNewest);
+    discard send(audit_full, RevealEntry { principal: 1, kind: 1, object: 1, reason: 1 });
+    check fraud_hash_classified_id(pan, audit_full, 1, 100, 2, key) is Err(AuditRefused);
+
+    let se_cfg = SeCfg {
+        window_ms: 60000, bucket_ms: 10000, lateness_ms: 5000, idle_ms: 60000, max_ahead_ms: 5000,
+        max_keys: 32, sweep_every: 16, vel_n: 5, out_min_events: 2, out_min_amount: 1000, out_factor: 3, cooldown_ms: 1000,
+    };
+    var se_st = se_new(se_cfg);
+    var rtab = bytes_new(64);
+    let rtxt = bytes_from_str("ruleset version=1 name=demo threshold=50 cooldown_ms=1000\nrule high_amt weight=80 when amount > 5000\nend\n");
+    var rbuf = bytes_with_cap(512);
+    check rl_parse(rtxt, 0, bytes_len(rtxt), rbuf) == 0;
+    rtab = rbuf;
+    var cms_st = match cms_new(CmsCfg { depth: 4, width: 64, n_buckets: 4, bucket_ms: 10000, mode: CMS_MODE_32BIT, seed: 5 }) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var hll_st = match hll_new(HllCfg { precision_p: 8, n_buckets: 4, bucket_ms: 10000, seed: 5 }) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var hst_st = match hst_new(HstCfg { n_trees: 4, depth: 4, window_size: 8, n_features: 4, seed: 5 }) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var dr_st = match drift_new(DriftCfg { n_features: 4, n_bins: 5, win_size: 8, ks_alpha: 0.05 }) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var bn_st = match linucb_new(BanditCfg { n_arms: 4, d_ctx: 4, alpha_ucb: 0.5, lambda_reg: 1.0, decay: 1.0, seed: 5 }) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let rc_st = match riskctrl_new(RiskCtrlCfg { alpha: 0.1, alpha_risk: 0.05, eta: 0.05, lambda_init: 0.4, win_cap: 16, n_bad: 50 }) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var feat_be = bytes_new(32);
+    let ev = FraudEvent { key_id: kid, ts_ms: 1000, amount_minor: 250, rule_since_ms: 10000, resume: 1 };
+    let f1 = match fraud_stage_stream_sketch(ev, se_cfg, se_st, rtab, cms_st, hll_st) { Ok(f) => f, Err(_) => { check false; return {}; } };
+    let f2 = match fraud_extract_features(f1, 250, hst_st, dr_st, true, feat_be) { Ok(f) => f, Err(_) => { check false; return {}; } };
+    let dec = match fraud_score_and_act(f2, 0.05, bn_st, rc_st, feat_be) { Ok(d) => d, Err(_) => { check false; return {}; } };
+    check dec.cms_velocity == 1 && dec.risk_score >= 0.0 && dec.risk_score <= 1.0;
+}

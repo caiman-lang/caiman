@@ -1,0 +1,525 @@
+// std/mlfraud/sketch.cm: Sliding-Window Conservative-Update Count-Min Sketch (CMS) and Sliding-Window HyperLogLog++ (HLL++).
+import std.num;
+import types;
+
+// ---------- Sliding-Window Conservative-Update CMS ----------
+
+fn _cms_words_per_bucket(depth: Int, width: Int, mode: Int): Int {
+    let cells = depth * width;
+    if mode == CMS_MODE_4BIT { return (cells + 15) / 16; }
+    if mode == CMS_MODE_32BIT { return (cells + 1) / 2; }
+    cells
+}
+
+fn _cms_mode_cap(mode: Int): Int {
+    if mode == CMS_MODE_4BIT { return 15; }
+    if mode == CMS_MODE_32BIT { return 4294967295; }
+    MF_LIM
+}
+
+/// Returns the required slab size in bytes for a Sliding-Window CMS.
+pub fn cms_slab_bytes(cfg: borrow CmsCfg): Result[FraudErr, Int] {
+    if cfg.depth < 1 || cfg.depth > 8 || cfg.width < 16 || cfg.width > 65536 || (cfg.width & (cfg.width - 1)) != 0 {
+        return Err(FraudErr::BadConfig);
+    }
+    if cfg.n_buckets < 1 || cfg.n_buckets > 64 || cfg.bucket_ms < 1 || cfg.bucket_ms > MF_TS_LIM {
+        return Err(FraudErr::BadConfig);
+    }
+    if cfg.mode < 0 || cfg.mode > 2 || cfg.seed < 0 || cfg.seed > MF_LIM { return Err(FraudErr::BadConfig); }
+    let wpb = _cms_words_per_bucket(cfg.depth, cfg.width, cfg.mode);
+    let phys = cfg.n_buckets + 1;
+    let total = 240 + phys * 8 + phys * wpb * 8;
+    if total > MF_MAX_SLAB { return Err(FraudErr::BadConfig); }
+    Ok(total)
+}
+
+/// Initializes a Sliding-Window CMS in-place inside a caller-allocated slab.
+pub fn cms_init_in(st: var Bytes, cfg: borrow CmsCfg): Result[FraudErr, Int] {
+    let need = cms_slab_bytes(cfg)?;
+    if bytes_len(st) < need { return Err(FraudErr::BadState); }
+    let wpb = _cms_words_per_bucket(cfg.depth, cfg.width, cfg.mode);
+    let phys = cfg.n_buckets + 1;
+    mf_zero_words(st, 0, need / 8);
+    mf_hdr_init(st, mf_magic(3), cfg.seed, cfg.depth, cfg.width, cfg.bucket_ms);
+    mf_wr_i64(st, 64, cfg.n_buckets);
+    mf_wr_i64(st, 72, cfg.mode);
+    mf_wr_i64(st, 80, wpb);
+    mf_wr_i64(st, 88, -1);
+    mf_wr_i64(st, 96, 1 % phys);
+    mf_wr_i64(st, 104, 0);
+    var p = 0;
+    while p < phys {
+        mf_wr_i64(st, 240 + p * 8, -1);
+        p = p + 1;
+    }
+    Ok(need)
+}
+
+/// Allocates and initializes a single-slab Sliding-Window CMS.
+pub fn cms_new(cfg: borrow CmsCfg): Result[FraudErr, Bytes] {
+    let need = cms_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard cms_init_in(st, cfg)?;
+    Ok(st)
+}
+
+fn _cms_slab_ok(st: borrow Bytes): Bool {
+    if !mf_hdr_ok(st, mf_magic(3), 240) { return false; }
+    let dp = mf_rd_i64(st, 16);
+    let wd = mf_rd_i64(st, 24);
+    let bms = mf_rd_i64(st, 32);
+    let nb = mf_rd_i64(st, 64);
+    let md = mf_rd_i64(st, 72);
+    let wpb = mf_rd_i64(st, 80);
+    if dp < 1 || dp > 8 || wd < 16 || wd > 65536 || (wd & (wd - 1)) != 0 { return false; }
+    if bms < 1 || bms > MF_TS_LIM || nb < 1 || nb > 64 || md < 0 || md > 2 { return false; }
+    if wpb != _cms_words_per_bucket(dp, wd, md) { return false; }
+    let sp = mf_rd_i64(st, 96);
+    let sp_pos = mf_rd_i64(st, 104);
+    if sp < 0 || sp > nb || sp_pos < 0 || sp_pos > wpb || mf_rd_i64(st, 88) < -1 { return false; }
+    bytes_len(st) >= 240 + (nb + 1) * 8 + (nb + 1) * wpb * 8
+}
+
+fn _cms_hash_col(seed: Int, key_hi: Int, key_lo: Int, row: Int, mask: Int): Int {
+    let h1 = mf_mix64(wrapping_add(seed, wrapping_mul(row + 1, 2654435761)));
+    let h2 = mf_mix64(h1 ^ key_hi);
+    let h3 = mf_mix64(h2 ^ key_lo);
+    mf_ushr(h3, 16) & mask
+}
+
+fn _cms_data_off(nb: Int, wpb: Int, p: Int): Int {
+    240 + (nb + 1) * 8 + p * wpb * 8
+}
+
+fn _cms_get_cell(st: borrow Bytes, b_off: Int, mode: Int, idx: Int): Int {
+    if mode == CMS_MODE_4BIT {
+        let w = mf_rd_i64(st, b_off + (idx / 16) * 8);
+        return mf_ushr(w, (idx % 16) * 4) & 15;
+    }
+    if mode == CMS_MODE_32BIT {
+        let w = mf_rd_i64(st, b_off + (idx / 2) * 8);
+        return mf_ushr(w, (idx % 2) * 32) & 4294967295;
+    }
+    mf_rd_i64(st, b_off + idx * 8)
+}
+
+fn _cms_set_cell(st: var Bytes, b_off: Int, mode: Int, idx: Int, v: Int) {
+    if mode == CMS_MODE_4BIT {
+        let wo = b_off + (idx / 16) * 8;
+        let sh = (idx % 16) * 4;
+        let w = mf_rd_i64(st, wo) & (~(15 << sh));
+        mf_wr_i64(st, wo, w | ((v & 15) << sh));
+        return {};
+    }
+    if mode == CMS_MODE_32BIT {
+        let wo = b_off + (idx / 2) * 8;
+        let sh = (idx % 2) * 32;
+        let mask = 4294967295 << sh;
+        let w = mf_rd_i64(st, wo) & (~mask);
+        mf_wr_i64(st, wo, w | ((v & 4294967295) << sh));
+        return {};
+    }
+    mf_wr_i64(st, b_off + idx * 8, v);
+}
+
+fn _cms_clear_step(st: var Bytes, nb: Int, wpb: Int, p: Int, from_w: Int, to_w: Int) {
+    let base = _cms_data_off(nb, wpb, p);
+    var i = from_w;
+    while i < to_w {
+        mf_wr_i64(st, base + i * 8, 0);
+        i = i + 1;
+    }
+}
+
+fn _cms_advance_bucket(st: var Bytes, nb: Int, wpb: Int, bid: Int) {
+    let phys = nb + 1;
+    let cur = mf_rd_i64(st, 88);
+    if cur < 0 {
+        let p0 = bid % phys;
+        mf_wr_i64(st, 88, bid);
+        mf_wr_i64(st, 240 + p0 * 8, bid);
+        mf_wr_i64(st, 96, (p0 + 1) % phys);
+        mf_wr_i64(st, 104, 0);
+        return {};
+    }
+    if bid <= cur { return {}; }
+    let p_new = bid % phys;
+    let sp = mf_rd_i64(st, 96);
+    let sp_pos = mf_rd_i64(st, 104);
+    if p_new == sp {
+        _cms_clear_step(st, nb, wpb, sp, sp_pos, wpb);
+    } else {
+        _cms_clear_step(st, nb, wpb, p_new, 0, wpb);
+    }
+    var p = 0;
+    while p < phys {
+        let tg = mf_rd_i64(st, 240 + p * 8);
+        if tg <= bid - nb { mf_wr_i64(st, 240 + p * 8, -1); }
+        p = p + 1;
+    }
+    mf_wr_i64(st, 240 + p_new * 8, bid);
+    mf_wr_i64(st, 88, bid);
+    let nxt = (p_new + 1) % phys;
+    mf_wr_i64(st, 240 + nxt * 8, -1);
+    mf_wr_i64(st, 96, nxt);
+    mf_wr_i64(st, 104, 0);
+}
+
+fn _cms_inc_zero_spare(st: var Bytes, nb: Int, wpb: Int) {
+    let sp = mf_rd_i64(st, 96);
+    let pos = mf_rd_i64(st, 104);
+    if pos >= wpb { return {}; }
+    let stride = (wpb + 15) / 16;
+    let end = if pos + stride > wpb { wpb } else { pos + stride };
+    _cms_clear_step(st, nb, wpb, sp, pos, end);
+    mf_wr_i64(st, 104, end);
+}
+
+fn _cms_row_sum(st: borrow Bytes, nb: Int, wpb: Int, cur: Int, mode: Int, cell_idx: Int): Int {
+    let phys = nb + 1;
+    var sum = 0;
+    var p = 0;
+    while p < phys {
+        let tg = mf_rd_i64(st, 240 + p * 8);
+        if tg > cur - nb && tg <= cur {
+            sum = mf_sat_add(sum, _cms_get_cell(st, _cms_data_off(nb, wpb, p), mode, cell_idx));
+        }
+        p = p + 1;
+    }
+    sum
+}
+
+/// Queries the current sliding-window minimum count across active buckets for (key_hi, key_lo).
+pub fn cms_query(st: borrow Bytes, key_hi: Int, key_lo: Int): Result[FraudErr, Int] {
+    if !_cms_slab_ok(st) { return Err(FraudErr::BadState); }
+    let cur = mf_rd_i64(st, 88);
+    if cur < 0 { return Ok(0); }
+    let seed = mf_rd_i64(st, 8);
+    let dp = mf_rd_i64(st, 16);
+    let wd = mf_rd_i64(st, 24);
+    let nb = mf_rd_i64(st, 64);
+    let md = mf_rd_i64(st, 72);
+    let wpb = mf_rd_i64(st, 80);
+    var best = MF_LIM;
+    var r = 0;
+    while r < dp {
+        let col = _cms_hash_col(seed, key_hi, key_lo, r, wd - 1);
+        let s = _cms_row_sum(st, nb, wpb, cur, md, r * wd + col);
+        if s < best { best = s; }
+        r = r + 1;
+    }
+    Ok(best)
+}
+
+fn _cms_apply_cu(st: var Bytes, key_hi: Int, key_lo: Int, p_tgt: Int, cur: Int, delta: Int): CmsOut {
+    let seed = mf_rd_i64(st, 8);
+    let dp = mf_rd_i64(st, 16);
+    let wd = mf_rd_i64(st, 24);
+    let nb = mf_rd_i64(st, 64);
+    let md = mf_rd_i64(st, 72);
+    let wpb = mf_rd_i64(st, 80);
+    let cap = _cms_mode_cap(md);
+    var min_t = MF_LIM;
+    var r = 0;
+    while r < dp {
+        let col = _cms_hash_col(seed, key_hi, key_lo, r, wd - 1);
+        let s = _cms_row_sum(st, nb, wpb, cur, md, r * wd + col);
+        mf_wr_i64(st, 112 + r * 8, col);
+        mf_wr_i64(st, 176 + r * 8, s);
+        if s < min_t { min_t = s; }
+        r = r + 1;
+    }
+    let t_new = mf_sat_add(min_t, delta);
+    let tgt_off = _cms_data_off(nb, wpb, p_tgt);
+    var sat = delta > 0 && (min_t >= cap || min_t > MF_LIM - delta);
+    var est = MF_LIM;
+    r = 0;
+    while r < dp {
+        let col = mf_rd_i64(st, 112 + r * 8);
+        let old_s = mf_rd_i64(st, 176 + r * 8);
+        var final_s = old_s;
+        if old_s < t_new {
+            let cur_cell = _cms_get_cell(st, tgt_off, md, r * wd + col);
+            let nxt_raw = mf_sat_add(cur_cell, t_new - old_s);
+            let nxt = if nxt_raw >= cap { sat = true; cap } else { nxt_raw };
+            _cms_set_cell(st, tgt_off, md, r * wd + col, nxt);
+            final_s = mf_sat_add(old_s, nxt - cur_cell);
+        }
+        if final_s < est { est = final_s; }
+        r = r + 1;
+    }
+    CmsOut { estimate: est, bucket_id: cur, saturated: sat }
+}
+
+/// Observes (key_hi, key_lo) at ts_ms with Conservative Update (+delta) and incremental spare-bucket zeroing.
+pub fn cms_observe_cu(st: var Bytes, key_hi: Int, key_lo: Int, ts_ms: Int, delta: Int): Result[FraudErr, CmsOut] {
+    if !_cms_slab_ok(st) { return Err(FraudErr::BadState); }
+    if ts_ms < 0 || ts_ms >= MF_TS_LIM || delta < 0 { return Err(FraudErr::InvalidParam); }
+    let nb = mf_rd_i64(st, 64);
+    let wpb = mf_rd_i64(st, 80);
+    let bid = ts_ms / mf_rd_i64(st, 32);
+    _cms_advance_bucket(st, nb, wpb, bid);
+    let cur = mf_rd_i64(st, 88);
+    if ts_ms > mf_rd_i64(st, 48) { mf_wr_i64(st, 48, ts_ms); }
+    let ev_n = mf_sat_add(mf_rd_i64(st, 40), 1);
+    mf_wr_i64(st, 40, ev_n);
+    _cms_inc_zero_spare(st, nb, wpb);
+    if bid <= cur - nb {
+        let q = cms_query(st, key_hi, key_lo)?;
+        return Ok(CmsOut { estimate: q, bucket_id: bid, saturated: false });
+    }
+    let p_tgt = bid % (nb + 1);
+    if mf_rd_i64(st, 240 + p_tgt * 8) != bid {
+        _cms_clear_step(st, nb, wpb, p_tgt, 0, wpb);
+        mf_wr_i64(st, 240 + p_tgt * 8, bid);
+    }
+    let o = _cms_apply_cu(st, key_hi, key_lo, p_tgt, cur, delta);
+    Ok(CmsOut { estimate: o.estimate, bucket_id: bid, saturated: o.saturated })
+}
+
+// ---------- Sliding-Window HyperLogLog++ (HLL++) ----------
+
+fn _hll_wps(p: Int): Int {
+    ((1 << p) + 9) / 10
+}
+
+/// Returns the required slab size in bytes for a Sliding-Window HLL++.
+pub fn hll_slab_bytes(cfg: borrow HllCfg): Result[FraudErr, Int] {
+    if cfg.precision_p < 4 || cfg.precision_p > 14 { return Err(FraudErr::BadConfig); }
+    if cfg.n_buckets < 1 || cfg.n_buckets > 32 { return Err(FraudErr::BadConfig); }
+    if cfg.bucket_ms < 1 || cfg.bucket_ms > MF_TS_LIM { return Err(FraudErr::BadConfig); }
+    if cfg.seed < 0 || cfg.seed > MF_LIM { return Err(FraudErr::BadConfig); }
+    let wps = _hll_wps(cfg.precision_p);
+    let total = 112 + cfg.n_buckets * 8 + (cfg.n_buckets + 1) * wps * 8;
+    if total > MF_MAX_SLAB { return Err(FraudErr::BadConfig); }
+    Ok(total)
+}
+
+/// Initializes a Sliding-Window HLL++ in-place inside a caller-allocated slab.
+pub fn hll_init_in(st: var Bytes, cfg: borrow HllCfg): Result[FraudErr, Int] {
+    let need = hll_slab_bytes(cfg)?;
+    if bytes_len(st) < need { return Err(FraudErr::BadState); }
+    let wps = _hll_wps(cfg.precision_p);
+    mf_zero_words(st, 0, need / 8);
+    mf_hdr_init(st, mf_magic(4), cfg.seed, cfg.precision_p, cfg.n_buckets, cfg.bucket_ms);
+    mf_wr_i64(st, 64, wps);
+    mf_wr_i64(st, 72, -1);
+    mf_wr_i64(st, 80, 1);
+    var b = 0;
+    while b < cfg.n_buckets {
+        mf_wr_i64(st, 112 + b * 8, -1);
+        b = b + 1;
+    }
+    Ok(need)
+}
+
+/// Allocates and initializes a single-slab Sliding-Window HLL++.
+pub fn hll_new(cfg: borrow HllCfg): Result[FraudErr, Bytes] {
+    let need = hll_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard hll_init_in(st, cfg)?;
+    Ok(st)
+}
+
+fn _hll_slab_ok(st: borrow Bytes): Bool {
+    if !mf_hdr_ok(st, mf_magic(4), 112) { return false; }
+    let p = mf_rd_i64(st, 16);
+    let nb = mf_rd_i64(st, 24);
+    let bms = mf_rd_i64(st, 32);
+    let wps = mf_rd_i64(st, 64);
+    if p < 4 || p > 14 || nb < 1 || nb > 32 || bms < 1 || bms > MF_TS_LIM || mf_rd_i64(st, 72) < -1 { return false; }
+    if wps != _hll_wps(p) { return false; }
+    bytes_len(st) >= 112 + nb * 8 + (nb + 1) * wps * 8
+}
+
+fn _hll_reg_get(st: borrow Bytes, sk_off: Int, reg: Int): Int {
+    let w = mf_rd_i64(st, sk_off + (reg / 10) * 8);
+    mf_ushr(w, (reg % 10) * 6) & 63
+}
+
+fn _hll_reg_max(st: var Bytes, sk_off: Int, reg: Int, val: Int): Bool {
+    let wo = sk_off + (reg / 10) * 8;
+    let sh = (reg % 10) * 6;
+    let w = mf_rd_i64(st, wo);
+    let cur = mf_ushr(w, sh) & 63;
+    if val <= cur { return false; }
+    let nw = (w & (~(63 << sh))) | ((val & 63) << sh);
+    mf_wr_i64(st, wo, nw);
+    true
+}
+
+fn _hll_rho(w_in: Int, max_bits: Int): Int {
+    var w = w_in;
+    var c = 1;
+    while c <= max_bits {
+        if w < 0 { return if c > 63 { 63 } else { c }; }
+        w = w << 1;
+        c = c + 1;
+    }
+    let res = max_bits + 1;
+    if res > 63 { 63 } else { res }
+}
+
+fn _hll_rebuild_history(st: var Bytes, p: Int, nb: Int, wps: Int, cur_bid: Int) {
+    let hist_off = 112 + nb * 8;
+    let cur_slot = cur_bid % nb;
+    let m = 1 << p;
+    mf_zero_words(st, hist_off, wps);
+    var b = 0;
+    while b < nb {
+        let tg = mf_rd_i64(st, 112 + b * 8);
+        if b != cur_slot && tg > cur_bid - nb && tg <= cur_bid {
+            let boff = hist_off + (b + 1) * wps * 8;
+            var j = 0;
+            while j < m {
+                let rv = _hll_reg_get(st, boff, j);
+                discard _hll_reg_max(st, hist_off, j, rv);
+                j = j + 1;
+            }
+        }
+        b = b + 1;
+    }
+}
+
+/// Observes a hashed entity (key_hi, key_lo) at ts_ms in the sliding-window HLL++.
+pub fn hll_observe(st: var Bytes, key_hi: Int, key_lo: Int, ts_ms: Int): Result[FraudErr, Unit] {
+    if !_hll_slab_ok(st) { return Err(FraudErr::BadState); }
+    if ts_ms < 0 || ts_ms >= MF_TS_LIM { return Err(FraudErr::InvalidParam); }
+    let p = mf_rd_i64(st, 16);
+    let nb = mf_rd_i64(st, 24);
+    let wps = mf_rd_i64(st, 64);
+    let hist_off = 112 + nb * 8;
+    let bid = ts_ms / mf_rd_i64(st, 32);
+    var cur = mf_rd_i64(st, 72);
+    if cur < 0 {
+        cur = bid;
+        mf_wr_i64(st, 72, bid);
+        mf_wr_i64(st, 112 + (bid % nb) * 8, bid);
+    } else if bid > cur {
+        cur = bid;
+        mf_wr_i64(st, 72, bid);
+        var b = 0;
+        while b < nb {
+            if mf_rd_i64(st, 112 + b * 8) <= bid - nb { mf_wr_i64(st, 112 + b * 8, -1); }
+            b = b + 1;
+        }
+        let p_cur = bid % nb;
+        mf_zero_words(st, hist_off + (p_cur + 1) * wps * 8, wps);
+        mf_wr_i64(st, 112 + p_cur * 8, bid);
+        _hll_rebuild_history(st, p, nb, wps, bid);
+        mf_wr_i64(st, 80, 1);
+    }
+    if ts_ms > mf_rd_i64(st, 48) { mf_wr_i64(st, 48, ts_ms); }
+    let ev_n = mf_sat_add(mf_rd_i64(st, 40), 1);
+    mf_wr_i64(st, 40, ev_n);
+    if bid <= cur - nb { return Ok({}); }
+    let slot = bid % nb;
+    let boff = hist_off + (slot + 1) * wps * 8;
+    if mf_rd_i64(st, 112 + slot * 8) != bid {
+        mf_zero_words(st, boff, wps);
+        mf_wr_i64(st, 112 + slot * 8, bid);
+    }
+    let h = mf_mix64(mf_mix64(mf_rd_i64(st, 8) ^ key_hi) ^ key_lo);
+    let reg = mf_ushr(h, 64 - p);
+    let rho = _hll_rho(h << p, 64 - p);
+    let chg = _hll_reg_max(st, boff, reg, rho);
+    if bid < cur { discard _hll_reg_max(st, hist_off, reg, rho); }
+    if chg { mf_wr_i64(st, 80, 1); }
+    Ok({})
+}
+
+fn _hll_compute(st: borrow Bytes): HllOut {
+    let cur = mf_rd_i64(st, 72);
+    let p = mf_rd_i64(st, 16);
+    let nb = mf_rd_i64(st, 24);
+    let wps = mf_rd_i64(st, 64);
+    let m = 1 << p;
+    if cur < 0 { return HllOut { cardinality: 0.0, raw_zero_regs: m, used_linear_count: true }; }
+    let hist_off = 112 + nb * 8;
+    let act_off = hist_off + ((cur % nb) + 1) * wps * 8;
+    var inv_sum = 0.0;
+    var zeros = 0;
+    var j = 0;
+    while j < m {
+        let rh = _hll_reg_get(st, hist_off, j);
+        let ra = _hll_reg_get(st, act_off, j);
+        let r = if ra > rh { ra } else { rh };
+        if r == 0 { zeros = zeros + 1; }
+        inv_sum = inv_sum + float_from_bits((1023 - r) << 52);
+        j = j + 1;
+    }
+    let fm = float(m);
+    let alpha = if m == 16 { 0.673 } else if m == 32 { 0.697 } else if m == 64 { 0.709 } else { 0.7213 / (1.0 + 1.079 / fm) };
+    let raw_e = alpha * fm * fm / inv_sum;
+    if raw_e <= 2.5 * fm && zeros > 0 {
+        return HllOut { cardinality: fm * num_ln(fm / float(zeros)), raw_zero_regs: zeros, used_linear_count: true };
+    }
+    var est = raw_e;
+    if raw_e <= 5.0 * fm {
+        let t = (5.0 * fm - raw_e) / (2.5 * fm);
+        est = raw_e * (1.0 - 0.05 * t * t);
+    }
+    HllOut { cardinality: est, raw_zero_regs: zeros, used_linear_count: false }
+}
+
+/// Estimates sliding-window distinct cardinality, caching the result until the next register change.
+pub fn hll_estimate(st: var Bytes): Result[FraudErr, HllOut] {
+    if !_hll_slab_ok(st) { return Err(FraudErr::BadState); }
+    if mf_rd_i64(st, 80) == 0 {
+        return Ok(HllOut {
+            cardinality: mf_rd_f64(st, 88),
+            raw_zero_regs: mf_rd_i64(st, 96),
+            used_linear_count: mf_rd_i64(st, 104) != 0,
+        });
+    }
+    let out = _hll_compute(st);
+    mf_wr_f64(st, 88, out.cardinality);
+    mf_wr_i64(st, 96, out.raw_zero_regs);
+    mf_wr_i64(st, 104, if out.used_linear_count { 1 } else { 0 });
+    mf_wr_i64(st, 80, 0);
+    Ok(out)
+}
+
+/// Read-only HLL++ cardinality estimate without updating the slab cache.
+pub fn hll_estimate_ro(st: borrow Bytes): Result[FraudErr, HllOut] {
+    if !_hll_slab_ok(st) { return Err(FraudErr::BadState); }
+    Ok(_hll_compute(st))
+}
+
+test "sketch: CMS 4/32/64-bit conservative update, bucket rollover, saturation, and HLL++ accuracy" {
+    // 4-bit saturation at 15
+    let cfg4 = CmsCfg { depth: 4, width: 32, n_buckets: 4, bucket_ms: 1000, mode: CMS_MODE_4BIT, seed: 11 };
+    var st4 = match cms_new(cfg4) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let r4 = match cms_observe_cu(st4, 0, 7, 100, 20) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check r4.estimate == 15 && r4.saturated;
+
+    // 32-bit conservative update & bucket expiry
+    let cfg32 = CmsCfg { depth: 4, width: 64, n_buckets: 4, bucket_ms: 1000, mode: CMS_MODE_32BIT, seed: 22 };
+    var st32 = match cms_new(cfg32) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    check cms_observe_cu(st32, 0, 101, 1000, 5) is Ok(_);
+    check cms_observe_cu(st32, 0, 101, 2000, 3) is Ok(_);
+    check cms_query(st32, 0, 101) == Ok(8);
+    // Jump 10 buckets ahead -> old buckets expire
+    check cms_observe_cu(st32, 0, 202, 12000, 1) is Ok(_);
+    check cms_query(st32, 0, 101) == Ok(0);
+
+    // 64-bit saturation at 2^62
+    let cfg64 = CmsCfg { depth: 2, width: 16, n_buckets: 2, bucket_ms: 1000, mode: CMS_MODE_64BIT, seed: 33 };
+    var st64 = match cms_new(cfg64) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    check cms_observe_cu(st64, 0, 9, 100, MF_LIM) is Ok(_);
+    let r64 = match cms_observe_cu(st64, 0, 9, 100, 10) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check r64.estimate == MF_LIM && r64.saturated;
+
+    // HLL++ distinct cardinality & cache hit
+    let hcfg = HllCfg { precision_p: 10, n_buckets: 4, bucket_ms: 1000, seed: 99 };
+    var hst = match hll_new(hcfg) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var i = 0;
+    while i < 200 {
+        check hll_observe(hst, 0, i, 1000 + (i / 100) * 1000) is Ok(_);
+        i = i + 1;
+    }
+    let e1 = match hll_estimate(hst) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    let e2 = match hll_estimate(hst) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check e1.cardinality > 150.0 && e1.cardinality < 260.0;
+    check mf_fbits(e1.cardinality) == mf_fbits(e2.cardinality);
+}

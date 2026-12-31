@@ -1,0 +1,239 @@
+// std/cqrs/projector.cm: Static Registry[Int, ProjectorFn] read-model fold and sequential Registry[Int, UpcastFn] upcasters.
+import std.data;
+import core;
+
+struct ReadModel {
+    total_posted_minor: Int,
+    total_held_minor: Int,
+    account_count: Int,
+    last_offset: Int,
+}
+
+enum ProjErr { CorruptPayload, StorageFailed, Fenced }
+impl Error for ProjErr { code: "E_PROJ", retryable: true, personal: false }
+
+enum UpcastErr { UnsupportedVersion, CorruptEvent }
+impl Error for UpcastErr { code: "E_UPCAST", retryable: false, personal: false }
+
+pub fn read_model_init(): ReadModel {
+    ReadModel { total_posted_minor: 0, total_held_minor: 0, account_count: 0, last_offset: 0 }
+}
+
+fn _rm_add(a: Int, b: Int): Result[ProjErr, Int] {
+    if b < 0 || a > 9223372036854775807 - b { return Err(ProjErr::CorruptPayload); }
+    Ok(a + b)
+}
+
+fn _rm_sub(a: Int, b: Int): Result[ProjErr, Int] {
+    if b < 0 || a < -9223372036854775807 + b { return Err(ProjErr::CorruptPayload); }
+    Ok(a - b)
+}
+
+fn _proj_account_opened(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    if ev.arg0 <= 0 || ev.arg1 <= 0 { return Err(ProjErr::CorruptPayload); }
+    let cnt = _rm_add(rm.account_count, 1)?;
+    Ok(ReadModel {
+        total_posted_minor: rm.total_posted_minor,
+        total_held_minor: rm.total_held_minor,
+        account_count: cnt,
+        last_offset: ev.version,
+    })
+}
+
+fn _proj_deposited(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    if ev.arg0 <= 0 { return Err(ProjErr::CorruptPayload); }
+    let posted = _rm_add(rm.total_posted_minor, ev.arg0)?;
+    Ok(ReadModel {
+        total_posted_minor: posted,
+        total_held_minor: rm.total_held_minor,
+        account_count: rm.account_count,
+        last_offset: ev.version,
+    })
+}
+
+fn _proj_hold_placed(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    if ev.arg1 <= 0 { return Err(ProjErr::CorruptPayload); }
+    let held = _rm_add(rm.total_held_minor, ev.arg1)?;
+    Ok(ReadModel {
+        total_posted_minor: rm.total_posted_minor,
+        total_held_minor: held,
+        account_count: rm.account_count,
+        last_offset: ev.version,
+    })
+}
+
+fn _proj_hold_captured(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    if ev.arg1 <= 0 { return Err(ProjErr::CorruptPayload); }
+    let posted = _rm_sub(rm.total_posted_minor, ev.arg1)?;
+    let held = _rm_sub(rm.total_held_minor, ev.arg1)?;
+    Ok(ReadModel {
+        total_posted_minor: posted,
+        total_held_minor: held,
+        account_count: rm.account_count,
+        last_offset: ev.version,
+    })
+}
+
+fn _proj_hold_released(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    if ev.arg1 <= 0 { return Err(ProjErr::CorruptPayload); }
+    let held = _rm_sub(rm.total_held_minor, ev.arg1)?;
+    Ok(ReadModel {
+        total_posted_minor: rm.total_posted_minor,
+        total_held_minor: held,
+        account_count: rm.account_count,
+        last_offset: ev.version,
+    })
+}
+
+fn _proj_transferred_out(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    if ev.arg1 <= 0 { return Err(ProjErr::CorruptPayload); }
+    let posted = _rm_sub(rm.total_posted_minor, ev.arg1)?;
+    Ok(ReadModel {
+        total_posted_minor: posted,
+        total_held_minor: rm.total_held_minor,
+        account_count: rm.account_count,
+        last_offset: ev.version,
+    })
+}
+
+registry CQRS_STD_PROJECTORS: Registry[Int, fn(ReadModel, borrow EventEnvelope): Result[ProjErr, ReadModel]] {
+    1 => _proj_account_opened,
+    2 => _proj_deposited,
+    3 => _proj_hold_placed,
+    4 => _proj_hold_captured,
+    5 => _proj_hold_released,
+    6 => _proj_transferred_out,
+};
+
+pub fn cqrs_project_step(rm: ReadModel, ev: borrow EventEnvelope): Result[ProjErr, ReadModel] {
+    match CQRS_STD_PROJECTORS.call(ev.event_type, rm, ev) {
+        Some(res) => res,
+        None => Ok(rm),
+    }
+}
+
+pub fn cqrs_project_vec(rm: ReadModel, stream_id: borrow Str, evs: borrow Vec[PodEventRec]): Result[ProjErr, ReadModel] {
+    var cur = rm;
+    let n = vec_len(evs);
+    var i = 0;
+    while i < n {
+        let env = pod_rec_to_envelope(stream_id, evs[i]);
+        cur = cqrs_project_step(cur, env)?;
+        i = i + 1;
+    }
+    Ok(cur)
+}
+
+fn _upcast_copy_v2(ev: borrow EventEnvelope, epoch: Int, a0: Int, a1: Int, a2: Int, a3: Int): EventEnvelope {
+    EventEnvelope {
+        stream_id: own(ev.stream_id),
+        version: ev.version,
+        event_type: ev.event_type,
+        schema_ver: CQRS_SCHEMA_V2,
+        fencing_epoch: epoch,
+        arg0: a0,
+        arg1: a1,
+        arg2: a2,
+        arg3: a3,
+    }
+}
+
+fn _upcast_opened_v1(ev: borrow EventEnvelope): Result[UpcastErr, EventEnvelope] {
+    if ev.arg0 <= 0 || ev.arg1 <= 0 || ev.fencing_epoch < 0 { return Err(UpcastErr::CorruptEvent); }
+    Ok(_upcast_copy_v2(ev, ev.fencing_epoch, ev.arg0, ev.arg1, 0, 0))
+}
+
+fn _upcast_deposited_v1(ev: borrow EventEnvelope): Result[UpcastErr, EventEnvelope] {
+    if ev.arg0 <= 0 || ev.fencing_epoch < 0 || ev.arg1 < 0 { return Err(UpcastErr::CorruptEvent); }
+    let ep = if ev.fencing_epoch > 0 { ev.fencing_epoch } else { ev.arg1 };
+    Ok(_upcast_copy_v2(ev, ep, ev.arg0, ep, ev.arg2, 0))
+}
+
+fn _upcast_hold_placed_v1(ev: borrow EventEnvelope): Result[UpcastErr, EventEnvelope] {
+    if ev.arg1 <= 0 || ev.fencing_epoch < 0 || ev.arg2 < 0 { return Err(UpcastErr::CorruptEvent); }
+    let ep = if ev.fencing_epoch > 0 { ev.fencing_epoch } else { ev.arg2 };
+    Ok(_upcast_copy_v2(ev, ep, ev.arg0, ev.arg1, ep, ev.arg3))
+}
+
+fn _upcast_hold_captured_v1(ev: borrow EventEnvelope): Result[UpcastErr, EventEnvelope] {
+    if ev.arg1 <= 0 || ev.fencing_epoch < 0 || ev.arg2 < 0 { return Err(UpcastErr::CorruptEvent); }
+    let ep = if ev.fencing_epoch > 0 { ev.fencing_epoch } else { ev.arg2 };
+    Ok(_upcast_copy_v2(ev, ep, ev.arg0, ev.arg1, ep, ev.arg3))
+}
+
+fn _upcast_hold_released_v1(ev: borrow EventEnvelope): Result[UpcastErr, EventEnvelope] {
+    if ev.arg1 <= 0 || ev.fencing_epoch < 0 || ev.arg2 < 0 { return Err(UpcastErr::CorruptEvent); }
+    let ep = if ev.fencing_epoch > 0 { ev.fencing_epoch } else { ev.arg2 };
+    Ok(_upcast_copy_v2(ev, ep, ev.arg0, ev.arg1, ep, ev.arg3))
+}
+
+fn _upcast_transferred_out_v1(ev: borrow EventEnvelope): Result[UpcastErr, EventEnvelope] {
+    if ev.arg0 <= 0 || ev.arg1 <= 0 || ev.fencing_epoch < 0 || ev.arg2 < 0 { return Err(UpcastErr::CorruptEvent); }
+    let ep = if ev.fencing_epoch > 0 { ev.fencing_epoch } else { ev.arg2 };
+    Ok(_upcast_copy_v2(ev, ep, ev.arg0, ev.arg1, ep, ev.arg3))
+}
+
+registry CQRS_STD_UPCASTERS: Registry[Int, fn(borrow EventEnvelope): Result[UpcastErr, EventEnvelope]] {
+    1001 => _upcast_opened_v1,
+    2001 => _upcast_deposited_v1,
+    3001 => _upcast_hold_placed_v1,
+    4001 => _upcast_hold_captured_v1,
+    5001 => _upcast_hold_released_v1,
+    6001 => _upcast_transferred_out_v1,
+};
+
+pub fn cqrs_upcast_to(ev: borrow EventEnvelope, target_schema_ver: Int): Result[UpcastErr, EventEnvelope] {
+    if target_schema_ver < 1 || ev.schema_ver < 1 || ev.schema_ver > target_schema_ver {
+        return Err(UpcastErr::UnsupportedVersion);
+    }
+    var cur = EventEnvelope {
+        stream_id: own(ev.stream_id),
+        version: ev.version,
+        event_type: ev.event_type,
+        schema_ver: ev.schema_ver,
+        fencing_epoch: ev.fencing_epoch,
+        arg0: ev.arg0,
+        arg1: ev.arg1,
+        arg2: ev.arg2,
+        arg3: ev.arg3,
+    };
+    while cur.schema_ver < target_schema_ver {
+        if cur.event_type < 0 || cur.event_type > 1000000 || cur.schema_ver >= 1000 {
+            return Err(UpcastErr::UnsupportedVersion);
+        }
+        let key = cur.event_type * 1000 + cur.schema_ver;
+        match CQRS_STD_UPCASTERS.call(key, cur) {
+            Some(Ok(next)) => {
+                if next.schema_ver <= cur.schema_ver { return Err(UpcastErr::CorruptEvent); }
+                cur = next;
+            },
+            Some(Err(e)) => { return Err(e); },
+            None => { return Err(UpcastErr::UnsupportedVersion); },
+        }
+    }
+    Ok(cur)
+}
+
+test "cqrs projector static Registry dispatch and sequential v1 to v2 upcasting" {
+    var evs: Vec[PodEventRec] = [];
+    vec_push(evs, PodEventRec { version: 1, event_type: 1, schema_ver: 2, fencing_epoch: 0, arg0: 1, arg1: 840, arg2: 0, arg3: 0 });
+    vec_push(evs, PodEventRec { version: 2, event_type: 2, schema_ver: 2, fencing_epoch: 1, arg0: 500, arg1: 1, arg2: 10, arg3: 0 });
+    vec_push(evs, PodEventRec { version: 3, event_type: 3, schema_ver: 2, fencing_epoch: 1, arg0: 9, arg1: 200, arg2: 1, arg3: 11 });
+    vec_push(evs, PodEventRec { version: 4, event_type: 4, schema_ver: 2, fencing_epoch: 2, arg0: 9, arg1: 150, arg2: 2, arg3: 12 });
+    vec_push(evs, PodEventRec { version: 5, event_type: 5, schema_ver: 2, fencing_epoch: 2, arg0: 9, arg1: 50, arg2: 2, arg3: 13 });
+    vec_push(evs, PodEventRec { version: 6, event_type: 6, schema_ver: 2, fencing_epoch: 2, arg0: 2, arg1: 100, arg2: 2, arg3: 14 });
+    let rm = match cqrs_project_vec(read_model_init(), "acct/1", evs) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    check rm.account_count == 1 && rm.total_posted_minor == 250 && rm.total_held_minor == 0 && rm.last_offset == 6;
+
+    let v1 = EventEnvelope { stream_id: "acct/1", version: 2, event_type: 2, schema_ver: 1, fencing_epoch: 0, arg0: 500, arg1: 4, arg2: 10, arg3: 0 };
+    let v2 = match cqrs_upcast_to(v1, 2) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    check v2.schema_ver == 2 && v2.fencing_epoch == 4 && v2.arg0 == 500;
+    check cqrs_upcast_to(v1, 3) is Err(UnsupportedVersion);
+    let unknown = EventEnvelope { stream_id: "acct/1", version: 7, event_type: 99, schema_ver: 2, fencing_epoch: 2, arg0: 0, arg1: 0, arg2: 0, arg3: 0 };
+    check cqrs_project_step(rm, unknown) is Ok(_);
+    let huge_ev = EventEnvelope { stream_id: "acct/1", version: 8, event_type: 9223372036854775807, schema_ver: 1, fencing_epoch: 0, arg0: 1, arg1: 1, arg2: 0, arg3: 0 };
+    check cqrs_upcast_to(huge_ev, 2) is Err(UnsupportedVersion);
+    let max_rm = ReadModel { total_posted_minor: 9223372036854775807, total_held_minor: 0, account_count: 1, last_offset: 1 };
+    let dep1 = EventEnvelope { stream_id: "acct/1", version: 2, event_type: 2, schema_ver: 2, fencing_epoch: 1, arg0: 1, arg1: 1, arg2: 0, arg3: 0 };
+    check cqrs_project_step(max_rm, dep1) is Err(CorruptPayload);
+}

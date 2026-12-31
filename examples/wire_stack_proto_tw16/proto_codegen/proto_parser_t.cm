@@ -1,0 +1,201 @@
+// Dual-engine unit tests for pure-Caiman proto3 lexer, AST, and parser.
+import std.data;
+import proto_ast;
+import proto_lexer;
+import proto_parser;
+
+fn _full_schema_bytes(): Bytes {
+    bytes_from_str(
+        "// leading line comment\n"
+        + "syntax = \"proto3\";\n"
+        + "package acme.wire.v1;\n"
+        + "option java_package = \"com.acme\";\n"
+        + "/* block\n   comment */\n"
+        + "enum TopKind {\n"
+        + "  KIND_UNSPECIFIED = 0;\n"
+        + "  KIND_ALPHA = 1;\n"
+        + "  KIND_HEX = 0x10;\n"
+        + "}\n"
+        + "message Outer {\n"
+        + "  int32 f_i32 = 1;\n"
+        + "  message Inner {\n"
+        + "    enum Status { ST_ZERO = 0; ST_OK = 2; }\n"
+        + "    Status st = 1;\n"
+        + "    Leaf forward_leaf = 2;\n"
+        + "    .acme.wire.v1.TopKind abs_kind = 3;\n"
+        + "  }\n"
+        + "  int64 f_i64 = 2;\n"
+        + "  uint32 f_u32 = 3;\n"
+        + "  uint64 f_u64 = 4;\n"
+        + "  sint32 f_s32 = 5;\n"
+        + "  sint64 f_s64 = 6;\n"
+        + "  bool f_bool = 7;\n"
+        + "  fixed32 f_f32 = 8;\n"
+        + "  fixed64 f_f64 = 9;\n"
+        + "  sfixed32 f_sf32 = 10;\n"
+        + "  sfixed64 f_sf64 = 11;\n"
+        + "  float f_flt = 12;\n"
+        + "  double f_dbl = 13;\n"
+        + "  string f_str = 14;\n"
+        + "  bytes f_byt = 15;\n"
+        + "  optional int32 opt_val = 16;\n"
+        + "  repeated int32 rep_vals = 17 [packed = true];\n"
+        + "  oneof choice {\n"
+        + "    string text_opt = 18;\n"
+        + "    Inner sub_opt = 19;\n"
+        + "  }\n"
+        + "  TopKind kind = 20;\n"
+        + "}\n"
+        + "message Leaf { string tag = 1; }\n"
+    )
+}
+
+test "proto_parse full schema: package, comments, nested msg/enum, oneof, repeated, optional, all scalars" {
+    let src = _full_schema_bytes();
+    match proto_parse(src) {
+        Ok(ast) => {
+            check ast.pkg == "acme.wire.v1";
+            check vec_len(ast.msgs) == 3;
+            check vec_len(ast.enums) == 2;
+            check vec_len(ast.oneofs) == 1;
+
+            let outer_idx = ast_find_msg(ast, "Outer");
+            let inner_idx = ast_find_msg(ast, "Outer_Inner");
+            let leaf_idx = ast_find_msg(ast, "Leaf");
+            check outer_idx == 0;
+            check inner_idx == 1;
+            check leaf_idx == 2;
+
+            let m_out = ast.msgs[outer_idx];
+            check m_out.parent_msg_idx == -1;
+            check m_out.field_count == 20;
+            check m_out.oneof_count == 1;
+
+            let m_in = ast.msgs[inner_idx];
+            check m_in.parent_msg_idx == outer_idx;
+            check m_in.field_count == 3;
+
+            // Verify contiguous Outer fields and oneof field slice
+            let o0 = ast.oneofs[m_out.oneof_start];
+            check ast_str(ast, o0.name_id) == "choice";
+            check o0.msg_idx == outer_idx;
+            check o0.field_count == 2;
+            let of0 = ast.fields[o0.field_start];
+            let of1 = ast.fields[o0.field_start + 1];
+            check ast_str(ast, of0.name_id) == "text_opt";
+            check of0.oneof_idx == m_out.oneof_start;
+            check ast_str(ast, of1.name_id) == "sub_opt";
+            check of1.kind is FieldKind::KMsg;
+            check of1.resolved_idx == inner_idx;
+            check ast.fields[m_out.field_start].number == 1;
+            check ast.fields[m_out.field_start + 19].number == 20;
+
+            // Check optional and repeated labels
+            let f_opt = ast.fields[m_out.field_start + 15];
+            let f_rep = ast.fields[m_out.field_start + 16];
+            check f_opt.label is FieldLabel::LOptional;
+            check f_rep.label is FieldLabel::LRepeated;
+            check f_rep.kind is FieldKind::KInt32;
+
+            // Check nested enum and forward resolution inside Inner
+            let st_enum_idx = ast_find_enum(ast, "Outer_Inner_Status");
+            check st_enum_idx == 1;
+            let f_in0 = ast.fields[m_in.field_start];
+            let f_in1 = ast.fields[m_in.field_start + 1];
+            let f_in2 = ast.fields[m_in.field_start + 2];
+            check f_in0.kind is FieldKind::KEnum;
+            check f_in0.resolved_idx == st_enum_idx;
+            check f_in1.kind is FieldKind::KMsg;
+            check f_in1.resolved_idx == leaf_idx;
+            check f_in2.kind is FieldKind::KEnum;
+            check f_in2.resolved_idx == 0;
+            check ast.enum_vals[ast.enums[0].val_start + 2].number == 16;
+        },
+        Err(_) => { check false; },
+    }
+}
+
+test "proto_parse negative: empty, missing syntax, proto2, reserved constructs" {
+    check proto_parse(bytes_from_str("")) is Err(ProtoParseErr::EmptyInput);
+    check proto_parse(bytes_from_str("// just comment\n/* c */")) is Err(ProtoParseErr::EmptyInput);
+    check proto_parse(bytes_from_str("message M { int32 x = 1; }")) is Err(ProtoParseErr::MissingSyntaxProto3);
+    check proto_parse(bytes_from_str("syntax = \"proto2\"; message M { int32 x = 1; }")) is Err(ProtoParseErr::UnsupportedProto2);
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { required int32 x = 1; }")) is Err(ProtoParseErr::ReservedConstruct(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { extensions 100 to 200; }")) is Err(ProtoParseErr::ReservedConstruct(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { optional group G = 1 { int32 a = 2; } }")) is Err(ProtoParseErr::ReservedConstruct(_));
+}
+
+test "proto_parse negative: field numbers, duplicates, unknown type, enum zero, oneof labels" {
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { int32 a = 0; }")) is Err(ProtoParseErr::InvalidFieldNum(0));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { int32 a = 19000; }")) is Err(ProtoParseErr::InvalidFieldNum(19000));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { int32 a = 19999; }")) is Err(ProtoParseErr::InvalidFieldNum(19999));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { int32 a = 536870912; }")) is Err(ProtoParseErr::InvalidFieldNum(536870912));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { int32 a = 2; oneof o { string b = 2; } }")) is Err(ProtoParseErr::DuplicateFieldNum(2));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { MissingType m = 1; }")) is Err(ProtoParseErr::UnknownType(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; enum E { ONE = 1; }")) is Err(ProtoParseErr::UnexpectedToken(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; enum E {}")) is Err(ProtoParseErr::UnexpectedToken(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { oneof o { repeated int32 a = 1; } }")) is Err(ProtoParseErr::UnexpectedToken(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { oneof o { optional int32 a = 1; } }")) is Err(ProtoParseErr::UnexpectedToken(_));
+}
+
+test "proto_parse negative: unclosed comment/string and TooDeep nesting" {
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; /* unclosed")) is Err(ProtoParseErr::UnexpectedToken(_));
+    check proto_parse(bytes_from_str("syntax = \"proto3\"; message M { string s = \"abc")) is Err(ProtoParseErr::UnexpectedToken(_));
+
+    var deep = bytes_from_str("syntax = \"proto3\"; ");
+    var i = 0;
+    while i < 33 {
+        let p = bytes_from_str("message N { ");
+        bytes_push_copy(deep, p, 0, bytes_len(p));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 33 {
+        let q = bytes_from_str("} ");
+        bytes_push_copy(deep, q, 0, bytes_len(q));
+        i = i + 1;
+    }
+    check proto_parse(deep) is Err(ProtoParseErr::TooDeep);
+}
+
+test "proto_parse edge cases: empty message, multi-oneof, allow_alias enum, no package, leading dot in oneof" {
+    let src = bytes_from_str(
+        "syntax = 'proto3';\n"
+        + "enum Mode {\n"
+        + "  option allow_alias = true;\n"
+        + "  MODE_UNSET = 0;\n"
+        + "  MODE_ALIAS = 0;\n"
+        + "}\n"
+        + "message Empty {}\n"
+        + "message Holder {\n"
+        + "  option (custom) = { a: 1; b: \"x\\\"y\"; };\n"
+        + "  oneof first { .Mode m = 1; Empty e = 2; }\n"
+        + "  int32 mid = 3;\n"
+        + "  oneof second { string s = 4; bool b = 5; }\n"
+        + "}\n"
+    );
+    match proto_parse(src) {
+        Ok(ast) => {
+            check ast.pkg == "";
+            check vec_len(ast.msgs) == 2;
+            check vec_len(ast.oneofs) == 2;
+            let empty_idx = ast_find_msg(ast, "Empty");
+            let hold_idx = ast_find_msg(ast, "Holder");
+            check ast.msgs[empty_idx].field_count == 0;
+            let mh = ast.msgs[hold_idx];
+            check mh.field_count == 5;
+            check mh.oneof_count == 2;
+            let o0 = ast.oneofs[mh.oneof_start];
+            let o1 = ast.oneofs[mh.oneof_start + 1];
+            check o0.msg_idx == hold_idx;
+            check o1.msg_idx == hold_idx;
+            check o0.field_count == 2;
+            check o1.field_count == 2;
+            check ast.fields[o0.field_start].kind is FieldKind::KEnum;
+            check ast.fields[o0.field_start].oneof_idx == mh.oneof_start;
+            check ast.fields[o1.field_start + 1].oneof_idx == mh.oneof_start + 1;
+            check ast.fields[mh.field_start + 2].oneof_idx == -1;
+        },
+        Err(_) => { check false; },
+    }
+}

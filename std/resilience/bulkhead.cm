@@ -1,0 +1,268 @@
+// std/resilience/bulkhead.cm: Single-shard bounded bulkheads with linear permits and cancel-safe wait guard (B-2476).
+import types;
+
+static _BH_MAX_CAP: Int = 65536;
+
+enum BulkheadQueuePolicy {
+    FailImmediate,
+    QueueFail,
+    QueueBlock,
+}
+
+struct BulkheadConfig {
+    max_concurrent: Int,
+    queue_capacity: Int,
+    policy: BulkheadQueuePolicy,
+    retry_after_ms: Int,
+}
+
+resource type BulkheadPermit closes ResilienceErr {
+    tok: Int,
+    slots_ch: Channel[Int],
+    on_unwind(self) deadline 16 {
+        let BulkheadPermit { tok, slots_ch } = self;
+        discard send(slots_ch, tok);
+    }
+}
+
+resource type _WaitSlotGuard closes ResilienceErr {
+    wait_ch: Channel[Int],
+    on_unwind(self) deadline 16 {
+        let _WaitSlotGuard { wait_ch } = self;
+        discard recv(wait_ch);
+    }
+}
+
+unique type Bulkhead {
+    slots_ch: Channel[Int],
+    wait_ch: Channel[Int],
+    max_concurrent: Int,
+    queue_capacity: Int,
+    policy: BulkheadQueuePolicy,
+    retry_after_ms: Int,
+}
+
+fn _bh_make_wait_ch(cfg: borrow BulkheadConfig): Channel[Int] {
+    match cfg.policy {
+        BulkheadQueuePolicy::FailImmediate => channel(1, Fail),
+        BulkheadQueuePolicy::QueueFail => channel(cfg.queue_capacity, Fail),
+        BulkheadQueuePolicy::QueueBlock => channel(cfg.queue_capacity, Block),
+    }
+}
+
+fn _bh_wait_slot(bh: borrow Bulkhead): Result[ResilienceErr, BulkheadPermit] with Suspend {
+    match send(bh.wait_ch, 1) {
+        Ok(_) => {},
+        Err(_) => {
+            return Err(ResilienceErr::BulkheadFull(bh.retry_after_ms));
+        },
+    }
+    let wg = _WaitSlotGuard { wait_ch: bh.wait_ch.clone() };
+    let tok = recv(bh.slots_ch);
+    let _WaitSlotGuard { wait_ch } = wg;
+    discard recv(wait_ch);
+    Ok(BulkheadPermit { tok: tok, slots_ch: bh.slots_ch.clone() })
+}
+
+/// core: id=std.resilience.bulkhead_new cost=On alloc=yes syscalls=0 hot=none tune=pre-fills bounded slot channel with max_concurrent tokens
+pub fn bulkhead_new(cfg: borrow BulkheadConfig): Result[ResilienceErr, Bulkhead] with Suspend {
+    if cfg.max_concurrent < 1 || cfg.max_concurrent > _BH_MAX_CAP || cfg.retry_after_ms < 1 {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    let needs_q = match cfg.policy {
+        BulkheadQueuePolicy::FailImmediate => false,
+        BulkheadQueuePolicy::QueueFail => true,
+        BulkheadQueuePolicy::QueueBlock => true,
+    };
+    if needs_q && (cfg.queue_capacity < 1 || cfg.queue_capacity > _BH_MAX_CAP) {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    if !needs_q && cfg.queue_capacity < 0 {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    let slots_ch: Channel[Int] = channel(cfg.max_concurrent, Block);
+    var i = 0;
+    while i < cfg.max_concurrent {
+        discard send(slots_ch, 1);
+        i = i + 1;
+    }
+    let wait_ch: Channel[Int] = _bh_make_wait_ch(cfg);
+    Ok(Bulkhead {
+        slots_ch: slots_ch,
+        wait_ch: wait_ch,
+        max_concurrent: cfg.max_concurrent,
+        queue_capacity: cfg.queue_capacity,
+        policy: cfg.policy,
+        retry_after_ms: cfg.retry_after_ms,
+    })
+}
+
+/// core: id=std.resilience.bulkhead_try_acquire cost=O1 alloc=no syscalls=0 hot=none tune=zero-effect zero-alloc non-blocking slot acquire
+pub fn bulkhead_try_acquire(bh: borrow Bulkhead): Result[ResilienceErr, BulkheadPermit] {
+    match try_recv(bh.slots_ch) {
+        Some(tok) => Ok(BulkheadPermit { tok: tok, slots_ch: bh.slots_ch.clone() }),
+        None => Err(ResilienceErr::BulkheadFull(bh.retry_after_ms)),
+    }
+}
+
+/// core: id=std.resilience.bulkhead_acquire cost=O1 alloc=no syscalls=0 hot=none tune=fast-path try_acquire else bounded cancel-safe wait queue
+pub fn bulkhead_acquire(bh: borrow Bulkhead): Result[ResilienceErr, BulkheadPermit] with Suspend {
+    match try_recv(bh.slots_ch) {
+        Some(tok) => {
+            return Ok(BulkheadPermit { tok: tok, slots_ch: bh.slots_ch.clone() });
+        },
+        None => {},
+    }
+    match bh.policy {
+        BulkheadQueuePolicy::FailImmediate => Err(ResilienceErr::BulkheadFull(bh.retry_after_ms)),
+        BulkheadQueuePolicy::QueueFail => _bh_wait_slot(bh),
+        BulkheadQueuePolicy::QueueBlock => _bh_wait_slot(bh),
+    }
+}
+
+/// core: id=std.resilience.bulkhead_release cost=O1 alloc=no syscalls=0 hot=none tune=consumes BulkheadPermit and returns slot token
+pub fn bulkhead_release(bh: borrow Bulkhead, permit: BulkheadPermit): Result[ResilienceErr, Unit] with Suspend {
+    let BulkheadPermit { tok, slots_ch } = permit;
+    let _ = bh.max_concurrent;
+    discard send(slots_ch, tok);
+    Ok({})
+}
+
+/// core: id=std.resilience.bulkhead_available cost=On alloc=no syscalls=0 hot=none tune=counts free slot tokens without losing any permit
+pub fn bulkhead_available(bh: borrow Bulkhead): Int with Suspend {
+    var count = 0;
+    var scanning = true;
+    while scanning && count < bh.max_concurrent {
+        match try_recv(bh.slots_ch) {
+            Some(_) => { count = count + 1; },
+            None => { scanning = false; },
+        }
+    }
+    var i = 0;
+    while i < count {
+        discard send(bh.slots_ch, 1);
+        i = i + 1;
+    }
+    count
+}
+
+/// core: id=std.resilience.bulkhead_clone cost=O1 alloc=no syscalls=0 hot=none tune=clones channel handles to share one bulkhead across riverflows
+pub fn bulkhead_clone(bh: borrow Bulkhead): Bulkhead {
+    Bulkhead {
+        slots_ch: bh.slots_ch.clone(),
+        wait_ch: bh.wait_ch.clone(),
+        max_concurrent: bh.max_concurrent,
+        queue_capacity: bh.queue_capacity,
+        policy: bh.policy,
+        retry_after_ms: bh.retry_after_ms,
+    }
+}
+
+fn _bh_queued_waiter(bh: Bulkhead, entered: Channel[Int], got: Channel[Int]) with Suspend {
+    discard send(entered, 1);
+    match bulkhead_acquire(bh) {
+        Ok(p) => {
+            discard send(got, 1);
+            discard bulkhead_release(bh, p);
+        },
+        Err(_) => {
+            discard send(got, 0);
+        },
+    }
+}
+
+fn _bh_hold_permit_cancel(p: BulkheadPermit, ready: Channel[Int]) with Suspend {
+    discard send(ready, 1);
+    var i = 0;
+    while i < 100 {
+        yield();
+        i = i + 1;
+    }
+    let BulkheadPermit { tok, slots_ch } = p;
+    let _ = tok;
+    let _ = slots_ch;
+}
+
+test "bulkhead FailImmediate, QueueFail overflow, cancel-while-queued, and QueueBlock wake" {
+    let bad = BulkheadConfig { max_concurrent: 0, queue_capacity: 1, policy: BulkheadQueuePolicy::QueueFail, retry_after_ms: 10 };
+    check bulkhead_new(bad) is Err(InvalidConfig);
+
+    let fcfg = BulkheadConfig { max_concurrent: 2, queue_capacity: 0, policy: BulkheadQueuePolicy::FailImmediate, retry_after_ms: 25 };
+    let fbh = match bulkhead_new(fcfg) {
+        Ok(x) => x,
+        Err(_) => { check false; return {}; },
+    };
+    check bulkhead_available(fbh) == 2;
+    let p1 = match bulkhead_try_acquire(fbh) {
+        Ok(p) => p,
+        Err(_) => { check false; return {}; },
+    };
+    let p2 = match bulkhead_try_acquire(fbh) {
+        Ok(p) => p,
+        Err(_) => { check false; discard p1.close(); return {}; },
+    };
+    check bulkhead_available(fbh) == 0;
+    match bulkhead_try_acquire(fbh) {
+        Ok(p) => { discard p.close(); check false; },
+        Err(e) => { check e == ResilienceErr::BulkheadFull(25); },
+    }
+    match bulkhead_acquire(fbh) {
+        Ok(p) => { discard p.close(); check false; },
+        Err(e) => { check e == ResilienceErr::BulkheadFull(25); },
+    }
+
+    let ready: Channel[Int] = channel(1, Block);
+    let hc = spawn _bh_hold_permit_cancel(p1, ready.clone());
+    check recv(ready) == 1;
+    cancel(hc);
+    yield();
+    yield();
+    check bulkhead_available(fbh) == 1;
+    check bulkhead_release(fbh, p2) is Ok(_);
+    check bulkhead_available(fbh) == 2;
+
+    let qcfg = BulkheadConfig { max_concurrent: 1, queue_capacity: 1, policy: BulkheadQueuePolicy::QueueFail, retry_after_ms: 50 };
+    let qbh = match bulkhead_new(qcfg) {
+        Ok(x) => x,
+        Err(_) => { check false; return {}; },
+    };
+    let q1 = match bulkhead_try_acquire(qbh) {
+        Ok(p) => p,
+        Err(_) => { check false; return {}; },
+    };
+    let ent1: Channel[Int] = channel(1, Block);
+    let got1: Channel[Int] = channel(1, Block);
+    let h1 = spawn _bh_queued_waiter(bulkhead_clone(qbh), ent1.clone(), got1.clone());
+    check recv(ent1) == 1;
+    yield();
+    match bulkhead_acquire(qbh) {
+        Ok(p) => { discard p.close(); check false; },
+        Err(e) => { check e == ResilienceErr::BulkheadFull(50); },
+    }
+    cancel(h1);
+    yield();
+    yield();
+
+    let ent2: Channel[Int] = channel(1, Block);
+    let got2: Channel[Int] = channel(1, Block);
+    let _h2 = spawn _bh_queued_waiter(bulkhead_clone(qbh), ent2.clone(), got2.clone());
+    check recv(ent2) == 1;
+    yield();
+    check bulkhead_release(qbh, q1) is Ok(_);
+    check recv(got2) == 1;
+    yield();
+    check bulkhead_available(qbh) == 1;
+
+    let bcfg = BulkheadConfig { max_concurrent: 1, queue_capacity: 1, policy: BulkheadQueuePolicy::QueueBlock, retry_after_ms: 50 };
+    let bbh = match bulkhead_new(bcfg) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    let bp1 = match bulkhead_try_acquire(bbh) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    let bent: Channel[Int] = channel(1, Block);
+    let bgot: Channel[Int] = channel(1, Block);
+    let _bhw = spawn _bh_queued_waiter(bulkhead_clone(bbh), bent.clone(), bgot.clone());
+    check recv(bent) == 1;
+    yield();
+    check bulkhead_release(bbh, bp1) is Ok(_);
+    check recv(bgot) == 1;
+    yield();
+    check bulkhead_available(bbh) == 1;
+}

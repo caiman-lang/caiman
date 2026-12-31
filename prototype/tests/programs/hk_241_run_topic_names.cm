@@ -1,0 +1,180 @@
+// Lane 241 (C1): a broker-shaped topic registry. The hk_ table in variable-width mode (hk_new(n, 0)) is keyed by the
+// Bytes names of 10,000 topics (every length from 1 to 249 occurs), and every answer is compared with an mi_ table
+// keyed by the topic number (the oracle). Each name arrives in a Kafka request frame [INT16 length][name bytes] and is
+// copied out of it before it is used as a key. The interpreter and C print the same.
+import std.io;
+import std.data;
+
+// The 65 characters of a Kafka topic name (a-z A-Z 0-9 . _ -), by index 0 to 64.
+fn kafka_char(k: Int): Int {
+    if k < 26 {
+        return 97 + k;
+    }
+    if k < 52 {
+        return 65 + k - 26;
+    }
+    if k < 62 {
+        return 48 + k - 52;
+    }
+    if k == 62 {
+        return 46;
+    }
+    if k == 63 {
+        return 95;
+    }
+    45
+}
+
+// Pattern rows: row r (0 to 64) holds 249 bytes, byte k being kafka_char((r + 13 * (k + 1)) % 65).
+fn pattern_rows(): Bytes {
+    var t = bytes_with_cap(65 * 249);
+    var r = 0;
+    while r < 65 {
+        var k = 0;
+        while k < 249 {
+            bytes_push_be(t, 1, kafka_char((r + 13 * (k + 1)) % 65));
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    t
+}
+
+// Topic i, written as a request frame [INT16 length][name] into req; the name is copied out of the frame. Topics 0 to
+// 248 have the 249 lengths 1 to 249, one each (37 is prime to 249), and start with 'a'. Every other topic has a length
+// from 3 to 32 and its number j = i - 249 in its first three bytes (base 65, the first digit plus one, so never 'a'),
+// so the 10,000 names are distinct. The rest of a name comes from pattern row i % 65.
+fn topic_key(req: var Bytes, rows: borrow Bytes, i: Int): Bytes {
+    bytes_clear(req);
+    var n = 0;
+    if i < 249 {
+        n = 1 + (i * 37) % 249;
+        bytes_push_be(req, 2, n);
+        bytes_push_be(req, 1, kafka_char(0));
+        bytes_push_copy(req, rows, (i % 65) * 249, n - 1);
+    } else {
+        let j = i - 249;
+        n = 3 + (i * 7) % 30;
+        bytes_push_be(req, 2, n);
+        bytes_push_be(req, 1, kafka_char(1 + j / 4225));
+        bytes_push_be(req, 1, kafka_char((j / 65) % 65));
+        bytes_push_be(req, 1, kafka_char(j % 65));
+        bytes_push_copy(req, rows, (i % 65) * 249, n - 3);
+    }
+    copy_name(req)
+}
+
+// The name of the frame in req, copied out (a key is never a view of the request buffer).
+fn copy_name(req: borrow Bytes): Bytes {
+    let n = bytes_get_be(req, 0, 2);
+    var key = bytes_with_cap(n);
+    bytes_push_copy(key, req, 2, n);
+    key
+}
+
+// The name of length n (at most 249) starting with first, the rest from pattern row r, framed and copied out.
+fn odd_key(req: var Bytes, rows: borrow Bytes, n: Int, first: Int, r: Int): Bytes {
+    bytes_clear(req);
+    bytes_push_be(req, 2, n);
+    if n > 0 {
+        bytes_push_be(req, 1, first);
+    }
+    if n > 1 {
+        bytes_push_copy(req, rows, r * 249, n - 1);
+    }
+    copy_name(req)
+}
+
+pub fn main() {
+    let n = 10000;
+    var req = bytes_with_cap(300);
+    let rows = pattern_rows();
+    var h = hk_new(n, 0);
+    var m = mi_new(n);
+    var bad = 0;
+    var i = 0;
+    // put every topic (value i)
+    while i < n {
+        let key = topic_key(req, rows, i);
+        if hk_put(h, key, i) != mi_put(m, i, i) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    print(hk_len(h), mi_len(m), bad);
+    // overwrite every fifth topic (value i * 3 + 1)
+    i = 0;
+    while i < n {
+        let key = topic_key(req, rows, i);
+        if hk_put(h, key, i * 3 + 1) != mi_put(m, i, i * 3 + 1) {
+            bad = bad + 1;
+        }
+        i = i + 5;
+    }
+    print(hk_len(h), mi_len(m), bad);
+    // remove every third topic; a second remove (every thirtieth topic) answers false in both tables
+    i = 0;
+    while i < n {
+        let key = topic_key(req, rows, i);
+        if hk_remove(h, key) != mi_remove(m, i) {
+            bad = bad + 1;
+        }
+        if i % 30 == 0 && (hk_remove(h, key) || mi_remove(m, i)) {
+            bad = bad + 1;
+        }
+        i = i + 3;
+    }
+    print(hk_len(h), mi_len(m), bad);
+    // churn: remove three of every four topics with i % 3 == 1 too (i % 4 != 0), so more than half of the key bytes are
+    // dead and the table compacts (its length drops), then put them back (value i * 5 + 2)
+    let before = bytes_len(h);
+    i = 1;
+    while i < n {
+        if i % 4 != 0 {
+            let key = topic_key(req, rows, i);
+            if hk_remove(h, key) != mi_remove(m, i) {
+                bad = bad + 1;
+            }
+        }
+        i = i + 3;
+    }
+    print(hk_len(h), mi_len(m), bad, bytes_len(h) < before);
+    i = 1;
+    while i < n {
+        if i % 4 != 0 {
+            let key = topic_key(req, rows, i);
+            if hk_put(h, key, i * 5 + 2) != mi_put(m, i, i * 5 + 2) {
+                bad = bad + 1;
+            }
+        }
+        i = i + 3;
+    }
+    print(hk_len(h), mi_len(m), bad);
+    // every topic: has and get against the oracle
+    i = 0;
+    while i < n {
+        let key = topic_key(req, rows, i);
+        if hk_has(h, key) != mi_has(m, i) {
+            bad = bad + 1;
+        }
+        if hk_get(h, key) != mi_get(m, i) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    print(hk_len(h), mi_len(m), bad);
+    // absent names: a 250-byte name, an empty name, and the 1-byte name "0" (no topic is "0")
+    let too_long = odd_key(req, rows, 250, kafka_char(0), 5);
+    let no_bytes = odd_key(req, rows, 0, kafka_char(0), 0);
+    let unused = odd_key(req, rows, 1, kafka_char(52), 0);
+    print(hk_has(h, too_long), hk_get(h, too_long), hk_remove(h, too_long));
+    print(hk_has(h, no_bytes), hk_get(h, no_bytes), hk_remove(h, no_bytes));
+    print(hk_has(h, unused), hk_get(h, unused), hk_remove(h, unused));
+    print(hk_len(h) == mi_len(m));
+    // a table of 2 entries answers false for a third new key and true for an overwrite
+    var small = hk_new(2, 0);
+    print(hk_put(small, topic_key(req, rows, 1), 1), hk_put(small, topic_key(req, rows, 2), 2));
+    print(hk_put(small, topic_key(req, rows, 3), 3), hk_put(small, topic_key(req, rows, 2), 4));
+    print(hk_get(small, topic_key(req, rows, 2)), hk_len(small));
+    print("done");
+}

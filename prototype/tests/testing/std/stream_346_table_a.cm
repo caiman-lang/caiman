@@ -1,0 +1,221 @@
+// Lane 346 (B-993 area, B-987): eviction, the full table, key families, the saturating arithmetic and row reuse of
+// std/stream.cm (docs/design/STREAM_CORE_DESIGN.md sections 4 and 7). Idle means last_ts + idle_ms < watermark.
+import std.stream;
+
+fn mk(keys: Int, sweep: Int): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: keys, sweep_every: sweep, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn ap(c: borrow SeCfg, st: var Bytes, key: Int, ts: Int, amt: Int): SeOut {
+    se_apply(c, st, Ev { key: key, ts: ts, amount: amt }, 0)
+}
+
+test "a key idle exactly idle_ms behind the watermark stays and one millisecond more is evicted by se_sweep" {
+    let c = mk(64, 1000000);
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    discard ap(c, st, 2, 760000, 5);
+    check se_watermark(st) == 700000;
+    check se_sweep(c, st) == 0;
+    check se_has(st, 1);
+    discard ap(c, st, 3, 760001, 5);
+    check se_watermark(st) == 700001;
+    check se_sweep(c, st) == 1;
+    check !se_has(st, 1);
+    check se_has(st, 2);
+    check se_has(st, 3);
+    check se_keys(st) == 2;
+    check se_stat(st, 6) == 1;
+    check se_stat(st, 7) == 2;
+}
+
+test "a returning key starts with zero lifetime totals and an empty window" {
+    let c = mk(64, 1000000);
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 50);
+    discard ap(c, st, 1, 100001, 50);
+    discard ap(c, st, 2, 800000, 5);
+    check se_sweep(c, st) == 1;
+    check !se_has(st, 1);
+    let o = ap(c, st, 1, 800001, 7);
+    check o.cls == 1;
+    check o.feat.pcount == 0 && o.feat.psum == 0;
+    check o.feat.wcount == 1 && o.feat.wsum == 7;
+    check o.feat.since_a == 1152921504606846976;
+    check se_key_stat(st, 1, 3) == 0;
+}
+
+test "se_sweep_due follows sweep_every and se_sweep resets it" {
+    let c = mk(64, 5);
+    var st = se_new(c);
+    var i = 0;
+    while i < 5 {
+        check !se_sweep_due(st);
+        discard ap(c, st, 1, 100000 + i, 5);
+        i = i + 1;
+    }
+    check se_sweep_due(st);
+    check se_sweep(c, st) == 0;
+    check !se_sweep_due(st);
+    check se_stat(st, 7) == 1;
+}
+
+test "se_apply sweeps by itself once sweep_every events have passed" {
+    let c = mk(8, 3);
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    discard ap(c, st, 2, 100001, 5);
+    discard ap(c, st, 3, 900000, 5);
+    check se_stat(st, 7) == 0;
+    check se_keys(st) == 3;
+    discard ap(c, st, 4, 900001, 5);
+    check se_stat(st, 7) == 1;
+    check se_stat(st, 6) == 2;
+    check se_keys(st) == 2;
+    check !se_has(st, 1) && !se_has(st, 2);
+    check se_has(st, 3) && se_has(st, 4);
+}
+
+test "a full table is swept once for a new key and refuses it when every key is live" {
+    let c = mk(2, 1000000);
+    var st = se_new(c);
+    check ap(c, st, 1, 100000, 5).cls == 1;
+    check ap(c, st, 2, 100001, 5).cls == 1;
+    let o = ap(c, st, 3, 100002, 5);
+    check o.cls == 5;
+    check se_stat(st, 5) == 1;
+    check se_stat(st, 7) == 1;
+    check se_keys(st) == 2;
+    check !se_has(st, 3);
+    check se_max_ts(st) == 100001;
+    check ap(c, st, 1, 100003, 5).cls == 1;
+    check ap(c, st, 3, 100004, 5).cls == 5;
+    check se_stat(st, 5) == 2;
+    check se_stat(st, 0) == 5;
+    check se_stat(st, 0) == se_stat(st, 1) + se_stat(st, 2) + se_stat(st, 3) + se_stat(st, 4) + se_stat(st, 5);
+}
+
+test "a new key finds a row after the sweep of a full table when one key is idle" {
+    let c = mk(2, 1000000);
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 5);
+    discard ap(c, st, 2, 900000, 5);
+    let o = ap(c, st, 3, 900001, 5);
+    check o.cls == 1;
+    check se_has(st, 3) && se_has(st, 2) && !se_has(st, 1);
+    check se_stat(st, 6) == 1;
+    check se_stat(st, 7) == 1;
+    check se_stat(st, 5) == 0;
+    check se_keys(st) == 2;
+}
+
+test "row reuse: 200 keys one after another through 4 rows never use more than 4 rows" {
+    let c = mk(4, 4);
+    var st = se_new(c);
+    var i = 0;
+    while i < 200 {
+        let o = ap(c, st, 1000 + i, 100000 + i * 400000, 5);
+        check o.cls == 1;
+        i = i + 1;
+    }
+    check se_row_hwm(st) <= 4;
+    check se_keys(st) <= 4;
+    check se_stat(st, 5) == 0;
+    check se_stat(st, 6) >= 190;
+}
+
+fn family_ok(f: Int): Bool {
+    let c = mk(64, 1000000);
+    var st = se_new(c);
+    var i = 0;
+    while i < 60 {
+        if ap(c, st, 1 + i * f, 100000, 5).cls != 1 { return false; }
+        i = i + 1;
+    }
+    if se_keys(st) != 60 { return false; }
+    i = 0;
+    while i < 60 {
+        if !se_has(st, 1 + i * f) { return false; }
+        i = i + 1;
+    }
+    i = 1;
+    while i < 60 {
+        if ap(c, st, 1 + i * f, 900000, 5).cls != 1 { return false; }
+        i = i + 2;
+    }
+    if se_sweep(c, st) != 30 { return false; }
+    i = 0;
+    while i < 60 {
+        if se_has(st, 1 + i * f) != (i % 2 == 1) { return false; }
+        i = i + 1;
+    }
+    se_keys(st) == 30
+}
+
+test "key families that collide in a power-of-two table stay findable after backward-shift deletion" {
+    check family_ok(1);
+    check family_ok(2);
+    check family_ok(128);
+    check family_ok(1024);
+    check family_ok(65536);
+    check family_ok(2147483648);
+    check family_ok(4294967297);
+    check family_ok(1099511627776);
+    check family_ok(72057594037927936);
+}
+
+test "the keys 0, 1, 2^31, 2^32 + 1, 2^62 - 1 and 2^62 are stored and found without an overflow" {
+    let c = mk(64, 1000000);
+    var st = se_new(c);
+    check ap(c, st, 0, 100000, 1).cls == 1;
+    check ap(c, st, 1, 100000, 2).cls == 1;
+    check ap(c, st, 2147483648, 100000, 3).cls == 1;
+    check ap(c, st, 4294967297, 100000, 4).cls == 1;
+    check ap(c, st, 4611686018427387903, 100000, 5).cls == 1;
+    check ap(c, st, 4611686018427387904, 100000, 6).cls == 1;
+    check se_keys(st) == 6;
+    check se_key_stat(st, 0, 2) == 1;
+    check se_key_stat(st, 1, 2) == 2;
+    check se_key_stat(st, 2147483648, 2) == 3;
+    check se_key_stat(st, 4294967297, 2) == 4;
+    check se_key_stat(st, 4611686018427387903, 2) == 5;
+    check se_key_stat(st, 4611686018427387904, 2) == 6;
+    check ap(c, st, 4611686018427387903, 100001, 5).feat.pcount == 1;
+    check se_stat(st, 10) == 0;
+}
+
+test "se_sat_add and se_sat_mul saturate at 2^62 and never overflow" {
+    check se_sat_add(4611686018427387903, 5) == 4611686018427387904;
+    check se_sat_add(4611686018427387904, 4611686018427387904) == 4611686018427387904;
+    check se_sat_add(1, 2) == 3;
+    check se_sat_add(0, 0) == 0;
+    check se_sat_mul(2305843009213693952, 3) == 4611686018427387904;
+    check se_sat_mul(2305843009213693952, 2) == 4611686018427387904;
+    check se_sat_mul(2305843009213693951, 2) == 4611686018427387902;
+    check se_sat_mul(0, 4611686018427387904) == 0;
+    check se_sat_mul(4611686018427387904, 4611686018427387904) == 4611686018427387904;
+    check se_sat_mul(1099511627776, 1099511627776) == 4611686018427387904;
+}
+
+test "a lifetime sum that would pass 2^62 saturates, raises saturated and does not stop the program" {
+    let c = mk(64, 1000000);
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 100);
+    let r = se_row_of(st, 1);
+    check r >= 0;
+    let at = se_row_off(st, r) + 8 * 5;
+    bytes_put_be(st, at, 8, 4611686018427387894);
+    check se_stat(st, 10) == 0;
+    let o = ap(c, st, 1, 100001, 100);
+    check o.cls == 1;
+    check o.feat.psum == 4611686018427387894;
+    check se_key_stat(st, 1, 2) == 4611686018427387904;
+    check se_stat(st, 10) == 2;
+    let p = ap(c, st, 1, 100002, 100);
+    check p.feat.psum == 4611686018427387904;
+    check se_key_stat(st, 1, 2) == 4611686018427387904;
+    check se_stat(st, 10) == 4;
+    check se_decide_v1(c, p.feat) == 0;
+}

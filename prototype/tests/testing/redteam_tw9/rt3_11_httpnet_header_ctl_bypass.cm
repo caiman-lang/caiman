@@ -1,0 +1,98 @@
+// RT3-11: Verify `_hn_headers_ok` rejects ASCII control bytes (`0x0B` VT, `0x7F` DEL, etc.) in both
+// outbound `hn_request` and `hn_respond` headers with `-6` (sending nothing), while allowing HTAB (`0x09`).
+import std.data;
+import std.io;
+import std.http;
+import std.httpnet;
+
+fn make_bad_header_line(): Bytes {
+    // "X-Ctl: a\x0bb\x7fc\r\n"
+    var h = bytes_with_cap(24);
+    io_w_text(h, "X-Ctl: a");
+    bytes_push_be(h, 1, 11);  // 0x0B (VT)
+    bytes_push_be(h, 1, 98);  // 'b'
+    bytes_push_be(h, 1, 127); // 0x7F (DEL)
+    io_w_text(h, "c\r\n");
+    h
+}
+
+fn make_bad_del_line(): Bytes {
+    var h = bytes_with_cap(24);
+    io_w_text(h, "X-Del: a");
+    bytes_push_be(h, 1, 127); // 0x7F (DEL)
+    io_w_text(h, "\r\n");
+    h
+}
+
+fn make_bad_val(): Bytes {
+    var v = bytes_with_cap(8);
+    bytes_push_be(v, 1, 97);  // 'a'
+    bytes_push_be(v, 1, 11);  // 0x0B
+    bytes_push_be(v, 1, 127); // 0x7F
+    v
+}
+
+fn client_send_ctl(port: Int): Int with Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            var st = http_new(1, 8192, 4096, 32, 65536, 0);
+            var out = bytes_new(0);
+            let lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+            let rc_vt = hn_request(c, st, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/"), make_bad_header_line(), bytes_new(0), out, lim);
+            let rc_del = hn_request(c, st, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/"), make_bad_del_line(), bytes_new(0), out, lim);
+            // Valid HTAB header and normal request still succeed:
+            let rc_ok = hn_request(c, st, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/"), bytes_from_str("X-Tab: a\tb\r\n"), bytes_new(0), out, lim);
+            discard c.close();
+            print("client_rc_vt", rc_vt, "client_rc_del", rc_del, "client_rc_ok", rc_ok);
+            if rc_vt == (0 - 6) && rc_del == (0 - 6) && rc_ok == 200 {
+                1
+            } else {
+                0
+            }
+        },
+        Err(_) => 0 - 99,
+    }
+}
+
+pub fn main() with Net, Suspend, Spawn, Clock {
+    var w = bytes_new(0);
+    let writer_accepted = http_w_header(w, bytes_from_str("X-Ctl"), make_bad_val());
+    print("http_w_header_accepted", writer_accepted);
+
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            let cli = spawn client_send_ctl(port);
+            var respond_vt_rc = 0 - 99;
+            var respond_del_rc = 0 - 99;
+            var respond_ok_rc = 0 - 99;
+            match tcp_accept(l) {
+                Ok(a) => {
+                    var raw_req = bytes_new(2048);
+                    let n = match tcp_read(a, raw_req, 0, 2048) { Ok(k) => k, Err(_) => 0 };
+                    var clean_st = http_new(0, 8192, 4096, 32, 65536, 0);
+                    discard http_feed(clean_st, raw_req, 0, n);
+                    var ev_c = http_next(clean_st);
+                    while ev_c > 0 && ev_c != 5 {
+                        ev_c = http_next(clean_st);
+                    }
+                    let lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+                    respond_vt_rc = hn_respond(a, clean_st, lim, 200, make_bad_header_line(), bytes_from_str("bad"));
+                    respond_del_rc = hn_respond(a, clean_st, lim, 200, make_bad_del_line(), bytes_from_str("bad"));
+                    respond_ok_rc = hn_respond(a, clean_st, lim, 200, bytes_from_str("X-Tab: a\tb\r\n"), bytes_from_str("ok"));
+                    discard a.close();
+                },
+                Err(_) => {},
+            }
+            let cli_ok = cli.join();
+            discard l.close();
+
+            let ok = !writer_accepted && respond_vt_rc == (0 - 6) && respond_del_rc == (0 - 6) && respond_ok_rc == 0 && cli_ok == 1;
+            print("respond_vt_rc", respond_vt_rc, "respond_del_rc", respond_del_rc, "respond_ok_rc", respond_ok_rc, "RT3_11_FIXED", ok);
+            if !ok {
+                exit(1);
+            }
+        },
+        Err(_) => { exit(1); },
+    }
+}

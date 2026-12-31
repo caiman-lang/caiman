@@ -1,0 +1,767 @@
+// std/auth_client/auth_client.cm: Decoupled 2-riverflow JWKS key-ring cache
+// (lookup owner with zero Net/Tls + background fetcher with capacity-1 DropNewest trigger)
+// and OAuth2 M2M client-credentials client over std/tls + std/http (B-2465).
+import std.data;
+import std.crypto.crypto;
+import std.crypto.paseto_kdf;
+import std.tls.tls;
+import std.auth.auth;
+import https_wire;
+import jwks_parse;
+
+static _JWKS_MAX_ISSUERS: Int = 16;
+static _JWKS_KEYS_PER_ISS: Int = 16;
+static _JWKS_SLOT_STRIDE: Int = 1056;
+static _JWKS_MAX_RESP: Int = 262144;
+
+/// Opaque JWKS cache configuration (E0706 outside std/auth_client; holds zero secrets).
+struct JwksCacheConfig {
+    issuers_csv: Str,
+    urls_csv: Str,
+    ca_cert_path: Str,
+    min_refresh_interval_ms: Int,
+    request_deadline_ms: Int,
+    max_response_bytes: Int,
+    follow_redirects: Bool,
+    allow_private_ips: Bool
+}
+
+unique type _JwksCmd {
+    kind: Int,          // 1 = Lookup, 2 = ApplyFetch, 3 = Stop
+    issuer_idx: Int,
+    fetch_ok: Bool,
+    issuer: Str,
+    kid: Str,
+    bundle: Bytes,
+    reply: Channel[Result[AuthError, VerifyKey]]
+}
+
+/// Opaque handle to a running decoupled 2-riverflow JWKS key-ring cache (E0706 outside std/auth_client).
+unique type JwksClient {
+    cmd_ch: Channel[_JwksCmd],
+    stop_fetcher: Channel[Int],
+    fetcher_done: Channel[Int],
+    owner_done: Channel[Int]
+}
+
+/// Opaque OAuth2 M2M client configuration (E0706 outside std/auth_client; holds zero secrets).
+struct OAuthClientConfig {
+    token_url: Str,
+    client_id: Str,
+    scope: Str,
+    ca_cert_path: Str,
+    refresh_margin_sec: Int,
+    request_timeout_ms: Int,
+    allow_private_ips: Bool,
+    follow_redirects: Bool
+}
+
+/// Opaque OAuth2 M2M client caching short-lived bearer tokens (E0706 outside std/auth_client).
+unique type OAuthTokenClient {
+    cfg: OAuthClientConfig,
+    cached_token: Vec[Int],
+    cached_exp_mono_ms: Int,
+    has_token: Bool,
+    tls_ctx_id: Int
+}
+
+fn _ac_split_csv(csv: Str): Vec[Str] {
+    let b = bytes_from_str(csv);
+    let n = bytes_len(b);
+    var out: Vec[Str] = [];
+    if n == 0 { return out; }
+    var start = 0;
+    var i = 0;
+    while i <= n {
+        if i == n || widen(bytes_get(b, i)) == 44 {
+            let item = match str_from_bytes(bd_sub(b, start, i - start)) {
+                Ok(s) => s,
+                Err(_) => "",
+            };
+            vec_push(out, item);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Constructs a validated opaque JwksCacheConfig enforcing static https:// allowlist,
+/// follow_redirects = false, 256 KiB cap, and private-IP blocking when !allow_private_ips.
+pub fn jwks_cache_config_new(
+    issuers_csv: Str,
+    urls_csv: Str,
+    min_refresh_interval_ms: Int,
+    request_deadline_ms: Int,
+    allow_private_ips: Bool
+): Result[AuthError, JwksCacheConfig] {
+    let iss = _ac_split_csv(issuers_csv);
+    let urls = _ac_split_csv(urls_csv);
+    let ni = vec_len(iss);
+    if ni < 1 || ni > _JWKS_MAX_ISSUERS || ni != vec_len(urls) {
+        return Err(AuthError::BadFormat);
+    }
+    var i = 0;
+    while i < ni {
+        if len(iss[i]) < 1 || len(iss[i]) > 256 { return Err(AuthError::BadIssuer); }
+        var j = 0;
+        while j < i {
+            if iss[j] == iss[i] { return Err(AuthError::BadIssuer); }
+            j = j + 1;
+        }
+        let u = _hw_parse_https_url(urls[i])?;
+        if !allow_private_ips && _hw_is_private_host(u.host) {
+            return Err(AuthError::NetworkFailed);
+        }
+        i = i + 1;
+    }
+    let refresh = if min_refresh_interval_ms <= 0 { 10000 }
+        else if min_refresh_interval_ms < 1000 { 1000 }
+        else if min_refresh_interval_ms > 300000 { 300000 }
+        else { min_refresh_interval_ms };
+    let dl = if request_deadline_ms < 500 { 500 }
+        else if request_deadline_ms > 10000 { 10000 }
+        else { request_deadline_ms };
+    Ok(JwksCacheConfig {
+        issuers_csv: issuers_csv,
+        urls_csv: urls_csv,
+        ca_cert_path: "",
+        min_refresh_interval_ms: refresh,
+        request_deadline_ms: dl,
+        max_response_bytes: _JWKS_MAX_RESP,
+        follow_redirects: false,
+        allow_private_ips: allow_private_ips,
+    })
+}
+
+/// Returns a JwksCacheConfig pinned to a custom PEM CA bundle path (empty uses system store).
+pub fn jwks_cache_config_with_ca(cfg: JwksCacheConfig, ca_cert_path: Str): Result[AuthError, JwksCacheConfig] {
+    if len(ca_cert_path) > 1024 { return Err(AuthError::BadFormat); }
+    Ok(JwksCacheConfig {
+        issuers_csv: cfg.issuers_csv,
+        urls_csv: cfg.urls_csv,
+        ca_cert_path: ca_cert_path,
+        min_refresh_interval_ms: cfg.min_refresh_interval_ms,
+        request_deadline_ms: cfg.request_deadline_ms,
+        max_response_bytes: cfg.max_response_bytes,
+        follow_redirects: false,
+        allow_private_ips: cfg.allow_private_ips,
+    })
+}
+
+// ---- Decoupled JWKS Key-Ring Storage & Riverflows ----
+
+unique type _KeyRing {
+    num_issuers: Int,
+    slot_state: Vec[Int],   // 0 = empty, 1 = current, 2 = previous
+    slot_kid: Vec[Str],
+    slot_alg: Vec[Int],     // 1 = Ed25519, 2 = Es256, 3 = Rs256
+    slot_len: Vec[Int],
+    slab: Vec[Int]          // total_slots * _JWKS_SLOT_STRIDE
+}
+
+fn _kr_new(num_issuers: Int): _KeyRing {
+    let total = num_issuers * _JWKS_KEYS_PER_ISS;
+    _KeyRing {
+        num_issuers: num_issuers,
+        slot_state: vec_fill(total, 0),
+        slot_kid: vec_fill(total, ""),
+        slot_alg: vec_fill(total, 0),
+        slot_len: vec_fill(total, 0),
+        slab: vec_fill(total * _JWKS_SLOT_STRIDE, 0),
+    }
+}
+
+fn _kr_wipe_slot(kr: var _KeyRing, s: Int) with Foreign[Crypto] {
+    let n = kr.slot_len[s];
+    if n > 0 {
+        let base = s * _JWKS_SLOT_STRIDE;
+        var tmp = bytes_new(n);
+        var i = 0;
+        while i < n {
+            bytes_put_be(tmp, i, 1, kr.slab[base + i]);
+            kr.slab[base + i] = 0;
+            i = i + 1;
+        }
+        wipe(tmp);
+    }
+    kr.slot_state[s] = 0;
+    kr.slot_kid[s] = "";
+    kr.slot_alg[s] = 0;
+    kr.slot_len[s] = 0;
+}
+
+fn _kr_wipe_all(kr: var _KeyRing) with Foreign[Crypto] {
+    let total = kr.num_issuers * _JWKS_KEYS_PER_ISS;
+    var s = 0;
+    while s < total {
+        _kr_wipe_slot(kr, s);
+        s = s + 1;
+    }
+}
+
+fn _kr_slot_to_key(kr: borrow _KeyRing, s: Int): Result[AuthError, VerifyKey] {
+    let n = kr.slot_len[s];
+    let alg = kr.slot_alg[s];
+    let base = s * _JWKS_SLOT_STRIDE;
+    var raw = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(raw, i, 1, kr.slab[base + i]);
+        i = i + 1;
+    }
+    if alg == 1 {
+        verify_key_ed25519(raw)
+    } else if alg == 2 {
+        verify_key_es256(raw)
+    } else if alg == 3 && n > 4 {
+        let nn = bytes_get_be(raw, 0, 4);
+        verify_key_rs256_n_e(bd_sub(raw, 4, nn), bd_sub(raw, 4 + nn, n - 4 - nn))
+    } else {
+        Err(AuthError::BadKey)
+    }
+}
+
+fn _kr_lookup(kr: borrow _KeyRing, iss_idx: Int, kid: Str): Result[AuthError, VerifyKey] {
+    let base = iss_idx * _JWKS_KEYS_PER_ISS;
+    // Prefer current (1) over previous (2).
+    var want_state = 1;
+    while want_state <= 2 {
+        var j = 0;
+        while j < _JWKS_KEYS_PER_ISS {
+            let s = base + j;
+            if kr.slot_state[s] == want_state && kr.slot_kid[s] == kid {
+                return _kr_slot_to_key(kr, s);
+            }
+            j = j + 1;
+        }
+        want_state = want_state + 1;
+    }
+    Err(AuthError::BadKey)
+}
+
+fn _kr_slot_matches_raw(kr: borrow _KeyRing, s: Int, alg: Int, bundle: borrow Bytes, off: Int, rlen: Int): Bool {
+    if kr.slot_alg[s] != alg || kr.slot_len[s] != rlen { return false; }
+    let base = s * _JWKS_SLOT_STRIDE;
+    var i = 0;
+    while i < rlen {
+        if kr.slab[base + i] != widen(bytes_get(bundle, off + i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _kr_find_free_or_evict(kr: var _KeyRing, base: Int): Int with Foreign[Crypto] {
+    var j = 0;
+    while j < _JWKS_KEYS_PER_ISS {
+        if kr.slot_state[base + j] == 0 { return base + j; }
+        j = j + 1;
+    }
+    j = 0;
+    while j < _JWKS_KEYS_PER_ISS {
+        if kr.slot_state[base + j] == 2 {
+            _kr_wipe_slot(kr, base + j);
+            return base + j;
+        }
+        j = j + 1;
+    }
+    -1
+}
+
+fn _kr_apply_bundle(kr: var _KeyRing, iss_idx: Int, bundle: borrow Bytes) with Foreign[Crypto] {
+    if bytes_len(bundle) < 2 { return {}; }
+    let cnt = bytes_get_be(bundle, 0, 2);
+    if cnt < 1 || cnt > _JWKS_KEYS_PER_ISS { return {}; }
+    let base = iss_idx * _JWKS_KEYS_PER_ISS;
+    // 1. Evict & wipe all previous (2); demote current (1) -> previous (2).
+    var j = 0;
+    while j < _JWKS_KEYS_PER_ISS {
+        let s = base + j;
+        if kr.slot_state[s] == 2 {
+            _kr_wipe_slot(kr, s);
+        } else if kr.slot_state[s] == 1 {
+            kr.slot_state[s] = 2;
+        }
+        j = j + 1;
+    }
+    // 2. Insert new keys as current (1), promoting unchanged previous slots in place.
+    var pos = 2;
+    var k = 0;
+    while k < cnt && pos + 7 <= bytes_len(bundle) {
+        let klen = bytes_get_be(bundle, pos, 2);
+        pos = pos + 2;
+        if pos + klen + 5 > bytes_len(bundle) { break; }
+        let kid = match str_from_bytes(bd_sub(bundle, pos, klen)) { Ok(s) => s, Err(_) => "" };
+        pos = pos + klen;
+        let alg = widen(bytes_get(bundle, pos));
+        let rlen = bytes_get_be(bundle, pos + 1, 4);
+        pos = pos + 5;
+        if rlen < 1 || rlen > _JWKS_SLOT_STRIDE || pos + rlen > bytes_len(bundle) { break; }
+        var promoted = false;
+        var p = 0;
+        while p < _JWKS_KEYS_PER_ISS {
+            let s = base + p;
+            if kr.slot_state[s] == 2 && kr.slot_kid[s] == kid && _kr_slot_matches_raw(kr, s, alg, bundle, pos, rlen) {
+                kr.slot_state[s] = 1;
+                promoted = true;
+                break;
+            }
+            p = p + 1;
+        }
+        if !promoted {
+            let dst = _kr_find_free_or_evict(kr, base);
+            if dst >= 0 {
+                kr.slot_state[dst] = 1;
+                kr.slot_kid[dst] = kid;
+                kr.slot_alg[dst] = alg;
+                kr.slot_len[dst] = rlen;
+                let sbase = dst * _JWKS_SLOT_STRIDE;
+                var bi = 0;
+                while bi < rlen {
+                    kr.slab[sbase + bi] = widen(bytes_get(bundle, pos + bi));
+                    bi = bi + 1;
+                }
+            }
+        }
+        pos = pos + rlen;
+        k = k + 1;
+    }
+}
+
+// Lookup owner riverflow: ZERO Net / Tls effects, never blocks on network I/O.
+fn _jwks_owner_loop(
+    issuers_csv: Str,
+    min_refresh_ms: Int,
+    cmd_ch: Channel[_JwksCmd],
+    fetch_trig: Channel[Int],
+    owner_done: Channel[Int]
+) with Clock, Suspend, Foreign[Crypto] {
+    let issuers = _ac_split_csv(issuers_csv);
+    let ni = vec_len(issuers);
+    var kr = _kr_new(ni);
+    var last_ref = vec_fill(ni, -1000000000);
+    var in_flight = vec_fill(ni, false);
+    var running = true;
+    while running {
+        let cmd = recv(cmd_ch);
+        if cmd.kind == 3 {
+            running = false;
+        } else if cmd.kind == 2 {
+            if cmd.issuer_idx >= 0 && cmd.issuer_idx < ni {
+                in_flight[cmd.issuer_idx] = false;
+                if cmd.fetch_ok {
+                    _kr_apply_bundle(kr, cmd.issuer_idx, cmd.bundle);
+                }
+            }
+        } else if cmd.kind == 1 {
+            var idx = -1;
+            var i = 0;
+            while i < ni {
+                if issuers[i] == cmd.issuer { idx = i; break; }
+                i = i + 1;
+            }
+            if idx < 0 {
+                discard send(cmd.reply, Err(AuthError::BadIssuer));
+            } else {
+                match _kr_lookup(kr, idx, cmd.kid) {
+                    Ok(vk) => { discard send(cmd.reply, Ok(vk)); },
+                    Err(_) => {
+                        let now = monotonic_ms();
+                        if !in_flight[idx] && now - last_ref[idx] >= min_refresh_ms {
+                            in_flight[idx] = true;
+                            last_ref[idx] = now;
+                            discard send(fetch_trig, idx);
+                        }
+                        discard send(cmd.reply, Err(AuthError::BadKey));
+                    },
+                }
+            }
+        }
+    }
+    _kr_wipe_all(kr);
+    discard send(owner_done, 1);
+}
+
+// Network fetcher riverflow: owns TLS context/sessions in local scopes, never blocks lookup owner.
+fn _jwks_fetcher_loop(
+    urls_csv: Str,
+    tls_ctx_id: Int,
+    allow_private_ips: Bool,
+    deadline_ms: Int,
+    max_resp: Int,
+    fetch_trig: Channel[Int],
+    cmd_ch: Channel[_JwksCmd]
+) with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto] {
+    let urls = _ac_split_csv(urls_csv);
+    let nu = vec_len(urls);
+    while true {
+        let idx = recv(fetch_trig);
+        if idx >= 0 && idx < nu {
+            var body = bytes_with_cap(4096);
+            let hres = _hw_https_request(tls_ctx_id, urls[idx], false, bytes_new(0), allow_private_ips, deadline_ms, max_resp, body);
+            let bres = match hres {
+                Ok(_) => _jwks_parse_bundle(body),
+                Err(e) => Err(e),
+            };
+            let dummy_rep: Channel[Result[AuthError, VerifyKey]] = channel(1, DropNewest);
+            match bres {
+                Ok(bundle) => {
+                    discard send(cmd_ch, _JwksCmd {
+                        kind: 2, issuer_idx: idx, fetch_ok: true, issuer: "", kid: "",
+                        bundle: bundle, reply: dummy_rep
+                    });
+                },
+                Err(_) => {
+                    discard send(cmd_ch, _JwksCmd {
+                        kind: 2, issuer_idx: idx, fetch_ok: false, issuer: "", kid: "",
+                        bundle: bytes_new(0), reply: dummy_rep
+                    });
+                },
+            }
+        }
+    }
+}
+
+fn _jwks_fetcher_supervisor(
+    urls_csv: Str,
+    tls_ctx_id: Int,
+    allow_private_ips: Bool,
+    deadline_ms: Int,
+    max_resp: Int,
+    fetch_trig: Channel[Int],
+    cmd_ch: Channel[_JwksCmd],
+    stop_fetcher: Channel[Int],
+    fetcher_done: Channel[Int]
+) with Net, Clock, Suspend, Spawn, Foreign[Tls], Foreign[Crypto] {
+    let h = spawn _jwks_fetcher_loop(urls_csv, tls_ctx_id, allow_private_ips, deadline_ms, max_resp, fetch_trig, cmd_ch);
+    discard recv(stop_fetcher);
+    cancel(h);
+    yield();
+    yield();
+    discard send(fetcher_done, 1);
+}
+
+/// Starts the decoupled lookup owner and background fetcher riverflows.
+pub fn jwks_cache_start(cfg: borrow JwksCacheConfig): Result[AuthError, JwksClient] with Net, Clock, Suspend, Spawn, Foreign[Tls], Foreign[Crypto] {
+    let tls_ctx_id = match tls_ctx_client(cfg.ca_cert_path) {
+        Ok(id) => id,
+        Err(_) => { return Err(AuthError::TlsFailed); },
+    };
+    let cmd_ch: Channel[_JwksCmd] = channel(64, Block);
+    let fetch_trig: Channel[Int] = channel(1, DropNewest);
+    let stop_fetcher: Channel[Int] = channel(1, Block);
+    let fetcher_done: Channel[Int] = channel(1, Block);
+    let owner_done: Channel[Int] = channel(1, Block);
+    discard spawn _jwks_owner_loop(cfg.issuers_csv, cfg.min_refresh_interval_ms, cmd_ch.clone(), fetch_trig.clone(), owner_done.clone());
+    discard spawn _jwks_fetcher_supervisor(
+        cfg.urls_csv, tls_ctx_id, cfg.allow_private_ips, cfg.request_deadline_ms, cfg.max_response_bytes,
+        fetch_trig, cmd_ch.clone(), stop_fetcher.clone(), fetcher_done.clone()
+    );
+    Ok(JwksClient {
+        cmd_ch: cmd_ch,
+        stop_fetcher: stop_fetcher,
+        fetcher_done: fetcher_done,
+        owner_done: owner_done,
+    })
+}
+
+/// Looks up `(issuer, kid)` in memory without blocking on network I/O; triggers background refresh on miss.
+pub fn jwks_lookup_key(client: borrow JwksClient, issuer: borrow Str, kid: borrow Str): Result[AuthError, VerifyKey] with Suspend, Clock {
+    let kid_owned = own(kid);
+    if !_jp_valid_kid(kid_owned) { return Err(AuthError::BadHeader); }
+    let rep: Channel[Result[AuthError, VerifyKey]] = channel(1, Block);
+    match send(client.cmd_ch, _JwksCmd {
+        kind: 1, issuer_idx: -1, fetch_ok: false, issuer: own(issuer), kid: kid_owned,
+        bundle: bytes_new(0), reply: rep.clone()
+    }) {
+        Ok(_) => recv(rep),
+        Err(_) => Err(AuthError::NetworkFailed),
+    }
+}
+
+/// Peeks validated JWT `"kid"`, resolves key from JWKS cache for `policy.expected_iss`, and verifies JWT.
+pub fn jwks_verify_jwt(
+    client: borrow JwksClient,
+    token: borrow Str,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Foreign[CryptoExt], Clock, Suspend {
+    let kid = jwt_peek_unverified_kid(token)?;
+    let iss = verify_policy_expected_iss(policy);
+    var key = jwks_lookup_key(client, iss, kid)?;
+    let res = jwt_verify_with_kid(token, kid, key, policy, replay);
+    verify_key_wipe(key);
+    res
+}
+
+/// Cancels the fetcher riverflow, wipes all cached keys, and waits for clean shutdown.
+pub fn jwks_cache_stop(client: JwksClient) with Suspend {
+    discard send(client.stop_fetcher, 1);
+    discard recv(client.fetcher_done);
+    let dummy_rep: Channel[Result[AuthError, VerifyKey]] = channel(1, DropNewest);
+    discard send(client.cmd_ch, _JwksCmd {
+        kind: 3, issuer_idx: -1, fetch_ok: false, issuer: "", kid: "",
+        bundle: bytes_new(0), reply: dummy_rep
+    });
+    discard recv(client.owner_done);
+}
+
+// ---- OAuth2 M2M Client-Credentials ----
+
+/// Constructs a validated opaque OAuthClientConfig (https:// only, private IPs blocked by default).
+pub fn oauth_client_config_new(
+    token_url: Str,
+    client_id: Str,
+    scope: Str,
+    refresh_margin_sec: Int,
+    request_timeout_ms: Int
+): Result[AuthError, OAuthClientConfig] {
+    discard _hw_parse_https_url(token_url)?;
+    if len(client_id) < 1 || len(client_id) > 256 || len(scope) > 1024 {
+        return Err(AuthError::BadFormat);
+    }
+    let margin = if refresh_margin_sec < 10 { 10 } else if refresh_margin_sec > 300 { 300 } else { refresh_margin_sec };
+    let tmo = if request_timeout_ms < 500 { 500 } else if request_timeout_ms > 30000 { 30000 } else { request_timeout_ms };
+    Ok(OAuthClientConfig {
+        token_url: token_url,
+        client_id: client_id,
+        scope: scope,
+        ca_cert_path: "",
+        refresh_margin_sec: margin,
+        request_timeout_ms: tmo,
+        allow_private_ips: false,
+        follow_redirects: false,
+    })
+}
+
+/// Sets a custom PEM CA path and private-IP allow flag (e.g., for loopback test servers) on OAuthClientConfig.
+pub fn oauth_client_config_with_ca(cfg: OAuthClientConfig, ca_cert_path: Str, allow_private_ips: Bool): Result[AuthError, OAuthClientConfig] {
+    if len(ca_cert_path) > 1024 { return Err(AuthError::BadFormat); }
+    Ok(OAuthClientConfig {
+        token_url: cfg.token_url,
+        client_id: cfg.client_id,
+        scope: cfg.scope,
+        ca_cert_path: ca_cert_path,
+        refresh_margin_sec: cfg.refresh_margin_sec,
+        request_timeout_ms: cfg.request_timeout_ms,
+        allow_private_ips: allow_private_ips,
+        follow_redirects: false,
+    })
+}
+
+/// Creates a new OAuthTokenClient backed by an empty wipeable token cache.
+pub fn oauth_client_new(cfg: borrow OAuthClientConfig): Result[AuthError, OAuthTokenClient] with Foreign[Crypto] {
+    var z = bytes_new(0);
+    wipe(z);
+    Ok(OAuthTokenClient {
+        cfg: OAuthClientConfig {
+            token_url: cfg.token_url,
+            client_id: cfg.client_id,
+            scope: cfg.scope,
+            ca_cert_path: cfg.ca_cert_path,
+            refresh_margin_sec: cfg.refresh_margin_sec,
+            request_timeout_ms: cfg.request_timeout_ms,
+            allow_private_ips: cfg.allow_private_ips,
+            follow_redirects: false,
+        },
+        cached_token: [],
+        cached_exp_mono_ms: 0,
+        has_token: false,
+        tls_ctx_id: -1,
+    })
+}
+
+/// Wipes the cached access token bytes and clears cache expiry state.
+pub fn oauth_client_wipe(client: var OAuthTokenClient) with Foreign[Crypto] {
+    let n = vec_len(client.cached_token);
+    var i = 0;
+    while i < n {
+        client.cached_token[i] = 0;
+        i = i + 1;
+    }
+    vec_clear(client.cached_token);
+    client.cached_exp_mono_ms = 0;
+    client.has_token = false;
+    var z = bytes_new(0);
+    wipe(z);
+}
+
+fn _oauth_copy_cached_into(client: borrow OAuthTokenClient, out_token: var Bytes): Int {
+    bytes_clear(out_token);
+    let n = vec_len(client.cached_token);
+    var i = 0;
+    while i < n {
+        bytes_push_be(out_token, 1, client.cached_token[i]);
+        i = i + 1;
+    }
+    n
+}
+
+fn _oauth_store_cached(client: var OAuthTokenClient, tok: borrow Bytes, exp_mono_ms: Int) with Foreign[Crypto] {
+    oauth_client_wipe(client);
+    let n = bytes_len(tok);
+    var i = 0;
+    while i < n {
+        vec_push(client.cached_token, widen(bytes_get(tok, i)));
+        i = i + 1;
+    }
+    client.cached_exp_mono_ms = exp_mono_ms;
+    client.has_token = true;
+}
+
+/// Fetches (or serves from cache until `exp - refresh_margin_sec`) an OAuth2 M2M bearer token into `out_token`.
+pub fn oauth_fetch_token_into(
+    client: var OAuthTokenClient,
+    secret: borrow ClientSecret,
+    out_token: var Bytes
+): Result[AuthError, Int] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[Auth] {
+    let now = monotonic_ms();
+    if client.has_token && now + client.cfg.refresh_margin_sec * 1000 < client.cached_exp_mono_ms {
+        return Ok(_oauth_copy_cached_into(client, out_token));
+    }
+    let u = _hw_parse_https_url(client.cfg.token_url)?;
+    if !client.cfg.allow_private_ips && _hw_is_private_host(u.host) {
+        return Err(AuthError::NetworkFailed);
+    }
+    if client.tls_ctx_id < 0 {
+        client.tls_ctx_id = match tls_ctx_client(client.cfg.ca_cert_path) {
+            Ok(id) => id,
+            Err(_) => { return Err(AuthError::TlsFailed); },
+        };
+    }
+    var raw_sec = match secret_new(4096) {
+        Ok(b) => b,
+        Err(_) => { return Err(AuthError::CryptoFailed); },
+    };
+    let sres = client_secret_copy_into(secret, raw_sec);
+    match sres {
+        Ok(_) => {},
+        Err(e) => { wipe(raw_sec); return Err(e); },
+    }
+    var form = match secret_new(16384) {
+        Ok(b) => b,
+        Err(_) => { wipe(raw_sec); return Err(AuthError::CryptoFailed); },
+    };
+    discard secret_append(form, bytes_from_str("grant_type=client_credentials&client_id="));
+    _hw_form_encode_into(bytes_from_str(client.cfg.client_id), form);
+    discard secret_append(form, bytes_from_str("&client_secret="));
+    _hw_form_encode_into(raw_sec, form);
+    wipe(raw_sec);
+    if len(client.cfg.scope) > 0 {
+        discard secret_append(form, bytes_from_str("&scope="));
+        _hw_form_encode_into(bytes_from_str(client.cfg.scope), form);
+    }
+    var resp_body = match secret_new(_JWKS_MAX_RESP) {
+        Ok(b) => b,
+        Err(_) => { wipe(form); return Err(AuthError::CryptoFailed); },
+    };
+    let hres = _hw_https_request(
+        client.tls_ctx_id, client.cfg.token_url, true, form,
+        client.cfg.allow_private_ips, client.cfg.request_timeout_ms, _JWKS_MAX_RESP, resp_body
+    );
+    wipe(form);
+    match hres {
+        Ok(_) => {},
+        Err(e) => { wipe(resp_body); return Err(e); },
+    }
+    var tok_buf = match secret_new(8192) {
+        Ok(b) => b,
+        Err(_) => { wipe(resp_body); return Err(AuthError::CryptoFailed); },
+    };
+    let pres = _oauth_parse_token_resp(resp_body, tok_buf);
+    wipe(resp_body);
+    let exp_in = match pres {
+        Ok(sec) => sec,
+        Err(e) => { wipe(tok_buf); return Err(e); },
+    };
+    let exp_mono = monotonic_ms() + exp_in * 1000;
+    _oauth_store_cached(client, tok_buf, exp_mono);
+    wipe(tok_buf);
+    Ok(_oauth_copy_cached_into(client, out_token))
+}
+
+// ---- Unit tests (URL/private-IP guards & JWK validation) ----
+
+test "jwks_cache_config_new enforces https only and private-IP blocking" {
+    check match jwks_cache_config_new("https://idp.example", "http://idp.example/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::BadFormat) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://127.0.0.1:8443/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://10.0.0.1/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://169.254.169.254/latest", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://[::1]:8443/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://[0::1]:8443/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://[::0:1]/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://[0:0:0:0:0:ffff:169.254.169.254]/latest", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://0177.0.0.1/jwks.json", 10000, 2000, false) {
+        Ok(_) => false,
+        Err(AuthError::NetworkFailed) => true,
+        Err(_) => false,
+    };
+    check match jwks_cache_config_new("https://idp.example", "https://127.0.0.1:8443/jwks.json", 10000, 2000, true) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+}
+
+test "jwks_parse rejects oct, duplicate kid, use=enc, bad key_ops, and admits valid Ed25519 JWK" {
+    let ok_ed = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"key_ops\":[\"verify\"],\"kid\":\"k1\",\"x\":\"Hrnbu7wEfAP9cGBOAHHwmH4Wsot1ciXBHwBBXQ4gsaI\"}]}";
+    check match _jwks_parse_bundle(bytes_from_str(ok_ed)) {
+        Ok(b) => bytes_get_be(b, 0, 2) == 1,
+        Err(_) => false,
+    };
+    let oct_bad = "{\"keys\":[{\"kty\":\"oct\",\"alg\":\"HS256\",\"kid\":\"k1\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}";
+    check match _jwks_parse_bundle(bytes_from_str(oct_bad)) {
+        Ok(_) => false,
+        Err(AuthError::BadKey) => true,
+        Err(_) => false,
+    };
+    let dup_kid = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":\"Hrnbu7wEfAP9cGBOAHHwmH4Wsot1ciXBHwBBXQ4gsaI\"},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":\"Hrnbu7wEfAP9cGBOAHHwmH4Wsot1ciXBHwBBXQ4gsaI\"}]}";
+    check match _jwks_parse_bundle(bytes_from_str(dup_kid)) {
+        Ok(_) => false,
+        Err(AuthError::BadFormat) => true,
+        Err(_) => false,
+    };
+    let enc_bad = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"enc\",\"kid\":\"k1\",\"x\":\"Hrnbu7wEfAP9cGBOAHHwmH4Wsot1ciXBHwBBXQ4gsaI\"}]}";
+    check match _jwks_parse_bundle(bytes_from_str(enc_bad)) {
+        Ok(_) => false,
+        Err(AuthError::BadKey) => true,
+        Err(_) => false,
+    };
+    let ops_bad = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"key_ops\":[\"verify\",\"sign\"],\"kid\":\"k1\",\"x\":\"Hrnbu7wEfAP9cGBOAHHwmH4Wsot1ciXBHwBBXQ4gsaI\"}]}";
+    check match _jwks_parse_bundle(bytes_from_str(ops_bad)) {
+        Ok(_) => false,
+        Err(AuthError::BadKey) => true,
+        Err(_) => false,
+    };
+}

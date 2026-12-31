@@ -1,0 +1,330 @@
+// std/sse/codec.cm: Pure-Caiman RFC / WHATWG EventSource SSE codec (B-2399).
+// Runs identically on both engines (interpreter and C).
+
+static SSE_MAX_FRAME_BYTES: Int = 16777216;
+
+enum SseError {
+    InvalidField,
+    TooLarge,
+    Lagging,
+    Closed,
+    Io,
+    Timeout,
+}
+
+impl Error for SseError { code: "sse", retryable: false, personal: false }
+
+fn _sse_field_valid(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == 0 || c == 10 || c == 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _sse_dec_len(n: Int): Int {
+    if n < 10 {
+        return 1;
+    }
+    var len = 1;
+    var v = n;
+    while v >= 10 {
+        v = v / 10;
+        len = len + 1;
+    }
+    len
+}
+
+fn _sse_push_dec(out: var Bytes, n: Int) {
+    var div = 1;
+    let lim = n / 10;
+    while div <= lim {
+        div = div * 10;
+    }
+    while div > 0 {
+        let d = (n / div) % 10;
+        bytes_push_be(out, 1, 48 + d);
+        div = div / 10;
+    }
+}
+
+fn _sse_hex_len(n: Int): Int {
+    var k = 1;
+    while k <= 15 && (n >> (4 * k)) > 0 {
+        k = k + 1;
+    }
+    k
+}
+
+fn _sse_push_hex(out: var Bytes, n: Int) {
+    var k = _sse_hex_len(n);
+    while k > 0 {
+        k = k - 1;
+        let d = (n >> (4 * k)) & 15;
+        bytes_push_be(out, 1, if d < 10 { 48 + d } else { 87 + d });
+    }
+}
+
+fn _sse_data_encoded_len(data: borrow Bytes): Int {
+    let n = bytes_len(data);
+    var total = 0;
+    var line_len = 0;
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(data, i));
+        if c == 13 {
+            total = total + 6 + line_len;
+            line_len = 0;
+            if i + 1 < n && widen(bytes_get(data, i + 1)) == 10 {
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        } else if c == 10 {
+            total = total + 6 + line_len;
+            line_len = 0;
+            i = i + 1;
+        } else {
+            line_len = line_len + 1;
+            i = i + 1;
+        }
+    }
+    total + 6 + line_len
+}
+
+fn _sse_write_data_lines(out: var Bytes, data: borrow Bytes) {
+    let n = bytes_len(data);
+    var line_start = 0;
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(data, i));
+        if c == 13 || c == 10 {
+            bytes_push_be(out, 5, 431131746618); // "data:"
+            if i > line_start {
+                bytes_push_copy(out, data, line_start, i - line_start);
+            }
+            bytes_push_be(out, 1, 10);
+            if c == 13 && i + 1 < n && widen(bytes_get(data, i + 1)) == 10 {
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+            line_start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    bytes_push_be(out, 5, 431131746618); // "data:"
+    if n > line_start {
+        bytes_push_copy(out, data, line_start, n - line_start);
+    }
+    bytes_push_be(out, 1, 10);
+}
+
+fn _sse_write_event(out: var Bytes, id: Int, event: borrow Bytes, data: borrow Bytes) {
+    if id >= 0 {
+        bytes_push_be(out, 3, 6906938); // "id:"
+        _sse_push_dec(out, id);
+        bytes_push_be(out, 1, 10);
+    }
+    let elen = bytes_len(event);
+    if elen > 0 {
+        bytes_push_be(out, 6, 111559182283834); // "event:"
+        bytes_push_copy(out, event, 0, elen);
+        bytes_push_be(out, 1, 10);
+    }
+    _sse_write_data_lines(out, data);
+    bytes_push_be(out, 1, 10);
+}
+
+/// Computes the exact encoded SSE event byte length without allocating.
+pub fn sse_event_encoded_len(id: Int, event: borrow Bytes, data: borrow Bytes): Result[SseError, Int] {
+    if !_sse_field_valid(event) {
+        return Err(SseError::InvalidField);
+    }
+    var total = 1; // trailing '\n'
+    if id >= 0 {
+        total = total + 4 + _sse_dec_len(id);
+    }
+    let elen = bytes_len(event);
+    if elen > 0 {
+        total = total + 7 + elen;
+    }
+    if bytes_len(data) > SSE_MAX_FRAME_BYTES - total - 6 {
+        return Err(SseError::TooLarge);
+    }
+    let dlen = _sse_data_encoded_len(data);
+    if dlen > SSE_MAX_FRAME_BYTES - total {
+        return Err(SseError::TooLarge);
+    }
+    Ok(total + dlen)
+}
+
+/// Encodes one SSE event into `out`, returning the number of bytes written.
+pub fn sse_event_encode(out: var Bytes, id: Int, event: borrow Bytes, data: borrow Bytes): Result[SseError, Int] {
+    let total = sse_event_encoded_len(id, event, data)?;
+    _sse_write_event(out, id, event, data);
+    Ok(total)
+}
+
+/// Encodes one HTTP/1.1 chunked SSE event (`<hex>\r\n<event>\r\n`) in a single `Bytes` allocation.
+pub fn sse_chunk_encode(id: Int, event: borrow Bytes, data: borrow Bytes): Result[SseError, Bytes] {
+    let plen = sse_event_encoded_len(id, event, data)?;
+    let hlen = _sse_hex_len(plen);
+    let total = hlen + 2 + plen + 2;
+    if total > SSE_MAX_FRAME_BYTES {
+        return Err(SseError::TooLarge);
+    }
+    var out = bytes_with_cap(total);
+    _sse_push_hex(out, plen);
+    bytes_push_be(out, 2, 3338); // "\r\n"
+    _sse_write_event(out, id, event, data);
+    bytes_push_be(out, 2, 3338); // "\r\n"
+    Ok(out)
+}
+
+/// Encodes `retry:<ms>\n\n` into `out`, rejecting negative durations.
+pub fn sse_retry_encode(out: var Bytes, retry_ms: Int): Result[SseError, Int] {
+    if retry_ms < 0 {
+        return Err(SseError::InvalidField);
+    }
+    let total = 8 + _sse_dec_len(retry_ms);
+    bytes_push_be(out, 6, 125780070922554); // "retry:"
+    _sse_push_dec(out, retry_ms);
+    bytes_push_be(out, 2, 2570); // "\n\n"
+    Ok(total)
+}
+
+/// Encodes a keep-alive or diagnostic comment `:<text>\n\n` into `out`.
+pub fn sse_comment(out: var Bytes, text: borrow Bytes): Result[SseError, Int] {
+    if !_sse_field_valid(text) {
+        return Err(SseError::InvalidField);
+    }
+    let n = bytes_len(text);
+    if n > SSE_MAX_FRAME_BYTES - 3 {
+        return Err(SseError::TooLarge);
+    }
+    bytes_push_be(out, 1, 58); // ":"
+    if n > 0 {
+        bytes_push_copy(out, text, 0, n);
+    }
+    bytes_push_be(out, 2, 2570); // "\n\n"
+    Ok(n + 3)
+}
+
+test "sse empty, single-line, and 22-char base64url 29-byte frame" {
+    var b0 = bytes_new(0);
+    let r0 = sse_event_encode(b0, -1, bytes_new(0), bytes_new(0));
+    check r0 == Ok(7);
+    check bytes_eq_str(b0, "data:\n\n");
+
+    // 22-char base64url delta with id < 0 and empty event -> exactly 29 bytes.
+    let delta22 = bytes_from_str("ABCDEFGHIJKLMNOPQRSTUV");
+    check bytes_len(delta22) == 22;
+    var b29 = bytes_new(0);
+    let r29 = sse_event_encode(b29, -1, bytes_new(0), delta22);
+    check r29 == Ok(29);
+    check bytes_len(b29) == 29;
+    check bytes_eq_str(b29, "data:ABCDEFGHIJKLMNOPQRSTUV\n\n");
+
+    var b1 = bytes_new(0);
+    let r1 = sse_event_encode(b1, 42, bytes_from_str("tick"), bytes_from_str("ok"));
+    check r1 == Ok(26);
+    check bytes_eq_str(b1, "id:42\nevent:tick\ndata:ok\n\n");
+}
+
+test "sse multi-line data LF and CRLF and chunk encoding" {
+    var lf = bytes_new(0);
+    let r_lf = sse_event_encode(lf, 0, bytes_from_str("m"), bytes_from_str("a\nb\nc"));
+    check r_lf == Ok(35);
+    check bytes_eq_str(lf, "id:0\nevent:m\ndata:a\ndata:b\ndata:c\n\n");
+
+    var crlf = bytes_new(0);
+    let r_crlf = sse_event_encode(crlf, -1, bytes_new(0), bytes_from_str("x\r\ny\r\n"));
+    check r_crlf == Ok(21);
+    check bytes_eq_str(crlf, "data:x\ndata:y\ndata:\n\n");
+
+    let chunk = sse_chunk_encode(-1, bytes_new(0), bytes_from_str("ABCDEFGHIJKLMNOPQRSTUV"));
+    match chunk {
+        Ok(c) => {
+            check bytes_eq_str(c, "1d\r\ndata:ABCDEFGHIJKLMNOPQRSTUV\n\n\r\n");
+        },
+        Err(_) => {
+            check false;
+        },
+    }
+}
+
+test "sse 1 MiB payload, retry, comments, and InvalidField rejections" {
+    var big = bytes_new(1048576);
+    var i = 0;
+    while i < 1048576 {
+        bytes_put_be(big, i, 1, 65);
+        i = i + 1;
+    }
+    let exp_len = sse_event_encoded_len(99, bytes_from_str("bulk"), big);
+    check exp_len == Ok(6 + 11 + 5 + 1048576 + 1 + 1);
+    var out = bytes_with_cap(1048608);
+    let wrote = sse_event_encode(out, 99, bytes_from_str("bulk"), big);
+    check wrote == exp_len;
+    check bytes_len(out) == 1048600;
+
+    var rt = bytes_new(0);
+    check sse_retry_encode(rt, 3000) == Ok(12);
+    check bytes_eq_str(rt, "retry:3000\n\n");
+    check sse_retry_encode(rt, 0) == Ok(9);
+    check sse_retry_encode(rt, -1) is Err(InvalidField);
+    check bytes_len(rt) == 21;
+
+    var cm = bytes_new(0);
+    check sse_comment(cm, bytes_new(0)) == Ok(3);
+    check bytes_eq_str(cm, ":\n\n");
+    check sse_comment(cm, bytes_from_str("ka")) == Ok(5);
+    check bytes_eq_str(cm, ":\n\n:ka\n\n");
+
+    var bad_out = bytes_new(0);
+    check sse_event_encode(bad_out, 1, bytes_from_str("a\rb"), bytes_from_str("x")) is Err(InvalidField);
+    check sse_event_encode(bad_out, 1, bytes_from_str("a\nb"), bytes_from_str("x")) is Err(InvalidField);
+    var nul_ev = bytes_new(2);
+    bytes_put_be(nul_ev, 0, 1, 97);
+    bytes_put_be(nul_ev, 1, 1, 0);
+    check sse_event_encode(bad_out, 1, nul_ev, bytes_from_str("x")) is Err(InvalidField);
+    check sse_comment(bad_out, bytes_from_str("bad\rline")) is Err(InvalidField);
+    check sse_comment(bad_out, bytes_from_str("bad\nline")) is Err(InvalidField);
+    check sse_comment(bad_out, nul_ev) is Err(InvalidField);
+    check bytes_len(bad_out) == 0;
+}
+
+test "sse edge cases: bare CR in data, max id, TooLarge, multi-line chunk" {
+    var cr_data = bytes_new(0);
+    let r_cr = sse_event_encode(cr_data, 0, bytes_new(0), bytes_from_str("x\ry"));
+    check r_cr == Ok(20);
+    check bytes_eq_str(cr_data, "id:0\ndata:x\ndata:y\n\n");
+
+    var max_id = bytes_new(0);
+    let r_max = sse_event_encode(max_id, 9223372036854775807, bytes_new(0), bytes_from_str("k"));
+    check r_max == Ok(31);
+    check bytes_eq_str(max_id, "id:9223372036854775807\ndata:k\n\n");
+
+    // 16 MiB data plus overhead exceeds SSE_MAX_FRAME_BYTES (16777216) -> TooLarge.
+    let huge = bytes_new(16777216);
+    check sse_event_encoded_len(-1, bytes_new(0), huge) is Err(TooLarge);
+    check sse_chunk_encode(-1, bytes_new(0), huge) is Err(TooLarge);
+    var huge_out = bytes_new(0);
+    check sse_event_encode(huge_out, -1, bytes_new(0), huge) is Err(TooLarge);
+    check bytes_len(huge_out) == 0;
+
+    match sse_chunk_encode(7, bytes_from_str("delta"), bytes_from_str("a\nb")) {
+        Ok(chk) => {
+            check bytes_eq_str(chk, "20\r\nid:7\nevent:delta\ndata:a\ndata:b\n\n\r\n");
+        },
+        Err(_) => {
+            check false;
+        },
+    }
+}

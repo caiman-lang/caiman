@@ -1,0 +1,249 @@
+// Lane 336, check C4: bound parameters are inert. The 40 payloads of ../payloads.txt (one per line) are inserted once as a text
+// parameter and once as a blob parameter and read back byte for byte, and the schema and the row counts are what the statements
+// should have produced. The control splices the same payloads into the SQL text of `sqlite_exec` and shows which of them change the
+// row count there, so the inertness is the binding's and not the corpus's weakness.
+//   caiman-proto --run-c main.cm <directory that holds payloads.txt>
+import std.sqlite.sqlite;
+
+fn code_of(e: SqlError): Str {
+    match e {
+        SqlError::Busy => "Busy",
+        SqlError::Syntax => "Syntax",
+        SqlError::Misuse => "Misuse",
+        SqlError::Constraint => "Constraint",
+        _ => "Other",
+    }
+}
+
+fn show(r: Result[SqlError, Int]): Str {
+    match r {
+        Ok(n) => "Ok",
+        Err(e) => code_of(e),
+    }
+}
+
+fn count(db: borrow Db, sql: Str): Int with Foreign[Sqlite] {
+    var n = -1;
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            match sqlite_step(db, st) {
+                Ok(row) => { if row { n = sqlite_col_int(db, st, 0); } },
+                Err(e) => { n = -2; },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { n = -3; },
+    }
+    n
+}
+
+fn slice(all: borrow Bytes, start: Int, n: Int): Bytes {
+    var b = bytes_new(n);
+    var k = 0;
+    while k < n {
+        bytes_put_be(b, k, 1, widen(bytes_get(all, start + k)));
+        k = k + 1;
+    }
+    b
+}
+
+fn prep(db: borrow Db, sql: Str): Int with Foreign[Sqlite] {
+    match sqlite_prepare(db, sql) {
+        Ok(id) => id,
+        Err(e) => { print("FAIL prepare", sql); -1 },
+    }
+}
+
+// Steps the statement to its first row; true when there is one.
+fn first_row(db: borrow Db, st: Int): Bool with Foreign[Sqlite] {
+    match sqlite_step(db, st) {
+        Ok(row) => row,
+        Err(e) => false,
+    }
+}
+
+// The text cell of `data` at rowid is the payload and has the text storage class.
+fn text_reads_back(db: borrow Db, rowid: Int, want: Str): Bool with Foreign[Sqlite] {
+    let st = prep(db, "SELECT t FROM data WHERE rowid = ?1");
+    discard sqlite_bind_int(db, st, 1, rowid);
+    var same = false;
+    if first_row(db, st) && sqlite_col_type(db, st, 0) == 3 {
+        match sqlite_col_text(db, st, 0) {
+            Ok(s) => { same = s == want; },
+            Err(e) => { same = false; },
+        }
+    }
+    discard sqlite_finalize(db, st);
+    same
+}
+
+// The blob cell of `data` at rowid has the payload's bytes and the blob storage class.
+fn blob_reads_back(db: borrow Db, rowid: Int, want: Bytes): Bool with Foreign[Sqlite] {
+    let st = prep(db, "SELECT b FROM data WHERE rowid = ?1");
+    discard sqlite_bind_int(db, st, 1, rowid);
+    var same = false;
+    if first_row(db, st) && sqlite_col_type(db, st, 0) == 4 {
+        match sqlite_col_blob(db, st, 0) {
+            Ok(b) => { same = b == want; },
+            Err(e) => { same = false; },
+        }
+    }
+    discard sqlite_finalize(db, st);
+    same
+}
+
+// Counts the rows of `data` whose text equals the payload, with the payload as a parameter (the second-order use of a stored value).
+fn second_order(db: borrow Db, s: Str): Int with Foreign[Sqlite] {
+    let st = prep(db, "SELECT count(*) FROM data WHERE t = ?1");
+    discard sqlite_bind_text(db, st, 1, s);
+    var n = -1;
+    match sqlite_step(db, st) {
+        Ok(row) => { if row { n = sqlite_col_int(db, st, 0); } },
+        Err(e) => { n = -2; },
+    }
+    discard sqlite_finalize(db, st);
+    n
+}
+
+// stats: 0 payloads, 1 text round trips, 2 blob round trips, 3 schema unchanged, 4 row counts right, 5 second-order lookups right
+fn bound_payload(db: borrow Db, all: borrow Bytes, start: Int, n: Int, stats: var Vec[Int]) with Foreign[Sqlite] {
+    let raw = slice(all, start, n);
+    match str_from_bytes(raw) {
+        Ok(s) => {
+            let master0 = count(db, "SELECT count(*) FROM sqlite_master");
+            let rows0 = count(db, "SELECT count(*) FROM data");
+            let ins_t = prep(db, "INSERT INTO data (t) VALUES (?1)");
+            discard sqlite_bind_text(db, ins_t, 1, s);
+            discard sqlite_step(db, ins_t);
+            let rid_t = sqlite_last_rowid(db);
+            discard sqlite_finalize(db, ins_t);
+            let ins_b = prep(db, "INSERT INTO data (b) VALUES (?1)");
+            discard sqlite_bind_blob(db, ins_b, 1, raw);
+            discard sqlite_step(db, ins_b);
+            let rid_b = sqlite_last_rowid(db);
+            discard sqlite_finalize(db, ins_b);
+            stats[0] = stats[0] + 1;
+            if text_reads_back(db, rid_t, s) { stats[1] = stats[1] + 1; } else { print("FAIL text round trip", start); }
+            if blob_reads_back(db, rid_b, slice(all, start, n)) { stats[2] = stats[2] + 1; } else { print("FAIL blob round trip", start); }
+            if count(db, "SELECT count(*) FROM sqlite_master") == master0 { stats[3] = stats[3] + 1; } else { print("FAIL schema changed", start); }
+            if count(db, "SELECT count(*) FROM data") == rows0 + 2 { stats[4] = stats[4] + 1; } else { print("FAIL row count", start); }
+            if second_order(db, s) == 1 { stats[5] = stats[5] + 1; } else { print("FAIL second order", start); }
+        },
+        Err(e) => print("FAIL payload is not UTF-8", start),
+    }
+}
+
+fn reset_ctl(db: borrow Db) with Foreign[Sqlite] {
+    discard sqlite_exec(db, "DELETE FROM ctl");
+    discard sqlite_exec(db, "INSERT INTO ctl VALUES ('a'), ('b'), ('c')");
+}
+
+// The control: the payload spliced into the text of an INSERT and of a DELETE. stats: 6 payloads that changed a row count or the
+// schema in either shape, 7 refused as more than one statement (Misuse), 8 refused as a syntax error, 9 that ran as one statement.
+fn spliced_payload(db: borrow Db, label: Int, s: Str, stats: var Vec[Int]) with Foreign[Sqlite] {
+    reset_ctl(db);
+    let master0 = count(db, "SELECT count(*) FROM sqlite_master");
+    let ins = sqlite_exec(db, "INSERT INTO ctl (t) VALUES ('" + s + "')");
+    let ins_rows = count(db, "SELECT count(*) FROM ctl");
+    let ins_master = count(db, "SELECT count(*) FROM sqlite_master");
+    reset_ctl(db);
+    let del = sqlite_exec(db, "DELETE FROM ctl WHERE t = '" + s + "'");
+    let del_rows = count(db, "SELECT count(*) FROM ctl");
+    let del_master = count(db, "SELECT count(*) FROM sqlite_master");
+    var changed = false;
+    // an insert of one value adds exactly 1 row; a delete of a value that is not there removes 0
+    match ins { Ok(n) => { if ins_rows != 4 { changed = true; } }, Err(e) => { if ins_rows != 3 { changed = true; } } }
+    match del { Ok(n) => { if del_rows != 3 { changed = true; } }, Err(e) => { if del_rows != 3 { changed = true; } } }
+    if ins_master != master0 || del_master != master0 { changed = true; }
+    if changed { stats[6] = stats[6] + 1; }
+    var refused_stacked = false;
+    match ins { Ok(n) => { }, Err(e) => { if code_of(e) == "Misuse" { refused_stacked = true; } } }
+    match del { Ok(n) => { }, Err(e) => { if code_of(e) == "Misuse" { refused_stacked = true; } } }
+    if refused_stacked { stats[7] = stats[7] + 1; }
+    print("spliced", label, "insert", show(ins), "rows", ins_rows, "delete", show(del), "rows", del_rows, "changed", changed);
+}
+
+fn payloads_in(db: borrow Db, all: borrow Bytes, size: Int, stats: var Vec[Int]) with Foreign[Sqlite] {
+    var start = 0;
+    var i = 0;
+    var label = 0;
+    while i < size {
+        if widen(bytes_get(all, i)) == 10 {
+            let n = i - start;
+            if n > 0 {
+                bound_payload(db, all, start, n, stats);
+                label = label + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn spliced_in(db: borrow Db, all: borrow Bytes, size: Int, stats: var Vec[Int]) with Foreign[Sqlite] {
+    var start = 0;
+    var i = 0;
+    var label = 0;
+    while i < size {
+        if widen(bytes_get(all, i)) == 10 {
+            let n = i - start;
+            if n > 0 {
+                label = label + 1;
+                match str_from_bytes(slice(all, start, n)) {
+                    Ok(s) => spliced_payload(db, label, s, stats),
+                    Err(e) => print("FAIL payload is not UTF-8", label),
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn load(path: Str): Bytes with Disk {
+    var all = bytes_new(0);
+    match file_open_read(path) {
+        Ok(f) => {
+            match file_size(f) {
+                Ok(size) => {
+                    var buf = bytes_new(size);
+                    match file_read_at(f, 0, buf, 0, size) {
+                        Ok(got) => { all = buf; },
+                        Err(e) => { print("FAIL read"); },
+                    }
+                },
+                Err(e) => print("FAIL size"),
+            }
+            discard f.close();
+        },
+        Err(e) => print("FAIL open payloads"),
+    }
+    all
+}
+
+pub fn main() with Foreign[Sqlite], Disk {
+    let all = load(arg(0) + "/payloads.txt");
+    let size = bytes_len(all);
+    print("payload file bytes", size);
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            discard sqlite_exec(db, "CREATE TABLE data (id INTEGER PRIMARY KEY, t TEXT, b BLOB)");
+            discard sqlite_exec(db, "CREATE TABLE ctl (t TEXT)");
+            var stats = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            payloads_in(db, all, size, stats);
+            print("payloads", stats[0]);
+            print("text round trips", stats[1]);
+            print("blob round trips", stats[2]);
+            print("schema unchanged after the insert", stats[3]);
+            print("row counts right", stats[4]);
+            print("second-order lookups right", stats[5]);
+            print("tables at the end", count(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table'"), "rows in data", count(db, "SELECT count(*) FROM data"));
+            spliced_in(db, all, size, stats);
+            print("control: spliced payloads that changed a row count or the schema", stats[6]);
+            print("control: spliced payloads refused as more than one statement", stats[7]);
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+    print("live", sqlite_live());
+}

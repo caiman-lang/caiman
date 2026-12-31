@@ -1,0 +1,240 @@
+// std/mlseq/conformal.cm: Split Conformal Risk Control prediction sets, calibration margin check, and abstention decisions.
+import std.num;
+import viterbi;
+
+static MLSEQ_CONFORMAL_MIN_MARGIN: Float = 0.08;
+static MLSEQ_CONFORMAL_BOUND_NUM: Float = 2.5;
+
+struct ConformalCfg {
+    null_logit: Float,
+    temperature: Float,
+    conformal_lambda: Float,
+    n_bad: Int,
+    is_probs: Bool,
+}
+
+enum ConformalDecision {
+    Singleton(Int),
+    MultiSet(Int),
+    Abstain,
+}
+
+fn _cf_is_finite(x: Float): Bool {
+    x - x == 0.0
+}
+
+fn _cf_all_finite(v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if !_cf_is_finite(v[i]) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+/// Minimum required calibration margin: max(0.08, 2.5 / float(n_bad + 1)).
+pub fn mlseq_conformal_margin_req(n_bad: Int): Result[MlSeqError, Float] {
+    if n_bad < 0 {
+        return Err(MlSeqError::InvalidParam);
+    }
+    let bound = MLSEQ_CONFORMAL_BOUND_NUM / float(n_bad + 1);
+    if bound > MLSEQ_CONFORMAL_MIN_MARGIN {
+        return Ok(bound);
+    }
+    Ok(MLSEQ_CONFORMAL_MIN_MARGIN)
+}
+
+/// Checks whether an observed probability margin satisfies max(0.08, 2.5 / float(n_bad + 1)).
+pub fn mlseq_conformal_margin_ok(margin: Float, n_bad: Int): Result[MlSeqError, Bool] {
+    if !_cf_is_finite(margin) {
+        return Err(MlSeqError::NonFinite);
+    }
+    let req = mlseq_conformal_margin_req(n_bad)?;
+    Ok(margin >= req)
+}
+
+fn _cf_check_probs(scores: borrow Vec[Float], null_logit: Float): Result[MlSeqError, Int] {
+    if null_logit < 0.0 || null_logit > 1.0 { return Err(MlSeqError::OutOfRange); }
+    var i = 0;
+    while i < vec_len(scores) {
+        if scores[i] < 0.0 || scores[i] > 1.0 { return Err(MlSeqError::OutOfRange); }
+        i = i + 1;
+    }
+    Ok(vec_len(scores))
+}
+
+fn _cf_validate(cfg: ConformalCfg, scores: borrow Vec[Float]): Result[MlSeqError, Int] {
+    let k = vec_len(scores);
+    if k == 0 { return Err(MlSeqError::EmptyInput); }
+    if !_cf_is_finite(cfg.temperature) || !_cf_is_finite(cfg.conformal_lambda) || !_cf_is_finite(cfg.null_logit) {
+        return Err(MlSeqError::NonFinite);
+    }
+    if !_cf_all_finite(scores) { return Err(MlSeqError::NonFinite); }
+    if cfg.temperature <= 0.0 || cfg.conformal_lambda < 0.0 || cfg.conformal_lambda > 1.0 || cfg.n_bad < 0 {
+        return Err(MlSeqError::InvalidParam);
+    }
+    if cfg.is_probs { return _cf_check_probs(scores, cfg.null_logit); }
+    Ok(k)
+}
+
+fn _cf_softmax_with_null(scores: borrow Vec[Float], temp: Float, null_logit: Float, probs_ws: var Vec[Float]): Result[MlSeqError, Float] {
+    let k = vec_len(scores);
+    let z_null = null_logit / temp;
+    if !_cf_is_finite(z_null) { return Err(MlSeqError::NonFinite); }
+    var mx = z_null;
+    var i = 0;
+    while i < k {
+        let z = scores[i] / temp;
+        if !_cf_is_finite(z) { return Err(MlSeqError::NonFinite); }
+        if z > mx { mx = z; }
+        i = i + 1;
+    }
+    vec_clear(probs_ws);
+    var sum = 0.0;
+    i = 0;
+    while i < k {
+        let e = num_exp(scores[i] / temp - mx);
+        vec_push(probs_ws, e);
+        sum = sum + e;
+        i = i + 1;
+    }
+    let e_null = num_exp(z_null - mx);
+    let denom = sum + e_null;
+    if !_cf_is_finite(denom) || denom <= 0.0 { return Err(MlSeqError::NonFinite); }
+    i = 0;
+    while i < k {
+        probs_ws[i] = probs_ws[i] / denom;
+        i = i + 1;
+    }
+    Ok(e_null / denom)
+}
+
+fn _cf_margin(probs: borrow Vec[Float], p_null: Float): Float {
+    var p1 = 0.0;
+    var p2 = 0.0;
+    var i = 0;
+    while i < vec_len(probs) {
+        let p = probs[i];
+        if p >= p1 {
+            p2 = p1;
+            p1 = p;
+        } else if p > p2 {
+            p2 = p;
+        }
+        i = i + 1;
+    }
+    let runner = if p2 > p_null { p2 } else { p_null };
+    p1 - runner
+}
+
+/// Computes Split Conformal Risk Control prediction set into set_out and probabilities into probs_ws, returning top-1 margin.
+pub fn mlseq_conformal_set(cfg: ConformalCfg, scores: borrow Vec[Float], probs_ws: var Vec[Float], set_out: var Vec[Int]): Result[MlSeqError, Float] {
+    vec_clear(set_out);
+    let k = _cf_validate(cfg, scores)?;
+    var p_null = cfg.null_logit;
+    if cfg.is_probs {
+        vec_clear(probs_ws);
+        var i = 0;
+        while i < k {
+            vec_push(probs_ws, scores[i]);
+            i = i + 1;
+        }
+    } else {
+        p_null = _cf_softmax_with_null(scores, cfg.temperature, cfg.null_logit, probs_ws)?;
+    }
+    vec_clear(set_out);
+    var i = 0;
+    while i < k {
+        let p = probs_ws[i];
+        if (1.0 - p) <= cfg.conformal_lambda && p > p_null {
+            vec_push(set_out, i);
+        }
+        i = i + 1;
+    }
+    Ok(_cf_margin(probs_ws, p_null))
+}
+
+/// Evaluates Split Conformal decision: Singleton(idx) when |C|==1 and margin passes calibration check, MultiSet(k) when |C|>1, else Abstain.
+pub fn mlseq_conformal_abstain(cfg: ConformalCfg, scores: borrow Vec[Float], probs_ws: var Vec[Float], set_out: var Vec[Int]): Result[MlSeqError, ConformalDecision] {
+    let margin = mlseq_conformal_set(cfg, scores, probs_ws, set_out)?;
+    let sz = vec_len(set_out);
+    if sz == 0 {
+        return Ok(ConformalDecision::Abstain);
+    }
+    if sz == 1 {
+        let ok = mlseq_conformal_margin_ok(margin, cfg.n_bad)?;
+        if ok {
+            return Ok(ConformalDecision::Singleton(set_out[0]));
+        }
+        return Ok(ConformalDecision::Abstain);
+    }
+    Ok(ConformalDecision::MultiSet(sz))
+}
+
+/// True when a ConformalDecision should abstain (empty set, failed calibration margin, or ambiguous multi-set).
+pub fn mlseq_conformal_should_abstain(d: ConformalDecision): Bool {
+    match d {
+        ConformalDecision::Singleton(_) => false,
+        _ => true,
+    }
+}
+
+fn _cf_bench_abstain(iters: Int): Int {
+    let cfg = ConformalCfg { null_logit: -2.0, temperature: 1.0, conformal_lambda: 0.4, n_bad: 50, is_probs: false };
+    let logits: Vec[Float] = [3.5, 0.2, -0.5, -1.0];
+    var probs_ws: Vec[Float] = [];
+    var set_out: Vec[Int] = [];
+    var i = 0;
+    var ok = 0;
+    while i < iters {
+        if mlseq_conformal_abstain(cfg, logits, probs_ws, set_out) is Ok(Singleton(_)) { ok = ok + 1; }
+        i = i + 1;
+    }
+    ok
+}
+
+bench _cf_bench_abstain { (100) => 100; (1000) => 1000; }
+
+test "conformal margin check, prediction sets, and abstention decisions" {
+    check mlseq_conformal_margin_req(0) == Ok(2.5);
+    check mlseq_conformal_margin_req(49) == Ok(0.08);
+    check mlseq_conformal_margin_ok(0.10, 49) == Ok(true);
+    check mlseq_conformal_margin_ok(0.07, 49) == Ok(false);
+    check mlseq_conformal_margin_req(-1) is Err(InvalidParam);
+
+    // Confident singleton with strong class 0 over null and others
+    let cfg1 = ConformalCfg { null_logit: -3.0, temperature: 1.0, conformal_lambda: 0.35, n_bad: 49, is_probs: false };
+    let s1: Vec[Float] = [4.0, 0.0, -1.0];
+    var probs: Vec[Float] = [];
+    var set_out: Vec[Int] = [];
+    let d1 = mlseq_conformal_abstain(cfg1, s1, probs, set_out);
+    check d1 == Ok(ConformalDecision::Singleton(0));
+    check vec_len(set_out) == 1 && set_out[0] == 0;
+
+    // High null_logit forces empty set -> Abstain
+    let cfg_null = ConformalCfg { null_logit: 5.0, temperature: 1.0, conformal_lambda: 0.35, n_bad: 49, is_probs: false };
+    let d_null = mlseq_conformal_abstain(cfg_null, s1, probs, set_out);
+    check d_null == Ok(ConformalDecision::Abstain);
+    check vec_len(set_out) == 0;
+
+    // Ambiguous top-2 -> MultiSet(2) -> should_abstain == true
+    let cfg_multi = ConformalCfg { null_logit: -4.0, temperature: 1.0, conformal_lambda: 0.65, n_bad: 49, is_probs: false };
+    let s_tie: Vec[Float] = [2.0, 2.0, -3.0];
+    let d_multi = mlseq_conformal_abstain(cfg_multi, s_tie, probs, set_out);
+    check d_multi == Ok(ConformalDecision::MultiSet(2));
+    check vec_len(set_out) == 2 && set_out[0] == 0 && set_out[1] == 1;
+
+    // Singleton with insufficient calibration margin (n_bad = 0 -> req = 2.5) -> Abstain
+    let cfg_small_cal = ConformalCfg { null_logit: -3.0, temperature: 1.0, conformal_lambda: 0.35, n_bad: 0, is_probs: false };
+    check mlseq_conformal_abstain(cfg_small_cal, s1, probs, set_out) == Ok(ConformalDecision::Abstain);
+
+    // Probability input mode & malformed checks
+    let cfg_p = ConformalCfg { null_logit: 0.05, temperature: 1.0, conformal_lambda: 0.3, n_bad: 40, is_probs: true };
+    let p_in: Vec[Float] = [0.80, 0.10, 0.05];
+    check mlseq_conformal_abstain(cfg_p, p_in, probs, set_out) == Ok(ConformalDecision::Singleton(0));
+
+    let bad_p: Vec[Float] = [1.2, 0.1];
+    check mlseq_conformal_set(cfg_p, bad_p, probs, set_out) is Err(OutOfRange);
+    let bad_t = ConformalCfg { null_logit: 0.0, temperature: 0.0, conformal_lambda: 0.5, n_bad: 10, is_probs: false };
+    check mlseq_conformal_set(bad_t, s1, probs, set_out) is Err(InvalidParam);
+}

@@ -1,0 +1,225 @@
+// Lane 346 (B-995, B-987): event-time windows, features and the two fixed rules (se_decide_v1) of std/stream.cm
+// (docs/design/STREAM_CORE_DESIGN.md sections 5 and 10, rules of examples/apps/fraud_detect/rules.cm). The window
+// is bucket-aligned: an event in bucket b counts the buckets b - 5 to b (window 60000, bucket 10000). Values are
+// worked out on paper.
+import std.stream;
+
+fn c0(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn ap(c: borrow SeCfg, st: var Bytes, key: Int, ts: Int, amt: Int): SeOut {
+    se_apply(c, st, Ev { key: key, ts: ts, amount: amt }, 0)
+}
+
+fn ft(amount: Int, wc: Int, pc: Int, ps: Int, since: Int): SeFeat {
+    SeFeat { amount: amount, wcount: wc, wsum: 0, pcount: pc, psum: ps, since_a: since, since_s: since }
+}
+
+test "window edges: the same three events are counted by an event 0 to 5 buckets later and not 6" {
+    let c = c0();
+    var off = 0;
+    while off < 9 {
+        var st = se_new(c);
+        discard ap(c, st, 1, 100000, 10);
+        discard ap(c, st, 1, 101000, 20);
+        discard ap(c, st, 1, 109999, 30);
+        let o = ap(c, st, 1, (10 + off) * 10000 + 5, 7);
+        if off <= 5 {
+            check o.feat.wcount == 4;
+            check o.feat.wsum == 67;
+        } else {
+            check o.feat.wcount == 1;
+            check o.feat.wsum == 7;
+        }
+        check o.feat.pcount == 3;
+        check o.feat.psum == 60;
+        off = off + 1;
+    }
+}
+
+test "window precision: 59999 ms apart is counted, 50001 ms apart is not (the stated precision of a bucket)" {
+    let c = c0();
+    var st = se_new(c);
+    check ap(c, st, 1, 100000, 1).feat.wcount == 1;
+    check ap(c, st, 1, 159999, 1).feat.wcount == 2;
+    var s2 = se_new(c);
+    discard ap(c, s2, 2, 109999, 1);
+    check ap(c, s2, 2, 160000, 1).feat.wcount == 1;
+    check ap(c, s2, 2, 169999, 1).feat.wcount == 2;
+}
+
+test "the worked sequence of the note: counts, sums and lifetime totals" {
+    let c = c0();
+    var st = se_new(c);
+    let a = ap(c, st, 1, 100000, 10);
+    check a.feat.wcount == 1 && a.feat.wsum == 10 && a.feat.pcount == 0 && a.feat.psum == 0;
+    check a.feat.amount == 10;
+    let b = ap(c, st, 1, 101000, 20);
+    check b.feat.wcount == 2 && b.feat.wsum == 30 && b.feat.pcount == 1 && b.feat.psum == 10;
+    let d = ap(c, st, 1, 109999, 30);
+    check d.feat.wcount == 3 && d.feat.wsum == 60 && d.feat.pcount == 2 && d.feat.psum == 30;
+    let e = ap(c, st, 1, 150000, 1);
+    check e.feat.wcount == 4 && e.feat.wsum == 61 && e.feat.pcount == 3 && e.feat.psum == 60;
+    let f = ap(c, st, 1, 159999, 2);
+    check f.feat.wcount == 5 && f.feat.wsum == 63 && f.feat.pcount == 4 && f.feat.psum == 61;
+    let g = ap(c, st, 1, 160000, 4);
+    check g.feat.wcount == 3 && g.feat.wsum == 7 && g.feat.pcount == 5 && g.feat.psum == 63;
+    check se_key_stat(st, 1, 1) == 6;
+    check se_key_stat(st, 1, 2) == 67;
+}
+
+test "lifetime totals exclude the event itself" {
+    let c = c0();
+    var st = se_new(c);
+    let a = ap(c, st, 5, 100000, 7);
+    check a.feat.pcount == 0 && a.feat.psum == 0;
+    let b = ap(c, st, 5, 100001, 11);
+    check b.feat.pcount == 1 && b.feat.psum == 7;
+    let d = ap(c, st, 5, 100002, 13);
+    check d.feat.pcount == 2 && d.feat.psum == 18;
+    check ap(c, st, 6, 100002, 13).feat.pcount == 0;
+}
+
+test "a late but allowed event is windowed at its own bucket and sees no newer bucket" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 150000, 10);
+    let o = ap(c, st, 1, 100000, 20);
+    check o.cls == 1;
+    check o.feat.wcount == 1 && o.feat.wsum == 20;
+    check o.feat.pcount == 1 && o.feat.psum == 10;
+    let p = ap(c, st, 1, 150001, 5);
+    check p.feat.wcount == 3 && p.feat.wsum == 35;
+    check p.feat.pcount == 2 && p.feat.psum == 30;
+    check se_max_ts(st) == 150001;
+}
+
+test "the ring reuses its 13 slots: one event per bucket for 41 buckets gives min(k + 1, 6)" {
+    let c = c0();
+    var st = se_new(c);
+    var k = 0;
+    while k < 41 {
+        let o = ap(c, st, 1, k * 10000, 1);
+        let want = if k + 1 < 6 { k + 1 } else { 6 };
+        check o.feat.wcount == want;
+        check o.feat.wsum == want;
+        check o.feat.pcount == k;
+        k = k + 1;
+    }
+}
+
+test "a gap of 300 buckets leaves a window of one" {
+    let c = c0();
+    var st = se_new(c);
+    discard ap(c, st, 1, 100000, 9);
+    let o = ap(c, st, 1, 100000 + 3000000, 4);
+    check o.feat.wcount == 1 && o.feat.wsum == 4;
+    check o.feat.pcount == 1 && o.feat.psum == 9;
+}
+
+test "since_a and since_s: a large constant, then milliseconds since the mark of each rule set" {
+    let c = c0();
+    var st = se_new(c);
+    let a = ap(c, st, 1, 100000, 5);
+    check a.feat.since_a == 1152921504606846976;
+    check a.feat.since_s == 1152921504606846976;
+    se_mark_alert(st, 1, 0, 100000);
+    check se_stat(st, 8) == 1;
+    check se_key_stat(st, 1, 4) == 100000;
+    let b = ap(c, st, 1, 100500, 5);
+    check b.feat.since_a == 500;
+    check b.feat.since_s == 1152921504606846976;
+    se_mark_alert(st, 1, 1, 100400);
+    check se_stat(st, 9) == 1;
+    check se_key_stat(st, 1, 5) == 100400;
+    let d = ap(c, st, 1, 100900, 5);
+    check d.feat.since_a == 900 && d.feat.since_s == 500;
+    se_mark_alert(st, 77, 0, 5);
+    check se_stat(st, 8) == 1;
+}
+
+test "se_key_stat answers -1 for a key that is not held" {
+    let c = c0();
+    var st = se_new(c);
+    check se_key_stat(st, 3, 1) == 0 - 1;
+    check !se_has(st, 3);
+    discard ap(c, st, 3, 1000, 5);
+    check se_has(st, 3);
+    check se_key_stat(st, 3, 0) == 1000;
+    check se_key_stat(st, 3, 1) == 1;
+    check se_key_stat(st, 3, 2) == 5;
+}
+
+test "v1 velocity: 5 events in the window score 60, 4 score 0" {
+    let c = c0();
+    check se_decide_v1(c, ft(100, 5, 0, 0, 1152921504606846976)) == 60;
+    check se_decide_v1(c, ft(100, 4, 0, 0, 1152921504606846976)) == 0;
+    check se_decide_v1(c, ft(100, 6, 0, 0, 1152921504606846976)) == 60;
+}
+
+test "v1 outlier: the boundary rows of lane 301 (20000 and 19999, 5 times the mean, 5 earlier events)" {
+    let c = c0();
+    let big = 1152921504606846976;
+    check se_decide_v1(c, ft(20000, 1, 5, 19999, big)) == 50;
+    check se_decide_v1(c, ft(20000, 1, 5, 20000, big)) == 0;
+    check se_decide_v1(c, ft(19999, 1, 5, 1000, big)) == 0;
+    check se_decide_v1(c, ft(90000, 1, 4, 1000, big)) == 0;
+    check se_decide_v1(c, ft(90000, 1, 5, 5000, big)) == 50;
+    check se_decide_v1(c, ft(90000, 5, 5, 5000, big)) == 110;
+    check se_decide_v1(c, ft(90000, 1, 0, 0, big)) == 0;
+}
+
+test "v1 alert decision: score 50 and a cooldown of 60 seconds, 59999 ms is too soon" {
+    let c = c0();
+    check se_alert_ok_v1(c, ft(1, 1, 0, 0, 59999), 60) == false;
+    check se_alert_ok_v1(c, ft(1, 1, 0, 0, 60000), 60) == true;
+    check se_alert_ok_v1(c, ft(1, 1, 0, 0, 1152921504606846976), 60) == true;
+    check se_alert_ok_v1(c, ft(1, 1, 0, 0, 60000), 49) == false;
+    check se_alert_ok_v1(c, ft(1, 1, 0, 0, 60000), 50) == true;
+    check se_alert_ok_v1(c, ft(1, 1, 0, 0, 0 - 5), 110) == false;
+}
+
+test "v1 on the engine: five events a second apart alert on the fifth; the cooldown holds until 60 seconds" {
+    let c = c0();
+    var st = se_new(c);
+    var i = 0;
+    while i < 4 {
+        let o = ap(c, st, 7, 100000 + i * 1000, 5000);
+        check se_decide_v1(c, o.feat) == 0;
+        i = i + 1;
+    }
+    let f = ap(c, st, 7, 104000, 5000);
+    check se_decide_v1(c, f.feat) == 60;
+    check se_alert_ok_v1(c, f.feat, 60);
+    se_mark_alert(st, 7, 0, 104000);
+    var t = 105000;
+    while t < 164000 {
+        let o = ap(c, st, 7, t, 5000);
+        check se_decide_v1(c, o.feat) == 60;
+        check !se_alert_ok_v1(c, o.feat, 60);
+        t = t + 1000;
+    }
+    let g = ap(c, st, 7, 164000, 5000);
+    check g.feat.since_a == 60000;
+    check se_alert_ok_v1(c, g.feat, se_decide_v1(c, g.feat));
+}
+
+fn five_then(c: borrow SeCfg, key: Int, each: Int, last: Int): Int {
+    var st = se_new(c);
+    var i = 0;
+    while i < 5 { discard ap(c, st, key, 100000 + i * 100000, each); i = i + 1; }
+    se_decide_v1(c, ap(c, st, key, 600000, last).feat)
+}
+
+test "v1 outlier on the engine: the 5-times-the-mean boundary and the minimum amount" {
+    let c = c0();
+    check five_then(c, 8, 4000, 90000) == 50;
+    check five_then(c, 10, 4000, 20000) == 0;
+    check five_then(c, 11, 3999, 20000) == 50;
+    check five_then(c, 12, 3999, 19999) == 0;
+    var st = se_new(c);
+    check se_decide_v1(c, ap(c, st, 9, 600000, 90000).feat) == 0;
+}

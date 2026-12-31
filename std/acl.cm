@@ -1,0 +1,848 @@
+// std/acl.cm: access control in Caiman (lane 341; B-983; BANKING_FRAMEWORK 2.5; docs/spec/STD_ACL.md). Principals, a role
+// to permission policy, `acl_authorize` answering Granted or Denied, `acl_check` that re-verifies a Granted, a subject to
+// principal table, and separation of duties over a log of fixed-size records.
+// OPAQUE WITNESSES: `std/caiman.toml` lists `opaque = ["Principal", "Granted"]` (`Approval` stays transparent). Outside
+// package `std` (including the default package `main`), neither `Principal` nor `Granted` can be built by a struct literal
+// or read by field access (E0706; tests: prototype/tests/acl_341.rs, trees forge and forge_principal). `acl_tab_find` is
+// the sole constructor of `Principal` outside `std`, and `acl_authorize` / `acl_authorize_bit` are the sole constructors
+// of `Granted`. At most three `borrow` readers are exposed (`acl_principal_id`, `acl_principal_roles`, `acl_granted_perm`).
+// `acl_check` remains defence in depth against stale policies and revoked roles. Note that the policy, hierarchy and
+// subject-table `Bytes` are plain buffers: whoever can write them can alter them.
+// DIGESTS: acl_policy_digest and acl_tab_digest are the CRC-32C of the table (a placeholder; there is no SHA-256 in std
+// until lane 317). They detect a change by accident, not by an attacker: no tamper-evidence is claimed.
+// The application's side: permissions and roles are its own enums, each mapped to a bit by an impl of `Permission` or `Role`
+// whose `bit` is an exhaustive `match`, so a new variant without a bit is a compile error (E1407). Permission bits are 0 to
+// 63, role bits 0 to 61. A bit out of range makes the functions answer Denied::BadPolicy; no function here stops the program.
+// allow: file_too_long reason="one flat file in package std (tools/core_map.py scans std/*.cm only, B-979); the groups share the bounds-checked helpers"
+
+struct Principal { id: Int, roles: Int, tab_id: Int, epoch: Int }
+struct Granted { who: Int, perm: Int, policy: Int }
+struct Approval { subject: Int, author: Int, approver: Int, perm: Int, policy: Int }
+unique type SubjectTab { buf: Bytes, id: Int, epoch: Int, magic: Int }
+
+static _ACL_TAB_MAGIC: Int = 341001;
+
+// The principal's id.
+// core: id=std.acl.acl_principal_id cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_principal_id(p: borrow Principal): Int {
+    p.id
+}
+
+// The principal's role set (sum of powers of two for role numbers 0 to 61).
+// core: id=std.acl.acl_principal_roles cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_principal_roles(p: borrow Principal): Int {
+    p.roles
+}
+
+// The permission bit recorded in a Granted.
+// core: id=std.acl.acl_granted_perm cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_granted_perm(g: borrow Granted): Int {
+    g.perm
+}
+
+enum Denied { NoSuchRole, NoPermission, BadPolicy, SameDuty, BadPrincipal }
+impl Error for Denied { code: "E_DENIED", retryable: false, personal: false }
+
+trait Permission {
+    fn bit(self): Int;
+}
+
+trait Role {
+    fn bit(self): Int;
+}
+
+// ---------- internal helpers ----------
+
+// The byte at i as an Int, or -1 when i is outside the buffer (a read past a Bytes would stop the program).
+fn _acl_at(b: borrow Bytes, i: Int): Int {
+    if i < 0 || i >= bytes_len(b) {
+        -1
+    } else {
+        widen(bytes_get(b, i))
+    }
+}
+
+// 2 to the n for n in 0 to 62.
+fn _acl_pow2(n: Int): Int {
+    var r = 1;
+    var i = 0;
+    while i < n {
+        r = r * 2;
+        i = i + 1;
+    }
+    r
+}
+
+// A role set is the sum of powers of two of its role numbers 0 to 61, so it is in 0 to 2^62 - 1.
+fn _acl_roles_ok(roles: Int): Bool {
+    roles >= 0 && roles < 4611686018427387904
+}
+
+fn _acl_principal_ok(p: borrow Principal): Bool {
+    p.id >= 0 && _acl_roles_ok(p.roles)
+}
+
+fn _acl_tab_ok(t: borrow SubjectTab): Bool {
+    t.magic == _ACL_TAB_MAGIC && t.id >= 0 && t.epoch >= 1
+}
+
+// The policy table is 64 roles by 64 permissions, one byte each.
+fn _acl_policy_ok(p: borrow Bytes): Bool {
+    bytes_len(p) == 4096
+}
+
+// True when some role in the set holds the permission bit (the caller has checked the table and the ranges).
+fn _acl_holds(policy: borrow Bytes, roles: Int, bit: Int): Bool {
+    var r = roles;
+    var i = 0;
+    while i < 62 && r > 0 {
+        if r % 2 == 1 && _acl_at(policy, i * 64 + bit) == 1 {
+            return true;
+        }
+        r = r / 2;
+        i = i + 1;
+    }
+    false
+}
+
+fn _acl_set(p: var Bytes, role: Int, perm: Int, v: Int): Bool {
+    if bytes_len(p) != 4096 || role < 0 || role > 61 || perm < 0 || perm > 63 {
+        return false;
+    }
+    bytes_put_be(p, role * 64 + perm, 1, v);
+    true
+}
+
+// ---------- policy ----------
+
+// A policy that grants nothing: 4,096 zero bytes; byte role * 64 + permission is 1 when the role holds the permission.
+// core: id=std.acl.acl_policy_new cost=alloc alloc=yes hot=none syscalls=0 tune=one allocation of 4,096 bytes
+fn acl_policy_new(): Bytes {
+    bytes_new(4096)
+}
+
+// Allows the role the permission. False and no change for a role outside 0 to 61, a permission outside 0 to 63 or a table of the wrong size.
+// core: id=std.acl.acl_policy_allow cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_policy_allow(p: var Bytes, role: Int, perm: Int): Bool {
+    _acl_set(p, role, perm, 1)
+}
+
+// Takes the permission away from the role (same ranges as acl_policy_allow).
+// core: id=std.acl.acl_policy_deny cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_policy_deny(p: var Bytes, role: Int, perm: Int): Bool {
+    _acl_set(p, role, perm, 0)
+}
+
+// The same through the application's enums.
+// core: id=std.acl.acl_allow cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_allow[R: Role, P: Permission](policy: var Bytes, r: R, p: P): Bool {
+    _acl_set(policy, r.bit(), p.bit(), 1)
+}
+
+// core: id=std.acl.acl_deny cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_deny[R: Role, P: Permission](policy: var Bytes, r: R, p: P): Bool {
+    _acl_set(policy, r.bit(), p.bit(), 0)
+}
+
+// Placeholder digest of the policy: CRC-32C of the table (no tamper-evidence, see the header).
+// core: id=std.acl.acl_policy_digest cost=On alloc=no hot=none syscalls=0 tune=one pass over 4,096 bytes
+fn acl_policy_digest(p: borrow Bytes): Int {
+    widen(crc32c(p, 0, bytes_len(p)))
+}
+
+// ---------- role hierarchy ----------
+// A hierarchy is a Bytes of 64 bytes: byte r is 0 when role r has no parent, else the parent's role number plus one (1 to 62).
+// A role holds its own row of the policy and the rows of its parent, its parent's parent, and so on (the child inherits).
+// `acl_policy_flatten` turns policy plus hierarchy into the plain policy that the functions above already read, so none of
+// them changes. Like the policy, the table is a plain Bytes: whoever can write it can write the hierarchy (see the header).
+
+// The most ancestors a role may have: following the parents from any role ends within this many steps.
+static ACL_HIER_DEPTH: Int = 8;
+
+// True for a 64-byte table whose bytes are all 0 to 62 and in which every role of 0 to 61 reaches a role with no parent
+// within ACL_HIER_DEPTH steps (a cycle, a self-parent or a chain that is too deep makes it false, so every walk ends).
+fn _acl_hier_ok(h: borrow Bytes): Bool {
+    if bytes_len(h) != 64 {
+        return false;
+    }
+    // the length is 64 here, so each read below is in range (no _acl_at: this runs once per acl_hier_set)
+    var i = 0;
+    while i < 64 {
+        if widen(bytes_get(h, i)) > 62 {
+            return false;
+        }
+        i = i + 1;
+    }
+    var r = 0;
+    while r < 62 {
+        var cur = r;
+        var steps = 0;
+        var up = widen(bytes_get(h, cur));
+        while up > 0 {
+            cur = up - 1;
+            up = widen(bytes_get(h, cur));
+            steps = steps + 1;
+            if steps > ACL_HIER_DEPTH {
+                return false;
+            }
+        }
+        r = r + 1;
+    }
+    true
+}
+
+// A hierarchy with no links: 64 zero bytes.
+// core: id=std.acl.acl_hier_new cost=O1 alloc=yes hot=none syscalls=0 tune=one allocation of 64 bytes
+fn acl_hier_new(): Bytes {
+    bytes_new(64)
+}
+
+// Makes `parent` the parent of `role` (replacing an older parent). False and no change for a table that is not 64 bytes, a role
+// or parent outside 0 to 61, role == parent, or a link that would leave a cycle or a chain over ACL_HIER_DEPTH anywhere in the
+// table (also when a descendant of `role` would get too deep); a table that is already damaged is refused too.
+// core: id=std.acl.acl_hier_set cost=On alloc=no hot=none syscalls=0 tune=62 walks of at most 9 steps
+fn acl_hier_set(h: var Bytes, role: Int, parent: Int): Bool {
+    if bytes_len(h) != 64 || role < 0 || role > 61 || parent < 0 || parent > 61 || role == parent {
+        return false;
+    }
+    let old = _acl_at(h, role);
+    bytes_put_be(h, role, 1, parent + 1);
+    if _acl_hier_ok(h) {
+        return true;
+    }
+    bytes_put_be(h, role, 1, old);
+    false
+}
+
+// Removes the link of `role`: true for a 64-byte table and a role of 0 to 61 (also when there was no link), else false.
+// core: id=std.acl.acl_hier_drop cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_hier_drop(h: var Bytes, role: Int): Bool {
+    if bytes_len(h) != 64 || role < 0 || role > 61 {
+        return false;
+    }
+    bytes_put_be(h, role, 1, 0);
+    true
+}
+
+// The parent's role number, or -1 for no parent, a role outside 0 to 61, a table that is not 64 bytes or a byte above 62.
+// core: id=std.acl.acl_hier_parent cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_hier_parent(h: borrow Bytes, role: Int): Int {
+    if bytes_len(h) != 64 || role < 0 || role > 61 {
+        return -1;
+    }
+    let b = _acl_at(h, role);
+    if b < 1 || b > 62 {
+        return -1;
+    }
+    b - 1
+}
+
+// The same as acl_hier_set through the application's Role enum: `child` inherits every permission of `parent`.
+// core: id=std.acl.acl_inherit cost=On alloc=no hot=none syscalls=0 tune=see acl_hier_set
+fn acl_inherit[R: Role](h: var Bytes, child: R, parent: R): Bool {
+    acl_hier_set(h, child.bit(), parent.bit())
+}
+
+// Sets to 1 each cell of row `to` of `eff` for which row `from` of `policy` holds a 1. A word of eight zero bytes holds
+// nothing and is skipped (a policy is mostly zero).
+fn _acl_or_row(eff: var Bytes, to: Int, policy: borrow Bytes, from: Int) {
+    var w = 0;
+    while w < 8 {
+        if bytes_get_be(policy, from * 64 + w * 8, 8) != 0 {
+            var k = w * 8;
+            while k < w * 8 + 8 {
+                if _acl_at(policy, from * 64 + k) == 1 {
+                    bytes_put_be(eff, to * 64 + k, 1, 1);
+                }
+                k = k + 1;
+            }
+        }
+        w = w + 1;
+    }
+}
+
+// The effective policy: a new 4,096-byte table in which each role of 0 to 61 holds the permissions of its own row and of every
+// ancestor's row (the input policy is not changed, and rows 62 and 63 are copied as they are). With a hierarchy of 64 zero
+// bytes the result has the bytes of the policy. Err(BadPolicy) for a policy that is not 4,096 bytes, a hierarchy that is not 64
+// bytes, a hierarchy byte above 62, or any chain that does not end within ACL_HIER_DEPTH steps (a hand-edited cycle). Call it
+// when the policy loads or changes and pass the result to acl_authorize, acl_check, acl_approve and acl_policy_digest.
+// core: id=std.acl.acl_policy_flatten cost=On alloc=yes hot=none syscalls=0 tune=at most 62 roles by 8 ancestors by 64 bytes plus one 4,096-byte allocation
+fn acl_policy_flatten(policy: borrow Bytes, hier: borrow Bytes): Result[Denied, Bytes] {
+    if !_acl_policy_ok(policy) || !_acl_hier_ok(hier) {
+        return Err(Denied::BadPolicy);
+    }
+    var eff = bytes_new(0);
+    bytes_push_copy(eff, policy, 0, 4096);
+    var r = 0;
+    while r < 62 {
+        var cur = _acl_at(hier, r) - 1;
+        while cur >= 0 {
+            _acl_or_row(eff, r, policy, cur);
+            cur = _acl_at(hier, cur) - 1;
+        }
+        r = r + 1;
+    }
+    Ok(eff)
+}
+
+// ---------- roles ----------
+
+// True when the role number is in the set; false for a bit outside 0 to 61 or a set outside its range.
+// core: id=std.acl.acl_role_has cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_role_has(roles: Int, bit: Int): Bool {
+    if !_acl_roles_ok(roles) || bit < 0 || bit > 61 {
+        return false;
+    }
+    (roles / _acl_pow2(bit)) % 2 == 1
+}
+
+// The set with the role added (unchanged when held). Denied::BadPolicy for a bit outside 0 to 61, BadPrincipal for a set outside its range.
+// core: id=std.acl.acl_role_add cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_role_add[R: Role](roles: Int, r: R): Result[Denied, Int] {
+    let b = r.bit();
+    if b < 0 || b > 61 {
+        return Err(Denied::BadPolicy);
+    }
+    if !_acl_roles_ok(roles) {
+        return Err(Denied::BadPrincipal);
+    }
+    if acl_role_has(roles, b) {
+        Ok(roles)
+    } else {
+        Ok(roles + _acl_pow2(b))
+    }
+}
+
+// The set with the role removed (unchanged when not held); the same errors as acl_role_add.
+// core: id=std.acl.acl_role_drop cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_role_drop[R: Role](roles: Int, r: R): Result[Denied, Int] {
+    let b = r.bit();
+    if b < 0 || b > 61 {
+        return Err(Denied::BadPolicy);
+    }
+    if !_acl_roles_ok(roles) {
+        return Err(Denied::BadPrincipal);
+    }
+    if acl_role_has(roles, b) {
+        Ok(roles - _acl_pow2(b))
+    } else {
+        Ok(roles)
+    }
+}
+
+// ---------- authorize and re-check ----------
+
+fn _acl_fold31(x: Int): Int {
+    let lo = x & 2147483647;
+    let mid = (x >> 31) & 2147483647;
+    let hi = (x >> 62) & 3;
+    (lo ^ (mid * 1000003) ^ (hi * 2654435761)) & 2147483647
+}
+
+fn _acl_tab_policy_seal(policy: borrow Bytes, tab: borrow SubjectTab): Int {
+    let d = acl_policy_digest(policy);
+    if tab.id == 0 && tab.epoch == 1 {
+        d
+    } else {
+        var tag = (_acl_fold31(tab.epoch) ^ ((_acl_fold31(tab.id) * 1000003) & 2147483647)) & 2147483647;
+        if tag == 0 {
+            tag = 1;
+        }
+        d + tag * 4294967296
+    }
+}
+
+fn _acl_epoch_ok(epoch: Int): Bool {
+    epoch >= 0 && epoch <= 2147483646
+}
+
+fn _acl_policy_epoch_seal(policy: borrow Bytes, epoch: Int): Int {
+    acl_policy_digest(policy) + (epoch + 1) * 4294967296
+}
+
+// The core of acl_authorize on a permission bit. Order of the answers: BadPolicy (table of the wrong size, bit outside 0 to 63),
+// BadPrincipal (id below 0, role set out of range), NoSuchRole (no role at all), NoPermission, else Granted.
+// core: id=std.acl.acl_authorize_bit cost=O1 alloc=no hot=none syscalls=0 tune=at most 62 role steps plus one CRC-32C of the table
+fn acl_authorize_bit(policy: borrow Bytes, who: borrow Principal, bit: Int): Result[Denied, Granted] {
+    if !_acl_policy_ok(policy) || bit < 0 || bit > 63 {
+        return Err(Denied::BadPolicy);
+    }
+    if !_acl_principal_ok(who) {
+        return Err(Denied::BadPrincipal);
+    }
+    if who.roles == 0 {
+        return Err(Denied::NoSuchRole);
+    }
+    if !_acl_holds(policy, who.roles, bit) {
+        return Err(Denied::NoPermission);
+    }
+    Ok(Granted { who: who.id, perm: bit, policy: acl_policy_digest(policy) })
+}
+
+// Authorizes a principal against a permission bit and binds the Granted to a monotonic policy epoch (`0 <= epoch <= 2147483646`).
+// Revoking and re-allowing identical policy bytes at a new epoch invalidates older grants.
+// core: id=std.acl.acl_authorize_bit_epoch cost=O1 alloc=no hot=none syscalls=0 tune=at most 62 role steps plus one CRC-32C of the table
+fn acl_authorize_bit_epoch(policy: borrow Bytes, who: borrow Principal, bit: Int, epoch: Int): Result[Denied, Granted] {
+    if !_acl_policy_ok(policy) || bit < 0 || bit > 63 || !_acl_epoch_ok(epoch) {
+        return Err(Denied::BadPolicy);
+    }
+    if !_acl_principal_ok(who) {
+        return Err(Denied::BadPrincipal);
+    }
+    if who.roles == 0 {
+        return Err(Denied::NoSuchRole);
+    }
+    if !_acl_holds(policy, who.roles, bit) {
+        return Err(Denied::NoPermission);
+    }
+    Ok(Granted { who: who.id, perm: bit, policy: _acl_policy_epoch_seal(policy, epoch) })
+}
+
+// Authorizes a principal against both the policy and an authenticated SubjectTab, binding the Granted to the directory's
+// identity and monotonic epoch. Rejects Principal witnesses from another table or an earlier epoch.
+// core: id=std.acl.acl_authorize_bit_tab cost=On alloc=no hot=none syscalls=0 tune=one subject-table scan plus one CRC-32C of the policy
+fn acl_authorize_bit_tab(policy: borrow Bytes, tab: borrow SubjectTab, who: borrow Principal, bit: Int): Result[Denied, Granted] {
+    if !_acl_tab_ok(tab) || !_acl_policy_ok(policy) || bit < 0 || bit > 63 {
+        return Err(Denied::BadPolicy);
+    }
+    if !_acl_principal_ok(who) || who.tab_id != tab.id || who.epoch != tab.epoch {
+        return Err(Denied::BadPrincipal);
+    }
+    let live_roles = _acl_tab_scan_id(tab.buf, who.id);
+    if live_roles < 0 || live_roles != who.roles {
+        return Err(Denied::BadPrincipal);
+    }
+    if live_roles == 0 {
+        return Err(Denied::NoSuchRole);
+    }
+    if !_acl_holds(policy, live_roles, bit) {
+        return Err(Denied::NoPermission);
+    }
+    Ok(Granted { who: who.id, perm: bit, policy: _acl_tab_policy_seal(policy, tab) })
+}
+
+// Granted when some role of `who` holds the permission under the policy; deny by default.
+// core: id=std.acl.acl_authorize cost=O1 alloc=no hot=none syscalls=0 tune=see acl_authorize_bit
+fn acl_authorize[P: Permission](policy: borrow Bytes, who: borrow Principal, p: P): Result[Denied, Granted] {
+    acl_authorize_bit(policy, who, p.bit())
+}
+
+// Same as acl_authorize, bound to a monotonic policy epoch (`0 <= epoch <= 2147483646`).
+// core: id=std.acl.acl_authorize_epoch cost=O1 alloc=no hot=none syscalls=0 tune=see acl_authorize_bit_epoch
+fn acl_authorize_epoch[P: Permission](policy: borrow Bytes, who: borrow Principal, p: P, epoch: Int): Result[Denied, Granted] {
+    acl_authorize_bit_epoch(policy, who, p.bit(), epoch)
+}
+
+// Same as acl_authorize, bound to an authenticated SubjectTab's identity and epoch.
+// core: id=std.acl.acl_authorize_tab cost=On alloc=no hot=none syscalls=0 tune=see acl_authorize_bit_tab
+fn acl_authorize_tab[P: Permission](policy: borrow Bytes, tab: borrow SubjectTab, who: borrow Principal, p: P): Result[Denied, Granted] {
+    acl_authorize_bit_tab(policy, tab, who, p.bit())
+}
+
+// Re-verifies a Granted: true only when it names this principal and this permission bit, was issued under the digest of
+// this policy, and the policy still allows it for the roles of `who` now (a revoked role or permission fails).
+// core: id=std.acl.acl_check cost=O1 alloc=no hot=none syscalls=0 tune=one authorize plus one more CRC-32C of the table
+fn acl_check(policy: borrow Bytes, who: borrow Principal, g: borrow Granted, bit: Int): Bool {
+    if g.who != who.id || g.perm != bit || g.policy != acl_policy_digest(policy) {
+        return false;
+    }
+    match acl_authorize_bit(policy, who, bit) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// Re-verifies an epoch-bound Granted: true only when it names `who` and `bit`, matches both the digest of `policy` and
+// the current policy epoch (`0 <= epoch <= 2147483646`), and `policy` still grants `bit` to `who`.
+// core: id=std.acl.acl_check_epoch cost=O1 alloc=no hot=none syscalls=0 tune=one authorize plus one more CRC-32C of the table
+fn acl_check_epoch(policy: borrow Bytes, who: borrow Principal, g: borrow Granted, bit: Int, epoch: Int): Bool {
+    if !_acl_policy_ok(policy) || bit < 0 || bit > 63 || !_acl_epoch_ok(epoch) {
+        return false;
+    }
+    if g.who != who.id || g.perm != bit || g.policy != _acl_policy_epoch_seal(policy, epoch) {
+        return false;
+    }
+    match acl_authorize_bit_epoch(policy, who, bit, epoch) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// Re-verifies a Granted against both the current policy and the authenticated SubjectTab directory: checks directory
+// identity/epoch seal on both `who` and `g` and looks up `who.id`'s live role mask in `tab` instead of trusting a cached snapshot.
+// core: id=std.acl.acl_check_tab cost=On alloc=no hot=none syscalls=0 tune=one subject-table scan plus one CRC-32C of the policy
+fn acl_check_tab(policy: borrow Bytes, tab: borrow SubjectTab, who: borrow Principal, g: borrow Granted, bit: Int): Bool {
+    if !_acl_tab_ok(tab) || !_acl_policy_ok(policy) || bit < 0 || bit > 63 {
+        return false;
+    }
+    if !_acl_principal_ok(who) || who.tab_id != tab.id || who.epoch != tab.epoch {
+        return false;
+    }
+    if g.who != who.id || g.perm != bit || g.policy != _acl_tab_policy_seal(policy, tab) {
+        return false;
+    }
+    let live_roles = _acl_tab_scan_id(tab.buf, who.id);
+    if live_roles <= 0 || !_acl_roles_ok(live_roles) {
+        return false;
+    }
+    _acl_holds(policy, live_roles, bit)
+}
+
+// ---------- two principals ----------
+
+// The approver must hold the permission (checked first) and must not be the author (Denied::SameDuty). `subject` is an id
+// the application chooses (a rule-set hash, an instruction number). The Approval records the digest of the policy.
+// core: id=std.acl.acl_approve cost=O1 alloc=no hot=none syscalls=0 tune=see acl_authorize_bit
+fn acl_approve[P: Permission](policy: borrow Bytes, subject: Int, author: borrow Principal, approver: borrow Principal, p: P): Result[Denied, Approval] {
+    let bit = p.bit();
+    match acl_authorize_bit(policy, approver, bit) {
+        Err(e) => Err(e),
+        Ok(g) => {
+            if !_acl_principal_ok(author) {
+                return Err(Denied::BadPrincipal);
+            }
+            if approver.id == author.id {
+                return Err(Denied::SameDuty);
+            }
+            Ok(Approval { subject: subject, author: author.id, approver: approver.id, perm: bit, policy: g.policy })
+        },
+    }
+}
+
+// ---------- subject table ----------
+// A table is an opaque SubjectTab wrapping [length: 1 byte][subject][id: 8 bytes][roles: 8 bytes], at most 1,024 entries,
+// a subject of 1 to 255 bytes, with unique principal ids (or matching roles) and a monotonic epoch.
+
+// core: id=std.acl.acl_tab_new cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_tab_new(): SubjectTab {
+    SubjectTab { buf: bytes_new(0), id: 0, epoch: 1, magic: _ACL_TAB_MAGIC }
+}
+
+// An empty SubjectTab bound to an explicit non-negative directory id (negative ids produce an invalid table that fails closed).
+// core: id=std.acl.acl_tab_new_id cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_tab_new_id(id: Int): SubjectTab {
+    if id < 0 {
+        return SubjectTab { buf: bytes_new(0), id: -1, epoch: 0, magic: 0 };
+    }
+    SubjectTab { buf: bytes_new(0), id: id, epoch: 1, magic: _ACL_TAB_MAGIC }
+}
+
+// One pass over the table. Answers the offset of the entry whose subject equals `subject` (0 or more), -1 when the table is
+// damaged (an entry runs past the end), else -2 - n when there is no such entry and the table holds n entries.
+fn _acl_tab_scan(t: borrow Bytes, subject: borrow Bytes): Int {
+    let total = bytes_len(t);
+    let sl = bytes_len(subject);
+    var off = 0;
+    var n = 0;
+    while off < total {
+        let l = widen(bytes_get(t, off));   // off < total here
+        if l < 1 || off + 1 + l + 16 > total {
+            return -1;
+        }
+        if l == sl && bytes_eq(t, off + 1, subject, 0, l) {
+            return off;
+        }
+        off = off + 1 + l + 16;
+        n = n + 1;
+    }
+    -2 - n
+}
+
+// Looks up `id` in `t`, returning its role mask (>= 0), -2 if absent, or -1 if the table is damaged.
+fn _acl_tab_scan_id(t: borrow Bytes, id: Int): Int {
+    let total = bytes_len(t);
+    var off = 0;
+    while off < total {
+        let l = widen(bytes_get(t, off));
+        if l < 1 || off + 1 + l + 16 > total {
+            return -1;
+        }
+        if bytes_get_be(t, off + 1 + l, 8) == id {
+            return bytes_get_be(t, off + 1 + l + 8, 8);
+        }
+        off = off + 1 + l + 16;
+    }
+    -2
+}
+
+// Number of entries in the subject table, or -1 when invalid or damaged.
+// core: id=std.acl.acl_tab_count cost=On alloc=no hot=none syscalls=0 tune=one linear scan of at most 1,024 entries
+fn acl_tab_count(t: borrow SubjectTab): Int {
+    if !_acl_tab_ok(t) {
+        return -1;
+    }
+    let total = bytes_len(t.buf);
+    var off = 0;
+    var n = 0;
+    while off < total {
+        let l = widen(bytes_get(t.buf, off));
+        if l < 1 || off + 1 + l + 16 > total {
+            return -1;
+        }
+        off = off + 1 + l + 16;
+        n = n + 1;
+    }
+    n
+}
+
+// Adds a subject with the id and the role set of its principal. False (and no change) for a duplicate subject, an empty
+// subject, a subject over 255 bytes, a table that holds 1,024 entries or is damaged, an id below 0, a role set out of
+// range, or a duplicate principal id with a divergent role mask.
+// core: id=std.acl.acl_tab_add cost=On alloc=bounded hot=none syscalls=0 tune=one linear scan of at most 1,024 entries
+fn acl_tab_add(t: var SubjectTab, subject: borrow Bytes, id: Int, roles: Int): Bool {
+    if !_acl_tab_ok(t) {
+        return false;
+    }
+    let sl = bytes_len(subject);
+    if sl < 1 || sl > 255 || id < 0 || !_acl_roles_ok(roles) {
+        return false;
+    }
+    let r = _acl_tab_scan(t.buf, subject);
+    if r >= -1 || -2 - r >= 1024 {
+        return false;
+    }
+    let existing = _acl_tab_scan_id(t.buf, id);
+    if existing == -1 || (existing >= 0 && existing != roles) {
+        return false;
+    }
+    var b = bytes_with_cap(bytes_len(t.buf) + 17 + sl);
+    bytes_push_copy(b, t.buf, 0, bytes_len(t.buf));
+    bytes_push_be(b, 1, sl);
+    bytes_push_copy(b, subject, 0, sl);
+    bytes_push_be(b, 8, id);
+    bytes_push_be(b, 8, roles);
+    t.buf = b;
+    true
+}
+
+// The principal of a subject, or None (also for an empty subject, a subject over 255 bytes, a damaged table, or invalid principal fields).
+// core: id=std.acl.acl_tab_find cost=On alloc=no hot=none syscalls=0 tune=one linear scan of at most 1,024 entries
+fn acl_tab_find(t: borrow SubjectTab, subject: borrow Bytes): Option[Principal] {
+    if !_acl_tab_ok(t) {
+        return None;
+    }
+    let sl = bytes_len(subject);
+    if sl < 1 || sl > 255 {
+        return None;
+    }
+    let off = _acl_tab_scan(t.buf, subject);
+    if off < 0 {
+        return None;
+    }
+    let id = bytes_get_be(t.buf, off + 1 + sl, 8);
+    let roles = bytes_get_be(t.buf, off + 1 + sl + 8, 8);
+    let p = Principal { id: id, roles: roles, tab_id: t.id, epoch: t.epoch };
+    if !_acl_principal_ok(p) {
+        return None;
+    }
+    Some(p)
+}
+
+// The monotonic epoch of the subject table (1 on creation, incremented on every role update), or 0 when invalid.
+// core: id=std.acl.acl_tab_epoch cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn acl_tab_epoch(t: borrow SubjectTab): Int {
+    if !_acl_tab_ok(t) {
+        return 0;
+    }
+    t.epoch
+}
+
+// Updates the role mask of all entries with `id` in `t` and advances `t.epoch` monotonically, invalidating cached
+// Principal/Granted pairs issued at earlier epochs. Returns false (leaving `t` unchanged) for an invalid table,
+// `id < 0`, invalid `roles`, a damaged table, or when `id` is absent.
+// core: id=std.acl.acl_tab_set_roles cost=On alloc=bounded hot=none syscalls=0 tune=one linear scan and copy of t.buf
+fn acl_tab_set_roles(t: var SubjectTab, id: Int, roles: Int): Bool {
+    if !_acl_tab_ok(t) || id < 0 || !_acl_roles_ok(roles) {
+        return false;
+    }
+    let total = bytes_len(t.buf);
+    var off = 0;
+    var found = false;
+    while off < total {
+        let l = widen(bytes_get(t.buf, off));
+        if l < 1 || off + 1 + l + 16 > total {
+            return false;
+        }
+        if bytes_get_be(t.buf, off + 1 + l, 8) == id {
+            found = true;
+        }
+        off = off + 1 + l + 16;
+    }
+    if !found {
+        return false;
+    }
+    var nb = bytes_with_cap(total);
+    bytes_push_copy(nb, t.buf, 0, total);
+    off = 0;
+    while off < total {
+        let l = widen(bytes_get(nb, off));
+        if bytes_get_be(nb, off + 1 + l, 8) == id {
+            bytes_put_be(nb, off + 1 + l + 8, 8, roles);
+        }
+        off = off + 1 + l + 16;
+    }
+    t.buf = nb;
+    t.epoch = t.epoch + 1;
+    true
+}
+
+// Placeholder digest of the table: CRC-32C of its bytes (to be hashed into the audit log at start, BANKING 2.5; see the header).
+// core: id=std.acl.acl_tab_digest cost=On alloc=no hot=none syscalls=0 tune=one pass over the table
+fn acl_tab_digest(t: borrow SubjectTab): Int {
+    if !_acl_tab_ok(t) {
+        return 0;
+    }
+    widen(crc32c(t.buf, 0, bytes_len(t.buf)))
+}
+
+// ---------- separation of duties over a log ----------
+// A record is 40 bytes: five big-endian 8-byte fields seq, kind (1 author, 2 approve, 3 act), principal, subject, perm.
+
+// Appends one record when principal >= 0 and perm is in 0..=63; refuses invalid principal or permission values without changing `log`.
+// core: id=std.acl.acl_rec_push cost=O1 alloc=bounded hot=none syscalls=0 tune=five 8-byte pushes
+fn acl_rec_push(log: var Bytes, seq: Int, kind: Int, principal: Int, subject: Int, perm: Int) {
+    if principal >= 0 && perm >= 0 && perm <= 63 {
+        bytes_push_be(log, 8, seq);
+        bytes_push_be(log, 8, kind);
+        bytes_push_be(log, 8, principal);
+        bytes_push_be(log, 8, subject);
+        bytes_push_be(log, 8, perm);
+    }
+}
+
+fn _acl_rec(log: borrow Bytes, i: Int, field: Int): Int {
+    bytes_get_be(log, i * 40 + field * 8, 8)
+}
+
+// The (subject, perm) index of `acl_sod_check`: one local Bytes of `cap` slots of 32 bytes, four big-endian 8-byte fields
+// a slot: the subject, the first author principal a1, the second distinct author principal a2, and packed `(perm + 1) * 16 + flags`
+// (flags: 1 slot used, 2 a1 set, 4 a2 set, 8 an approve record seen; 0 means empty). `cap` is the smallest power of two
+// that is at least twice the records, 8 at least, 2^23 at most (2^28 bytes, the Bytes limit; a load of at most 0.8 for
+// the longest log a Bytes can hold).
+fn _acl_sod_cap(records: Int): Int {
+    var cap = 8;
+    while cap < 2 * records && cap < 8388608 {
+        cap = cap * 2;
+    }
+    cap
+}
+
+// Zero-overflow 30-bit splitmix-style folding across all bit slices of `subject` and `perm` so subjects equal in low bits
+// (`k * 2^29`, `k * 2^40`, etc.) distribute across slots in O(1) expected probes instead of degrading to O(n^2).
+fn _acl_sod_hash(subject: Int, perm: Int, mask: Int): Int {
+    let s0 = subject & 1073741823;
+    let s1 = (subject >> 15) & 1073741823;
+    let s2 = (subject >> 30) & 1073741823;
+    let s3 = (subject >> 45) & 524287;
+    let m0 = ((s0 * 1597334677) ^ (s1 * 2654435761)) & 1073741823;
+    let m1 = ((s2 * 2246822519) ^ (s3 * 3266489917)) & 1073741823;
+    let mixed = (m0 * 2654435761) ^ (m1 * 1597334677) ^ (perm * 668265263);
+    (mixed ^ (mixed >> 16)) & mask
+}
+
+// The byte offset of the slot of `(subject, perm)`: its own slot, or the empty slot where it goes (linear probing from
+// `_acl_sod_hash(subject, perm, mask)`; `&` with a positive mask is not negative). The table always
+// has an empty slot (at most one slot a record and cap is above the records), so the loop ends.
+fn _acl_sod_slot(tab: borrow Bytes, mask: Int, subject: Int, perm: Int): Int {
+    var h = _acl_sod_hash(subject, perm, mask);
+    var off = h * 32;
+    var meta = bytes_get_be(tab, off + 24, 8);
+    while meta != 0 && (bytes_get_be(tab, off, 8) != subject || (meta / 16 - 1) != perm) {
+        h = (h + 1) & mask;
+        off = h * 32;
+        meta = bytes_get_be(tab, off + 24, 8);
+    }
+    off
+}
+
+// An author record of `(subject, perm)` by `who`: the first author goes in a1, the first other principal in a2 (a third one
+// is not needed: two distinct authors always include one that differs from any approver).
+fn _acl_sod_author(tab: var Bytes, mask: Int, who: Int, subject: Int, perm: Int) {
+    let off = _acl_sod_slot(tab, mask, subject, perm);
+    let meta = bytes_get_be(tab, off + 24, 8);
+    if meta == 0 {
+        bytes_put_be(tab, off, 8, subject);
+        bytes_put_be(tab, off + 8, 8, who);
+        bytes_put_be(tab, off + 24, 8, (perm + 1) * 16 + 3);
+    } else {
+        let flags = meta % 16;
+        if (flags & 4) == 0 && bytes_get_be(tab, off + 8, 8) != who {
+            bytes_put_be(tab, off + 16, 8, who);
+            bytes_put_be(tab, off + 24, 8, (perm + 1) * 16 + (flags | 4));
+        }
+    }
+}
+
+// An approve record of `(subject, perm)` by `who`: true (and the approve flag set) when an author a1 or a2 differs from `who`.
+fn _acl_sod_approve(tab: var Bytes, mask: Int, who: Int, subject: Int, perm: Int): Bool {
+    let off = _acl_sod_slot(tab, mask, subject, perm);
+    let meta = bytes_get_be(tab, off + 24, 8);
+    let flags = meta % 16;
+    var ok = false;
+    if (flags & 2) != 0 && bytes_get_be(tab, off + 8, 8) != who {
+        ok = true;
+    }
+    if (flags & 4) != 0 && bytes_get_be(tab, off + 16, 8) != who {
+        ok = true;
+    }
+    if ok {
+        bytes_put_be(tab, off + 24, 8, (perm + 1) * 16 + (flags | 8));
+    }
+    ok
+}
+
+// The seq of the first violating record, -1 when there is none, -2 for a violation that has no usable seq (a negative seq, or
+// a log whose length is not a multiple of 40: the incomplete record). Rules: seq is not negative and increases; principal is
+// non-negative and perm is in 0..=63; an author record is always allowed; an approve record needs an earlier author record
+// with the same (subject, perm) and another principal; an act record needs an earlier approve record with the same
+// (subject, perm); any other kind is a violation. One pass over the log with a hash index by (subject, perm) (32 bytes a
+// slot, see `_acl_sod_cap`). Never stops the program for any log.
+// core: id=std.acl.acl_sod_check cost=On alloc=bounded hot=none syscalls=0 tune=one pass over the records with a subject-perm index of 32 bytes a slot
+fn acl_sod_check(log: borrow Bytes): Int {
+    let total = bytes_len(log);
+    let n = total / 40;
+    var tab = bytes_new(0);
+    var mask = 0;
+    if n > 0 {
+        let cap = _acl_sod_cap(n);
+        tab = bytes_new(32 * cap);
+        mask = cap - 1;
+    }
+    var prev = 0;
+    var i = 0;
+    while i < n {
+        let seq = _acl_rec(log, i, 0);
+        let kind = _acl_rec(log, i, 1);
+        let who = _acl_rec(log, i, 2);
+        let subject = _acl_rec(log, i, 3);
+        let perm = _acl_rec(log, i, 4);
+        if seq < 0 {
+            return -2;
+        }
+        if i > 0 && seq <= prev {
+            return seq;
+        }
+        prev = seq;
+        if who < 0 || perm < 0 || perm > 63 {
+            return seq;
+        }
+        if kind == 1 {
+            _acl_sod_author(tab, mask, who, subject, perm);
+        } else if kind == 2 {
+            if !_acl_sod_approve(tab, mask, who, subject, perm) {
+                return seq;
+            }
+        } else if kind == 3 {
+            if (bytes_get_be(tab, _acl_sod_slot(tab, mask, subject, perm) + 24, 8) & 8) == 0 {
+                return seq;
+            }
+        } else {
+            return seq;
+        }
+        i = i + 1;
+    }
+    if total % 40 != 0 {
+        return -2;
+    }
+    -1
+}

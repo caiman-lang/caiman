@@ -1,0 +1,316 @@
+// Lane 336, check C1: the lifetime of a `Db` and of its statements. Run on the C engine (a handle has no stand-in):
+//   caiman-proto --run-c main.cm <scratch directory>
+// The Rust test (prototype/tests/sqlite_ffi.rs, `lifetime`) reads the lines this program prints. A line that starts with `FAIL` is a
+// broken expectation, and the Rust test also asserts that no line does.
+import std.sqlite.sqlite;
+
+enum AppError { Closing }
+impl Error for AppError { code: "E_APP", retryable: false, personal: false }
+
+fn expect(what: Str, ok: Bool) {
+    if ok { print("ok", what); } else { print("FAIL", what); }
+}
+
+// VmHWM of this process in KiB, read from /proc/self/status; -1 when it cannot be read.
+fn hwm_kb(): Int with Disk {
+    match file_open_read("/proc/self/status") {
+        Ok(f) => {
+            var buf = bytes_new(4096);
+            let key = bytes_from_str("VmHWM:");
+            var got = 0;
+            match file_read_at(f, 0, buf, 0, 4096) {
+                Ok(n) => { got = n; },
+                Err(e) => { got = 0; },
+            }
+            discard f.close();
+            var i = 0;
+            var v = -1;
+            while i + 6 < got {
+                if v < 0 && bytes_eq(buf, i, key, 0, 6) {
+                    var j = i + 6;
+                    var acc = 0;
+                    while j < got && (widen(bytes_get(buf, j)) == 32 || widen(bytes_get(buf, j)) == 9) { j = j + 1; }
+                    while j < got && widen(bytes_get(buf, j)) >= 48 && widen(bytes_get(buf, j)) <= 57 {
+                        acc = acc * 10 + widen(bytes_get(buf, j)) - 48;
+                        j = j + 1;
+                    }
+                    v = acc;
+                }
+                i = i + 1;
+            }
+            v
+        },
+        Err(e) => -1,
+    }
+}
+
+// One connection: a statement left unfinished on purpose, then closed.
+fn one_cycle(): Int with Foreign[Sqlite] {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            discard sqlite_exec(db, "CREATE TABLE t (a INTEGER, b TEXT)");
+            discard sqlite_exec(db, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");
+            var st = -1;
+            match sqlite_prepare(db, "SELECT a, b FROM t") {
+                Ok(id) => { st = id; },
+                Err(e) => { st = -1; },
+            }
+            discard sqlite_step(db, st);
+            match db.close() {
+                Ok(u) => 0,
+                Err(e) => 1,
+            }
+        },
+        Err(e) => 1,
+    }
+}
+
+fn cycles(n: Int): Int with Foreign[Sqlite] {
+    var i = 0;
+    var bad = 0;
+    while i < n {
+        bad = bad + one_cycle();
+        i = i + 1;
+    }
+    bad
+}
+
+fn count_rows(db: borrow Db, sql: Str): Int with Foreign[Sqlite] {
+    var n = -1;
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            match sqlite_step(db, st) {
+                Ok(row) => { if row { n = sqlite_col_int(db, st, 0); } },
+                Err(e) => { n = -2; },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { n = -3; },
+    }
+    n
+}
+
+// 5 unfinished statements and an unfinished write transaction, then close; a second connection to the same file sees no row.
+fn unfinished(dir: Str): Int with Foreign[Sqlite] {
+    let path = dir + "/tx.db";
+    var rows = -1;
+    match sqlite_open(path, false) {
+        Ok(a) => {
+            discard sqlite_exec(a, "CREATE TABLE t (a INTEGER)");
+            discard sqlite_exec(a, "BEGIN");
+            discard sqlite_exec(a, "INSERT INTO t VALUES (1), (2), (3)");
+            var k = 0;
+            while k < 5 {
+                match sqlite_prepare(a, "SELECT a FROM t") {
+                    Ok(st) => { discard sqlite_step(a, st); },
+                    Err(e) => { print("FAIL prepare in unfinished"); },
+                }
+                k = k + 1;
+            }
+            print("rows seen by the writer", count_rows(a, "SELECT count(*) FROM t"));
+            print("live before close", sqlite_live());
+            discard a.close();
+        },
+        Err(e) => { print("FAIL open tx.db"); },
+    }
+    print("live after close", sqlite_live());
+    match sqlite_open(path, false) {
+        Ok(b) => {
+            rows = count_rows(b, "SELECT count(*) FROM t");
+            discard b.close();
+        },
+        Err(e) => { print("FAIL reopen tx.db"); },
+    }
+    rows
+}
+
+// Held across a yield; main cancels it and the unwind closes the connection with its open statements.
+fn held(): Int with Foreign[Sqlite], Suspend {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            discard sqlite_exec(db, "CREATE TABLE t (a INTEGER)");
+            var k = 0;
+            while k < 3 {
+                match sqlite_prepare(db, "SELECT a FROM t") {
+                    Ok(st) => { discard sqlite_step(db, st); },
+                    Err(e) => { print("FAIL prepare in held"); },
+                }
+                k = k + 1;
+            }
+            yield();
+            print("not reached");
+            discard db.close();
+            1
+        },
+        Err(e) => 0,
+    }
+}
+
+// Closes itself, then waits to be cancelled: the unwind must not close it again.
+fn closed_early(): Int with Foreign[Sqlite], Suspend {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            discard db.close();
+            yield();
+            print("not reached");
+            1
+        },
+        Err(e) => 0,
+    }
+}
+
+fn is_misuse(r: Result[SqlError, Unit]): Bool {
+    match r {
+        Ok(u) => false,
+        Err(e) => match e {
+            SqlError::Misuse => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_misuse_bool(r: Result[SqlError, Bool]): Bool {
+    match r {
+        Ok(u) => false,
+        Err(e) => match e {
+            SqlError::Misuse => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_limit_id(r: Result[SqlError, Int]): Bool {
+    match r {
+        Ok(u) => false,
+        Err(e) => match e {
+            SqlError::Limit => true,
+            _ => false,
+        },
+    }
+}
+
+// 1,000 prepare-and-finalize cycles on one slot; every old id is refused with Misuse (shown for the first 100).
+fn stale_ids(db: borrow Db): Int with Foreign[Sqlite] {
+    var ids = [0];
+    var i = 0;
+    var bad = 0;
+    while i < 1000 {
+        match sqlite_prepare(db, "SELECT 1") {
+            Ok(id) => {
+                vec_push(ids, id);
+                match sqlite_finalize(db, id) {
+                    Ok(u) => { },
+                    Err(e) => { bad = bad + 1; },
+                }
+            },
+            Err(e) => { bad = bad + 1; },
+        }
+        i = i + 1;
+    }
+    print("cycles finished with problems", bad);
+    var refused = 0;
+    var steps_refused = 0;
+    var k = 1;
+    while k <= 100 {
+        if is_misuse(sqlite_finalize(db, ids[k])) { refused = refused + 1; }
+        if is_misuse_bool(sqlite_step(db, ids[k])) { steps_refused = steps_refused + 1; }
+        k = k + 1;
+    }
+    print("old ids refused by finalize", refused, "of 100");
+    print("old ids refused by step", steps_refused, "of 100");
+    // the slot is in use by the next statement: the old id of the same slot must not reach it
+    match sqlite_prepare(db, "SELECT 2") {
+        Ok(cur) => {
+            expect("the old ids do not name the new statement", is_misuse_bool(sqlite_step(db, ids[1000])));
+            match sqlite_step(db, cur) {
+                Ok(row) => expect("the new statement still runs", row && sqlite_col_int(db, cur, 0) == 2),
+                Err(e) => print("FAIL new statement step"),
+            }
+            discard sqlite_finalize(db, cur);
+        },
+        Err(e) => print("FAIL prepare after cycles"),
+    }
+    expect("a negative id is Misuse", is_misuse(sqlite_finalize(db, -1)));
+    expect("an id above the table is Misuse", is_misuse(sqlite_finalize(db, 64 * 5000 + 70)));
+    expect("a free slot id is Misuse", is_misuse(sqlite_finalize(db, 17)));
+    refused
+}
+
+fn table_limit(db: borrow Db): Int with Foreign[Sqlite] {
+    var ids = [0];
+    var k = 0;
+    var ok = 0;
+    while k < 64 {
+        match sqlite_prepare(db, "SELECT 1") {
+            Ok(id) => { vec_push(ids, id); ok = ok + 1; },
+            Err(e) => { print("FAIL prepare", k); },
+        }
+        k = k + 1;
+    }
+    print("live statements", ok);
+    expect("the 65th live statement is Err(Limit)", is_limit_id(sqlite_prepare(db, "SELECT 1")));
+    discard sqlite_finalize(db, ids[10]);
+    match sqlite_prepare(db, "SELECT 1") {
+        Ok(id) => print("table works again after one finalize", id >= 0),
+        Err(e) => print("FAIL prepare after finalize"),
+    }
+    ok
+}
+
+fn io_error(r: Result[SqlError, Db]): Bool {
+    match r {
+        Ok(db) => { discard db.close(); false },
+        Err(e) => match e {
+            SqlError::Io => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn main() with Foreign[Sqlite], Disk, Spawn, Suspend {
+    let dir = arg(0);
+    // 1. a connection opened and closed 10,000 times
+    let bad500 = cycles(500);
+    let hwm500 = hwm_kb();
+    print("cycles 500 problems", bad500, "live", sqlite_live(), "hwm_kb", hwm500);
+    let bad4k = cycles(3500);
+    let hwm4k = hwm_kb();
+    print("cycles 4000 problems", bad4k, "live", sqlite_live(), "hwm_kb", hwm4k);
+    let bad10k = cycles(6000);
+    let hwm10k = hwm_kb();
+    print("cycles 10000 problems", bad10k, "live", sqlite_live(), "hwm_kb", hwm10k);
+    let bad20k = cycles(10000);
+    let hwm20k = hwm_kb();
+    print("cycles 20000 problems", bad20k, "live", sqlite_live(), "hwm_kb", hwm20k);
+    print("hwm growth_kb", hwm10k - hwm500);
+    print("hwm steady_kb", hwm20k - hwm10k);
+    print("closed total", sqlite_closed());
+    // 2. unfinished statements and an unfinished write transaction
+    print("rows after rollback", unfinished(dir));
+    // 3. closed once: a cancelled riverflow, and a close before a cancel
+    let before = sqlite_closed();
+    let a = spawn held();
+    yield();
+    cancel(a);
+    yield();
+    print("closes by the unwind of a cancelled riverflow", sqlite_closed() - before, "live", sqlite_live());
+    let before_early = sqlite_closed();
+    let b = spawn closed_early();
+    yield();
+    cancel(b);
+    yield();
+    print("closes by close() then a cancel", sqlite_closed() - before_early, "live", sqlite_live());
+    // 4. statement ids and the table
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            discard stale_ids(db);
+            discard table_limit(db);
+            discard db.close();
+        },
+        Err(e) => print("FAIL open for ids"),
+    }
+    // 5. open failures
+    expect("a path in a missing directory is Err(Io)", io_error(sqlite_open(dir + "/no_such_dir/x.db", false)));
+    expect("a read-only open of a missing file is Err(Io)", io_error(sqlite_open(dir + "/missing.db", true)));
+    print("live end", sqlite_live());
+}

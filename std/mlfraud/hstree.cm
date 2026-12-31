@@ -1,0 +1,505 @@
+// std/mlfraud/hstree.cm: Epoch-stamped Streaming Half-Space Trees (HSTree) and Compact Isolation Forest (iForest).
+import std.num;
+import types;
+
+/// Returns the required slab size in bytes for an HSTree configuration.
+pub fn hst_slab_bytes(cfg: borrow HstCfg): Result[FraudErr, Int] {
+    if cfg.n_trees < 1 || cfg.n_trees > 64 || cfg.depth < 1 || cfg.depth > 12 { return Err(FraudErr::BadConfig); }
+    if cfg.window_size < 1 || cfg.window_size > 262143 || cfg.n_features < 1 || cfg.n_features > 64 { return Err(FraudErr::BadConfig); }
+    if cfg.seed < 0 || cfg.seed > MF_LIM { return Err(FraudErr::BadConfig); }
+    let npt = (1 << (cfg.depth + 1)) - 1;
+    let total = 80 + cfg.n_trees * npt * 16;
+    if total > MF_MAX_SLAB { return Err(FraudErr::BadConfig); }
+    Ok(total)
+}
+
+fn _hst_init_workspace(n_features: Int, rng_in: Int, lo: var Vec[Float], hi: var Vec[Float]): Int {
+    vec_clear(lo);
+    vec_clear(hi);
+    var rng = rng_in;
+    var f = 0;
+    while f < n_features {
+        rng = mf_xorshift64(rng);
+        let sq = mf_u01(rng);
+        let dist = if sq > 1.0 - sq { sq } else { 1.0 - sq };
+        vec_push(lo, sq - 2.0 * dist);
+        vec_push(hi, sq + 2.0 * dist);
+        f = f + 1;
+    }
+    rng
+}
+
+fn _hst_build_tree(st: var Bytes, base_off: Int, cfg: borrow HstCfg, rng_in: Int): Int {
+    var lo: Vec[Float] = [];
+    var hi: Vec[Float] = [];
+    var rng = _hst_init_workspace(cfg.n_features, rng_in, lo, hi);
+    var su: Vec[Int] = [0];
+    var sd: Vec[Int] = [0];
+    var sp: Vec[Int] = [0];
+    var sf: Vec[Int] = [0];
+    var sv: Vec[Float] = [0.0];
+    while vec_len(su) > 0 {
+        let top = vec_len(su) - 1;
+        let u = su[top];
+        let d = sd[top];
+        let ph = sp[top];
+        if d >= cfg.depth || ph == 2 {
+            if ph == 2 { lo[sf[top]] = sv[top]; }
+            if d >= cfg.depth {
+                mf_wr_i64(st, base_off + u * 16, 0);
+                mf_wr_f64(st, base_off + u * 16 + 8, 0.0);
+            }
+            discard vec_pop(su); discard vec_pop(sd); discard vec_pop(sp); discard vec_pop(sf); discard vec_pop(sv);
+        } else if ph == 0 {
+            rng = mf_xorshift64(rng);
+            let f = mf_ushr(rng, 16) % cfg.n_features;
+            let mid = 0.5 * (lo[f] + hi[f]);
+            mf_wr_i64(st, base_off + u * 16, f);
+            mf_wr_f64(st, base_off + u * 16 + 8, mid);
+            sf[top] = f;
+            sv[top] = hi[f];
+            sp[top] = 1;
+            hi[f] = mid;
+            vec_push(su, 2 * u + 1); vec_push(sd, d + 1); vec_push(sp, 0); vec_push(sf, 0); vec_push(sv, 0.0);
+        } else {
+            let f = sf[top];
+            let mid = hi[f];
+            hi[f] = sv[top];
+            sv[top] = lo[f];
+            lo[f] = mid;
+            sp[top] = 2;
+            vec_push(su, 2 * u + 2); vec_push(sd, d + 1); vec_push(sp, 0); vec_push(sf, 0); vec_push(sv, 0.0);
+        }
+    }
+    rng
+}
+
+/// Initializes an HSTree state in-place inside a caller-allocated slab (zero allocations after init).
+pub fn hst_init_in(st: var Bytes, cfg: borrow HstCfg): Result[FraudErr, Int] {
+    let need = hst_slab_bytes(cfg)?;
+    if bytes_len(st) < need { return Err(FraudErr::BadState); }
+    let npt = (1 << (cfg.depth + 1)) - 1;
+    mf_hdr_init(st, mf_magic(1), cfg.seed, cfg.n_trees, cfg.depth, cfg.window_size);
+    mf_wr_i64(st, 64, cfg.n_features);
+    mf_wr_i64(st, 72, npt);
+    var rng = mf_mix64(cfg.seed + 17);
+    var t = 0;
+    while t < cfg.n_trees {
+        rng = _hst_build_tree(st, 80 + t * npt * 16, cfg, rng);
+        t = t + 1;
+    }
+    Ok(need)
+}
+
+/// Allocates and initializes a single-slab Streaming Half-Space Trees state.
+pub fn hst_new(cfg: borrow HstCfg): Result[FraudErr, Bytes] {
+    let need = hst_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard hst_init_in(st, cfg)?;
+    Ok(st)
+}
+
+fn _hst_slab_ok(st: borrow Bytes): Bool {
+    if !mf_hdr_ok(st, mf_magic(1), 80) { return false; }
+    let nt = mf_rd_i64(st, 16);
+    let dp = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let nf = mf_rd_i64(st, 64);
+    let npt = mf_rd_i64(st, 72);
+    if nt < 1 || nt > 64 || dp < 1 || dp > 12 || ws < 1 || ws > 262143 || nf < 1 || nf > 64 { return false; }
+    if npt != (1 << (dp + 1)) - 1 { return false; }
+    bytes_len(st) >= 80 + nt * npt * 16
+}
+
+fn _hst_eff_r(w0: Int, cur_ep: Int, prev_ep: Int): Int {
+    let ep = (w0 >> 16) & 1023;
+    if ep == cur_ep { return (w0 >> 44) & 262143; }
+    if ep == prev_ep { return (w0 >> 26) & 262143; }
+    0
+}
+
+fn _hst_step_node(st: var Bytes, off: Int, cur_ep: Int, prev_ep: Int, mutate: Bool): Int {
+    let w0 = mf_rd_i64(st, off);
+    let feat = w0 & 65535;
+    let ep = (w0 >> 16) & 1023;
+    let lm = (w0 >> 26) & 262143;
+    let rm = (w0 >> 44) & 262143;
+    var nr = 0;
+    var nl = 1;
+    if ep == cur_ep {
+        nr = rm;
+        nl = if lm < 262143 { lm + 1 } else { 262143 };
+    } else if ep == prev_ep {
+        nr = lm;
+    }
+    if mutate {
+        mf_wr_i64(st, off, (nr << 44) | (nl << 26) | (cur_ep << 16) | feat);
+    }
+    nr
+}
+
+fn _hst_walk_vec(st: var Bytes, base: Int, dp: Int, nf: Int, x: borrow Vec[Float], mut_ep: Int): Int {
+    let mutate = mut_ep >= 0;
+    let cur_ep = if mutate { mut_ep } else { (0 - mut_ep) - 1 };
+    let prev_ep = (cur_ep + 1023) % 1024;
+    var u = 0;
+    var d = 0;
+    var iso_d = dp;
+    while d < dp {
+        let off = base + u * 16;
+        let er = _hst_step_node(st, off, cur_ep, prev_ep, mutate);
+        if er == 0 && iso_d == dp { iso_d = d; }
+        let f = mf_rd_i64(st, off) & 65535;
+        let split = mf_rd_f64(st, off + 8);
+        let xv = if f < nf { x[f] } else { 0.0 };
+        u = if xv < split { 2 * u + 1 } else { 2 * u + 2 };
+        d = d + 1;
+    }
+    let leaf_r = _hst_step_node(st, base + u * 16, cur_ep, prev_ep, mutate);
+    (leaf_r << 16) | iso_d
+}
+
+fn _hst_walk_be(st: var Bytes, base: Int, dp: Int, nf: Int, feat_be: borrow Bytes, cur_ep: Int): Int {
+    let prev_ep = (cur_ep + 1023) % 1024;
+    var u = 0;
+    var d = 0;
+    var iso_d = dp;
+    while d < dp {
+        let off = base + u * 16;
+        let er = _hst_step_node(st, off, cur_ep, prev_ep, true);
+        if er == 0 && iso_d == dp { iso_d = d; }
+        let f = mf_rd_i64(st, off) & 65535;
+        let split = mf_rd_f64(st, off + 8);
+        let xv = if f < nf { mf_rd_f64(feat_be, f * 8) } else { 0.0 };
+        u = if xv < split { 2 * u + 1 } else { 2 * u + 2 };
+        d = d + 1;
+    }
+    let leaf_r = _hst_step_node(st, base + u * 16, cur_ep, prev_ep, true);
+    (leaf_r << 16) | iso_d
+}
+
+fn _hst_finish(mass_sum: Int, depth_sum: Int, nt: Int, dp: Int, ws: Int, ev: Int): HstOut {
+    let smax = float(ws) * float(nt) * float(1 << dp);
+    let m = float(mass_sum) * float(1 << dp);
+    let ratio = if m >= smax { 1.0 } else { m / smax };
+    HstOut {
+        score: 1.0 - ratio,
+        mean_depth: float(depth_sum) / float(nt),
+        warm: ev >= ws,
+        epoch: (ev / ws) % 1024,
+    }
+}
+
+/// Scores x and lazily updates HSTree epoch-stamped masses (validates all features finite before mutating).
+pub fn hst_score_update(st: var Bytes, x: borrow Vec[Float]): Result[FraudErr, HstOut] {
+    if !_hst_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 64);
+    if vec_len(x) != nf { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite(x) { return Err(FraudErr::NonFinite); }
+    let nt = mf_rd_i64(st, 16);
+    let dp = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let npt = mf_rd_i64(st, 72);
+    let ev = mf_rd_i64(st, 40);
+    let cur_ep = (ev / ws) % 1024;
+    var mass_sum = 0;
+    var depth_sum = 0;
+    var t = 0;
+    while t < nt {
+        let pack = _hst_walk_vec(st, 80 + t * npt * 16, dp, nf, x, cur_ep);
+        mass_sum = mass_sum + (pack >> 16);
+        depth_sum = depth_sum + (pack & 65535);
+        t = t + 1;
+    }
+    mf_wr_i64(st, 40, mf_sat_add(ev, 1));
+    Ok(_hst_finish(mass_sum, depth_sum, nt, dp, ws, ev))
+}
+
+/// Zero-alloc HSTree score+update reading n_feat big-endian f64 features directly from feat_be.
+pub fn hst_score_update_be(st: var Bytes, feat_be: borrow Bytes, n_feat: Int): Result[FraudErr, HstOut] {
+    if !_hst_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 64);
+    if n_feat != nf || bytes_len(feat_be) < nf * 8 { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite_be(feat_be, 0, nf) { return Err(FraudErr::NonFinite); }
+    let nt = mf_rd_i64(st, 16);
+    let dp = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let npt = mf_rd_i64(st, 72);
+    let ev = mf_rd_i64(st, 40);
+    let cur_ep = (ev / ws) % 1024;
+    var mass_sum = 0;
+    var depth_sum = 0;
+    var t = 0;
+    while t < nt {
+        let pack = _hst_walk_be(st, 80 + t * npt * 16, dp, nf, feat_be, cur_ep);
+        mass_sum = mass_sum + (pack >> 16);
+        depth_sum = depth_sum + (pack & 65535);
+        t = t + 1;
+    }
+    mf_wr_i64(st, 40, mf_sat_add(ev, 1));
+    Ok(_hst_finish(mass_sum, depth_sum, nt, dp, ws, ev))
+}
+
+fn _hst_walk_ro(st: borrow Bytes, base: Int, dp: Int, nf: Int, x: borrow Vec[Float], cur_ep: Int): Int {
+    let prev_ep = (cur_ep + 1023) % 1024;
+    var u = 0;
+    var d = 0;
+    var iso_d = dp;
+    while d < dp {
+        let off = base + u * 16;
+        let w0 = mf_rd_i64(st, off);
+        if _hst_eff_r(w0, cur_ep, prev_ep) == 0 && iso_d == dp { iso_d = d; }
+        let f = w0 & 65535;
+        let xv = if f < nf { x[f] } else { 0.0 };
+        u = if xv < mf_rd_f64(st, off + 8) { 2 * u + 1 } else { 2 * u + 2 };
+        d = d + 1;
+    }
+    (_hst_eff_r(mf_rd_i64(st, base + u * 16), cur_ep, prev_ep) << 16) | iso_d
+}
+
+/// Read-only HSTree scoring without mutating slab counters.
+pub fn hst_score_readonly(st: borrow Bytes, x: borrow Vec[Float]): Result[FraudErr, HstOut] {
+    if !_hst_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 64);
+    if vec_len(x) != nf { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite(x) { return Err(FraudErr::NonFinite); }
+    let nt = mf_rd_i64(st, 16);
+    let dp = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let npt = mf_rd_i64(st, 72);
+    let ev = mf_rd_i64(st, 40);
+    let cur_ep = (ev / ws) % 1024;
+    var mass_sum = 0;
+    var depth_sum = 0;
+    var t = 0;
+    while t < nt {
+        let pack = _hst_walk_ro(st, 80 + t * npt * 16, dp, nf, x, cur_ep);
+        mass_sum = mass_sum + (pack >> 16);
+        depth_sum = depth_sum + (pack & 65535);
+        t = t + 1;
+    }
+    Ok(_hst_finish(mass_sum, depth_sum, nt, dp, ws, ev))
+}
+
+// ---------- Compact Isolation Forest (iForest) ----------
+
+fn _if_c_factor(n: Int): Float {
+    if n <= 1 { return 0.0; }
+    if n == 2 { return 1.0; }
+    let fn_m1 = float(n - 1);
+    2.0 * (num_ln(fn_m1) + 0.5772156649015329) - 2.0 * fn_m1 / float(n)
+}
+
+fn _if_nodes_per_tree(max_depth: Int, psi: Int): Int {
+    let a = 2 * psi - 1;
+    let b = (1 << (max_depth + 1)) - 1;
+    if a < b { a } else { b }
+}
+
+/// Returns the required slab size in bytes for a Compact Isolation Forest.
+pub fn iforest_slab_bytes(cfg: borrow IForestCfg): Result[FraudErr, Int] {
+    if cfg.n_trees < 1 || cfg.n_trees > 128 || cfg.max_depth < 1 || cfg.max_depth > 12 { return Err(FraudErr::BadConfig); }
+    if cfg.psi < 2 || cfg.psi > 4096 || cfg.n_features < 1 || cfg.n_features > 64 { return Err(FraudErr::BadConfig); }
+    if cfg.seed < 0 || cfg.seed > MF_LIM { return Err(FraudErr::BadConfig); }
+    let npt = _if_nodes_per_tree(cfg.max_depth, cfg.psi);
+    let total = 80 + cfg.n_trees * npt * 16;
+    if total > MF_MAX_SLAB { return Err(FraudErr::BadConfig); }
+    Ok(total)
+}
+
+fn _if_part(samples: borrow Vec[Float], idx: var Vec[Int], lo: Int, hi: Int, nf_f: Int, sp: Float): Int {
+    let nf = nf_f >> 16;
+    let f = nf_f & 65535;
+    var i = lo;
+    var j = hi - 1;
+    while i <= j {
+        if samples[idx[i] * nf + f] < sp {
+            i = i + 1;
+        } else {
+            let tmp = idx[i];
+            idx[i] = idx[j];
+            idx[j] = tmp;
+            j = j - 1;
+        }
+    }
+    i
+}
+
+fn _if_pick_split(samples: borrow Vec[Float], idx: borrow Vec[Int], lo: Int, hi: Int, nf: Int, rng_in: Int): Vec[Int] {
+    var rng = rng_in;
+    var tries = 0;
+    while tries < nf + 4 {
+        rng = mf_xorshift64(rng);
+        let f = mf_ushr(rng, 16) % nf;
+        var mn = samples[idx[lo] * nf + f];
+        var mx = mn;
+        var k = lo + 1;
+        while k < hi {
+            let v = samples[idx[k] * nf + f];
+            if v < mn { mn = v; }
+            if v > mx { mx = v; }
+            k = k + 1;
+        }
+        if mx > mn {
+            rng = mf_xorshift64(rng);
+            let sp = mn + mf_u01(rng) * (mx - mn);
+            return [1, f, mf_fbits(sp), rng];
+        }
+        tries = tries + 1;
+    }
+    [0, 0, 0, rng]
+}
+
+fn _if_build_tree(st: var Bytes, base: Int, cfg: borrow IForestCfg, samples: borrow Vec[Float], idx: var Vec[Int], rng_in: Int): Int {
+    let npt = _if_nodes_per_tree(cfg.max_depth, cfg.psi);
+    var rng = rng_in;
+    var next_id = 1;
+    var sn: Vec[Int] = [0];
+    var slo: Vec[Int] = [0];
+    var shi: Vec[Int] = [vec_len(idx)];
+    var sdp: Vec[Int] = [0];
+    while vec_len(sn) > 0 {
+        let top = vec_len(sn) - 1;
+        let nid = sn[top]; let lo = slo[top]; let hi = shi[top]; let dp = sdp[top];
+        discard vec_pop(sn); discard vec_pop(slo); discard vec_pop(shi); discard vec_pop(sdp);
+        let cnt = hi - lo;
+        var made_split = false;
+        if cnt > 1 && dp < cfg.max_depth && next_id + 2 <= npt {
+            let pick = _if_pick_split(samples, idx, lo, hi, cfg.n_features, rng);
+            rng = pick[3];
+            if pick[0] != 0 {
+                let f = pick[1];
+                let sp = mf_ffrom(pick[2]);
+                let mid = _if_part(samples, idx, lo, hi, (cfg.n_features << 16) | f, sp);
+                let l_id = next_id;
+                let r_id = next_id + 1;
+                next_id = next_id + 2;
+                mf_wr_i64(st, base + nid * 16, (r_id << 46) | (l_id << 30) | f);
+                mf_wr_f64(st, base + nid * 16 + 8, sp);
+                vec_push(sn, r_id); vec_push(slo, mid); vec_push(shi, hi); vec_push(sdp, dp + 1);
+                vec_push(sn, l_id); vec_push(slo, lo); vec_push(shi, mid); vec_push(sdp, dp + 1);
+                made_split = true;
+            }
+        }
+        if !made_split {
+            let sz = if cnt > 16383 { 16383 } else { cnt };
+            mf_wr_i64(st, base + nid * 16, sz << 16);
+            mf_wr_f64(st, base + nid * 16 + 8, 0.0);
+        }
+    }
+    rng
+}
+
+/// Builds a Compact Isolation Forest from row-major training samples (n_samples * n_features floats).
+pub fn iforest_new(cfg: borrow IForestCfg, samples: borrow Vec[Float]): Result[FraudErr, Bytes] {
+    let need = iforest_slab_bytes(cfg)?;
+    let total_f = vec_len(samples);
+    if total_f == 0 || total_f % cfg.n_features != 0 { return Err(FraudErr::ShapeMismatch); }
+    let n_rows = total_f / cfg.n_features;
+    if n_rows < 2 { return Err(FraudErr::InvalidParam); }
+    if !mf_all_finite(samples) { return Err(FraudErr::NonFinite); }
+    let npt = _if_nodes_per_tree(cfg.max_depth, cfg.psi);
+    let sub_n = if cfg.psi < n_rows { cfg.psi } else { n_rows };
+    var st = bytes_new(need);
+    mf_hdr_init(st, mf_magic(2), cfg.seed, cfg.n_trees, cfg.max_depth, sub_n);
+    mf_wr_i64(st, 64, cfg.n_features);
+    mf_wr_i64(st, 72, npt);
+    var rng = mf_mix64(cfg.seed + 31);
+    var idx: Vec[Int] = [];
+    var t = 0;
+    while t < cfg.n_trees {
+        vec_clear(idx);
+        var k = 0;
+        while k < sub_n {
+            rng = mf_xorshift64(rng);
+            vec_push(idx, mf_ushr(rng, 16) % n_rows);
+            k = k + 1;
+        }
+        rng = _if_build_tree(st, 80 + t * npt * 16, cfg, samples, idx, rng);
+        t = t + 1;
+    }
+    Ok(st)
+}
+
+fn _if_tree_path(st: borrow Bytes, base: Int, md_npt: Int, nf: Int, x: borrow Vec[Float]): Float {
+    let max_d = md_npt >> 16;
+    let npt = md_npt & 65535;
+    var nid = 0;
+    var d = 0;
+    while d <= max_d && nid < npt {
+        let off = base + nid * 16;
+        let w0 = mf_rd_i64(st, off);
+        let l_id = (w0 >> 30) & 65535;
+        let r_id = (w0 >> 46) & 65535;
+        if l_id == 0 && r_id == 0 {
+            let sz = (w0 >> 16) & 16383;
+            return float(d) + _if_c_factor(sz);
+        }
+        let f = w0 & 65535;
+        let xv = if f < nf { x[f] } else { 0.0 };
+        nid = if xv < mf_rd_f64(st, off + 8) { l_id } else { r_id };
+        d = d + 1;
+    }
+    float(d)
+}
+
+/// Evaluates Compact Isolation Forest anomaly score 2^(-mean_h / c(psi)) in (0.0, 1.0].
+pub fn iforest_score(st: borrow Bytes, x: borrow Vec[Float]): Result[FraudErr, Float] {
+    if !mf_hdr_ok(st, mf_magic(2), 80) { return Err(FraudErr::BadState); }
+    let nt = mf_rd_i64(st, 16);
+    let md = mf_rd_i64(st, 24);
+    let psi = mf_rd_i64(st, 32);
+    let nf = mf_rd_i64(st, 64);
+    let npt = mf_rd_i64(st, 72);
+    if nt < 1 || nt > 128 || md < 1 || md > 12 || psi < 2 || psi > 4096 || nf < 1 || nf > 64 || npt < 1 || npt > 8191 { return Err(FraudErr::BadState); }
+    if bytes_len(st) < 80 + nt * npt * 16 { return Err(FraudErr::BadState); }
+    if vec_len(x) != nf { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite(x) { return Err(FraudErr::NonFinite); }
+    let md_npt = (md << 16) | (npt & 65535);
+    var h_sum = 0.0;
+    var t = 0;
+    while t < nt {
+        h_sum = h_sum + _if_tree_path(st, 80 + t * npt * 16, md_npt, nf, x);
+        t = t + 1;
+    }
+    let c_psi = _if_c_factor(psi);
+    let mean_h = h_sum / float(nt);
+    let sc = num_exp((0.0 - mean_h / c_psi) * 0.6931471805599453);
+    Ok(num_clamp(sc, 1e-300, 1.0))
+}
+
+test "hstree: lazy epoch rotation, outlier separation, non-finite rejection, and iforest" {
+    let cfg = HstCfg { n_trees: 8, depth: 5, window_size: 16, n_features: 2, seed: 42 };
+    var st = match hst_new(cfg) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let normal: Vec[Float] = [0.5, 0.5];
+    let outlier: Vec[Float] = [0.99, 0.01];
+    var i = 0;
+    while i < 20 {
+        let r = hst_score_update(st, normal);
+        check r is Ok(_);
+        i = i + 1;
+    }
+    let rn = match hst_score_readonly(st, normal) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    let ro = match hst_score_readonly(st, outlier) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check rn.warm && ro.warm && ro.score > rn.score;
+
+    // NaN must not mutate event counter
+    let before = mf_rd_i64(st, 40);
+    let nan_v: Vec[Float] = [0.0 / 0.0, 0.5];
+    check hst_score_update(st, nan_v) is Err(NonFinite);
+    check mf_rd_i64(st, 40) == before;
+
+    // Compact iForest: normal cluster vs far outlier
+    var train: Vec[Float] = [];
+    i = 0;
+    while i < 32 {
+        vec_push(train, 0.48 + float(i % 5) * 0.01);
+        vec_push(train, 0.48 + float((i / 5) % 5) * 0.01);
+        i = i + 1;
+    }
+    let icfg = IForestCfg { n_trees: 16, max_depth: 6, psi: 16, n_features: 2, seed: 7 };
+    let ist = match iforest_new(icfg, train) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let sn = match iforest_score(ist, normal) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    let so = match iforest_score(ist, [5.0, -5.0]) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check sn > 0.0 && sn <= 1.0 && so > 0.0 && so <= 1.0 && so > sn;
+}

@@ -1,0 +1,316 @@
+// Example (lane 308, B-963): a small CSV ETL. Writes a CSV file of 2,000 transactions (account, timestamp, amount, country; 12 rows
+// are bad on purpose and one country name holds a comma and a line break), reads it back in 4,096-byte chunks through
+// std/csv.cm without ever holding the file in the reader, rejects the bad rows with their line numbers, totals the good rows
+// per account (an mi_ table) and per country, writes the rejects as a CSV and the summary as one JSON line, and checks the
+// totals against a model computed with a plain loop while the file was generated. Runs in the interpreter and in C.
+import std.csv;
+import std.data;
+import std.io;
+import std.json;
+
+// Next value of the LCG kept in the 8 bytes of seed (a value below 2^31), scaled down.
+fn lcg(seed: var Bytes): Int {
+    let x = (bytes_get_be(seed, 0, 8) * 1103515245 + 12345) % 2147483648;
+    bytes_put_be(seed, 0, 8, x);
+    x / 65536
+}
+
+fn country_name(k: Int): Str {
+    if k == 0 {
+        "US"
+    } else if k == 1 {
+        "DE"
+    } else if k == 2 {
+        "FR"
+    } else if k == 3 {
+        "Korea, Republic of"
+    } else {
+        "Congo,\nDemocratic Republic"
+    }
+}
+
+// The five country names as a vb_ vector (the lookup table of the reader).
+fn countries(): Bytes {
+    var v = vb_new(256);
+    var k = 0;
+    while k < 5 {
+        discard vb_push(v, bytes_from_str(country_name(k)));
+        k = k + 1;
+    }
+    v
+}
+
+fn header(): Bytes {
+    var v = vb_new(64);
+    discard vb_push(v, bytes_from_str("account"));
+    discard vb_push(v, bytes_from_str("timestamp"));
+    discard vb_push(v, bytes_from_str("amount"));
+    discard vb_push(v, bytes_from_str("country"));
+    v
+}
+
+// Model slots (8 bytes each): 0 to 49 cents per account, 50 to 54 cents per country, 55 good rows, 56 bad rows, 57 line break
+// count so far, 58 to 89 the line of each bad row.
+fn madd(m: var Bytes, k: Int, v: Int) {
+    bytes_put_be(m, k * 8, 8, bytes_get_be(m, k * 8, 8) + v);
+}
+
+fn mget(m: borrow Bytes, k: Int): Int {
+    bytes_get_be(m, k * 8, 8)
+}
+
+fn put2(w: var Bytes, v: Int) {
+    io_w_int_zpad(w, v, 2);
+}
+
+// Writes the CSV text of 2,000 transactions and fills the model while doing it.
+fn generate(m: var Bytes): Bytes {
+    var seed = bytes_new(8);
+    bytes_put_be(seed, 0, 8, 2024);
+    var w = io_w_new(4096);
+    csv_w_row(w, header(), 44, false);
+    var i = 0;
+    while i < 2000 {
+        let acct = lcg(seed) % 50;
+        let month = 1 + lcg(seed) % 12;
+        let day = 1 + lcg(seed) % 28;
+        let hour = lcg(seed) % 24;
+        let minute = lcg(seed) % 60;
+        let second = lcg(seed) % 60;
+        let cents = 1 + lcg(seed) % 99999;
+        let country = lcg(seed) % 5;
+        let line = 2 + i + mget(m, 57);
+        var kind = 0;
+        if i % 400 == 17 {
+            kind = 1;
+        } else if i % 500 == 123 {
+            kind = 2;
+        } else if i % 700 == 300 {
+            kind = 3;
+        }
+        var f = io_w_new(24);
+        io_w_int(f, 1000 + acct);
+        csv_w_field(w, f, 44);
+        csv_w_sep(w, 44);
+        var ts = io_w_new(24);
+        if kind == 3 {
+            io_w_text(ts, "2024-13-40T25:61:61Z");
+        } else {
+            io_w_text(ts, "2024-");
+            put2(ts, month);
+            io_w_text(ts, "-");
+            put2(ts, day);
+            io_w_text(ts, "T");
+            put2(ts, hour);
+            io_w_text(ts, ":");
+            put2(ts, minute);
+            io_w_text(ts, ":");
+            put2(ts, second);
+            io_w_text(ts, "Z");
+        }
+        csv_w_field(w, ts, 44);
+        csv_w_sep(w, 44);
+        var amt = io_w_new(24);
+        if kind == 2 {
+            io_w_text(amt, "n/a");
+        } else {
+            io_w_int(amt, cents / 100);
+            io_w_text(amt, ".");
+            put2(amt, cents % 100);
+        }
+        csv_w_field(w, amt, 44);
+        if kind != 1 {
+            csv_w_sep(w, 44);
+            csv_w_field(w, bytes_from_str(country_name(country)), 44);
+        }
+        csv_w_end(w, false);
+        if kind == 0 {
+            madd(m, acct, cents);
+            madd(m, 50 + country, cents);
+            madd(m, 55, 1);
+        } else {
+            let nb = mget(m, 56);
+            bytes_put_be(m, (58 + nb) * 8, 8, line);
+            madd(m, 56, 1);
+        }
+        if country == 4 && kind != 1 {
+            madd(m, 57, 1);
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// Reads the file at path in 4,096-byte chunks. Good rows are added to the tables; bad rows go to rej as CSV (line, reason,
+// first field). stats: 0 records, 1 good rows, 2 bad rows, 3 total cents, 4 reader error (0 for none), 8 on: the line of each bad row.
+fn etl(path: Str, acct: var Bytes, ctry: var Bytes, rej: var Bytes, stats: var Bytes): Result[IoErr, Int] with Disk {
+    let f = file_open_read(path)?;
+    var s = csv_new(44, 8192, 1024, 16, 1);
+    var chunk = bytes_new(4096);
+    var fld = io_w_new(32);
+    var row = vb_new(512);
+    let names = countries();
+    var off = 0;
+    var eof = false;
+    var done = false;
+    var first = true;
+    var ia = 0;
+    var it = 1;
+    var im = 2;
+    var ic = 3;
+    while !done {
+        let e = csv_next(s);
+        if e == 0 {
+            if eof {
+                done = true;
+            } else {
+                match file_read_at(f, off, chunk, 0, 4096) {
+                    Ok(r) => {
+                        if r == 0 {
+                            eof = true;
+                            csv_end(s);
+                        } else {
+                            off = off + r;
+                            discard csv_feed(s, chunk, 0, r);
+                        }
+                    },
+                    Err(_) => {
+                        bytes_put_be(stats, 32, 8, 99);
+                        done = true;
+                    },
+                }
+            }
+        } else if e == 1 {
+            discard csv_field_into(s, fld);
+            discard vb_push(row, fld);
+        } else if e == 2 {
+            let line = csv_line(s);
+            var reason = 0;
+            if first {
+                first = false;
+                ia = csv_header_index(row, bytes_from_str("account"));
+                it = csv_header_index(row, bytes_from_str("timestamp"));
+                im = csv_header_index(row, bytes_from_str("amount"));
+                ic = csv_header_index(row, bytes_from_str("country"));
+            } else {
+                madd(stats, 0, 1);
+                var cents = 0;
+                var key = -1;
+                var cidx = -1;
+                if vb_len(row) != 4 {
+                    reason = 1;
+                } else {
+                    match csv_float(vb_get(row, im)) {
+                        Some(x) => { cents = to_int(round(x * 100.0)); },
+                        None => { reason = 2; },
+                    }
+                    match csv_ts(vb_get(row, it)) {
+                        Some(ms) => {},
+                        None => { reason = 3; },
+                    }
+                    key = opt_or(csv_int(vb_get(row, ia)), -1);
+                    cidx = csv_header_index(names, vb_get(row, ic));
+                    if reason == 0 && (key < 0 || cidx < 0) {
+                        reason = 4;
+                    }
+                }
+                if reason == 0 {
+                    discard mi_add(acct, key, cents);
+                    discard mi_add(ctry, cidx, cents);
+                    madd(stats, 1, 1);
+                    madd(stats, 3, cents);
+                } else {
+                    bytes_put_be(stats, (8 + bytes_get_be(stats, 16, 8)) * 8, 8, line);
+                    madd(stats, 2, 1);
+                    io_w_int(rej, line);
+                    csv_w_sep(rej, 44);
+                    io_w_int(rej, reason);
+                    csv_w_sep(rej, 44);
+                    if vb_len(row) > 0 {
+                        csv_w_field(rej, vb_get(row, 0), 44);
+                    }
+                    csv_w_end(rej, false);
+                }
+            }
+            row = vb_new(512);
+        } else if e == 3 {
+            done = true;
+        } else {
+            bytes_put_be(stats, 32, 8, csv_err(s));
+            done = true;
+        }
+    }
+    discard f.close();
+    Ok(bytes_get_be(stats, 0, 8))
+}
+
+fn report(path: Str, m: borrow Bytes): Result[IoErr, Int] with Disk {
+    var acct = mi_new(128);
+    var ctry = mi_new(16);
+    var rej = io_w_new(256);
+    io_w_text(rej, "line,reason,account\n");
+    var stats = bytes_new(8 * 48);
+    let n = etl(path, acct, ctry, rej, stats)?;
+    print("records read", n, "reader error", bytes_get_be(stats, 32, 8));
+    print("good rows", bytes_get_be(stats, 8, 8), "rejected rows", bytes_get_be(stats, 16, 8));
+    print("rejected rows as CSV (line, reason: 1 field count, 2 amount, 3 timestamp, 4 account or country):");
+    raw_line(rej);
+    var k = 0;
+    while k < 5 {
+        print("country", k, "cents", mi_get_or(ctry, k, 0));
+        k = k + 1;
+    }
+    print("accounts", mi_len(acct), "total cents", bytes_get_be(stats, 24, 8));
+    var ok = mi_len(acct) == 50;
+    var a = 0;
+    while a < 50 {
+        if mi_get_or(acct, 1000 + a, -1) != mget(m, a) {
+            ok = false;
+        }
+        a = a + 1;
+    }
+    var c = 0;
+    while c < 5 {
+        if mi_get_or(ctry, c, 0) != mget(m, 50 + c) {
+            ok = false;
+        }
+        c = c + 1;
+    }
+    if bytes_get_be(stats, 8, 8) != mget(m, 55) || bytes_get_be(stats, 16, 8) != mget(m, 56) {
+        ok = false;
+    }
+    var r = 0;
+    while r < mget(m, 56) {
+        if bytes_get_be(stats, (8 + r) * 8, 8) != mget(m, 58 + r) {
+            ok = false;
+        }
+        r = r + 1;
+    }
+    print("totals and rejected line numbers equal the model of the generator:", ok);
+    var j = io_w_new(128);
+    js_w_open_obj(j);
+    js_w_member_int(j, bytes_from_str("records"), n);
+    js_w_member_int(j, bytes_from_str("good"), bytes_get_be(stats, 8, 8));
+    js_w_member_int(j, bytes_from_str("rejected"), bytes_get_be(stats, 16, 8));
+    js_w_member_int(j, bytes_from_str("accounts"), mi_len(acct));
+    js_w_member_int(j, bytes_from_str("total_cents"), bytes_get_be(stats, 24, 8));
+    js_w_close_obj(j);
+    raw_line(j);
+    Ok(n)
+}
+
+pub fn main() with Disk {
+    var m = bytes_new(8 * 100);
+    let text = generate(m);
+    match io_file_write_new("csv_etl_transactions.csv", text) {
+        Ok(n) => {
+            print("wrote bytes", n, "model rejects", mget(m, 56));
+            match report("csv_etl_transactions.csv", m) {
+                Ok(r) => print("rows read", r),
+                Err(e) => print("read failed"),
+            }
+        },
+        Err(e) => print("write failed"),
+    }
+    print("done");
+}

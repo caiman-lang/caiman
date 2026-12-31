@@ -1,0 +1,583 @@
+// Train T31: direct calls of every public function of std/audit.cm (lane 311). The lane's own tests
+// (examples/apps/audit_log/audit_tests.cm) are not run by the matrix runner and reach most of these only through helpers.
+// The matrix gate (tools/matrix_gen.py --check) fills the unit cell of a public function from the functions a unit calls
+// directly, so each function is called in a test body here. Expected answers come from the header comments of
+// std/audit.cm and docs/design/AUDIT_LOG_DESIGN.md (an entry record without a label is 84 bytes, with the prev at 68 and the
+// hash at 76; a header body is 45 bytes; a frame adds 8 bytes; placeholder hash = CRC-32C of prev (8 bytes BE) + bytes).
+import std.audit;
+import std.data;
+import std.io;
+
+fn mk(seq: Int, act: AuAction, link: Int): AuEntry {
+    AuEntry { seq: seq, time_utc: 1700000000 + seq, principal: 7, action: act, object: 40 + seq, link: link, outcome: 0, reason: 5, input_digest: 99 }
+}
+
+fn enc(seq: Int, act: AuAction, link: Int, prev: Int): Bytes {
+    au_encode(mk(seq, act, link), bytes_new(0), prev)
+}
+
+// A copy of b with the byte at `at` changed (wrapping inside one byte).
+fn bump(b: borrow Bytes, at: Int): Bytes {
+    var c = bd_sub(b, 0, bytes_len(b));
+    let v = widen(bytes_get(c, at)) + 1;
+    bytes_put_be(c, at, 1, v - (v / 256) * 256);
+    c
+}
+
+// State with a valid first header already fed (placeholder accepted).
+fn with_header(st: var Bytes, op: var Bytes) {
+    let hb = au_header_body(1, 1, 0, 1);
+    discard au_feed(st, op, hb, 0, bytes_len(hb));
+}
+
+test "au_action_code gives 1 to 9 in declaration order" {
+    check au_action_code(AuAction::Login) == 1;
+    check au_action_code(AuAction::Read) == 2;
+    check au_action_code(AuAction::Write) == 3;
+    check au_action_code(AuAction::Approve) == 4;
+    check au_action_code(AuAction::Deny) == 5;
+    check au_action_code(AuAction::RuleChange) == 6;
+    check au_action_code(AuAction::Call) == 7;
+    check au_action_code(AuAction::Intent) == 8;
+    check au_action_code(AuAction::Outcome) == 9;
+}
+
+test "au_action_from maps codes back and answers a typed error for any other code" {
+    check au_action_from(1) == Ok(AuAction::Login);
+    check au_action_from(3) == Ok(AuAction::Write);
+    check au_action_from(8) == Ok(AuAction::Intent);
+    check au_action_from(9) == Ok(AuAction::Outcome);
+    check au_action_from(0) == Err(AuError::UnknownAction(0));
+    check au_action_from(10) == Err(AuError::UnknownAction(10));
+    check au_action_from(0 - 4) == Err(AuError::UnknownAction(0 - 4));
+}
+
+test "au_magic is the eight bytes CAIMAUD1 and au_hash_width knows only algorithm 1" {
+    let m = au_magic();
+    check bytes_len(m) == 8;
+    check m == bytes_from_str("CAIMAUD1");
+    check widen(bytes_get(m, 0)) == 67;
+    check au_hash_width(1) == 8;
+    check au_hash_width(2) == 32;
+    check au_hash_width(0) == 0;
+}
+
+test "au_chain_hash is CRC-32C of prev (8 bytes big-endian) followed by the bytes" {
+    let data = bytes_from_str("abcdef");
+    var w = bytes_with_cap(16);
+    bytes_push_be(w, 8, 5);
+    bytes_push_copy(w, data, 0, 6);
+    check au_chain_hash(5, data, 0, 6) == widen(crc32c(w, 0, 14));
+    var w2 = bytes_with_cap(16);
+    bytes_push_be(w2, 8, 5);
+    bytes_push_copy(w2, data, 2, 3);
+    check au_chain_hash(5, data, 2, 3) == widen(crc32c(w2, 0, 11));
+    check au_chain_hash(5, data, 0, 6) != au_chain_hash(6, data, 0, 6);
+    check au_chain_hash(5, data, 0, 6) != au_chain_hash(5, data, 0, 5);
+    check au_chain_hash(5, data, 0, 6) >= 0;
+    check au_chain_hash(5, data, 0, 6) < 4294967296;
+}
+
+test "au_entry_size is 84 plus the label, and -1 above the 64 byte limit" {
+    check au_entry_size(0) == 84;
+    check au_entry_size(2) == 86;
+    check au_entry_size(64) == 148;
+    check au_entry_size(65) == 0 - 1;
+    check au_entry_size(1000) == 0 - 1;
+}
+
+test "au_encode and the au_rec_* readers agree on the layout of one record" {
+    let e = AuEntry { seq: 12, time_utc: 1700000000, principal: 7, action: AuAction::Write, object: 42, link: 8, outcome: 3, reason: 5, input_digest: 99 };
+    let b = au_encode(e, bytes_from_str("ok"), 777);
+    check bytes_len(b) == 86;
+    check bytes_len(b) == au_entry_size(2);
+    check au_rec_kind(b, 0) == 2;
+    check au_rec_seq(b, 0) == 12;
+    check au_rec_action_code(b, 0) == 3;
+    check au_rec_link(b, 0) == 8;
+    check au_rec_label_len(b, 0) == 2;
+    check au_rec_label(b, 0) == bytes_from_str("ok");
+    check au_rec_prev(b, 0) == 777;
+    check au_rec_hash(b, 0) == au_chain_hash(777, b, 0, 70);
+    check bytes_get_be(b, 9, 8) == 1700000000;
+    check bytes_get_be(b, 17, 8) == 7;
+    check bytes_get_be(b, 26, 8) == 42;
+}
+
+test "au_rec_* readers honour the offset of the record inside a larger buffer" {
+    let body = au_encode(mk(5, AuAction::Deny, 11), bytes_from_str("abc"), 4242);
+    var buf = bytes_with_cap(128);
+    bytes_push_be(buf, 3, 0);
+    bytes_push_copy(buf, body, 0, bytes_len(body));
+    check au_rec_kind(buf, 3) == 2;
+    check au_rec_seq(buf, 3) == 5;
+    check au_rec_action_code(buf, 3) == 5;
+    check au_rec_link(buf, 3) == 11;
+    check au_rec_label_len(buf, 3) == 3;
+    check au_rec_label(buf, 3) == bytes_from_str("abc");
+    check au_rec_prev(buf, 3) == 4242;
+    check au_rec_hash(buf, 3) == au_chain_hash(4242, buf, 3, 71);
+    check au_rec_hash(buf, 3) == au_rec_hash(body, 0);
+}
+
+test "au_decode returns the entry and the typed errors of the codec" {
+    let e = AuEntry { seq: 3, time_utc: 5, principal: 6, action: AuAction::Approve, object: 7, link: 8, outcome: 9, reason: 10, input_digest: 11 };
+    let b = au_encode(e, bytes_from_str("lbl"), 77);
+    let n = bytes_len(b);
+    check au_decode(b, 0, n) == Ok(e);
+    check au_decode(b, 0, n - 1) == Err(AuError::ShortRecord);
+    check au_decode(b, 0, n + 1) == Err(AuError::ShortRecord);
+    check au_decode(b, 0, 10) == Err(AuError::ShortRecord);
+    var k = bd_sub(b, 0, n);
+    bytes_put_be(k, 0, 1, 1);
+    check au_decode(k, 0, n) == Err(AuError::BadKind(1));
+    var l = bd_sub(b, 0, n);
+    bytes_put_be(l, 66, 2, 65);
+    check au_decode(l, 0, n) == Err(AuError::LabelTooLong(65));
+    var a = bd_sub(b, 0, n);
+    bytes_put_be(a, 25, 1, 77);
+    check au_decode(a, 0, n) == Err(AuError::UnknownAction(77));
+}
+
+test "au_header_body is 45 bytes and its hash chains with the previous segment's last hash" {
+    let hb = au_header_body(1, 4, 1234, 31);
+    check bytes_len(hb) == 45;
+    check bytes_get_be(hb, 0, 1) == 1;
+    check bytes_eq(hb, 1, au_magic(), 0, 8);
+    check bytes_get_be(hb, 9, 2) == 1;
+    check bytes_get_be(hb, 11, 2) == 1;
+    check bytes_get_be(hb, 13, 8) == 4;
+    check bytes_get_be(hb, 21, 8) == 1234;
+    check bytes_get_be(hb, 29, 8) == 31;
+    check bytes_get_be(hb, 37, 8) == au_chain_hash(1234, hb, 0, 37);
+    check au_header_body(2, 4, 1234, 31) != hb;
+}
+
+test "au_frame prefixes the body with its length and the CRC-32C of the length" {
+    let body = bytes_from_str("hello");
+    let f = au_frame(body);
+    check bytes_len(f) == 13;
+    check bytes_get_be(f, 0, 4) == 5;
+    check bytes_get_be(f, 4, 4) == widen(crc32c(f, 0, 4));
+    check bytes_eq(f, 8, body, 0, 5);
+    check bytes_len(au_frame(au_header_body(1, 1, 0, 1))) == 53;
+}
+
+test "au_frame_len answers the body length, torn (-1) or corrupt (-2)" {
+    let f = au_frame(bytes_from_str("hello"));
+    check au_frame_len(f, 0, bytes_len(f)) == 5;
+    check au_frame_len(f, 0, 7) == 0 - 1;
+    check au_frame_len(f, 0, 12) == 0 - 1;
+    check au_frame_len(f, 0, 13) == 5;
+    var padded = bytes_with_cap(32);
+    bytes_push_be(padded, 2, 0);
+    bytes_push_copy(padded, f, 0, 13);
+    check au_frame_len(padded, 2, 15) == 5;
+    check au_frame_len(padded, 2, 14) == 0 - 1;
+    check au_frame_len(bump(f, 3), 0, 13) == 0 - 2;
+    check au_frame_len(bump(f, 5), 0, 13) == 0 - 2;
+    let empty = au_frame(bytes_new(0));
+    check au_frame_len(empty, 0, 8) == 0 - 2;
+    let big = au_frame(bytes_new(513));
+    check au_frame_len(big, 0, bytes_len(big)) == 0 - 2;
+    let max = au_frame(bytes_new(512));
+    check au_frame_len(max, 0, bytes_len(max)) == 512;
+}
+
+test "au_seg_path pads the segment number to six digits" {
+    check au_seg_path("d", 1) == "d/audit-000001.log";
+    check au_seg_path("logs", 42) == "logs/audit-000042.log";
+    check au_seg_path("d", 123456) == "d/audit-123456.log";
+    check au_seg_path("d", 1234567) == "d/audit-1234567.log";
+}
+
+test "au_err_name names every error code" {
+    check au_err_name(0) == "ok";
+    check au_err_name(1) == "bad_hash";
+    check au_err_name(2) == "bad_prev";
+    check au_err_name(3) == "gap";
+    check au_err_name(4) == "seq_back";
+    check au_err_name(5) == "unknown_action";
+    check au_err_name(6) == "bad_record";
+    check au_err_name(7) == "bad_frame";
+    check au_err_name(8) == "bad_header";
+    check au_err_name(9) == "bad_segment";
+    check au_err_name(10) == "placeholder_hash_refused";
+    check au_err_name(11) == "unknown_algorithm";
+    check au_err_name(12) == "torn_record_inside_log";
+    check au_err_name(13) == "outcome_without_intent";
+    check au_err_name(14) == "in_doubt_table_full";
+    check au_err_name(15) == "truncated_against_checkpoint";
+    check au_err_name(16) == "checkpoint_mismatch";
+    check au_err_name(17) == "unknown_error";
+}
+
+test "au_vs_new starts at expected seq 1 and au_get reads the slots" {
+    let a = au_vs_new(true);
+    check bytes_len(a) == 216;
+    check au_get(a, 2) == 1;
+    check au_get(a, 8) == 1;
+    check au_get(a, 0) == 0;
+    check au_get(a, 15) == 0;
+    let b = au_vs_new(false);
+    check au_get(b, 2) == 1;
+    check au_get(b, 8) == 0;
+    check au_status(a) == 0;
+    check au_first_bad_seq(a) == 0;
+    check au_last_seq(a) == 0;
+    check au_last_hash(a) == 0;
+    check au_entries(a) == 0;
+    check !au_torn(a);
+    check au_valid_end(a) == 0;
+    check au_segments(a) == 0;
+    check au_segment(a) == 0;
+    check au_intents(a) == 0;
+    check au_outcomes(a) == 0;
+}
+
+test "au_set writes a slot and each accessor reads its own slot" {
+    var st = au_vs_new(true);
+    au_set(st, 0, 5);
+    check au_status(st) == 5;
+    check au_get(st, 0) == 5;
+    au_set(st, 1, 9);
+    check au_first_bad_seq(st) == 9;
+    au_set(st, 2, 11);
+    check au_last_seq(st) == 10;
+    au_set(st, 3, 123456789);
+    check au_last_hash(st) == 123456789;
+    au_set(st, 5, 6);
+    check au_segment(st) == 6;
+    au_set(st, 6, 4);
+    check au_entries(st) == 4;
+    check !au_torn(st);
+    au_set(st, 7, 1);
+    check au_torn(st);
+    au_set(st, 12, 700);
+    check au_valid_end(st) == 700;
+    au_set(st, 13, 3);
+    check au_intents(st) == 3;
+    au_set(st, 14, 2);
+    check au_outcomes(st) == 2;
+    au_set(st, 15, 8);
+    check au_segments(st) == 8;
+    au_set(st, 3, 0 - 7);
+    check au_last_hash(st) == 0 - 7;
+    check au_entries(st) == 4;
+}
+
+test "au_vs_checkpoint stores the anchored pair in slots 10 and 11" {
+    var st = au_vs_new(true);
+    check au_get(st, 10) == 0;
+    au_vs_checkpoint(st, 10, 5551212);
+    check au_get(st, 10) == 10;
+    check au_get(st, 11) == 5551212;
+    au_vs_checkpoint(st, 3, 9);
+    check au_get(st, 10) == 3;
+    check au_get(st, 11) == 9;
+    check au_status(st) == 0;
+}
+
+test "au_open_new is empty and au_feed fills it with open Intents (au_in_doubt, au_in_doubt_seq)" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_in_doubt(op) == 0;
+    with_header(st, op);
+    let b1 = enc(1, AuAction::Intent, 3, 0);
+    check au_feed(st, op, b1, 0, bytes_len(b1)) == 0;
+    check au_in_doubt(op) == 1;
+    check au_in_doubt_seq(op, 0) == 1;
+    let b2 = enc(2, AuAction::Intent, 3, au_last_hash(st));
+    check au_feed(st, op, b2, 0, bytes_len(b2)) == 0;
+    check au_in_doubt(op) == 2;
+    check au_in_doubt_seq(op, 1) == 2;
+    check au_intents(st) == 2;
+    check au_outcomes(st) == 0;
+    let b3 = enc(3, AuAction::Outcome, 1, au_last_hash(st));
+    check au_feed(st, op, b3, 0, bytes_len(b3)) == 0;
+    check au_in_doubt(op) == 1;
+    check au_in_doubt_seq(op, 0) == 2;
+    check au_outcomes(st) == 1;
+}
+
+test "au_feed accepts a header and chained entries and keeps the counters" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    let hb = au_header_body(1, 1, 0, 1);
+    check au_feed(st, op, hb, 0, bytes_len(hb)) == 0;
+    check au_segments(st) == 1;
+    check au_segment(st) == 1;
+    check au_entries(st) == 0;
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    check au_feed(st, op, b1, 0, bytes_len(b1)) == 0;
+    check au_entries(st) == 1;
+    check au_last_seq(st) == 1;
+    check au_last_hash(st) == au_rec_hash(b1, 0);
+    let b2 = enc(2, AuAction::Read, 0, au_rec_hash(b1, 0));
+    check au_feed(st, op, b2, 0, bytes_len(b2)) == 0;
+    check au_entries(st) == 2;
+    check au_last_seq(st) == 2;
+    check au_last_hash(st) == au_rec_hash(b2, 0);
+    check au_status(st) == 0;
+    check au_first_bad_seq(st) == 0;
+}
+
+test "au_feed reads a record at an offset" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    let hb = au_header_body(1, 1, 0, 1);
+    var buf = bytes_with_cap(256);
+    bytes_push_be(buf, 5, 0);
+    bytes_push_copy(buf, hb, 0, 45);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    bytes_push_copy(buf, b1, 0, bytes_len(b1));
+    check au_feed(st, op, buf, 5, 45) == 0;
+    check au_feed(st, op, buf, 50, bytes_len(b1)) == 0;
+    check au_entries(st) == 1;
+    check au_last_hash(st) == au_rec_hash(b1, 0);
+}
+
+test "au_feed reports header errors and refuses the placeholder when not allowed" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    let hb = au_header_body(1, 1, 0, 1);
+    check au_feed(st, op, hb, 0, 44) == 8;
+    check au_status(st) == 8;
+    check au_first_bad_seq(st) == 1;
+    var st2 = au_vs_new(true);
+    var op2 = au_open_new();
+    check au_feed(st2, op2, bump(hb, 3), 0, 45) == 8;
+    var st3 = au_vs_new(true);
+    var op3 = au_open_new();
+    check au_feed(st3, op3, bump(hb, 38), 0, 45) == 8;
+    var st4 = au_vs_new(true);
+    var op4 = au_open_new();
+    let h2 = au_header_body(2, 1, 0, 1);
+    check au_feed(st4, op4, h2, 0, 45) == 11;
+    var st5 = au_vs_new(false);
+    var op5 = au_open_new();
+    check au_feed(st5, op5, hb, 0, 45) == 10;
+    check au_segments(st5) == 0;
+    var st6 = au_vs_new(true);
+    var op6 = au_open_new();
+    let wrong_seg = au_header_body(1, 2, 0, 1);
+    check au_feed(st6, op6, wrong_seg, 0, 45) == 9;
+    var st7 = au_vs_new(true);
+    var op7 = au_open_new();
+    let wrong_first = au_header_body(1, 1, 0, 5);
+    check au_feed(st7, op7, wrong_first, 0, 45) == 9;
+}
+
+test "au_feed reports record, hash, gap, seq-back and prev errors" {
+    var sa = au_vs_new(true);
+    var oa = au_open_new();
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    check au_feed(sa, oa, b1, 0, bytes_len(b1)) == 8;
+    var sb = au_vs_new(true);
+    var ob = au_open_new();
+    with_header(sb, ob);
+    check au_feed(sb, ob, b1, 0, 0) == 6;
+    var sc = au_vs_new(true);
+    var oc = au_open_new();
+    with_header(sc, oc);
+    let junk = bytes_from_str("zzzzzzzzzz");
+    check au_feed(sc, oc, junk, 0, 10) == 6;
+    var sd = au_vs_new(true);
+    var od = au_open_new();
+    with_header(sd, od);
+    check au_feed(sd, od, b1, 0, 80) == 6;
+    var se = au_vs_new(true);
+    var oe = au_open_new();
+    with_header(se, oe);
+    check au_feed(se, oe, bump(b1, 80), 0, bytes_len(b1)) == 1;
+    check au_first_bad_seq(se) == 1;
+    var sf = au_vs_new(true);
+    var of = au_open_new();
+    with_header(sf, of);
+    let b3 = enc(3, AuAction::Login, 0, 0);
+    check au_feed(sf, of, b3, 0, bytes_len(b3)) == 3;
+    check au_first_bad_seq(sf) == 1;
+    var sg = au_vs_new(true);
+    var og = au_open_new();
+    with_header(sg, og);
+    check au_feed(sg, og, b1, 0, bytes_len(b1)) == 0;
+    check au_feed(sg, og, b1, 0, bytes_len(b1)) == 4;
+    check au_first_bad_seq(sg) == 2;
+    var sh = au_vs_new(true);
+    var oh = au_open_new();
+    with_header(sh, oh);
+    let wrong_prev = enc(1, AuAction::Login, 0, 5);
+    check au_feed(sh, oh, wrong_prev, 0, bytes_len(wrong_prev)) == 2;
+    check au_first_bad_seq(sh) == 1;
+}
+
+test "au_feed reports an unknown action, a dangling Outcome, and keeps the first error" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    with_header(st, op);
+    var body = enc(1, AuAction::Login, 0, 0);
+    bytes_put_be(body, 25, 1, 99);
+    let fixed = au_chain_hash(0, body, 0, 68);
+    bytes_put_be(body, 76, 8, fixed);
+    check au_feed(st, op, body, 0, bytes_len(body)) == 5;
+    check au_status(st) == 5;
+    let good = enc(1, AuAction::Login, 0, 0);
+    check au_feed(st, op, good, 0, bytes_len(good)) == 5;
+    check au_entries(st) == 0;
+    var sd = au_vs_new(true);
+    var od = au_open_new();
+    with_header(sd, od);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    check au_feed(sd, od, b1, 0, bytes_len(b1)) == 0;
+    let dangling = enc(2, AuAction::Outcome, 99, au_last_hash(sd));
+    check au_feed(sd, od, dangling, 0, bytes_len(dangling)) == 13;
+    check au_first_bad_seq(sd) == 2;
+    check au_outcomes(sd) == 0;
+}
+
+test "au_feed reports a checkpoint mismatch at the anchored seq" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    with_header(st, op);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    au_vs_checkpoint(st, 1, au_rec_hash(b1, 0) + 1);
+    check au_feed(st, op, b1, 0, bytes_len(b1)) == 16;
+    check au_first_bad_seq(st) == 1;
+    var ok = au_vs_new(true);
+    var op2 = au_open_new();
+    with_header(ok, op2);
+    au_vs_checkpoint(ok, 1, au_rec_hash(b1, 0));
+    check au_feed(ok, op2, b1, 0, bytes_len(b1)) == 0;
+    check au_entries(ok) == 1;
+}
+
+test "au_frame_problem: a torn frame is fine in the last segment, an error inside the log, a bad frame is always an error" {
+    var a = au_vs_new(true);
+    check au_frame_problem(a, 0 - 1, true) == 0;
+    check au_torn(a);
+    check au_status(a) == 0;
+    var b = au_vs_new(true);
+    check au_frame_problem(b, 0 - 1, false) == 12;
+    check au_status(b) == 12;
+    check au_first_bad_seq(b) == 1;
+    check !au_torn(b);
+    var c = au_vs_new(true);
+    check au_frame_problem(c, 0 - 2, true) == 7;
+    check au_status(c) == 7;
+    check au_frame_problem(c, 0 - 1, true) == 7;
+    check !au_torn(c);
+    var d = au_vs_new(true);
+    check au_frame_problem(d, 0 - 2, false) == 7;
+}
+
+test "au_verify_image verifies one segment, sets au_valid_end and au_finish confirms it" {
+    let hb = au_header_body(1, 1, 0, 1);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    let b2 = enc(2, AuAction::Read, 0, au_rec_hash(b1, 0));
+    var img = bytes_with_cap(512);
+    bytes_push_copy(img, au_frame(hb), 0, 53);
+    bytes_push_copy(img, au_frame(b1), 0, 92);
+    bytes_push_copy(img, au_frame(b2), 0, 92);
+    check bytes_len(img) == 237;
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, img, true) == 0;
+    check au_valid_end(st) == 237;
+    check au_entries(st) == 2;
+    check au_segments(st) == 1;
+    check au_last_seq(st) == 2;
+    check au_last_hash(st) == au_rec_hash(b2, 0);
+    check au_finish(st) == 0;
+    check au_status(st) == 0;
+}
+
+test "au_verify_image treats a cut final frame as a torn tail only in the last segment" {
+    let hb = au_header_body(1, 1, 0, 1);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    let b2 = enc(2, AuAction::Read, 0, au_rec_hash(b1, 0));
+    var img = bytes_with_cap(512);
+    bytes_push_copy(img, au_frame(hb), 0, 53);
+    bytes_push_copy(img, au_frame(b1), 0, 92);
+    bytes_push_copy(img, au_frame(b2), 0, 92);
+    let cutimg = bd_sub(img, 0, 234);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, cutimg, true) == 0;
+    check au_torn(st);
+    check au_valid_end(st) == 145;
+    check au_entries(st) == 1;
+    check au_last_seq(st) == 1;
+    var st2 = au_vs_new(true);
+    var op2 = au_open_new();
+    check au_verify_image(st2, op2, cutimg, false) == 12;
+    check au_valid_end(st2) == 145;
+    check !au_torn(st2);
+    var st3 = au_vs_new(true);
+    var op3 = au_open_new();
+    check au_verify_image(st3, op3, bump(img, 53), true) == 7;
+}
+
+test "au_verify_image chains two segments and counts them" {
+    let hb1 = au_header_body(1, 1, 0, 1);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    let h1 = au_rec_hash(b1, 0);
+    var s1 = bytes_with_cap(256);
+    bytes_push_copy(s1, au_frame(hb1), 0, 53);
+    bytes_push_copy(s1, au_frame(b1), 0, 92);
+    let hb2 = au_header_body(1, 2, h1, 2);
+    let b2 = enc(2, AuAction::Write, 0, h1);
+    var s2 = bytes_with_cap(256);
+    bytes_push_copy(s2, au_frame(hb2), 0, 53);
+    bytes_push_copy(s2, au_frame(b2), 0, 92);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, s1, false) == 0;
+    check au_segment(st) == 1;
+    check au_verify_image(st, op, s2, true) == 0;
+    check au_segment(st) == 2;
+    check au_segments(st) == 2;
+    check au_entries(st) == 2;
+    check au_valid_end(st) == 145;
+    check au_finish(st) == 0;
+}
+
+test "au_verify_image counts Intents and Outcomes and leaves the unanswered Intent in doubt" {
+    let hb = au_header_body(1, 1, 0, 1);
+    let b1 = enc(1, AuAction::Intent, 3, 0);
+    let b2 = enc(2, AuAction::Outcome, 1, au_rec_hash(b1, 0));
+    let b3 = enc(3, AuAction::Intent, 3, au_rec_hash(b2, 0));
+    var img = bytes_with_cap(512);
+    bytes_push_copy(img, au_frame(hb), 0, 53);
+    bytes_push_copy(img, au_frame(b1), 0, 92);
+    bytes_push_copy(img, au_frame(b2), 0, 92);
+    bytes_push_copy(img, au_frame(b3), 0, 92);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, img, true) == 0;
+    check au_intents(st) == 2;
+    check au_outcomes(st) == 1;
+    check au_in_doubt(op) == 1;
+    check au_in_doubt_seq(op, 0) == 3;
+}
+
+test "au_finish refuses a log that ends before the checkpoint and keeps an earlier error" {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    with_header(st, op);
+    let b1 = enc(1, AuAction::Login, 0, 0);
+    check au_feed(st, op, b1, 0, bytes_len(b1)) == 0;
+    au_vs_checkpoint(st, 5, 1);
+    check au_finish(st) == 15;
+    check au_status(st) == 15;
+    check au_first_bad_seq(st) == 2;
+    check au_finish(st) == 15;
+    var ok = au_vs_new(true);
+    var op2 = au_open_new();
+    with_header(ok, op2);
+    check au_feed(ok, op2, b1, 0, bytes_len(b1)) == 0;
+    au_vs_checkpoint(ok, 1, au_rec_hash(b1, 0));
+    check au_finish(ok) == 0;
+    var failed = au_vs_new(true);
+    check au_frame_problem(failed, 0 - 2, true) == 7;
+    check au_finish(failed) == 7;
+}

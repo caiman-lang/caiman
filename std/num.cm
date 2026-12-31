@@ -1,0 +1,664 @@
+// std/num.cm: Float math and Vec[Float] helpers written in Caiman (lane 306; B-969 first half; DECISIONS 117.306).
+// Only + - * /, comparisons, floor, sqrt, abs, float, to_int, float_bits, float_from_bits and Vec[Float] are used, so
+// every result has the same bits in the interpreter and in the C build (IEEE operations are deterministic; no libm call is made except sqrt).
+// Prefixes: num_ (scalar functions) and nv_ (vectors); helpers start with an underscore and are private.
+// The formulas follow fdlibm (exp, log) with the reduction using float_bits / float_from_bits for the exponent and exact
+// powers of two (B-1013). docs/spec/STD_NUM.md has the domain, the special values and the measured error bound of each function.
+// allow: file_too_long reason="scalar math and vector helpers share the exp and ln cores; the split into files waits for the import lane (B-979)"
+
+// ---------- private helpers ----------
+
+fn _num_nan(): Float {
+    0.0 / 0.0
+}
+
+fn _num_inf(): Float {
+    1.0 / 0.0
+}
+
+// 2^n, exact for -1074 <= n <= 1023 (built directly from IEEE-754 bits).
+fn _num_p2(n: Int): Float {
+    if n > 1023 {
+        return 1.0 / 0.0;
+    }
+    if n >= -1022 {
+        return float_from_bits((n + 1023) << 52);
+    }
+    if n >= -1074 {
+        return float_from_bits(1 << (n + 1074));
+    }
+    0.0
+}
+
+// The Int e with 1 <= x / 2^e < 2, for a finite x >= 2^-1022.
+fn _num_ilog2(x: Float): Int {
+    ((float_bits(x) >> 52) & 2047) - 1023
+}
+
+// x * 2^k without double rounding: the last multiplication is the only inexact one.
+fn _num_scale2(y: Float, k: Int): Float {
+    let a = k / 2;
+    y * _num_p2(a) * _num_p2(k - a)
+}
+
+// fdlibm k_log1p-style core: ln(m) for m in [0.7071, 1.4143), plus k * ln2, from f = m - 1.
+fn _num_ln_core(f: Float, k: Float): Float {
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let t1 = w * (0.3999999999989819 + w * (0.2222221103781659 + w * 0.15331487235865734));
+    let t2 = z * (0.666666666666667 + w * (0.28571428626570206 + w * (0.18182896183483085 + w * 0.14619343453512615)));
+    let r = t2 + t1;
+    let hfsq = 0.5 * f * f;
+    if k == 0.0 {
+        return f - (hfsq - s * (hfsq + r));
+    }
+    k * 0.6931471803691238 - ((hfsq - (s * (hfsq + r) + k * 1.9082149292705877e-10)) - f)
+}
+
+// ---------- exp and ln ----------
+
+// core: id=std.num.num_exp cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_exp(x: Float): Float {
+    if x != x {
+        return x;
+    }
+    if x > 709.782712893384 {
+        return _num_inf();
+    }
+    if x < -745.1332191019411 {
+        return 0.0;
+    }
+    let kf = floor(x * 1.4426950408889634 + 0.5);
+    let hi = x - kf * 0.6931471803691238;
+    let lo = kf * 1.9082149292705877e-10;
+    let r = hi - lo;
+    let t = r * r;
+    let c = r - t * (0.16666666666666666 + t * (-0.0027777777777777545 + t * (6.61375661353023e-5 + t * (-1.653439072978006e-6 + t * (4.175222080963284e-8 + t * -1.0472493244623345e-9)))));
+    let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi);
+    _num_scale2(y, to_int(kf))
+}
+
+// x = m * 2^e with m in [0.7071, 1.4143): the exponent for a positive finite x (subnormals are scaled by 2^54 first).
+fn _num_frexp_e(x: Float): Int {
+    var y = x;
+    var adj = 0;
+    if y < 2.2250738585072014e-308 {
+        y = y * 18014398509481984.0;
+        adj = 54;
+    }
+    let b = float_bits(y);
+    let e = ((b >> 52) & 2047) - 1023;
+    let m = float_from_bits((b & 4503599627370495) | 4607182418800017408);
+    if m > 1.4142135623730951 {
+        return e + 1 - adj;
+    }
+    e - adj
+}
+
+// The mantissa that goes with _num_frexp_e: x / 2^e, exact.
+fn _num_frexp_m(x: Float, e: Int): Float {
+    _num_scale2(x, 0 - e)
+}
+
+// core: id=std.num.num_ln cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_ln(x: Float): Float {
+    if x != x || x < 0.0 {
+        return _num_nan();
+    }
+    if x == 0.0 {
+        return 0.0 - _num_inf();
+    }
+    if x == _num_inf() {
+        return x;
+    }
+    let e = _num_frexp_e(x);
+    let m = _num_frexp_m(x, e);
+    let k = float(e);
+    if m == 1.0 {
+        return k * 0.6931471803691238 + k * 1.9082149292705877e-10;
+    }
+    _num_ln_core(m - 1.0, k)
+}
+
+// core: id=std.num.num_log2 cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_log2(x: Float): Float {
+    if x != x || x < 0.0 {
+        return _num_nan();
+    }
+    if x == 0.0 {
+        return 0.0 - _num_inf();
+    }
+    if x == _num_inf() {
+        return x;
+    }
+    let e = _num_frexp_e(x);
+    let m = _num_frexp_m(x, e);
+    if m == 1.0 {
+        return float(e);
+    }
+    float(e) + _num_ln_core(m - 1.0, 0.0) * 1.4426950408889634
+}
+
+// 10^k for 0 <= k <= 22, exact.
+fn _num_p10(k: Int): Float {
+    var r = 1.0;
+    var i = 0;
+    while i < k {
+        r = r * 10.0;
+        i = i + 1;
+    }
+    r
+}
+
+// core: id=std.num.num_log10 cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_log10(x: Float): Float {
+    let l = num_ln(x);
+    if l != l || l == _num_inf() || l == 0.0 - _num_inf() {
+        return l;
+    }
+    let r = l * 0.4342944819032518;
+    if r >= 0.0 && r <= 22.5 {
+        let k = to_int(floor(r + 0.5));
+        if _num_p10(k) == x {
+            return float(k);
+        }
+    }
+    r
+}
+
+// ---------- expm1 (private), tanh, sigmoid ----------
+
+// exp(x) - 1 without cancellation for small |x|; accurate for |x| below about 40.
+fn _num_expm1(x: Float): Float {
+    if abs(x) >= 0.34657359027997264 {
+        return num_exp(x) - 1.0;
+    }
+    let q = 0.5 + x * (0.16666666666666666 + x * (0.041666666666666664 + x * (0.008333333333333333 + x * (0.001388888888888889
+        + x * (0.0001984126984126984 + x * (2.48015873015873e-5 + x * (2.7557319223985893e-6 + x * (2.755731922398589e-7
+        + x * (2.505210838544172e-8 + x * (2.08767569878681e-9 + x * (1.6059043836821613e-10 + x * (1.1470745597729725e-11
+        + x * (7.647163731819816e-13 + x * 4.779477332387385e-14)))))))))))));
+    x + x * x * q
+}
+
+// core: id=std.num.num_tanh cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_tanh(x: Float): Float {
+    if x != x {
+        return x;
+    }
+    let a = abs(x);
+    if a < 1e-9 {
+        return x;
+    }
+    if a >= 19.1 {
+        if x < 0.0 {
+            return -1.0;
+        }
+        return 1.0;
+    }
+    let t = _num_expm1(2.0 * a);
+    var z = t / (t + 2.0);
+    if a >= 1.0 {
+        z = 1.0 - 2.0 / (t + 2.0);
+    }
+    if x < 0.0 {
+        return -z;
+    }
+    z
+}
+
+// core: id=std.num.num_sigmoid cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_sigmoid(x: Float): Float {
+    if x != x {
+        return x;
+    }
+    if x >= 37.0 {
+        return 1.0;
+    }
+    if x <= -745.0 {
+        return 0.0;
+    }
+    if x >= 0.0 {
+        return 1.0 / (1.0 + num_exp(0.0 - x));
+    }
+    let e = num_exp(x);
+    e / (1.0 + e)
+}
+
+// ---------- small helpers ----------
+
+// core: id=std.num.num_is_nan cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_is_nan(x: Float): Bool {
+    x != x
+}
+
+// core: id=std.num.num_is_inf cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_is_inf(x: Float): Bool {
+    x == _num_inf() || x == 0.0 - _num_inf()
+}
+
+// x limited to [lo, hi]; NaN stays NaN. lo > hi gives hi for a number above hi and lo otherwise (no check).
+// core: id=std.num.num_clamp cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn num_clamp(x: Float, lo: Float, hi: Float): Float {
+    if x != x {
+        return x;
+    }
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    x
+}
+
+// ---------- powi and pow ----------
+
+// High and low part of the product of two double-double numbers (xh + xl) * (yh + yl), Dekker's exact two-product.
+// Valid while every part stays below about 1e299 in magnitude (the splitter multiplies by 2^27 + 1).
+fn _num_ddm_hi(xh: Float, xl: Float, yh: Float, yl: Float): Float {
+    let p = xh * yh;
+    p + _num_ddm_err(xh, xl, yh, yl, p)
+}
+
+fn _num_ddm_err(xh: Float, xl: Float, yh: Float, yl: Float, p: Float): Float {
+    let cx = 134217729.0 * xh;
+    let axh = cx - (cx - xh);
+    let axl = xh - axh;
+    let cy = 134217729.0 * yh;
+    let ayh = cy - (cy - yh);
+    let ayl = yh - ayh;
+    ((axh * ayh - p) + axh * ayl + axl * ayh) + axl * ayl + (xh * yl + xl * yh)
+}
+
+fn _num_ddm_lo(xh: Float, xl: Float, yh: Float, yl: Float): Float {
+    let p = xh * yh;
+    let e = _num_ddm_err(xh, xl, yh, yl, p);
+    e - ((p + e) - p)
+}
+
+// |x|^m for m >= 0 by square and multiply in plain Float (used outside the double-double range).
+fn _num_powi_plain(x: Float, m: Int): Float {
+    var r = 1.0;
+    var b = x;
+    var k = m;
+    while k > 0 {
+        if k % 2 == 1 {
+            r = r * b;
+        }
+        b = b * b;
+        k = k / 2;
+    }
+    r
+}
+
+// |x|^m for m >= 0 in double-double; the answer is rounded once at the end. NaN when a part leaves the safe range.
+fn _num_powi_dd(x: Float, m: Int): Float {
+    var rh = 1.0;
+    var rl = 0.0;
+    var bh = x;
+    var bl = 0.0;
+    var k = m;
+    while k > 0 {
+        if k % 2 == 1 {
+            let nh = _num_ddm_hi(rh, rl, bh, bl);
+            let nl = _num_ddm_lo(rh, rl, bh, bl);
+            rh = nh;
+            rl = nl;
+        }
+        k = k / 2;
+        if k > 0 {
+            let nh = _num_ddm_hi(bh, bl, bh, bl);
+            let nl = _num_ddm_lo(bh, bl, bh, bl);
+            bh = nh;
+            bl = nl;
+        }
+    }
+    rh + rl
+}
+
+// |x|^m for m >= 0 for the double-double path when it stays in range, plain Float otherwise.
+fn _num_powi_half(x: Float, m: Int): Float {
+    let d = _num_powi_dd(x, m);
+    if d == d && d < 1e299 && d > 1e-299 {
+        return d;
+    }
+    _num_powi_plain(x, m)
+}
+
+// |x|^|n| for finite non-zero x, n != 0; the sign is handled by the caller. When the result leaves 1e-299..1e299 the
+// power is split in two halves, each in double-double, and combined with one more rounding (a negative n divides twice,
+// so a subnormal answer is still reached).
+fn _num_powi_abs(x: Float, n: Int): Float {
+    var m = n;
+    if n < 0 {
+        m = 9223372036854775807;
+        if n > -9223372036854775807 {
+            m = 0 - n;
+        }
+    }
+    let d = _num_powi_dd(x, m);
+    if d == d && d < 1e299 && d > 1e-299 {
+        if n < 0 {
+            return 1.0 / d;
+        }
+        return d;
+    }
+    let h = m / 2;
+    let p1 = _num_powi_half(x, h);
+    let p2 = _num_powi_half(x, m - h);
+    if n < 0 {
+        return (1.0 / p1) / p2;
+    }
+    p1 * p2
+}
+
+// core: id=std.num.num_powi cost=On alloc=no syscalls=0 hot=none tune=none
+fn num_powi(x: Float, n: Int): Float {
+    if n == 0 {
+        return 1.0;
+    }
+    if x != x {
+        return x;
+    }
+    let neg = (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)) && n % 2 != 0;
+    var r = 0.0;
+    if x == 0.0 {
+        if n < 0 {
+            r = _num_inf();
+        }
+    } else if abs(x) == _num_inf() {
+        if n > 0 {
+            r = _num_inf();
+        }
+    } else {
+        r = _num_powi_abs(abs(x), n);
+    }
+    if neg {
+        return -r;
+    }
+    r
+}
+
+// True when y is a whole number (NaN and the infinities are not).
+fn _num_is_int(y: Float): Bool {
+    y - y == 0.0 && y == floor(y)
+}
+
+// True when y is an odd whole number (every Float of magnitude 2^53 or more is even).
+fn _num_is_odd(y: Float): Bool {
+    abs(y) < 9007199254740992.0 && _num_is_int(y) && y / 2.0 != floor(y / 2.0)
+}
+
+// True for the inputs that C99 Annex F answers by a rule instead of by computation: y is +-0, x is 1, either is
+// NaN, y is infinite, x is +-0 or +-inf. _num_pow_special gives that answer.
+fn _num_pow_special_applies(x: Float, y: Float): Bool {
+    y == 0.0 || x == 1.0 || x != x || y != y || abs(y) == _num_inf() || x == 0.0 || abs(x) == _num_inf()
+}
+
+// pow(+-0, y) for a y that is not NaN and not 0: infinity for a negative y, zero otherwise, signed by oddness and the sign of x.
+fn _num_pow_zero(x: Float, y: Float): Float {
+    var z = 0.0;
+    if y < 0.0 {
+        z = _num_inf();
+    }
+    if _num_is_odd(y) && 1.0 / x < 0.0 {
+        return -z;
+    }
+    z
+}
+
+// pow(+-inf, y) for a y that is not NaN and not 0: infinity for a positive y, zero otherwise, negative for -inf and an odd y.
+fn _num_pow_inf_x(x: Float, y: Float): Float {
+    var z = 0.0;
+    if y > 0.0 {
+        z = _num_inf();
+    }
+    if x < 0.0 && _num_is_odd(y) {
+        return -z;
+    }
+    z
+}
+
+fn _num_pow_special(x: Float, y: Float): Float {
+    if y == 0.0 || x == 1.0 {
+        return 1.0;
+    }
+    if x != x || y != y {
+        return _num_nan();
+    }
+    if abs(y) == _num_inf() {
+        if x == -1.0 {
+            return 1.0;
+        }
+        if (abs(x) < 1.0) == (y > 0.0) {
+            return 0.0;
+        }
+        return _num_inf();
+    }
+    if x == 0.0 {
+        return _num_pow_zero(x, y);
+    }
+    _num_pow_inf_x(x, y)
+}
+
+// core: id=std.num.num_pow cost=On alloc=no syscalls=0 hot=none tune=none
+fn num_pow(x: Float, y: Float): Float {
+    if _num_pow_special_applies(x, y) {
+        return _num_pow_special(x, y);
+    }
+    if x < 0.0 && !_num_is_int(y) {
+        return _num_nan();
+    }
+    if _num_is_int(y) && abs(y) <= 4.0e18 {
+        return num_powi(x, to_int(y));
+    }
+    let r = num_exp(y * num_ln(abs(x)));
+    if x < 0.0 && _num_is_odd(y) {
+        return -r;
+    }
+    r
+}
+
+// ---------- vectors: Vec[Float] helpers (nv_) ----------
+// A length mismatch gives NaN for a Float result, false for a Bool and -1 for an Int; an empty vector gives sum 0.0,
+// mean, variance, min and max NaN, argmax and argmin -1. A NaN inside makes min, max, argmax and argmin answer NaN or -1.
+// Sums add left to right (the same bits on every engine and host); nv_sum_kahan is a different function.
+
+// core: id=std.num.nv_sum cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_sum(v: borrow Vec[Float]): Float {
+    var s = 0.0;
+    var i = 0;
+    while i < vec_len(v) {
+        s = s + v[i];
+        i = i + 1;
+    }
+    s
+}
+
+// Kahan compensated sum, left to right.
+// core: id=std.num.nv_sum_kahan cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_sum_kahan(v: borrow Vec[Float]): Float {
+    var s = 0.0;
+    var c = 0.0;
+    var i = 0;
+    while i < vec_len(v) {
+        let y = v[i] - c;
+        let t = s + y;
+        c = (t - s) - y;
+        s = t;
+        i = i + 1;
+    }
+    s
+}
+
+// core: id=std.num.nv_mean cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_mean(v: borrow Vec[Float]): Float {
+    if vec_len(v) == 0 {
+        return _num_nan();
+    }
+    nv_sum(v) / float(vec_len(v))
+}
+
+// Population variance by two passes (mean first, then the mean of the squared deviations).
+// core: id=std.num.nv_var cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_var(v: borrow Vec[Float]): Float {
+    if vec_len(v) == 0 {
+        return _num_nan();
+    }
+    let mu = nv_mean(v);
+    var s = 0.0;
+    var i = 0;
+    while i < vec_len(v) {
+        let d = v[i] - mu;
+        s = s + d * d;
+        i = i + 1;
+    }
+    s / float(vec_len(v))
+}
+
+// core: id=std.num.nv_dot cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_dot(a: borrow Vec[Float], b: borrow Vec[Float]): Float {
+    if vec_len(a) != vec_len(b) {
+        return _num_nan();
+    }
+    var s = 0.0;
+    var i = 0;
+    while i < vec_len(a) {
+        s = s + a[i] * b[i];
+        i = i + 1;
+    }
+    s
+}
+
+// Euclidean norm: sqrt of the sum of squares (overflows to inf above about 1e154 per element, no rescaling).
+// core: id=std.num.nv_norm cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_norm(v: borrow Vec[Float]): Float {
+    sqrt(nv_dot(v, v))
+}
+
+// core: id=std.num.nv_scale cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_scale(v: var Vec[Float], k: Float) {
+    var i = 0;
+    while i < vec_len(v) {
+        v[i] = v[i] * k;
+        i = i + 1;
+    }
+}
+
+// y = y + a * x, element by element; false (and y unchanged) when the lengths differ.
+// core: id=std.num.nv_add_scaled cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_add_scaled(y: var Vec[Float], a: Float, x: borrow Vec[Float]): Bool {
+    if vec_len(y) != vec_len(x) {
+        return false;
+    }
+    var i = 0;
+    while i < vec_len(y) {
+        y[i] = y[i] + a * x[i];
+        i = i + 1;
+    }
+    true
+}
+
+// Index of the first largest element; -1 for an empty vector or a NaN inside.
+// core: id=std.num.nv_argmax cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_argmax(v: borrow Vec[Float]): Int {
+    var best = -1;
+    var i = 0;
+    while i < vec_len(v) {
+        if v[i] != v[i] {
+            return -1;
+        }
+        if best < 0 || v[i] > v[best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    best
+}
+
+// Index of the first smallest element; -1 for an empty vector or a NaN inside.
+// core: id=std.num.nv_argmin cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_argmin(v: borrow Vec[Float]): Int {
+    var best = -1;
+    var i = 0;
+    while i < vec_len(v) {
+        if v[i] != v[i] {
+            return -1;
+        }
+        if best < 0 || v[i] < v[best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    best
+}
+
+// core: id=std.num.nv_max cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_max(v: borrow Vec[Float]): Float {
+    let i = nv_argmax(v);
+    if i < 0 {
+        return _num_nan();
+    }
+    v[i]
+}
+
+// core: id=std.num.nv_min cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_min(v: borrow Vec[Float]): Float {
+    let i = nv_argmin(v);
+    if i < 0 {
+        return _num_nan();
+    }
+    v[i]
+}
+
+// Softmax in place: the maximum is subtracted first, so a large input gives no NaN. An empty vector is left alone;
+// a NaN or an infinity inside makes every element NaN.
+// core: id=std.num.nv_softmax cost=On alloc=no syscalls=0 hot=none tune=none
+fn nv_softmax(v: var Vec[Float]) {
+    let m = nv_max(v);
+    var s = 0.0;
+    var i = 0;
+    while i < vec_len(v) {
+        v[i] = num_exp(v[i] - m);
+        s = s + v[i];
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(v) {
+        v[i] = v[i] / s;
+        i = i + 1;
+    }
+}
+
+// out = m * x for a row-major matrix m of rows * cols elements; out is cleared and gets `rows` elements.
+// false, and nothing changed, when rows or cols is negative, rows > 0 with cols == 0 (the length of m cannot bound rows), rows * cols is
+// not the length of m, or x does not have cols elements.
+// core: id=std.num.nv_matvec cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn nv_matvec(m: borrow Vec[Float], rows: Int, cols: Int, x: borrow Vec[Float], out: var Vec[Float]): Bool {
+    if rows < 0 || cols < 0 || vec_len(x) != cols {
+        return false;
+    }
+    if rows == 0 && vec_len(m) != 0 {
+        return false;
+    }
+    if rows > 0 && cols == 0 {
+        return false;
+    }
+    if rows > 0 && (vec_len(m) % rows != 0 || vec_len(m) / rows != cols) {
+        return false;
+    }
+    vec_clear(out);
+    var r = 0;
+    while r < rows {
+        var s = 0.0;
+        var j = 0;
+        while j < cols {
+            s = s + m[r * cols + j] * x[j];
+            j = j + 1;
+        }
+        vec_push(out, s);
+        r = r + 1;
+    }
+    true
+}

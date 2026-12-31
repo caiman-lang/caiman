@@ -1,0 +1,129 @@
+// RT3-12: `se_new_keyed(cfg, key)` stores universal hash secrets `(a1, a2, b)` in plaintext in
+// `st` header slots `29..31` (offsets `232..256`), which `ss_snapshot` writes verbatim at bytes
+// `320..344` of mode-`0644` `snapshot.0`; AND `ss_cfg_digest` omits slots `29..31`, so `ss_recover`
+// into a freshly keyed `st` silently overwrites slots `29..31` with `(0, 0, 0)` from an unkeyed snapshot.
+// Pass arg(0) == "keep" to inspect snapshot.0 POSIX file mode before shell cleanup; default cleans up all files.
+import std.streamstore;
+import std.stream;
+import std.data;
+import std.io;
+
+fn cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 16, sweep_every: 16, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5, cooldown_ms: 60000 }
+}
+
+fn write_file(path: Str, b: borrow Bytes) with Disk {
+    match file_create(path) {
+        Ok(f) => {
+            discard file_append(f, b, 0, bytes_len(b));
+            discard f.close();
+        },
+        Err(_) => {},
+    }
+}
+
+fn read_all(path: Str): Bytes with Disk {
+    match io_file_size_path(path) {
+        Ok(n) => if n <= 0 { bytes_new(0) } else {
+            match io_file_read_path(path, n) { Ok(b) => b, Err(_) => bytes_new(0) }
+        },
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn clean_ss(d: borrow SsDir) with Disk {
+    discard file_unlink(d.slot0);
+    discard file_unlink(d.slot1);
+    discard file_unlink(d.sink);
+}
+
+pub fn main() with Disk {
+    let c = cfg();
+    let secret = SeKey { a1: 123456789, a2: 987654321, b: 55555555 };
+    discard dir_create("/tmp/tw9_w2_scratch");
+    let in_path = "/tmp/tw9_w2_scratch/ss_rt3_12_in.dat";
+    let in_bytes = bytes_from_str("event-stream-input-v1");
+    write_file(in_path, in_bytes);
+    let chk = ss_input_check(in_bytes, bytes_len(in_bytes));
+    let rule_d = ss_rule_digest(c);
+
+    // 1. Keyed snapshot writes plaintext `(a1, a2, b)` verbatim at bytes 320..344 of snapshot.0:
+    let d1 = ss_dir("/tmp/tw9_w2_scratch/ss_rt3_12_keyed");
+    discard dir_create(d1.dir);
+    clean_ss(d1);
+
+    let st_keyed = se_new_keyed(c, secret);
+    let cfg_d_keyed = ss_cfg_digest(st_keyed);
+    var ctl1 = ss_ctl_new();
+    var frame1 = bytes_with_cap(bytes_len(st_keyed) + 128);
+    var snap1_ok = false;
+    match ss_sink_open(d1) {
+        Ok(f1) => {
+            match ss_snapshot(d1, f1, ctl1, frame1, st_keyed, 0, bytes_len(in_bytes), chk, cfg_d_keyed, rule_d) {
+                Ok(_) => { snap1_ok = true; },
+                Err(_) => {},
+            }
+            discard f1.close();
+        },
+        Err(_) => {},
+    }
+    let disk_snap = read_all(d1.slot0);
+    let disk_a1 = if bytes_len(disk_snap) >= 344 { bytes_get_be(disk_snap, 320, 8) } else { 0 - 1 };
+    let disk_a2 = if bytes_len(disk_snap) >= 344 { bytes_get_be(disk_snap, 328, 8) } else { 0 - 1 };
+    let disk_b  = if bytes_len(disk_snap) >= 344 { bytes_get_be(disk_snap, 336, 8) } else { 0 - 1 };
+    let leaked_plaintext = snap1_ok && disk_a1 == 123456789 && disk_a2 == 987654321 && disk_b == 55555555;
+    print("snap0_bytes_320_344", disk_a1, disk_a2, disk_b, "leaked_plaintext", leaked_plaintext);
+
+    // 2. Unkeyed snapshot recovered into a freshly keyed `st` silently overwrites slots 29..31 to (0, 0, 0):
+    let d2 = ss_dir("/tmp/tw9_w2_scratch/ss_rt3_12_unkeyed");
+    discard dir_create(d2.dir);
+    clean_ss(d2);
+
+    let st_unkeyed = se_new(c);
+    let cfg_d_unkeyed = ss_cfg_digest(st_unkeyed);
+    var ctl2 = ss_ctl_new();
+    var frame2 = bytes_with_cap(bytes_len(st_unkeyed) + 128);
+    match ss_sink_open(d2) {
+        Ok(f2) => {
+            discard ss_snapshot(d2, f2, ctl2, frame2, st_unkeyed, 0, bytes_len(in_bytes), chk, cfg_d_unkeyed, rule_d);
+            discard f2.close();
+        },
+        Err(_) => {},
+    }
+
+    // Operator restarts service with `se_new_keyed(c, secret)`:
+    var st_restart = se_new_keyed(c, secret);
+    let before_a1 = bytes_get_be(st_restart, 232, 8);
+    let cfg_d_restart = ss_cfg_digest(st_restart);
+    var tail = bytes_with_cap(800);
+    var ctl_rec = ss_ctl_new();
+    var rec_succeeded = false;
+    match ss_sink_open(d2) {
+        Ok(f2r) => {
+            match ss_recover(d2, f2r, in_path, cfg_d_restart, rule_d, st_restart, tail, ctl_rec) {
+                Ok(r) => { rec_succeeded = !r.cold && r.slot == 1; },
+                Err(_) => {},
+            }
+            discard f2r.close();
+        },
+        Err(_) => {},
+    }
+    let after_a1 = bytes_get_be(st_restart, 232, 8);
+    let after_a2 = bytes_get_be(st_restart, 240, 8);
+    let after_b  = bytes_get_be(st_restart, 248, 8);
+    let downgraded = cfg_d_keyed == cfg_d_unkeyed && before_a1 == 123456789 && rec_succeeded && after_a1 == 0 && after_a2 == 0 && after_b == 0;
+    print("cfg_digest_equal", cfg_d_keyed == cfg_d_unkeyed, "before_a1", before_a1, "rec_ok", rec_succeeded, "after_slots_29_31", after_a1, after_a2, after_b, "downgraded", downgraded);
+
+    if arg(0) != "keep" {
+        clean_ss(d1);
+        clean_ss(d2);
+        discard file_unlink(in_path);
+    }
+
+    let ok = leaked_plaintext && downgraded;
+    print("RT3_12_CONFIRMED", ok);
+    if !ok {
+        exit(1);
+    }
+}

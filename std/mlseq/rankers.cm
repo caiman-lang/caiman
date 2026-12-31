@@ -1,0 +1,372 @@
+// std/mlseq/rankers.cm: Pure-Caiman MLP2, Wide-and-Deep residual, and O(k*d) Order-2 Factorization Machine rankers.
+import std.num;
+import viterbi;
+
+static MLSEQ_LINK_IDENTITY: Int = 0;
+static MLSEQ_LINK_SIGMOID: Int = 1;
+static MLSEQ_LINK_SOFTMAX: Int = 2;
+static MLSEQ_FM2_MAX_K: Int = 16;
+
+struct Mlp2Spec {
+    d_in: Int,
+    d_hidden: Int,
+    d_out: Int,
+    link: Int,
+}
+
+struct WideDeepSpec {
+    d_in: Int,
+    d_out: Int,
+    link: Int,
+}
+
+struct Fm2Cfg {
+    w0: Float,
+    k: Int,
+    link: Int,
+}
+
+fn _rk_is_finite(x: Float): Bool {
+    x - x == 0.0
+}
+
+fn _rk_all_finite(v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if !_rk_is_finite(v[i]) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _rk_check_link(link: Int, d_out: Int): Result[MlSeqError, Int] {
+    if link == MLSEQ_LINK_IDENTITY { return Ok(0); }
+    if link == MLSEQ_LINK_SIGMOID {
+        if d_out != 1 { return Err(MlSeqError::ShapeMismatch); }
+        return Ok(1);
+    }
+    if link == MLSEQ_LINK_SOFTMAX {
+        if d_out < 2 { return Err(MlSeqError::ShapeMismatch); }
+        return Ok(2);
+    }
+    Err(MlSeqError::InvalidParam)
+}
+
+fn _rk_apply_link(link: Int, out: var Vec[Float]): Result[MlSeqError, Int] {
+    if !_rk_all_finite(out) {
+        vec_clear(out);
+        return Err(MlSeqError::NonFinite);
+    }
+    if link == MLSEQ_LINK_SIGMOID {
+        out[0] = num_sigmoid(out[0]);
+    } else if link == MLSEQ_LINK_SOFTMAX {
+        nv_softmax(out);
+        if !_rk_all_finite(out) {
+            vec_clear(out);
+            return Err(MlSeqError::NonFinite);
+        }
+    }
+    Ok(vec_len(out))
+}
+
+fn _rk_safe_mul(a: Int, b: Int): Result[MlSeqError, Int] {
+    if a < 0 || b < 0 { return Err(MlSeqError::InvalidParam); }
+    if a == 0 || b == 0 { return Ok(0); }
+    if a > 9223372036854775807 / b { return Err(MlSeqError::Overflow); }
+    Ok(a * b)
+}
+
+fn _rk_safe_add(a: Int, b: Int): Result[MlSeqError, Int] {
+    if b > 0 && a > 9223372036854775807 - b { return Err(MlSeqError::Overflow); }
+    Ok(a + b)
+}
+
+/// Validates Mlp2Spec and returns the expected total length of packed params [W1, b1, W2, b2].
+pub fn mlseq_mlp2_param_len(spec: Mlp2Spec): Result[MlSeqError, Int] {
+    if spec.d_in <= 0 || spec.d_hidden <= 0 || spec.d_out <= 0 {
+        return Err(MlSeqError::EmptyInput);
+    }
+    discard _rk_check_link(spec.link, spec.d_out)?;
+    let n_w1 = _rk_safe_mul(spec.d_hidden, spec.d_in)?;
+    let n_w2 = _rk_safe_mul(spec.d_out, spec.d_hidden)?;
+    let s1 = _rk_safe_add(n_w1, spec.d_hidden)?;
+    let s2 = _rk_safe_add(s1, n_w2)?;
+    _rk_safe_add(s2, spec.d_out)
+}
+
+fn _rk_push_all(dst: var Vec[Float], src: borrow Vec[Float]) {
+    var i = 0;
+    while i < vec_len(src) {
+        vec_push(dst, src[i]);
+        i = i + 1;
+    }
+}
+
+/// Packs separate W1, b1, W2, b2 buffers into a single contiguous parameter vector [W1, b1, W2, b2].
+pub fn mlseq_mlp2_pack(w1: borrow Vec[Float], b1: borrow Vec[Float], w2: borrow Vec[Float], b2: borrow Vec[Float], params_out: var Vec[Float]): Result[MlSeqError, Int] {
+    let dh = vec_len(b1);
+    let dout = vec_len(b2);
+    if dh == 0 || dout == 0 || vec_len(w1) == 0 {
+        return Err(MlSeqError::EmptyInput);
+    }
+    if vec_len(w1) % dh != 0 || vec_len(w2) % dout != 0 || vec_len(w2) / dout != dh {
+        return Err(MlSeqError::ShapeMismatch);
+    }
+    if !_rk_all_finite(w1) || !_rk_all_finite(b1) || !_rk_all_finite(w2) || !_rk_all_finite(b2) {
+        return Err(MlSeqError::NonFinite);
+    }
+    vec_clear(params_out);
+    _rk_push_all(params_out, w1);
+    _rk_push_all(params_out, b1);
+    _rk_push_all(params_out, w2);
+    _rk_push_all(params_out, b2);
+    Ok(vec_len(params_out))
+}
+
+fn _rk_mlp2_layer1(spec: Mlp2Spec, params: borrow Vec[Float], x: borrow Vec[Float], ws_hidden: var Vec[Float]): Result[MlSeqError, Int] {
+    let b1_off = spec.d_hidden * spec.d_in;
+    vec_clear(ws_hidden);
+    var h = 0;
+    while h < spec.d_hidden {
+        var z = params[b1_off + h];
+        var j = 0;
+        while j < spec.d_in {
+            z = z + params[h * spec.d_in + j] * x[j];
+            j = j + 1;
+        }
+        if !_rk_is_finite(z) { return Err(MlSeqError::NonFinite); }
+        vec_push(ws_hidden, if z > 0.0 { z } else { 0.0 });
+        h = h + 1;
+    }
+    Ok(0)
+}
+
+fn _rk_mlp2_layer2(spec: Mlp2Spec, params: borrow Vec[Float], ws_hidden: borrow Vec[Float], out: var Vec[Float]): Result[MlSeqError, Int] {
+    let w2_off = spec.d_hidden * spec.d_in + spec.d_hidden;
+    let b2_off = w2_off + spec.d_out * spec.d_hidden;
+    vec_clear(out);
+    var o = 0;
+    while o < spec.d_out {
+        var s = params[b2_off + o];
+        var h = 0;
+        while h < spec.d_hidden {
+            s = s + params[w2_off + o * spec.d_hidden + h] * ws_hidden[h];
+            h = h + 1;
+        }
+        if !_rk_is_finite(s) {
+            vec_clear(out);
+            return Err(MlSeqError::NonFinite);
+        }
+        vec_push(out, s);
+        o = o + 1;
+    }
+    Ok(0)
+}
+
+/// Evaluates 2-layer ReLU MLP (W2 * ReLU(W1 * x + b1) + b2) + optional link into out, with zero post-warmup allocations.
+pub fn mlseq_mlp2_score(spec: Mlp2Spec, params: borrow Vec[Float], x: borrow Vec[Float], ws_hidden: var Vec[Float], out: var Vec[Float]): Result[MlSeqError, Int] {
+    vec_clear(out);
+    let plen = mlseq_mlp2_param_len(spec)?;
+    if vec_len(x) != spec.d_in || vec_len(params) != plen {
+        return Err(MlSeqError::ShapeMismatch);
+    }
+    if !_rk_all_finite(x) || !_rk_all_finite(params) {
+        return Err(MlSeqError::NonFinite);
+    }
+    _rk_mlp2_layer1(spec, params, x, ws_hidden)?;
+    _rk_mlp2_layer2(spec, params, ws_hidden, out)?;
+    _rk_apply_link(spec.link, out)
+}
+
+/// Evaluates Wide-and-Deep residual (wide_w * x + wide_b + deep_out) + optional link into out, with zero post-warmup allocations.
+pub fn mlseq_widedeep_score(spec: WideDeepSpec, wide_params: borrow Vec[Float], x: borrow Vec[Float], deep_out: borrow Vec[Float], out: var Vec[Float]): Result[MlSeqError, Int] {
+    vec_clear(out);
+    if spec.d_in <= 0 || spec.d_out <= 0 { return Err(MlSeqError::EmptyInput); }
+    discard _rk_check_link(spec.link, spec.d_out)?;
+    let n_w = _rk_safe_mul(spec.d_out, spec.d_in)?;
+    let need = _rk_safe_add(n_w, spec.d_out)?;
+    if vec_len(x) != spec.d_in || vec_len(deep_out) != spec.d_out || vec_len(wide_params) != need {
+        return Err(MlSeqError::ShapeMismatch);
+    }
+    if !_rk_all_finite(x) || !_rk_all_finite(deep_out) || !_rk_all_finite(wide_params) {
+        return Err(MlSeqError::NonFinite);
+    }
+    vec_clear(out);
+    var o = 0;
+    while o < spec.d_out {
+        var s = wide_params[n_w + o];
+        var j = 0;
+        while j < spec.d_in {
+            s = s + wide_params[o * spec.d_in + j] * x[j];
+            j = j + 1;
+        }
+        vec_push(out, s + deep_out[o]);
+        o = o + 1;
+    }
+    _rk_apply_link(spec.link, out)
+}
+
+/// Scalar Wide-and-Deep residual (wide_w * x + wide_b + deep_out) with optional sigmoid link (zero allocations).
+pub fn mlseq_widedeep_scalar(wide_w: borrow Vec[Float], wide_b: Float, x: borrow Vec[Float], deep_out: Float, link: Int): Result[MlSeqError, Float] {
+    if vec_len(x) == 0 { return Err(MlSeqError::EmptyInput); }
+    if vec_len(wide_w) != vec_len(x) { return Err(MlSeqError::ShapeMismatch); }
+    if link != MLSEQ_LINK_IDENTITY && link != MLSEQ_LINK_SIGMOID { return Err(MlSeqError::InvalidParam); }
+    if !_rk_is_finite(wide_b) || !_rk_is_finite(deep_out) || !_rk_all_finite(wide_w) || !_rk_all_finite(x) {
+        return Err(MlSeqError::NonFinite);
+    }
+    var s = wide_b;
+    var j = 0;
+    while j < vec_len(x) {
+        s = s + wide_w[j] * x[j];
+        j = j + 1;
+    }
+    let total = s + deep_out;
+    if !_rk_is_finite(total) { return Err(MlSeqError::NonFinite); }
+    if link == MLSEQ_LINK_SIGMOID { return Ok(num_sigmoid(total)); }
+    Ok(total)
+}
+
+fn _rk_fm2_validate(cfg: Fm2Cfg, w: borrow Vec[Float], v: borrow Vec[Float], x: borrow Vec[Float]): Result[MlSeqError, Int] {
+    let d = vec_len(x);
+    if d == 0 { return Err(MlSeqError::EmptyInput); }
+    if cfg.k < 0 || cfg.k > MLSEQ_FM2_MAX_K { return Err(MlSeqError::InvalidParam); }
+    if cfg.link != MLSEQ_LINK_IDENTITY && cfg.link != MLSEQ_LINK_SIGMOID { return Err(MlSeqError::InvalidParam); }
+    if vec_len(w) != d { return Err(MlSeqError::ShapeMismatch); }
+    if cfg.k == 0 && vec_len(v) != 0 { return Err(MlSeqError::ShapeMismatch); }
+    if cfg.k > 0 && (vec_len(v) % cfg.k != 0 || vec_len(v) / cfg.k != d) { return Err(MlSeqError::ShapeMismatch); }
+    if !_rk_is_finite(cfg.w0) || !_rk_all_finite(x) || !_rk_all_finite(w) || !_rk_all_finite(v) {
+        return Err(MlSeqError::NonFinite);
+    }
+    Ok(d)
+}
+
+/// Evaluates Order-2 Factorization Machine in O(k * d) time (k <= 16) using caller workspace ws (2 * k floats).
+pub fn mlseq_fm2_score(cfg: Fm2Cfg, w: borrow Vec[Float], v: borrow Vec[Float], x: borrow Vec[Float], ws: var Vec[Float]): Result[MlSeqError, Float] {
+    let d = _rk_fm2_validate(cfg, w, v, x)?;
+    let k = cfg.k;
+    vec_clear(ws);
+    var f = 0;
+    while f < 2 * k {
+        vec_push(ws, 0.0);
+        f = f + 1;
+    }
+    var lin = cfg.w0;
+    var i = 0;
+    while i < d {
+        let xi = x[i];
+        lin = lin + w[i] * xi;
+        f = 0;
+        while f < k {
+            let p = v[i * k + f] * xi;
+            ws[f] = ws[f] + p;
+            ws[k + f] = ws[k + f] + p * p;
+            f = f + 1;
+        }
+        i = i + 1;
+    }
+    var pair_sum = 0.0;
+    f = 0;
+    while f < k {
+        let s1 = ws[f];
+        pair_sum = pair_sum + (s1 * s1 - ws[k + f]);
+        f = f + 1;
+    }
+    let raw = lin + 0.5 * pair_sum;
+    if !_rk_is_finite(raw) { return Err(MlSeqError::NonFinite); }
+    if cfg.link == MLSEQ_LINK_SIGMOID { return Ok(num_sigmoid(raw)); }
+    Ok(raw)
+}
+
+fn _rk_bench_mlp2(iters: Int): Int {
+    let spec = Mlp2Spec { d_in: 4, d_hidden: 3, d_out: 2, link: MLSEQ_LINK_SOFTMAX };
+    let params: Vec[Float] = [
+        0.5, -0.25, 0.125, 0.75, -0.5, 0.5, 0.25, -0.125, 0.25, 0.75, -0.5, 0.5,
+        0.1, -0.2, 0.3,
+        0.5, -0.25, 0.75, -0.5, 0.5, 0.25,
+        0.05, -0.05
+    ];
+    let x: Vec[Float] = [1.0, -0.5, 0.25, 2.0];
+    var ws_h: Vec[Float] = [];
+    var out: Vec[Float] = [];
+    var i = 0;
+    var ok = 0;
+    while i < iters {
+        if mlseq_mlp2_score(spec, params, x, ws_h, out) is Ok(_) { ok = ok + 1; }
+        i = i + 1;
+    }
+    ok
+}
+
+fn _rk_bench_fm2(iters: Int): Int {
+    let cfg = Fm2Cfg { w0: 0.25, k: 2, link: MLSEQ_LINK_SIGMOID };
+    let w: Vec[Float] = [0.5, -0.25, 1.0, 0.125];
+    let v: Vec[Float] = [0.2, -0.4, 0.5, 0.1, -0.3, 0.6, 0.4, -0.2];
+    let x: Vec[Float] = [1.0, 2.0, -1.0, 0.5];
+    var ws: Vec[Float] = [];
+    var i = 0;
+    var ok = 0;
+    while i < iters {
+        if mlseq_fm2_score(cfg, w, v, x, ws) is Ok(_) { ok = ok + 1; }
+        i = i + 1;
+    }
+    ok
+}
+
+bench _rk_bench_mlp2 { (100) => 100; (1000) => 1000; }
+bench _rk_bench_fm2 { (100) => 100; (1000) => 1000; }
+
+test "mlp2 and widedeep exact evaluation and error paths" {
+    let w1: Vec[Float] = [1.0, -2.0, -1.0, -1.0];
+    let b1: Vec[Float] = [0.5, 0.25];
+    let w2: Vec[Float] = [2.0, -1.5];
+    let b2: Vec[Float] = [0.125];
+    var params: Vec[Float] = [];
+    check mlseq_mlp2_pack(w1, b1, w2, b2, params) == Ok(9);
+
+    let spec = Mlp2Spec { d_in: 2, d_hidden: 2, d_out: 1, link: MLSEQ_LINK_IDENTITY };
+    let x: Vec[Float] = [1.5, 0.25];
+    var ws_h: Vec[Float] = [];
+    var out: Vec[Float] = [];
+    check mlseq_mlp2_score(spec, params, x, ws_h, out) == Ok(1);
+    // h0 = relu((0.5 + 1.0*1.5) + (-2.0)*0.25) = relu(1.5) = 1.5
+    // h1 = relu((0.25 + (-1.0)*1.5) + (-1.0)*0.25) = relu(-1.5) = 0.0
+    // out0 = (0.125 + 2.0*1.5) + (-1.5)*0.0 = 3.125
+    check out[0] == 3.125;
+
+    let wd_spec = WideDeepSpec { d_in: 2, d_out: 1, link: MLSEQ_LINK_IDENTITY };
+    let wide_p: Vec[Float] = [0.5, -1.0, 0.25];
+    let deep: Vec[Float] = [3.125];
+    var wd_out: Vec[Float] = [];
+    check mlseq_widedeep_score(wd_spec, wide_p, x, deep, wd_out) == Ok(1);
+    // wide = (0.25 + 0.5*1.5) + (-1.0)*0.25 = 0.75; total = 0.75 + 3.125 = 3.875
+    check wd_out[0] == 3.875;
+
+    let wide_w: Vec[Float] = [0.5, -1.0];
+    check mlseq_widedeep_scalar(wide_w, 0.25, x, 3.125, MLSEQ_LINK_IDENTITY) == Ok(3.875);
+
+    let bad_x: Vec[Float] = [1.0, 0.0 / 0.0];
+    check mlseq_mlp2_score(spec, params, bad_x, ws_h, out) is Err(NonFinite);
+    let short_x: Vec[Float] = [1.0];
+    check mlseq_mlp2_score(spec, params, short_x, ws_h, out) is Err(ShapeMismatch);
+}
+
+test "fm2 matches naive pairwise sum and validates k <= 16" {
+    let cfg = Fm2Cfg { w0: 0.5, k: 2, link: MLSEQ_LINK_IDENTITY };
+    let w: Vec[Float] = [1.0, -0.5, 0.25];
+    let v: Vec[Float] = [0.5, -0.25, 1.0, 0.5, -0.5, 0.75];
+    let x: Vec[Float] = [2.0, -1.0, 0.5];
+    var ws: Vec[Float] = [];
+    let got = mlseq_fm2_score(cfg, w, v, x, ws);
+    // lin = ((0.5 + 1.0*2.0) + (-0.5)*(-1.0)) + 0.25*0.5 = 3.125
+    // pair_01 = (0.5*1.0 + (-0.25)*0.5) * (2.0 * -1.0) = (0.5 - 0.125) * -2.0 = -0.75
+    // pair_02 = (0.5*-0.5 + (-0.25)*0.75) * (2.0 * 0.5) = (-0.25 - 0.1875) * 1.0 = -0.4375
+    // pair_12 = (1.0*-0.5 + 0.5*0.75) * (-1.0 * 0.5) = (-0.5 + 0.375) * -0.5 = 0.0625
+    // sum = -1.125 -> total = 2.0
+    check got == Ok(2.0);
+
+    let bad_k = Fm2Cfg { w0: 0.0, k: 17, link: MLSEQ_LINK_IDENTITY };
+    let empty_v: Vec[Float] = [];
+    check mlseq_fm2_score(bad_k, w, empty_v, x, ws) is Err(InvalidParam);
+    let empty_x: Vec[Float] = [];
+    check mlseq_fm2_score(cfg, w, v, empty_x, ws) is Err(EmptyInput);
+}

@@ -1,0 +1,402 @@
+// std/mljson/decode.cm: Pure JSON schema decoding and validation for caiman-mljson/1.
+import std.data;
+import std.jsonstream;
+import std.jsondecode;
+import std.mlscore;
+
+// Error codes matching MlJsonError:
+// 0 Ok, 1 BadHash, 2 SizeLimit, 3 JsonSyntax, 4 JsonSchema, 5 BadDimension, 6 InvalidNumber, 7 UnsupportedKind
+
+fn _mj_max_bytes(): Int {
+    16384
+}
+
+fn _mj_hex_nibble(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    -1
+}
+
+// Parses 64 lowercase hex bytes into 32 raw bytes; returns empty Bytes on invalid input.
+pub fn mlj_hex32(hex: borrow Bytes): Bytes {
+    if bytes_len(hex) != 64 {
+        return bytes_new(0);
+    }
+    var out = bytes_with_cap(32);
+    var i = 0;
+    while i < 64 {
+        let hi = _mj_hex_nibble(widen(bytes_get(hex, i)));
+        let lo = _mj_hex_nibble(widen(bytes_get(hex, i + 1)));
+        if hi < 0 || lo < 0 {
+            return bytes_new(0);
+        }
+        bytes_push_be(out, 1, hi * 16 + lo);
+        i = i + 2;
+    }
+    out
+}
+
+fn _mj_skip_val(r: var Bytes, v: Int): Int {
+    if v != 1 && v != 3 {
+        return 0;
+    }
+    let d0 = jsr_depth(r) - 1;
+    while jsr_depth(r) > d0 {
+        if jsr_next(r) < 0 {
+            return 3;
+        }
+    }
+    0
+}
+
+fn _mj_check_sha_span(raw: borrow Bytes, end_off: Int, span_out: var Vec[Int]): Int {
+    if end_off < 66 || end_off > bytes_len(raw) {
+        return 1;
+    }
+    if widen(bytes_get(raw, end_off - 66)) != 34 || widen(bytes_get(raw, end_off - 1)) != 34 {
+        return 1;
+    }
+    let start = end_off - 65;
+    var i = 0;
+    while i < 64 {
+        if _mj_hex_nibble(widen(bytes_get(raw, start + i))) < 0 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    vec_clear(span_out);
+    vec_push(span_out, start);
+    vec_push(span_out, 64);
+    0
+}
+
+fn _mj_sha_step(r: var Bytes, raw: borrow Bytes, key: var Bytes, span_out: var Vec[Int]): Int {
+    bytes_clear(key);
+    if !jsr_str_into(r, key) {
+        return 3;
+    }
+    let v = jsr_next(r);
+    if v < 0 {
+        return 3;
+    }
+    if bytes_len(key) == 6 && bytes_eq(key, 0, bytes_from_str("sha256"), 0, 6) {
+        if v != 6 {
+            return 1;
+        }
+        return _mj_check_sha_span(raw, jsr_offset(r), span_out);
+    }
+    let sk = _mj_skip_val(r, v);
+    if sk != 0 {
+        return sk;
+    }
+    99
+}
+
+fn _mj_sha_loop(r: var Bytes, raw: borrow Bytes, span_out: var Vec[Int]): Int {
+    var key = bytes_with_cap(64);
+    var found = false;
+    while true {
+        let ev = jsr_next(r);
+        if ev == 2 {
+            return if found { 0 } else { 1 };
+        }
+        if ev != 5 {
+            return 3;
+        }
+        let rc = _mj_sha_step(r, raw, key, span_out);
+        if rc == 0 {
+            if found { return 4; }
+            found = true;
+        } else if rc != 99 {
+            return rc;
+        }
+    }
+    1
+}
+
+// Finds the raw 64-byte lowercase hex span of top-level "sha256" and stores [off, 64] in span_out.
+pub fn mlj_find_sha_span(raw: borrow Bytes, span_out: var Vec[Int]): Int {
+    let n = bytes_len(raw);
+    if n == 0 { return 3; }
+    if n >= _mj_max_bytes() { return 2; }
+    let w = if n < 64 { 64 } else { n };
+    var r = jsr_new(w, w, false);
+    discard jsr_feed(r, raw, 0, n);
+    jsr_end(r);
+    if jsr_next(r) != 1 { return 3; }
+    _mj_sha_loop(r, raw, span_out)
+}
+
+// Produces a masked copy of raw with the 64-byte sha256 value replaced by ASCII '0'.
+pub fn mlj_mask_sha(raw: borrow Bytes, start: Int, len: Int): Bytes {
+    let n = bytes_len(raw);
+    var out = bytes_with_cap(n);
+    bytes_push_copy(out, raw, 0, n);
+    var i = 0;
+    while i < len {
+        bytes_put_be(out, start + i, 1, 48);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn mlj_map_jd_err(o: borrow Bytes): Int {
+    let e = jd_err(o);
+    if e == 1 { return 3; }
+    if e == 5 { return 6; }
+    4
+}
+
+pub fn mlj_finite(x: Float): Bool {
+    x - x == 0.0
+}
+
+pub fn mlj_push_floats(o: borrow Bytes, f: Int, dst: var Vec[Float]): Int {
+    var cur = jd_arr_first(o, f);
+    while cur > 0 {
+        let v = jd_arr_cursor_float(o, f, cur);
+        if !mlj_finite(v) {
+            return 6;
+        }
+        vec_push(dst, v);
+        cur = jd_arr_next(o, f, cur);
+    }
+    0
+}
+
+fn _mj_link_code(s: Str, outputs: Int): Int {
+    if s == "identity" { return 0; }
+    if s == "sigmoid" {
+        return if outputs != 1 { -1 } else { 1 };
+    }
+    if s == "softmax" {
+        return if outputs < 2 { -1 } else { 2 };
+    }
+    -2
+}
+
+fn _mj_add_common(sc: var Bytes) {
+    discard jd_add_str(sc, -1, "schema", 0, 32);
+    discard jd_add_str(sc, -1, "kind", 0, 32);
+    discard jd_add_str(sc, -1, "sha256", 1, 64);
+}
+
+fn _mj_check_sha_opt(o: borrow Bytes, f_sha: Int): Int {
+    if !jd_has(o, f_sha) {
+        return 0;
+    }
+    let s = jd_get_str(o, f_sha);
+    let b = bytes_from_str(s);
+    if bytes_len(mlj_hex32(b)) != 32 {
+        return 1;
+    }
+    0
+}
+
+// Header decode: returns 0..4 for linear/trees/crf/fm/conformal, or negative error code (-err).
+pub fn mlj_decode_kind(raw: borrow Bytes): Int {
+    let n = bytes_len(raw);
+    if n == 0 { return -3; }
+    if n >= _mj_max_bytes() { return -2; }
+    var sc = jd_schema(3);
+    let f_schema = jd_add_str(sc, -1, "schema", 0, 32);
+    let f_kind = jd_add_str(sc, -1, "kind", 0, 32);
+    let f_sha = jd_add_str(sc, -1, "sha256", 1, 64);
+    let o = jd_decode(sc, raw, 0);
+    if !jd_ok(o) { return 0 - mlj_map_jd_err(o); }
+    if jd_get_str(o, f_schema) != "caiman-mljson/1" { return -4; }
+    let sha_ec = _mj_check_sha_opt(o, f_sha);
+    if sha_ec != 0 { return 0 - sha_ec; }
+    let k = jd_get_str(o, f_kind);
+    if k == "linear" { return 0; }
+    if k == "trees" { return 1; }
+    if k == "crf" { return 2; }
+    if k == "fm" { return 3; }
+    if k == "conformal" { return 4; }
+    -7
+}
+
+fn _mj_linear_schema(): Bytes {
+    var sc = jd_schema(10);
+    _mj_add_common(sc);
+    discard jd_add_int(sc, -1, "features", 0);
+    discard jd_add_int(sc, -1, "outputs", 0);
+    discard jd_add_str(sc, -1, "link", 0, 16);
+    discard jd_add_floats(sc, -1, "weights", 0, 4096);
+    discard jd_add_floats(sc, -1, "bias", 0, 256);
+    discard jd_add_floats(sc, -1, "center", 1, 4096);
+    discard jd_add_floats(sc, -1, "scale", 1, 4096);
+    sc
+}
+
+fn _mj_linear_opt(o: borrow Bytes, nf: Int, fl: var Vec[Float], hdr: var Vec[Int]): Int {
+    if jd_has(o, 8) {
+        if jd_arr_len(o, 8) != nf { return 5; }
+        hdr[6] = 1;
+        let rc = mlj_push_floats(o, 8, fl);
+        if rc != 0 { return rc; }
+    }
+    if jd_has(o, 9) {
+        if jd_arr_len(o, 9) != nf { return 5; }
+        hdr[7] = 1;
+        let before = vec_len(fl);
+        let rc = mlj_push_floats(o, 9, fl);
+        if rc != 0 { return rc; }
+        var i = 0;
+        while i < nf {
+            if fl[before + i] == 0.0 { return 6; }
+            i = i + 1;
+        }
+    }
+    0
+}
+
+pub fn mlj_decode_linear(raw: borrow Bytes, hdr: var Vec[Int], fl: var Vec[Float]): Int {
+    let sc = _mj_linear_schema();
+    let o = jd_decode(sc, raw, 1);
+    if !jd_ok(o) { return mlj_map_jd_err(o); }
+    let nf = jd_get_int(o, 3);
+    let k = jd_get_int(o, 4);
+    if nf < 0 || nf > 4096 || k < 1 || k > 256 { return 5; }
+    let lc = _mj_link_code(jd_get_str(o, 5), k);
+    if lc == -2 { return 7; }
+    if lc == -1 { return 5; }
+    if jd_arr_len(o, 6) != nf * k || jd_arr_len(o, 7) != k { return 5; }
+    vec_clear(hdr);
+    vec_clear(fl);
+    let init_hdr: Vec[Int] = [0, nf, k, lc, 0, 0, 0, 0];
+    var i = 0;
+    while i < 8 { vec_push(hdr, init_hdr[i]); i = i + 1; }
+    let rc1 = mlj_push_floats(o, 6, fl);
+    if rc1 != 0 { return rc1; }
+    let rc2 = mlj_push_floats(o, 7, fl);
+    if rc2 != 0 { return rc2; }
+    _mj_linear_opt(o, nf, fl, hdr)
+}
+
+fn _mj_trees_schema(): Bytes {
+    var sc = jd_schema(19);
+    _mj_add_common(sc);
+    discard jd_add_int(sc, -1, "features", 0);
+    discard jd_add_int(sc, -1, "outputs", 0);
+    discard jd_add_str(sc, -1, "link", 0, 16);
+    discard jd_add_str(sc, -1, "compare", 1, 16);
+    discard jd_add_floats(sc, -1, "base", 0, 256);
+    let ft = jd_add_objs(sc, -1, "trees", 0, 1024);
+    discard jd_add_int(sc, ft, "output", 0);
+    discard jd_add_int(sc, ft, "nodes", 0);
+    let fn_id = jd_add_objs(sc, -1, "nodes", 0, 2048);
+    discard jd_add_bool(sc, fn_id, "leaf", 0);
+    discard jd_add_float(sc, fn_id, "val", 0);
+    discard jd_add_int(sc, fn_id, "feature", 1);
+    discard jd_add_str(sc, fn_id, "op", 1, 16);
+    discard jd_add_int(sc, fn_id, "left", 1);
+    discard jd_add_int(sc, fn_id, "right", 1);
+    discard jd_add_str(sc, fn_id, "miss", 1, 16);
+    sc
+}
+
+fn _mj_read_node(es: borrow Bytes, local_i: Int, params: borrow Vec[Int], nodes: var Vec[Int], nval: var Vec[Float]): Int {
+    let nf = params[0];
+    let ncnt = params[1];
+    let start = params[2];
+    let f32 = params[3] == 1;
+    let v = jd_get_float(es, 13);
+    if !mlj_finite(v) { return 6; }
+    if jd_get_bool(es, 12) {
+        vec_push(nodes, -1);
+        vec_push(nval, v);
+        return 0;
+    }
+    if !jd_has(es, 14) || !jd_has(es, 15) || !jd_has(es, 16) || !jd_has(es, 17) || !jd_has(es, 18) { return 4; }
+    let feat = jd_get_int(es, 14);
+    let op = jd_get_str(es, 15);
+    let l = jd_get_int(es, 16);
+    let r = jd_get_int(es, 17);
+    let miss = jd_get_str(es, 18);
+    if feat < 0 || feat >= nf || l <= local_i || l >= ncnt || r <= local_i || r >= ncnt { return 5; }
+    if (op != "lt" && op != "le") || (miss != "l" && miss != "r") { return 4; }
+    var code = feat * 4;
+    if op == "le" { code = code + 2; }
+    if miss == "r" { code = code + 1; }
+    vec_push(nodes, ((start + l) * 1048576 + (start + r)) * 262144 + code);
+    vec_push(nval, if f32 { ml_f32_round(v) } else { v });
+    0
+}
+
+fn _mj_read_one_tree(o: borrow Bytes, ncur0: Int, params: borrow Vec[Int], nodes: var Vec[Int], nval: var Vec[Float]): Int {
+    let ncnt = params[1];
+    var ncur = ncur0;
+    var ne = bytes_with_cap(128);
+    var i = 0;
+    while i < ncnt {
+        if !jd_arr_cursor_obj_into(o, 11, ncur, ne) { return -4; }
+        let rc = _mj_read_node(ne, i, params, nodes, nval);
+        if rc != 0 { return 0 - rc; }
+        ncur = jd_arr_next(o, 11, ncur);
+        i = i + 1;
+    }
+    ncur
+}
+
+fn _mj_read_trees(o: borrow Bytes, hdr: borrow Vec[Int], trees: var Vec[Int], nodes: var Vec[Int], nval: var Vec[Float]): Int {
+    let nt = jd_arr_len(o, 8);
+    let nn = jd_arr_len(o, 11);
+    if nt < 1 || nn < 1 { return 5; }
+    var tcur = jd_arr_first(o, 8);
+    var ncur = jd_arr_first(o, 11);
+    var te = bytes_with_cap(128);
+    var total = 0;
+    var t = 0;
+    while t < nt {
+        if !jd_arr_cursor_obj_into(o, 8, tcur, te) { return 4; }
+        let out_idx = jd_get_int(te, 9);
+        let ncnt = jd_get_int(te, 10);
+        if out_idx < 0 || out_idx >= hdr[2] || ncnt < 1 || total + ncnt > nn { return 5; }
+        vec_push(trees, out_idx);
+        vec_push(trees, total);
+        let params: Vec[Int] = [hdr[1], ncnt, total, hdr[4]];
+        ncur = _mj_read_one_tree(o, ncur, params, nodes, nval);
+        if ncur < -1 { return 0 - ncur; }
+        total = total + ncnt;
+        tcur = jd_arr_next(o, 8, tcur);
+        t = t + 1;
+    }
+    if total != nn { return 5; }
+    vec_push(trees, 0);
+    vec_push(trees, total);
+    0
+}
+
+pub fn mlj_decode_trees(raw: borrow Bytes, hdr: var Vec[Int], fl: var Vec[Float], trees: var Vec[Int], nodes: var Vec[Int], nval: var Vec[Float]): Int {
+    let sc = _mj_trees_schema();
+    let o = jd_decode(sc, raw, 1);
+    if !jd_ok(o) { return mlj_map_jd_err(o); }
+    let nf = jd_get_int(o, 3);
+    let k = jd_get_int(o, 4);
+    if nf < 0 || nf > 4096 || k < 1 || k > 256 { return 5; }
+    let lc = _mj_link_code(jd_get_str(o, 5), k);
+    if lc == -2 { return 7; }
+    if lc == -1 { return 5; }
+    var cmp = 0;
+    if jd_has(o, 6) {
+        let cs = jd_get_str(o, 6);
+        if cs == "f32" { cmp = 1; } else if cs != "f64" { return 7; }
+    }
+    if jd_arr_len(o, 7) != k { return 5; }
+    vec_clear(hdr);
+    vec_clear(fl);
+    vec_clear(trees);
+    vec_clear(nodes);
+    vec_clear(nval);
+    let init_hdr: Vec[Int] = [1, nf, k, lc, cmp, jd_arr_len(o, 8), 0, 0];
+    var i = 0;
+    while i < 8 { vec_push(hdr, init_hdr[i]); i = i + 1; }
+    let rcb = mlj_push_floats(o, 7, fl);
+    if rcb != 0 { return rcb; }
+    _mj_read_trees(o, hdr, trees, nodes, nval)
+}

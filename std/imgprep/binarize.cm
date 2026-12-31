@@ -1,0 +1,593 @@
+// std/imgprep/binarize.cm: Pure-Caiman grayscale image preprocessing (CLAHE, Sauvola binarization, median deskew).
+import prep_math;
+
+enum ImgPrepError {
+    InvalidDims,
+    InvalidStride,
+    BufferTooShort,
+    InvalidParam,
+    Overflow,
+    WorkspaceTooSmall,
+}
+
+impl Error for ImgPrepError { code: "imgprep", retryable: false, personal: false }
+
+struct ImgDims {
+    w: Int,
+    h: Int,
+    stride: Int,
+}
+
+struct ClaheConfig {
+    tiles_x: Int,
+    tiles_y: Int,
+    clip_limit: Float,
+}
+
+struct SauvolaConfig {
+    radius: Int,
+    k: Float,
+    dyn_range: Float,
+}
+
+struct DeskewConfig {
+    max_angle_deg: Float,
+    step_deg: Float,
+    strips: Int,
+}
+
+/// Constructs an ImgDims value.
+pub fn img_dims(w: Int, h: Int, stride: Int): ImgDims {
+    ImgDims { w: w, h: h, stride: stride }
+}
+
+/// Default CLAHE configuration (4x4 tiles, clip_limit 2.0).
+pub fn img_clahe_default(): ClaheConfig {
+    ClaheConfig { tiles_x: 4, tiles_y: 4, clip_limit: 2.0 }
+}
+
+/// Default Sauvola configuration (radius 7, k 0.2, dynamic range 128.0).
+pub fn img_sauvola_default(): SauvolaConfig {
+    SauvolaConfig { radius: 7, k: 0.2, dyn_range: 128.0 }
+}
+
+/// Default deskew configuration (+/-15 deg, 0.5 deg step, 3 strips).
+pub fn img_deskew_default(): DeskewConfig {
+    DeskewConfig { max_angle_deg: 15.0, step_deg: 0.5, strips: 3 }
+}
+
+/// Validates dimensions, stride overflow, and buffer length; returns w * h on success.
+pub fn img_validate_src(src: borrow Bytes, dims: ImgDims): Result[ImgPrepError, Int] {
+    if dims.w <= 0 || dims.h <= 0 {
+        return Err(ImgPrepError::InvalidDims);
+    }
+    if dims.stride < dims.w {
+        return Err(ImgPrepError::InvalidStride);
+    }
+    if dims.w > PREP_MAX_INT / dims.h || dims.stride > PREP_MAX_INT / dims.h {
+        return Err(ImgPrepError::Overflow);
+    }
+    let total = dims.h * dims.stride;
+    if bytes_len(src) == 0 || bytes_len(src) < total {
+        return Err(ImgPrepError::BufferTooShort);
+    }
+    Ok(dims.w * dims.h)
+}
+
+fn _clahe_tile_hist(src: borrow Bytes, dims: ImgDims, cfg: ClaheConfig, tx: Int, ty: Int, ws: var Vec[Int]): Int {
+    let x0 = (tx * dims.w) / cfg.tiles_x;
+    let x1 = ((tx + 1) * dims.w) / cfg.tiles_x;
+    let y0 = (ty * dims.h) / cfg.tiles_y;
+    let y1 = ((ty + 1) * dims.h) / cfg.tiles_y;
+    let base = (ty * cfg.tiles_x + tx) * 256;
+    var y = y0;
+    while y < y1 {
+        var x = x0;
+        while x < x1 {
+            let p = widen(bytes_get(src, y * dims.stride + x));
+            ws[base + p] = ws[base + p] + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    (x1 - x0) * (y1 - y0)
+}
+
+fn _clahe_clip_and_cdf(ws: var Vec[Int], base: Int, pixels: Int, clip_limit: Float) {
+    var clip = to_int(clip_limit * float(pixels) / 256.0);
+    if clip < 1 { clip = 1; }
+    var excess = 0;
+    var b = 0;
+    while b < 256 {
+        if ws[base + b] > clip {
+            excess = excess + (ws[base + b] - clip);
+            ws[base + b] = clip;
+        }
+        b = b + 1;
+    }
+    let step = excess / 256;
+    let rem = excess % 256;
+    b = 0;
+    while b < 256 {
+        ws[base + b] = ws[base + b] + step;
+        b = b + 1;
+    }
+    var r = 0;
+    while r < rem {
+        let bin = (r * 256) / rem;
+        ws[base + bin] = ws[base + bin] + 1;
+        r = r + 1;
+    }
+    _clahe_build_lut(ws, base, pixels);
+}
+
+fn _clahe_build_lut(ws: var Vec[Int], base: Int, pixels: Int) {
+    var cdf = 0;
+    var cdf_min = 0;
+    var b = 0;
+    while b < 256 {
+        cdf = cdf + ws[base + b];
+        if cdf_min == 0 && cdf > 0 {
+            cdf_min = cdf;
+        }
+        if pixels == cdf_min {
+            ws[base + b] = b;
+        } else {
+            let mapped = ((cdf - cdf_min) * 255) / (pixels - cdf_min);
+            ws[base + b] = prep_clamp_byte(mapped);
+        }
+        b = b + 1;
+    }
+}
+
+fn _clahe_tile_center(t: Int, limit: Int, tiles: Int): Float {
+    let s = (t * limit) / tiles;
+    let e = ((t + 1) * limit) / tiles - 1;
+    (float(s) + float(e)) * 0.5
+}
+
+fn _clahe_find_t0(pos: Int, limit: Int, tiles: Int): Int {
+    if tiles <= 1 { return 0; }
+    if float(pos) <= _clahe_tile_center(0, limit, tiles) { return 0; }
+    if float(pos) >= _clahe_tile_center(tiles - 1, limit, tiles) { return tiles - 1; }
+    var t0 = (pos * tiles) / limit;
+    if t0 >= tiles - 1 { t0 = tiles - 2; }
+    while t0 > 0 && _clahe_tile_center(t0, limit, tiles) > float(pos) {
+        t0 = t0 - 1;
+    }
+    while t0 + 1 < tiles && _clahe_tile_center(t0 + 1, limit, tiles) <= float(pos) {
+        t0 = t0 + 1;
+    }
+    t0
+}
+
+fn _clahe_axis_weight(pos: Int, t0: Int, limit: Int, tiles: Int): Float {
+    if tiles <= 1 { return 0.0; }
+    let c0 = _clahe_tile_center(t0, limit, tiles);
+    if float(pos) <= c0 || t0 >= tiles - 1 { return 0.0; }
+    let c1 = _clahe_tile_center(t0 + 1, limit, tiles);
+    let span = c1 - c0;
+    if span <= 0.0 { return 0.0; }
+    (float(pos) - c0) / span
+}
+
+fn _clahe_interp_row(src: borrow Bytes, dims: ImgDims, cfg: ClaheConfig, y: Int, ws: borrow Vec[Int], out: var Bytes) {
+    let ty0 = _clahe_find_t0(y, dims.h, cfg.tiles_y);
+    let wy = _clahe_axis_weight(y, ty0, dims.h, cfg.tiles_y);
+    let ty1 = if wy > 0.0 && ty0 + 1 < cfg.tiles_y { ty0 + 1 } else { ty0 };
+    var x = 0;
+    while x < dims.w {
+        let p = widen(bytes_get(src, y * dims.stride + x));
+        let tx0 = _clahe_find_t0(x, dims.w, cfg.tiles_x);
+        let wx = _clahe_axis_weight(x, tx0, dims.w, cfg.tiles_x);
+        let tx1 = if wx > 0.0 && tx0 + 1 < cfg.tiles_x { tx0 + 1 } else { tx0 };
+        let v00 = float(ws[(ty0 * cfg.tiles_x + tx0) * 256 + p]);
+        let v01 = float(ws[(ty0 * cfg.tiles_x + tx1) * 256 + p]);
+        let v10 = float(ws[(ty1 * cfg.tiles_x + tx0) * 256 + p]);
+        let v11 = float(ws[(ty1 * cfg.tiles_x + tx1) * 256 + p]);
+        let top = v00 * (1.0 - wx) + v01 * wx;
+        let bot = v10 * (1.0 - wx) + v11 * wx;
+        let val = prep_clamp_byte(to_int(round(top * (1.0 - wy) + bot * wy)));
+        bytes_put_be(out, y * dims.w + x, 1, val);
+        x = x + 1;
+    }
+}
+
+/// Applies tile-based CLAHE over grayscale src into out using caller ws (0 steady-state allocs).
+pub fn img_clahe(src: borrow Bytes, dims: ImgDims, cfg: ClaheConfig, out: var Bytes, ws: var Vec[Int]): Result[ImgPrepError, Int] {
+    let out_len = img_validate_src(src, dims)?;
+    if cfg.tiles_x <= 0 || cfg.tiles_y <= 0 || cfg.tiles_x > dims.w || cfg.tiles_y > dims.h {
+        return Err(ImgPrepError::InvalidParam);
+    }
+    if cfg.tiles_x > 256 || cfg.tiles_y > 256 || !prep_is_finite(cfg.clip_limit) || cfg.clip_limit <= 0.0 {
+        return Err(ImgPrepError::InvalidParam);
+    }
+    prep_ensure_bytes(out, out_len);
+    prep_zero_vec_int(ws, cfg.tiles_x * cfg.tiles_y * 256);
+    var ty = 0;
+    while ty < cfg.tiles_y {
+        var tx = 0;
+        while tx < cfg.tiles_x {
+            let pixels = _clahe_tile_hist(src, dims, cfg, tx, ty, ws);
+            _clahe_clip_and_cdf(ws, (ty * cfg.tiles_x + tx) * 256, pixels, cfg.clip_limit);
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    var y = 0;
+    while y < dims.h {
+        _clahe_interp_row(src, dims, cfg, y, ws, out);
+        y = y + 1;
+    }
+    Ok(out_len)
+}
+
+fn _sauvola_build_integral(src: borrow Bytes, dims: ImgDims, ws: var Vec[Int]) {
+    let iw = dims.w + 1;
+    let plane = iw * (dims.h + 1);
+    var y = 0;
+    while y < dims.h {
+        var row_s = 0;
+        var row_sq = 0;
+        var x = 0;
+        while x < dims.w {
+            let p = widen(bytes_get(src, y * dims.stride + x));
+            row_s = row_s + p;
+            row_sq = row_sq + p * p;
+            let idx = (y + 1) * iw + (x + 1);
+            let above = y * iw + (x + 1);
+            ws[idx] = ws[above] + row_s;
+            ws[plane + idx] = ws[plane + above] + row_sq;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+fn _sauvola_apply_row(src: borrow Bytes, dims: ImgDims, cfg: SauvolaConfig, y: Int, ws: borrow Vec[Int], out: var Bytes) {
+    let iw = dims.w + 1;
+    let plane = iw * (dims.h + 1);
+    let y0 = prep_clamp_int(y - cfg.radius, 0, dims.h - 1);
+    let y1 = prep_clamp_int(y + cfg.radius, 0, dims.h - 1);
+    let dy = y1 - y0 + 1;
+    var x = 0;
+    while x < dims.w {
+        let x0 = prep_clamp_int(x - cfg.radius, 0, dims.w - 1);
+        let x1 = prep_clamp_int(x + cfg.radius, 0, dims.w - 1);
+        let count = float(dy * (x1 - x0 + 1));
+        let idx11 = (y1 + 1) * iw + (x1 + 1);
+        let idx01 = y0 * iw + (x1 + 1);
+        let idx10 = (y1 + 1) * iw + x0;
+        let idx00 = y0 * iw + x0;
+        let s = ws[idx11] - ws[idx01] - ws[idx10] + ws[idx00];
+        let sq = ws[plane + idx11] - ws[plane + idx01] - ws[plane + idx10] + ws[plane + idx00];
+        let mean = float(s) / count;
+        var v = float(sq) / count - mean * mean;
+        if v < 0.0 { v = 0.0; }
+        let thresh = mean * (1.0 + cfg.k * (sqrt(v) / cfg.dyn_range - 1.0));
+        let pix = widen(bytes_get(src, y * dims.stride + x));
+        let bw = if float(pix) > thresh { 255 } else { 0 };
+        bytes_put_be(out, y * dims.w + x, 1, bw);
+        x = x + 1;
+    }
+}
+
+/// Applies adaptive Sauvola binarization using 2D integral images with Int overflow guards.
+pub fn img_sauvola_binarize(src: borrow Bytes, dims: ImgDims, cfg: SauvolaConfig, out: var Bytes, ws: var Vec[Int]): Result[ImgPrepError, Int] {
+    if dims.w <= 0 || dims.h <= 0 {
+        return Err(ImgPrepError::InvalidDims);
+    }
+    if dims.stride < dims.w {
+        return Err(ImgPrepError::InvalidStride);
+    }
+    if dims.w > PREP_MAX_SAUVOLA_PIXELS / dims.h || dims.w + 1 > (PREP_MAX_INT / 2) / (dims.h + 1) {
+        return Err(ImgPrepError::Overflow);
+    }
+    let out_len = img_validate_src(src, dims)?;
+    if cfg.radius <= 0 || !prep_is_finite(cfg.k) || cfg.k < 0.0 || cfg.k > 1.0 || !prep_is_finite(cfg.dyn_range) || cfg.dyn_range <= 0.0 {
+        return Err(ImgPrepError::InvalidParam);
+    }
+    let needed_ws = 2 * (dims.w + 1) * (dims.h + 1);
+    prep_ensure_bytes(out, out_len);
+    prep_zero_vec_int(ws, needed_ws);
+    _sauvola_build_integral(src, dims, ws);
+    var y = 0;
+    while y < dims.h {
+        _sauvola_apply_row(src, dims, cfg, y, ws, out);
+        y = y + 1;
+    }
+    Ok(out_len)
+}
+
+fn _deskew_score_angle(src: borrow Bytes, dims: ImgDims, y0: Int, y1: Int, angle_deg: Float, ws: var Vec[Int]): Float {
+    let nbins = dims.w + dims.h + 4;
+    let half_bins = nbins / 2;
+    prep_zero_vec_int(ws, 2 * nbins);
+    let rad = angle_deg * PREP_PI / 180.0;
+    let c = prep_cos(rad);
+    let s = prep_sin(rad);
+    let cx = float(dims.w - 1) * 0.5;
+    let cy = float(dims.h - 1) * 0.5;
+    var y = y0;
+    while y < y1 {
+        let dy = float(y) - cy;
+        var x = 0;
+        while x < dims.w {
+            let b = prep_clamp_int(to_int(round(dy * c - (float(x) - cx) * s)) + half_bins, 0, nbins - 1);
+            ws[b] = ws[b] + widen(bytes_get(src, y * dims.stride + x));
+            ws[nbins + b] = ws[nbins + b] + 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    _deskew_variance_from_bins(ws, nbins)
+}
+
+fn _deskew_variance_from_bins(ws: borrow Vec[Int], nbins: Int): Float {
+    var total_sum = 0;
+    var total_cnt = 0;
+    var sum_sq_mean = 0.0;
+    var b = 0;
+    while b < nbins {
+        let cnt = ws[nbins + b];
+        if cnt > 0 {
+            let sv = float(ws[b]);
+            sum_sq_mean = sum_sq_mean + (sv * sv) / float(cnt);
+            total_sum = total_sum + ws[b];
+            total_cnt = total_cnt + cnt;
+        }
+        b = b + 1;
+    }
+    if total_cnt == 0 { return 0.0; }
+    let g = float(total_sum);
+    sum_sq_mean - (g * g) / float(total_cnt)
+}
+
+fn _deskew_best_strip(src: borrow Bytes, dims: ImgDims, cfg: DeskewConfig, s_idx: Int, ws: var Vec[Int]): Int {
+    let y0 = (s_idx * dims.h) / cfg.strips;
+    let y1 = ((s_idx + 1) * dims.h) / cfg.strips;
+    let s0 = _deskew_score_angle(src, dims, y0, y1, 0.0, ws);
+    var best_angle = 0.0;
+    var best_score = s0;
+    let steps = to_int(floor(cfg.max_angle_deg / cfg.step_deg + 0.5));
+    var k = 0 - steps;
+    while k <= steps {
+        let ang = float(k) * cfg.step_deg;
+        let sc = _deskew_score_angle(src, dims, y0, y1, ang, ws);
+        if sc > best_score + 1e-6 * (s0 + 1.0) {
+            best_score = sc;
+            best_angle = ang;
+        }
+        k = k + 1;
+    }
+    if best_score <= 1.0 { return 1000000000; }
+    to_int(round(best_angle * 1000000.0))
+}
+
+/// Estimates skew angle via strip median projection-profile variance and rotates src into out.
+pub fn img_deskew_median(src: borrow Bytes, dims: ImgDims, cfg: DeskewConfig, out: var Bytes, ws: var Vec[Int]): Result[ImgPrepError, Float] {
+    let out_len = img_validate_src(src, dims)?;
+    if !prep_is_finite(cfg.max_angle_deg) || cfg.max_angle_deg <= 0.0 || cfg.max_angle_deg > 45.0 {
+        return Err(ImgPrepError::InvalidParam);
+    }
+    if !prep_is_finite(cfg.step_deg) || cfg.step_deg <= 0.0 || cfg.step_deg > cfg.max_angle_deg || cfg.max_angle_deg / cfg.step_deg > 1000.0 {
+        return Err(ImgPrepError::InvalidParam);
+    }
+    if cfg.strips <= 0 || cfg.strips > 16 || cfg.strips > dims.h {
+        return Err(ImgPrepError::InvalidParam);
+    }
+    let nbins = dims.w + dims.h + 4;
+    prep_ensure_bytes(out, out_len);
+    prep_zero_vec_int(ws, 2 * nbins + cfg.strips);
+    var active = 0;
+    var s_idx = 0;
+    while s_idx < cfg.strips {
+        let micro = _deskew_best_strip(src, dims, cfg, s_idx, ws);
+        if micro != 1000000000 {
+            ws[2 * nbins + active] = micro;
+            active = active + 1;
+        }
+        s_idx = s_idx + 1;
+    }
+    var angle = 0.0;
+    if active > 0 {
+        prep_sort_ints(ws, 2 * nbins, active);
+        angle = float(ws[2 * nbins + active / 2]) / 1000000.0;
+    }
+    prep_rotate_bilinear(src, dims.w, dims.h, dims.stride, angle, out);
+    Ok(angle)
+}
+
+fn _btest_solid(w: Int, h: Int, v: Int): Bytes {
+    var b = bytes_new(w * h);
+    var i = 0;
+    while i < w * h {
+        bytes_put_be(b, i, 1, v);
+        i = i + 1;
+    }
+    b
+}
+
+fn _btest_low_contrast(w: Int, h: Int): Bytes {
+    var b = bytes_new(w * h);
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            let v = 100 + ((x + y) % 20);
+            bytes_put_be(b, y * w + x, 1, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    b
+}
+
+fn _btest_skewed_lines(w: Int, h: Int, angle_deg: Float): Bytes {
+    var b = _btest_solid(w, h, 255);
+    let rad = angle_deg * PREP_PI / 180.0;
+    let c = prep_cos(rad);
+    let s = prep_sin(rad);
+    let cx = float(w - 1) * 0.5;
+    let cy = float(h - 1) * 0.5;
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            let yp = (float(y) - cy) * c - (float(x) - cx) * s + cy;
+            let band = to_int(floor(yp / 8.0)) % 2;
+            if band == 0 {
+                bytes_put_be(b, y * w + x, 1, 20);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    b
+}
+
+test "validation and overflow guards return typed Err" {
+    let empty = bytes_new(0);
+    let small = bytes_new(4);
+    var out = bytes_new(4);
+    var ws: Vec[Int] = vec_new();
+    check img_clahe(small, img_dims(0, 4, 4), img_clahe_default(), out, ws) is Err(InvalidDims);
+    check img_clahe(small, img_dims(4, -1, 4), img_clahe_default(), out, ws) is Err(InvalidDims);
+    check img_clahe(small, img_dims(4, 2, 3), img_clahe_default(), out, ws) is Err(InvalidStride);
+    check img_clahe(empty, img_dims(2, 2, 2), img_clahe_default(), out, ws) is Err(BufferTooShort);
+    check img_clahe(small, img_dims(4, 4, 4), img_clahe_default(), out, ws) is Err(BufferTooShort);
+    check img_clahe(small, img_dims(10000000000, 10000000000, 10000000000), img_clahe_default(), out, ws) is Err(Overflow);
+    check img_clahe(small, img_dims(2, 2, 2), ClaheConfig { tiles_x: 0, tiles_y: 2, clip_limit: 2.0 }, out, ws) is Err(InvalidParam);
+    check img_clahe(small, img_dims(2, 2, 2), ClaheConfig { tiles_x: 2, tiles_y: 2, clip_limit: 0.0 }, out, ws) is Err(InvalidParam);
+    check img_sauvola_binarize(small, img_dims(10000000, 20000000, 10000000), img_sauvola_default(), out, ws) is Err(Overflow);
+    check img_sauvola_binarize(small, img_dims(2, 2, 2), SauvolaConfig { radius: 0, k: 0.2, dyn_range: 128.0 }, out, ws) is Err(InvalidParam);
+    check img_deskew_median(small, img_dims(2, 2, 2), DeskewConfig { max_angle_deg: 0.0, step_deg: 0.5, strips: 1 }, out, ws) is Err(InvalidParam);
+}
+
+test "clahe stretches low-contrast range and preserves steady state" {
+    let src = _btest_low_contrast(16, 16);
+    var out = bytes_new(16 * 16);
+    var ws: Vec[Int] = vec_new();
+    let cfg_lim = ClaheConfig { tiles_x: 2, tiles_y: 2, clip_limit: 2.0 };
+    check img_clahe(src, img_dims(16, 16, 16), cfg_lim, out, ws) == Ok(256);
+    let cfg = ClaheConfig { tiles_x: 2, tiles_y: 2, clip_limit: 20.0 };
+    let r1 = img_clahe(src, img_dims(16, 16, 16), cfg, out, ws);
+    check r1 == Ok(256);
+    var min_v = 255;
+    var max_v = 0;
+    var i = 0;
+    while i < 256 {
+        let v = widen(bytes_get(out, i));
+        if v < min_v { min_v = v; }
+        if v > max_v { max_v = v; }
+        i = i + 1;
+    }
+    check max_v - min_v > 200;
+    let r2 = img_clahe(src, img_dims(16, 16, 16), cfg, out, ws);
+    check r2 == Ok(256);
+}
+
+test "sauvola binarizes bimodal and uneven gradient patterns" {
+    var src = bytes_new(16 * 16);
+    var y = 0;
+    while y < 16 {
+        var x = 0;
+        while x < 16 {
+            let bg = 100 + x * 8;
+            let v = if y >= 6 && y <= 9 && x >= 4 && x <= 11 { bg - 70 } else { bg };
+            bytes_put_be(src, y * 16 + x, 1, v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var out = bytes_new(256);
+    var ws: Vec[Int] = vec_new();
+    let cfg = SauvolaConfig { radius: 4, k: 0.2, dyn_range: 128.0 };
+    check img_sauvola_binarize(src, img_dims(16, 16, 16), cfg, out, ws) == Ok(256);
+    check widen(bytes_get(out, 7 * 16 + 7)) == 0;
+    check widen(bytes_get(out, 1 * 16 + 1)) == 255;
+    check widen(bytes_get(out, 1 * 16 + 14)) == 255;
+}
+
+test "deskew recovers positive and negative synthetic tilt" {
+    let pos = _btest_skewed_lines(48, 48, 8.0);
+    var out = bytes_new(48 * 48);
+    var ws: Vec[Int] = vec_new();
+    let cfg = DeskewConfig { max_angle_deg: 15.0, step_deg: 1.0, strips: 3 };
+    let r_pos = img_deskew_median(pos, img_dims(48, 48, 48), cfg, out, ws);
+    match r_pos {
+        Ok(ang) => { check ang >= 6.0 && ang <= 10.0; },
+        Err(_) => { check false; },
+    }
+    let neg = _btest_skewed_lines(48, 48, -6.0);
+    let r_neg = img_deskew_median(neg, img_dims(48, 48, 48), cfg, out, ws);
+    match r_neg {
+        Ok(ang) => { check ang >= -8.0 && ang <= -4.0; },
+        Err(_) => { check false; },
+    }
+}
+
+fn _bench_clahe_loop(src: borrow Bytes, n: Int): Int {
+    var out = bytes_new(1024);
+    var ws = vec_fill(4096, 0);
+    let dims = img_dims(32, 32, 32);
+    let cfg = img_clahe_default();
+    var i = 0;
+    var ok_cnt = 0;
+    while i < n {
+        match img_clahe(src, dims, cfg, out, ws) {
+            Ok(v) => { ok_cnt = ok_cnt + v; },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    ok_cnt
+}
+
+fn _bench_sauvola_loop(src: borrow Bytes, n: Int): Int {
+    var out = bytes_new(1024);
+    var ws = vec_fill(2178, 0);
+    let dims = img_dims(32, 32, 32);
+    let cfg = img_sauvola_default();
+    var i = 0;
+    var ok_cnt = 0;
+    while i < n {
+        match img_sauvola_binarize(src, dims, cfg, out, ws) {
+            Ok(v) => { ok_cnt = ok_cnt + v; },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    ok_cnt
+}
+
+fn _bench_deskew_loop(src: borrow Bytes, n: Int): Int {
+    var out = bytes_new(1024);
+    var ws = vec_fill(140, 0);
+    let dims = img_dims(32, 32, 32);
+    let cfg = img_deskew_default();
+    var i = 0;
+    var ok_cnt = 0;
+    while i < n {
+        match img_deskew_median(src, dims, cfg, out, ws) {
+            Ok(_) => { ok_cnt = ok_cnt + 1; },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    ok_cnt
+}
+
+bench _bench_clahe_loop {
+    (_btest_low_contrast(32, 32), 1) => 1024;
+    (_btest_low_contrast(32, 32), 4) => 4096;
+}
+
+bench _bench_sauvola_loop {
+    (_btest_low_contrast(32, 32), 1) => 1024;
+    (_btest_low_contrast(32, 32), 4) => 4096;
+}
+
+bench _bench_deskew_loop {
+    (_btest_solid(32, 32, 128), 1) => 1;
+}

@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Caiman pre-commit hook: reads staged files only, zero network commands.
+set -eu
+
+REPO="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P))"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+TOOLS_DIR="$(cd "$HERE/.." && pwd -P)"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/caiman-pre-commit.XXXXXX")" || exit 2
+trap 'rm -rf "$TMP"' EXIT
+
+# Inspect staged ACMR entries from the git index.
+python3 - "$REPO" "$TOOLS_DIR" "$TMP" <<'PY'
+import os, re, subprocess, sys
+
+repo, tools_dir, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+raw = subprocess.check_output(
+    ["git", "-C", repo, "diff", "--cached", "--raw", "-z", "--diff-filter=ACMR"]
+)
+toks = raw.split(b"\0")
+entries = []
+i = 0
+while i < len(toks) and toks[i]:
+    meta = toks[i].decode("ascii", "replace").lstrip(":").split()
+    if len(meta) < 5 or i + 1 >= len(toks):
+        sys.exit(2)
+    entries.append((meta[1], meta[3], toks[i + 1].decode("utf-8", "surrogateescape")))
+    i += 2
+
+if not entries:
+    sys.exit(0)
+
+open(os.path.join(tmp, "has_staged"), "w").close()
+
+md_entries = [(m, s, p) for m, s, p in entries if p.endswith(".md") and m not in ("120000", "160000")]
+if md_entries:
+    sys.path.insert(0, tools_dir)
+    import docs_check, docs_lint
+    md_entries = [(m, s, p) for m, s, p in md_entries if not p.startswith(docs_check.EXCLUDED_PREFIXES) and p != docs_check.DOCS_MAP]
+
+if md_entries:
+
+    def read_staged_or_repo(rel):
+        for m, sha, p in entries:
+            if p == rel and m not in ("120000", "160000"):
+                return subprocess.check_output(["git", "-C", repo, "cat-file", "blob", sha]).decode("utf-8", "replace")
+        p_full = os.path.join(repo, rel)
+        if os.path.isfile(p_full):
+            with open(p_full, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        return ""
+
+    dm_text = read_staged_or_repo("DOCS_MAP.md")
+    gen = set()
+    sec = None
+    for ln in dm_text.splitlines():
+        if ln.startswith("## "):
+            sec = ln[3:].strip()
+        m_row = re.match(r"\| `([^`]+)` \| .*? \| (.*?) \| .* \|$", ln)
+        if m_row and sec == "GENERATED":
+            gen.add(m_row.group(1))
+
+    staged_paths = {p for _, _, p in entries}
+    problems = []
+    for _, sha, rel in md_entries:
+        text = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", sha]).decode("utf-8", "replace")
+        for pr in docs_lint.lint_text(rel, text, repo, gen):
+            if pr.startswith(f"{rel}: successor ") and pr.endswith(" does not exist"):
+                tok = pr[len(f"{rel}: successor "):-len(" does not exist")]
+                if tok in staged_paths:
+                    continue
+            if pr.startswith(f"{rel}: generator ") and pr.endswith(" does not exist"):
+                tok = pr[len(f"{rel}: generator "):-len(" does not exist")]
+                if tok in staged_paths:
+                    continue
+            problems.append(pr)
+    if problems:
+        with open(os.path.join(tmp, "docs_problems"), "w", encoding="utf-8") as fh:
+            for pr in problems:
+                fh.write("docs_lint: " + pr + "\n")
+            fh.write("docs_lint: %d problem(s) in %d staged .md file(s)\n" % (len(problems), len(md_entries)))
+
+plat_entries = [
+    (m, s, p) for m, s, p in entries
+    if (p.startswith("runtime/") or p.startswith("prototype/src/")) and m not in ("120000", "160000")
+]
+if plat_entries:
+    plat_dir = os.path.join(tmp, "plat")
+    os.makedirs(os.path.join(plat_dir, "runtime"), exist_ok=True)
+    os.makedirs(os.path.join(plat_dir, "prototype", "src"), exist_ok=True)
+    os.makedirs(os.path.join(plat_dir, "tools"), exist_ok=True)
+
+    exc_written = False
+    for m, sha, p in entries:
+        if p == "tools/platform_exceptions.txt" and m not in ("120000", "160000"):
+            data = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", sha])
+            with open(os.path.join(plat_dir, "tools", "platform_exceptions.txt"), "wb") as fh:
+                fh.write(data)
+            exc_written = True
+            break
+    if not exc_written:
+        repo_exc = os.path.join(repo, "tools", "platform_exceptions.txt")
+        if os.path.isfile(repo_exc):
+            with open(repo_exc, "rb") as src, open(os.path.join(plat_dir, "tools", "platform_exceptions.txt"), "wb") as dst:
+                dst.write(src.read())
+
+    for _, sha, p in plat_entries:
+        if (p.startswith("runtime/") and "/" not in p[len("runtime/"):] and (p.endswith(".h") or p.endswith(".c"))) or p == "prototype/src/cgen.rs":
+            data = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", sha])
+            with open(os.path.join(plat_dir, p), "wb") as fh:
+                fh.write(data)
+    open(os.path.join(tmp, "run_plat"), "w").close()
+PY
+
+if [ ! -e "$TMP/has_staged" ]; then
+  exit 0
+fi
+
+# 1. Secret, host, home-path, and large-file scan on staged content
+bash "$TOOLS_DIR/publish_audit.sh" --staged || exit 1
+
+# 2. Document header check when any .md file is staged
+if [ -e "$TMP/docs_problems" ]; then
+  cat "$TMP/docs_problems" >&2
+  exit 1
+fi
+
+# 3. Platform boundary check when runtime/ or prototype/src/ is staged
+if [ -e "$TMP/run_plat" ]; then
+  python3 "$TOOLS_DIR/check_platform.py" --root "$TMP/plat" || exit 1
+fi
+
+# 4. Rust formatting check: off until E2 formats the tree (ENGINEERING_SYSTEM.md section 3.2)
+# When enabled in E2, run rustfmt --check on staged .rs files.
+
+exit 0

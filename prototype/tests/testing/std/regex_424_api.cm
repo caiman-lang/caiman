@@ -1,0 +1,482 @@
+// regex_424_api: lane 424 (B-1100, DECISIONS 117.424) hand tests of rx_stream_new and rx_stream_feed in std/regex.cm.
+// A stream state is one Bytes made from a compiled program; rx_stream_feed takes chunks and answers 0 (more input needed),
+// 1 (a match is decided), -1 (no match, only once `last` was fed) or -2 (misuse). The decided match is read with rx_end,
+// rx_group_start and rx_group_end as absolute offsets from the first byte of the first chunk. Header words of a stream state
+// (STD_REGEX.md section 7): 50 magic, 51 bytes fed, 3 next stamp.
+import std.data;
+import std.regex;
+import std.text;
+import std.io;
+
+fn pg(p: Str): Bytes {
+    rx_compile(bytes_from_str(p))
+}
+
+fn fd(prog: borrow Bytes, st: var Bytes, s: Str, last: Bool): Int {
+    let ch = bytes_from_str(s);
+    rx_stream_feed(prog, st, ch, last)
+}
+
+fn hexb(h: Str): Bytes {
+    tx_hex_decode(bytes_from_str(h))
+}
+
+fn piece(t: borrow Bytes, a: Int, b: Int): Bytes {
+    var w = bytes_with_cap(b - a + 1);
+    bytes_push_copy(w, t, a, b - a);
+    w
+}
+
+// True when the state holds the match rx_find found (start s, result in sc) and answered 1, or both found none and it answered -1.
+fn same(prog: borrow Bytes, sc: borrow Bytes, st: borrow Bytes, s: Int, r: Int): Bool {
+    if s < 0 {
+        return r == -1;
+    }
+    if r != 1 || rx_group_start(st, 0) != s || rx_end(st) != rx_end(sc) {
+        return false;
+    }
+    var g = 1;
+    while g <= rx_groups(prog) {
+        if rx_group_start(st, g) != rx_group_start(sc, g) || rx_group_end(st, g) != rx_group_end(sc, g) {
+            return false;
+        }
+        g = g + 1;
+    }
+    true
+}
+
+// Every two-chunk cut of the bytes t and the one-byte chunks give what rx_find gives on the whole of t.
+fn cuts_ok(prog: borrow Bytes, t: borrow Bytes): Bool {
+    var sc = rx_scratch_new(prog);
+    let s = rx_find(prog, sc, t, 0);
+    let n = bytes_len(t);
+    var ok = true;
+    var a = 0;
+    while a <= n {
+        var st = rx_stream_new(prog);
+        let r1 = rx_stream_feed(prog, st, piece(t, 0, a), false);
+        let r2 = rx_stream_feed(prog, st, piece(t, a, n), true);
+        if (r1 != 0 && r1 != 1) || !same(prog, sc, st, s, r2) {
+            ok = false;
+        }
+        a = a + 1;
+    }
+    var st = rx_stream_new(prog);
+    var r = 0;
+    var i = 0;
+    while i < n {
+        r = rx_stream_feed(prog, st, piece(t, i, i + 1), i == n - 1);
+        i = i + 1;
+    }
+    if n == 0 {
+        r = rx_stream_feed(prog, st, piece(t, 0, 0), true);
+    }
+    ok && same(prog, sc, st, s, r)
+}
+
+fn cuts_str(pat: Str, text: Str): Bool {
+    cuts_ok(pg(pat), bytes_from_str(text))
+}
+
+test "rx_stream_new: the state has the scratch size, an empty or refused program gives an empty Bytes" {
+    let prog = pg("a(b)c");
+    let sc = rx_scratch_new(prog);
+    let st = rx_stream_new(prog);
+    check bytes_len(st) == bytes_len(sc);
+    check bytes_len(st) <= bytes_len(sc) + 64;
+    check bytes_len(rx_stream_new(bytes_new(0))) == 0;
+    var edited = pg("a(b)c");
+    bytes_put_be(edited, 0, 4, 12345);
+    check !rx_valid(edited);
+    check bytes_len(rx_stream_new(edited)) == 0;
+    check rx_end(st) == -1;
+    check rx_group_start(st, 0) == -1;
+    check rx_steps(st) == 0;
+}
+
+test "answers 0, 1 and -1; a match decided after several chunks reports a start before the chunk of the decision" {
+    let prog = pg("abc");
+    var st = rx_stream_new(prog);
+    check fd(prog, st, "xxa", false) == 0;
+    check rx_end(st) == -1;
+    check fd(prog, st, "bc", false) == 0;
+    check fd(prog, st, "yy", false) == 1;
+    check rx_group_start(st, 0) == 2;
+    check rx_end(st) == 5;
+    var s2 = rx_stream_new(prog);
+    check fd(prog, s2, "zzzzzzzz", false) == 0;
+    check fd(prog, s2, "zz", true) == -1;
+    check rx_end(s2) == -1;
+    var s3 = rx_stream_new(prog);
+    check fd(prog, s3, "xxab", false) == 0;
+    check fd(prog, s3, "", true) == -1;
+}
+
+test "a match that ends exactly on a chunk end is decided by the next call or by last" {
+    let prog = pg("abc");
+    var st = rx_stream_new(prog);
+    check fd(prog, st, "xabc", false) == 0;
+    check fd(prog, st, "", true) == 1;
+    check rx_group_start(st, 0) == 1;
+    check rx_end(st) == 4;
+    var s2 = rx_stream_new(prog);
+    check fd(prog, s2, "xabc", true) == 1;
+    check rx_group_start(s2, 0) == 1 && rx_end(s2) == 4;
+}
+
+test "a match found while a longer one can still win: the answer stays 0, the leftmost-first result comes at last" {
+    let prog = pg("a+b*");
+    var st = rx_stream_new(prog);
+    check fd(prog, st, "aab", false) == 0;
+    check fd(prog, st, "b", false) == 0;
+    check fd(prog, st, "", true) == 1;
+    check rx_group_start(st, 0) == 0 && rx_end(st) == 4;
+    let p2 = pg("(a|ab)(c|bcd)(d*)");
+    var s2 = rx_stream_new(p2);
+    check fd(p2, s2, "ab", false) == 0;
+    check fd(p2, s2, "cd", true) == 1;
+    check rx_group_start(s2, 1) == 0 && rx_group_end(s2, 1) == 1;
+    check rx_group_start(s2, 2) == 1 && rx_group_end(s2, 2) == 4;
+    check rx_group_start(s2, 3) == 4 && rx_group_end(s2, 3) == 4;
+}
+
+test "a dollar sign and a word boundary at a chunk end are decided by the next chunk or by last" {
+    let p = pg("a$");
+    var st = rx_stream_new(p);
+    check fd(p, st, "a", false) == 0;
+    check fd(p, st, "b", true) == -1;
+    var s2 = rx_stream_new(p);
+    check fd(p, s2, "ba", false) == 0;
+    check fd(p, s2, "", true) == 1;
+    check rx_group_start(s2, 0) == 1;
+    let w = pg("\\bfoo\\b");
+    var s3 = rx_stream_new(w);
+    check fd(w, s3, "fo", false) == 0;
+    check fd(w, s3, "o", true) == 1;
+    check rx_group_start(s3, 0) == 0 && rx_end(s3) == 3;
+    var s4 = rx_stream_new(w);
+    check fd(w, s4, "fo", false) == 0;
+    check fd(w, s4, "ox", true) == -1;
+    var s5 = rx_stream_new(w);
+    check fd(w, s5, " ", false) == 0;
+    check fd(w, s5, "foo", false) == 0;
+    check fd(w, s5, " bar", false) == 1;
+    check rx_group_start(s5, 0) == 1 && rx_end(s5) == 4;
+    check cuts_str("\\B", "ab");
+    check cuts_str("a\\b", "a b");
+}
+
+test "the multi-line anchors at chunk ends: a caret after the last line feed is false at the very end of the text" {
+    let p = pg("(?m)\n^");
+    var st = rx_stream_new(p);
+    check fd(p, st, "a\n", false) == 0;
+    check fd(p, st, "", true) == -1;
+    var s2 = rx_stream_new(p);
+    check fd(p, s2, "a\n", false) == 0;
+    check fd(p, s2, "b", true) == 1;
+    check rx_group_start(s2, 0) == 1 && rx_end(s2) == 2;
+    let q = pg("(?m)^a$");
+    var s3 = rx_stream_new(q);
+    check fd(q, s3, "x\na", false) == 0;
+    check fd(q, s3, "\nb", false) == 1;
+    check rx_group_start(s3, 0) == 2 && rx_end(s3) == 3;
+    check cuts_str("(?m)^$", "a\n\nb\n");
+    check cuts_str("(?m)a$", "a\nba\n");
+}
+
+test "a scalar cut at every byte of its encoding is matched as in the whole text, and a match never starts inside it" {
+    check cuts_str("é", "aéb");
+    check cuts_str(".", "€");
+    check cuts_str("x.y", "x€y");
+    check cuts_str("x.y", "x😀y");
+    check cuts_str("[^a]+", "a€😀éb");
+    check cuts_str("\\w+", "é€😀");
+    let p = pg("é");
+    var s2 = rx_stream_new(p);
+    let ch1 = hexb("61c3");
+    let ch2 = hexb("a962");
+    check rx_stream_feed(p, s2, ch1, false) == 0;
+    check rx_stream_feed(p, s2, ch2, true) == 1;
+    check rx_group_start(s2, 0) == 1 && rx_end(s2) == 3;
+    let d = pg(".");
+    var s3 = rx_stream_new(d);
+    let e1 = hexb("e282");
+    let e2 = hexb("ac");
+    check rx_stream_feed(d, s3, e1, false) == 0;
+    check rx_stream_feed(d, s3, e2, true) == 1;
+    check rx_group_start(s3, 0) == 0 && rx_end(s3) == 3;
+}
+
+test "an ill-formed byte at a chunk edge is handled as in the whole text" {
+    check cuts_ok(pg("a"), hexb("c361"));
+    check cuts_ok(pg("."), hexb("c361"));
+    check cuts_ok(pg("."), hexb("e282"));
+    check cuts_ok(pg("."), hexb("f09f9880"));
+    check cuts_ok(pg("a."), hexb("61f09f98"));
+    check cuts_ok(pg("\\w"), hexb("80ff61"));
+    let p = pg(".");
+    var st = rx_stream_new(p);
+    let c1 = hexb("e282");
+    check rx_stream_feed(p, st, c1, false) == 0;
+    check rx_stream_feed(p, st, bytes_new(0), true) == -1;
+}
+
+test "empty chunks first, in the middle and last" {
+    let prog = pg("ab");
+    var st = rx_stream_new(prog);
+    check fd(prog, st, "", false) == 0;
+    check fd(prog, st, "xa", false) == 0;
+    check fd(prog, st, "", false) == 0;
+    check fd(prog, st, "b", false) == 0;
+    check fd(prog, st, "", true) == 1;
+    check rx_group_start(st, 0) == 1 && rx_end(st) == 3;
+    var s2 = rx_stream_new(prog);
+    check fd(prog, s2, "", true) == -1;
+    let e = pg("");
+    var s3 = rx_stream_new(e);
+    check fd(e, s3, "", true) == 1;
+    check rx_group_start(s3, 0) == 0 && rx_end(s3) == 0;
+}
+
+test "after a decision every call answers the same, consumes nothing and changes nothing" {
+    let prog = pg("a(b)");
+    var st = rx_stream_new(prog);
+    check fd(prog, st, "xab", true) == 1;
+    check rx_group_start(st, 0) == 1 && rx_end(st) == 3 && rx_group_start(st, 1) == 2;
+    let steps = rx_steps(st);
+    check fd(prog, st, "ab", false) == 1;
+    check fd(prog, st, "zzzz", true) == 1;
+    check fd(prog, st, "", true) == 1;
+    check rx_group_start(st, 0) == 1 && rx_end(st) == 3 && rx_group_end(st, 1) == 3;
+    check rx_steps(st) == steps;
+    var s2 = rx_stream_new(prog);
+    check fd(prog, s2, "xx", true) == -1;
+    check fd(prog, s2, "ab", false) == -1;
+    check fd(prog, s2, "ab", true) == -1;
+    check rx_end(s2) == -1;
+    var s3 = rx_stream_new(prog);
+    check fd(prog, s3, "xxabzz", false) == 1;
+    check fd(prog, s3, "ab", true) == 1;
+    check rx_group_start(s3, 0) == 2;
+}
+
+test "misuse answers -2: an empty program, another program, a scratch, an empty state" {
+    let prog = pg("abc");
+    let other = pg("a(b)c");
+    var st = rx_stream_new(prog);
+    check rx_stream_feed(bytes_new(0), st, bytes_from_str("abc"), true) == -2;
+    check rx_stream_feed(other, st, bytes_from_str("abc"), true) == -2;
+    var sc = rx_scratch_new(prog);
+    check rx_stream_feed(prog, sc, bytes_from_str("abc"), true) == -2;
+    var e = bytes_new(0);
+    check rx_stream_feed(prog, e, bytes_from_str("abc"), true) == -2;
+    var small = bytes_new(100);
+    check rx_stream_feed(prog, small, bytes_from_str("abc"), true) == -2;
+    check rx_end(sc) == -1;
+    check fd(prog, st, "abc", true) == 1;
+    check rx_end(st) == 3;
+    let sc2 = rx_scratch_new(other);
+    var wrong = rx_stream_new(prog);
+    check rx_stream_feed(other, wrong, bytes_from_str("a"), false) == -2;
+    check bytes_len(sc2) > 0;
+}
+
+test "a stream state given to rx_find answers -1 and is not changed; a scratch is still fine for rx_find" {
+    let prog = pg("abc");
+    var st = rx_stream_new(prog);
+    check fd(prog, st, "xab", false) == 0;
+    check rx_find(prog, st, bytes_from_str("abc"), 0) == -1;
+    check rx_end(st) == -1;
+    check fd(prog, st, "cz", false) == 0;
+    check rx_find(prog, st, bytes_from_str("abc"), 0) == -1;
+    check fd(prog, st, "zz", false) == 1;
+    check rx_group_start(st, 0) == 1 && rx_end(st) == 4;
+    check rx_find(prog, st, bytes_from_str("abc"), 0) == -1;
+    check rx_group_start(st, 0) == 1 && rx_end(st) == 4;
+    var out = vi_new(8);
+    check rx_find_all(prog, st, bytes_from_str("abcabc"), 0, out) == 0;
+    check rx_group_start(st, 0) == 1 && rx_end(st) == 4;
+    var sc = rx_scratch_new(prog);
+    check rx_find(prog, sc, bytes_from_str("xabc"), 0) == 1;
+}
+
+test "the limit of 4,294,967,294 bytes: a feed past it answers -2 and the state stays at -2; a feed up to it works" {
+    let prog = pg("abcd");
+    var st = rx_stream_new(prog);
+    bytes_put_be(st, 204, 4, 4294967290);
+    check fd(prog, st, "abcdefghijk", false) == -2;
+    check fd(prog, st, "a", false) == -2;
+    check fd(prog, st, "", true) == -2;
+    var s2 = rx_stream_new(prog);
+    bytes_put_be(s2, 204, 4, 4294967290);
+    check fd(prog, s2, "abcd", false) == 0;
+    check fd(prog, s2, "", true) == 1;
+    check rx_group_start(s2, 0) == 4294967290 && rx_end(s2) == 4294967294;
+    var s3 = rx_stream_new(prog);
+    bytes_put_be(s3, 204, 4, 4294967290);
+    check fd(prog, s3, "abcd", false) == 0;
+    check fd(prog, s3, "e", false) == -2;
+    var s4 = rx_stream_new(prog);
+    bytes_put_be(s4, 204, 4, 4294967294);
+    check fd(prog, s4, "", true) == -1;
+}
+
+test "the stamp counter is renewed near the 4-byte limit and the answer stays the one rx_find gives" {
+    let prog = pg("a(b|c)*d");
+    let t = bytes_from_str("xxabcbcbdyy");
+    var sc = rx_scratch_new(prog);
+    let s = rx_find(prog, sc, t, 0);
+    check s == 2;
+    var k = 0;
+    while k < 12 {
+        var st = rx_stream_new(prog);
+        bytes_put_be(st, 12, 4, 4294966990 + k);
+        let r1 = rx_stream_feed(prog, st, piece(t, 0, 6), false);
+        let r2 = rx_stream_feed(prog, st, piece(t, 6, 11), true);
+        check r1 == 0 && same(prog, sc, st, s, r2);
+        k = k + 1;
+    }
+}
+
+test "a pattern with 16 groups, every group read after cuts at every offset" {
+    let p = pg("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)(p)");
+    check rx_groups(p) == 16;
+    let t = bytes_from_str("zabcdefghijklmnopz");
+    check cuts_ok(p, t);
+    var st = rx_stream_new(p);
+    check rx_stream_feed(p, st, piece(t, 0, 7), false) == 0;
+    check rx_stream_feed(p, st, piece(t, 7, 18), true) == 1;
+    check rx_group_start(st, 16) == 16 && rx_group_end(st, 16) == 17;
+    check rx_group_start(st, 1) == 1 && rx_group_end(st, 8) == 9;
+}
+
+test "rx_steps counts the visits of the whole stream and stays within 4 * m * (n + 1)" {
+    let prog = pg("(a|b)*c");
+    let t = bytes_from_str("ababababababababababababababababx");
+    var sc = rx_scratch_new(prog);
+    check rx_find(prog, sc, t, 0) == -1;
+    var st = rx_stream_new(prog);
+    check rx_stream_feed(prog, st, piece(t, 0, 10), false) == 0;
+    check rx_stream_feed(prog, st, piece(t, 10, 20), false) == 0;
+    check rx_stream_feed(prog, st, piece(t, 20, 33), true) == -1;
+    check rx_steps(st) > 0;
+    check rx_steps(st) <= 4 * bytes_get_be(prog, 4, 4) * (bytes_len(t) + 1);
+}
+
+test "the equality on hand patterns for every cut" {
+    check cuts_str("a|ab", "xabab");
+    check cuts_str("(a*)*b", "aaaab");
+    check cuts_str("x(a|b)*y", "xabbaby");
+    check cuts_str("(a+)(b+)c", "zaabbbc");
+    check cuts_str("a.*b", "aXXbXXb");
+    check cuts_str("a.*?b", "aXXbXXb");
+    check cuts_str("^abc", "abc");
+    check cuts_str("^abc", "xabc");
+    check cuts_str("abc$", "abcabc");
+    check cuts_str("", "abc");
+    check cuts_str("a{2,3}", "aaaa");
+    check cuts_str("(?i)AbC", "xaBc");
+}
+
+// The bytes of a text of about 1,100 bytes: a period of 25 bytes with words, a 2-byte and a 3-byte scalar, line feeds and a boundary,
+// and a stray continuation byte now and then.
+fn long_text(): Bytes {
+    let period = bytes_from_str("foo bar é€ baz\nabab c\nfoo");
+    var w = bytes_with_cap(1300);
+    var i = 0;
+    while i < 40 {
+        bytes_push_copy(w, period, 0, bytes_len(period));
+        if i % 7 == 3 {
+            bytes_push_be(w, 1, 128);
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// The chunks of `size` bytes (the last one shorter), last true on the final one, against rx_find on the whole text.
+fn sized_ok(prog: borrow Bytes, t: borrow Bytes, size: Int): Bool {
+    var sc = rx_scratch_new(prog);
+    let s = rx_find(prog, sc, t, 0);
+    let n = bytes_len(t);
+    var st = rx_stream_new(prog);
+    var r = 0;
+    var at = 0;
+    while at < n {
+        let hi = if at + size < n { at + size } else { n };
+        r = rx_stream_feed(prog, st, piece(t, at, hi), hi == n);
+        at = hi;
+    }
+    same(prog, sc, st, s, r)
+}
+
+fn pat_at(i: Int): Str {
+    if i == 0 {
+        "\\bbaz\\nabab c\\nfoo\\b"
+    } else if i == 1 {
+        "(?m)^abab c$"
+    } else if i == 2 {
+        "é€ baz\n(a)(b)+"
+    } else if i == 3 {
+        "c\nfoo\\x80"
+    } else if i == 4 {
+        "(?m)^foo$\n^abab"
+    } else if i == 5 {
+        "[^a-z ]+z"
+    } else if i == 6 {
+        "z.{0,40}\\x80"
+    } else {
+        "(?m)o$"
+    }
+}
+
+test "a long text in chunks of 7, 64, 513 and 700 bytes gives what rx_find gives, the chunk itself is read in place" {
+    let t = long_text();
+    check bytes_len(t) > 1000;
+    var i = 0;
+    var found = 0;
+    while i < 8 {
+        let prog = pg(pat_at(i));
+        check bytes_len(prog) > 0;
+        var sc = rx_scratch_new(prog);
+        if rx_find(prog, sc, t, 0) >= 0 {
+            found = found + 1;
+        }
+        check sized_ok(prog, t, 7);
+        check sized_ok(prog, t, 64);
+        check sized_ok(prog, t, 513);
+        check sized_ok(prog, t, 700);
+        i = i + 1;
+    }
+    check found >= 4 && found < 8;
+    check sized_ok(pg("\\bbaz\\nabab c\\nfoo\\b"), t, 1);
+    check sized_ok(pg("é€ baz\n(a)(b)+"), t, 3);
+}
+
+fn early_decides_at(pat: Str, text: Str): Int {
+    let prog = pg(pat);
+    let t = bytes_from_str(text);
+    let n = bytes_len(t);
+    var st = rx_stream_new(prog);
+    var i = 0;
+    while i < n {
+        if rx_stream_feed(prog, st, piece(t, i, i + 1), false) == 1 {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    if rx_stream_feed(prog, st, piece(t, 0, 0), true) == 1 { n + 1 } else { -1 }
+}
+
+test "B-1724: rx_stream_feed answers 1 no later than rx_find would stop plus 2 bytes" {
+    // "abc" stops at position 4 on "xxabcyyyyy", so stream decides by 6 (at latest).
+    check early_decides_at("abc", "xxabcyyyyy") <= 7;
+    // Leftmost-first alternation stops once "abcc" rules out "bcd", well before trailing z's.
+    check early_decides_at("(a|ab)(c|bcd)", "abcczzzzzz") <= 7;
+    // Negated class ends at first space (pos 7..8), well before end of trailing spaces.
+    check early_decides_at("[^ ]+", "  hello     ") <= 10;
+    // Anchored prefix stops as soon as the greedy continuation ends.
+    check early_decides_at("^a+b", "aaabzzzzzz") <= 6;
+    // End anchor cannot decide before last=true (returns n + 1 from helper).
+    check early_decides_at("a$", "ba") == 3;
+}

@@ -1,0 +1,553 @@
+// Lane 376 (B-1081, hierarchy part; C1): std/acl.cm role hierarchy. A 64-byte parent table (byte r is 0 for no parent or
+// parent + 1), `acl_hier_set` that refuses a cycle or a chain over ACL_HIER_DEPTH (8) and leaves the table unchanged, and
+// `acl_policy_flatten` that turns policy plus hierarchy into the plain policy the existing functions read. The model check
+// compares flatten with a slow independent walk (one parent at a time) over 12 seeded trees (word by word, and the first tree cell by cell).
+// Cost: no argument, a fixed LCG seed, no randomness. The largest loop bound is 3,968 (62 roles by 64 permissions, once per
+// tree, 12 trees); no loop goes over 100,000 steps (DECISIONS 117.54).
+import std.data;
+import std.acl;
+
+enum Role3 { Teller, Senior, Boss }
+enum Perm3 { View, Move, Approve }
+
+impl Role for Role3 {
+    fn bit(self): Int {
+        match self {
+            Role3::Teller => 0,
+            Role3::Senior => 1,
+            Role3::Boss => 2,
+        }
+    }
+}
+
+impl Permission for Perm3 {
+    fn bit(self): Int {
+        match self {
+            Perm3::View => 0,
+            Perm3::Move => 1,
+            Perm3::Approve => 2,
+        }
+    }
+}
+
+// 0 granted, 1 NoSuchRole, 2 NoPermission, 3 BadPolicy, 4 SameDuty, 5 BadPrincipal.
+fn dcode(r: Result[Denied, Granted]): Int {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Denied::NoSuchRole => 1,
+            Denied::NoPermission => 2,
+            Denied::BadPolicy => 3,
+            Denied::SameDuty => 4,
+            Denied::BadPrincipal => 5,
+        },
+    }
+}
+
+// 0 for Ok, 3 for Err(BadPolicy), 9 for any other error.
+fn fcode(r: Result[Denied, Bytes]): Int {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Denied::BadPolicy => 3,
+            _ => 9,
+        },
+    }
+}
+
+// The effective policy, or an empty buffer when flatten refuses.
+fn flat(p: borrow Bytes, h: borrow Bytes): Bytes {
+    match acl_policy_flatten(p, h) {
+        Ok(e) => e,
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn pr(id: Int, roles: Int): Principal {
+    var t = acl_tab_new();
+    let s = bytes_from_str("p");
+    discard acl_tab_add(t, s, id, roles);
+    match acl_tab_find(t, s) {
+        Some(p) => p,
+        None => pr(id, roles),
+    }
+}
+
+fn p2(n: Int): Int {
+    var r = 1;
+    for i in 0..n {
+        r = r * 2;
+    }
+    r
+}
+
+fn lcg(x: Int): Int {
+    (x * 1103515245 + 12345) % 2147483648
+}
+
+// The cell of a table as an Int, read straight from the bytes.
+fn cell(t: borrow Bytes, i: Int): Int {
+    widen(bytes_get(t, i))
+}
+
+// A hierarchy that holds the chain 1 under 0, 2 under 1, ..., n under n - 1 (n ancestors for role n).
+fn chain(n: Int): Bytes {
+    var h = acl_hier_new();
+    for r in 1..(n + 1) {
+        discard acl_hier_set(h, r, r - 1);
+    }
+    h
+}
+
+// teller 0 holds View; senior 1 holds Move; boss 2 holds Approve. The hierarchy tests add the links.
+fn base_policy(): Bytes {
+    var p = acl_policy_new();
+    discard acl_allow(p, Role3::Teller, Perm3::View);
+    discard acl_allow(p, Role3::Senior, Perm3::Move);
+    discard acl_allow(p, Role3::Boss, Perm3::Approve);
+    p
+}
+
+test "a chain of 8 ancestors is accepted and a ninth link is refused with the table unchanged" {
+    check ACL_HIER_DEPTH == 8;
+    var h = acl_hier_new();
+    check bytes_len(h) == 64;
+    var zero = 0;
+    for i in 0..64 {
+        zero = zero + cell(h, i);
+    }
+    check zero == 0;
+    for r in 1..9 {
+        check acl_hier_set(h, r, r - 1);
+    }
+    // role 8 has the ancestors 7, 6, 5, 4, 3, 2, 1, 0: eight
+    check acl_hier_parent(h, 8) == 7;
+    check acl_hier_parent(h, 1) == 0;
+    check acl_hier_parent(h, 0) == -1;
+    let before = acl_policy_digest(h);
+    // role 9 under role 8 would have nine ancestors
+    check !acl_hier_set(h, 9, 8);
+    check acl_hier_parent(h, 9) == -1;
+    check cell(h, 9) == 0;
+    check acl_policy_digest(h) == before;
+    print("chain of 8 accepted, the ninth link refused");
+}
+
+test "a self-parent, a 2-cycle and a 3-cycle are refused and change nothing" {
+    var h = acl_hier_new();
+    check !acl_hier_set(h, 5, 5);
+    check acl_hier_parent(h, 5) == -1;
+    check acl_hier_set(h, 3, 4);
+    check !acl_hier_set(h, 4, 3);
+    check acl_hier_parent(h, 4) == -1;
+    check acl_hier_parent(h, 3) == 4;
+    // 10 under 11, 11 under 12: 12 under 10 closes a cycle of three
+    check acl_hier_set(h, 10, 11);
+    check acl_hier_set(h, 11, 12);
+    check !acl_hier_set(h, 12, 10);
+    check acl_hier_parent(h, 12) == -1;
+    check acl_hier_parent(h, 11) == 12;
+    // a long cycle that is not over the depth in length still never ends: 20 -> 21 -> ... -> 25 -> 20
+    for r in 20..25 {
+        check acl_hier_set(h, r, r + 1);
+    }
+    check !acl_hier_set(h, 25, 20);
+    check acl_hier_parent(h, 25) == -1;
+}
+
+test "attaching a root under a role below it would make a descendant's chain nine and is refused" {
+    var h = chain(8);
+    let before = acl_policy_digest(h);
+    // role 0 is the root of the chain 1 to 8; role 8 has eight ancestors. Role 0 under role 20 gives role 8 nine.
+    check !acl_hier_set(h, 0, 20);
+    check acl_hier_parent(h, 0) == -1;
+    check acl_policy_digest(h) == before;
+    // the same link on a chain of 7 is fine: role 7 then has eight ancestors
+    var g = chain(7);
+    check acl_hier_set(g, 0, 20);
+    check acl_hier_parent(g, 0) == 20;
+    // and one more level below it is refused
+    check !acl_hier_set(g, 8, 7);
+    check acl_hier_parent(g, 8) == -1;
+    // moving the root under its own leaf is a cycle
+    check !acl_hier_set(h, 0, 8);
+    check acl_hier_parent(h, 0) == -1;
+}
+
+test "a role or parent out of range and a table of the wrong size are refused" {
+    var h = acl_hier_new();
+    let d = acl_policy_digest(h);
+    check !acl_hier_set(h, -1, 0);
+    check !acl_hier_set(h, 62, 0);
+    check !acl_hier_set(h, 63, 0);
+    check !acl_hier_set(h, 1, -1);
+    check !acl_hier_set(h, 1, 62);
+    check !acl_hier_set(h, 64, 0);
+    check !acl_hier_set(h, 9223372036854775807, 0);
+    check !acl_hier_set(h, 1, 9223372036854775807);
+    check acl_policy_digest(h) == d;
+    // the largest valid role and parent
+    check acl_hier_set(h, 61, 60);
+    check acl_hier_set(h, 0, 61);
+    check acl_hier_parent(h, 61) == 60;
+    check acl_hier_parent(h, 0) == 61;
+    check acl_hier_parent(h, -1) == -1;
+    check acl_hier_parent(h, 62) == -1;
+    var s = bytes_new(63);
+    var l = bytes_new(65);
+    var z = bytes_new(0);
+    check !acl_hier_set(s, 1, 0);
+    check !acl_hier_set(l, 1, 0);
+    check !acl_hier_set(z, 1, 0);
+    check cell(s, 1) == 0;
+    check cell(l, 1) == 0;
+    check !acl_hier_drop(s, 1);
+    check !acl_hier_drop(l, 1);
+    check !acl_hier_drop(h, -1);
+    check !acl_hier_drop(h, 62);
+    check acl_hier_parent(s, 1) == -1;
+    check acl_hier_parent(l, 1) == -1;
+    check bytes_len(s) == 63;
+    check bytes_len(l) == 65;
+}
+
+test "a re-parent replaces the link; drop clears it; parent answers the number or -1" {
+    var h = acl_hier_new();
+    check acl_hier_set(h, 4, 1);
+    check acl_hier_parent(h, 4) == 1;
+    check cell(h, 4) == 2;
+    check acl_hier_set(h, 4, 2);
+    check acl_hier_parent(h, 4) == 2;
+    check cell(h, 4) == 3;
+    // setting the same link again is accepted
+    check acl_hier_set(h, 4, 2);
+    check acl_hier_parent(h, 4) == 2;
+    check acl_hier_drop(h, 4);
+    check acl_hier_parent(h, 4) == -1;
+    check cell(h, 4) == 0;
+    // a drop of a role without a link is true and changes nothing
+    check acl_hier_drop(h, 7);
+    check acl_hier_parent(h, 7) == -1;
+    // parent 0 is a real parent, distinct from no parent
+    check acl_hier_set(h, 6, 0);
+    check cell(h, 6) == 1;
+    check acl_hier_parent(h, 6) == 0;
+    // a re-parent that would make a cycle keeps the older link
+    check acl_hier_set(h, 8, 6);
+    check !acl_hier_set(h, 6, 8);
+    check acl_hier_parent(h, 6) == 0;
+    check acl_hier_parent(h, 8) == 6;
+}
+
+test "acl_inherit through a three-variant Role enum gives the same table as acl_hier_set" {
+    var a = acl_hier_new();
+    var b = acl_hier_new();
+    check acl_inherit(a, Role3::Senior, Role3::Teller);
+    check acl_inherit(a, Role3::Boss, Role3::Senior);
+    check acl_hier_set(b, 1, 0);
+    check acl_hier_set(b, 2, 1);
+    check bytes_eq(a, 0, b, 0, 64);
+    check acl_hier_parent(a, 2) == 1;
+    // the same refusals as acl_hier_set: self, a cycle, and the table is unchanged
+    check !acl_inherit(a, Role3::Teller, Role3::Teller);
+    check !acl_inherit(a, Role3::Teller, Role3::Boss);
+    check bytes_eq(a, 0, b, 0, 64);
+    check acl_hier_parent(a, 0) == -1;
+}
+
+test "flatten with a hierarchy of zero bytes is a copy in another buffer" {
+    var p = base_policy();
+    check acl_allow(p, Role3::Boss, Perm3::Move);
+    check acl_policy_allow(p, 61, 63);
+    // rows the policy never reads (role 62 and 63) are copied too
+    bytes_put_be(p, 62 * 64 + 5, 1, 1);
+    bytes_put_be(p, 63 * 64 + 6, 1, 1);
+    let h = acl_hier_new();
+    var e = flat(p, h);
+    check bytes_len(e) == 4096;
+    check bytes_eq(e, 0, p, 0, 4096);
+    check acl_policy_digest(e) == acl_policy_digest(p);
+    // changing the result does not change the input, and the other way round
+    let dp = acl_policy_digest(p);
+    check acl_policy_allow(e, 10, 10);
+    check acl_policy_digest(p) == dp;
+    check cell(p, 10 * 64 + 10) == 0;
+    check cell(e, 10 * 64 + 10) == 1;
+    check acl_policy_allow(p, 11, 11);
+    check cell(e, 11 * 64 + 11) == 0;
+}
+
+test "a child holds the permissions of its parent and grandparent, never the other way" {
+    let p = base_policy();
+    var h = acl_hier_new();
+    // the senior inherits from the teller; the boss from the senior
+    check acl_inherit(h, Role3::Senior, Role3::Teller);
+    check acl_inherit(h, Role3::Boss, Role3::Senior);
+    let e = flat(p, h);
+    check bytes_len(e) == 4096;
+    // senior: its own Move and the teller's View, not the boss's Approve
+    check cell(e, 1 * 64 + 1) == 1;
+    check cell(e, 1 * 64 + 0) == 1;
+    check cell(e, 1 * 64 + 2) == 0;
+    // boss: its own Approve, the senior's Move and the teller's View (the grandparent)
+    check cell(e, 2 * 64 + 2) == 1;
+    check cell(e, 2 * 64 + 1) == 1;
+    check cell(e, 2 * 64 + 0) == 1;
+    // teller: only its own View; a parent does not hold a child's permission
+    check cell(e, 0 * 64 + 0) == 1;
+    check cell(e, 0 * 64 + 1) == 0;
+    check cell(e, 0 * 64 + 2) == 0;
+    // the input is unchanged
+    check cell(p, 1 * 64 + 0) == 0;
+    check cell(p, 2 * 64 + 1) == 0;
+    // a role keeps its own permission even when its parent has none, and a sibling is not touched
+    var q = acl_policy_new();
+    check acl_policy_allow(q, 5, 9);
+    var g = acl_hier_new();
+    check acl_hier_set(g, 6, 5);
+    check acl_hier_set(g, 7, 5);
+    check acl_policy_allow(q, 6, 20);
+    let f = flat(q, g);
+    check cell(f, 6 * 64 + 9) == 1;
+    check cell(f, 6 * 64 + 20) == 1;
+    check cell(f, 7 * 64 + 9) == 1;
+    check cell(f, 7 * 64 + 20) == 0;
+    check cell(f, 5 * 64 + 20) == 0;
+}
+
+test "a principal with only the child role is granted under the flattened policy, denied under the raw one" {
+    let p = base_policy();
+    var h = acl_hier_new();
+    check acl_inherit(h, Role3::Boss, Role3::Senior);
+    let e = flat(p, h);
+    let boss = pr(7, 4);
+    let senior = pr(8, 2);
+    check dcode(acl_authorize(p, boss, Perm3::Move)) == 2;
+    check dcode(acl_authorize(e, boss, Perm3::Move)) == 0;
+    check dcode(acl_authorize(e, boss, Perm3::Approve)) == 0;
+    check dcode(acl_authorize(e, boss, Perm3::View)) == 2;
+    // the senior (parent) does not get the boss's right
+    check dcode(acl_authorize(e, senior, Perm3::Approve)) == 2;
+    check dcode(acl_authorize(e, senior, Perm3::Move)) == 0;
+    // acl_approve works on the flattened policy: the boss approves a Move on the author's behalf
+    match acl_approve(e, 99, senior, boss, Perm3::Move) {
+        Ok(a) => { check a.approver == 7; check a.policy == acl_policy_digest(e); },
+        Err(_) => { check false; },
+    }
+    match acl_approve(p, 99, senior, boss, Perm3::Move) {
+        Ok(_) => { check false; },
+        Err(x) => { check dcode(Err(x)) == 2; },
+    }
+}
+
+test "acl_check is true under the same flattened policy and false after a drop and a new flatten" {
+    let p = base_policy();
+    var h = acl_hier_new();
+    check acl_inherit(h, Role3::Boss, Role3::Senior);
+    let e = flat(p, h);
+    let boss = pr(7, 4);
+    let bit = 1;
+    match acl_authorize(e, boss, Perm3::Move) {
+        Ok(g) => {
+            check acl_check(e, boss, g, bit);
+            // the same hierarchy flattened again gives the same bytes and the same digest
+            let e2 = flat(p, h);
+            check acl_policy_digest(e2) == acl_policy_digest(e);
+            check acl_check(e2, boss, g, bit);
+            // drop the link and flatten again: the effective right is gone and the old Granted fails
+            check acl_hier_drop(h, 2);
+            let e3 = flat(p, h);
+            check acl_policy_digest(e3) != acl_policy_digest(e);
+            check !acl_check(e3, boss, g, bit);
+            check dcode(acl_authorize(e3, boss, Perm3::Move)) == 2;
+            // the raw policy never granted it
+            check !acl_check(p, boss, g, bit);
+            // link again: the right is back, and the digest is the one of the first flatten
+            check acl_inherit(h, Role3::Boss, Role3::Senior);
+            let e4 = flat(p, h);
+            check acl_policy_digest(e4) == acl_policy_digest(e);
+            check acl_check(e4, boss, g, bit);
+        },
+        Err(_) => { check false; },
+    }
+}
+
+test "a link that changes no effective permission leaves the digest equal; one that does changes it" {
+    var p = acl_policy_new();
+    check acl_policy_allow(p, 0, 3);
+    check acl_policy_allow(p, 1, 3);
+    var h = acl_hier_new();
+    let d0 = acl_policy_digest(flat(p, h));
+    // role 1 already holds permission 3, so inheriting from role 0 adds nothing
+    check acl_hier_set(h, 1, 0);
+    check acl_policy_digest(flat(p, h)) == d0;
+    // role 2 holds nothing: inheriting from role 0 adds permission 3
+    check acl_hier_set(h, 2, 0);
+    check acl_policy_digest(flat(p, h)) != d0;
+    // a re-parent to a role with fewer rights takes the right away again
+    check acl_hier_set(h, 2, 9);
+    check acl_policy_digest(flat(p, h)) == d0;
+}
+
+test "a hand-edited or malformed table answers BadPolicy from flatten and the call ends" {
+    let p = base_policy();
+    // a cycle of two, written by hand: role 3 under 4 and 4 under 3
+    var c2 = acl_hier_new();
+    bytes_put_be(c2, 3, 1, 5);
+    bytes_put_be(c2, 4, 1, 4);
+    check fcode(acl_policy_flatten(p, c2)) == 3;
+    // a self-parent by hand: role 6 under 6
+    var c1 = acl_hier_new();
+    bytes_put_be(c1, 6, 1, 7);
+    check fcode(acl_policy_flatten(p, c1)) == 3;
+    // a cycle of three
+    var c3 = acl_hier_new();
+    bytes_put_be(c3, 10, 1, 12);
+    bytes_put_be(c3, 11, 1, 13);
+    bytes_put_be(c3, 12, 1, 11);
+    check fcode(acl_policy_flatten(p, c3)) == 3;
+    // a chain of nine ancestors, written by hand (role 9 under 8 on top of the chain of 8)
+    var deep = chain(8);
+    bytes_put_be(deep, 9, 1, 9);
+    check fcode(acl_policy_flatten(p, deep)) == 3;
+    // the chain of 8 itself is fine
+    check fcode(acl_policy_flatten(p, chain(8))) == 0;
+    // a byte of 63 and a byte of 255
+    var b63 = acl_hier_new();
+    bytes_put_be(b63, 1, 1, 63);
+    check fcode(acl_policy_flatten(p, b63)) == 3;
+    var b255 = acl_hier_new();
+    bytes_put_be(b255, 20, 1, 255);
+    check fcode(acl_policy_flatten(p, b255)) == 3;
+    // a byte of 62 is the largest parent (role 61): fine
+    var b62 = acl_hier_new();
+    bytes_put_be(b62, 1, 1, 62);
+    check fcode(acl_policy_flatten(p, b62)) == 0;
+    // sizes: hierarchy of 63, 65 and 0 bytes; policy of 4,095, 4,097 and 0 bytes
+    check fcode(acl_policy_flatten(p, bytes_new(63))) == 3;
+    check fcode(acl_policy_flatten(p, bytes_new(65))) == 3;
+    check fcode(acl_policy_flatten(p, bytes_new(0))) == 3;
+    check fcode(acl_policy_flatten(bytes_new(4095), acl_hier_new())) == 3;
+    check fcode(acl_policy_flatten(bytes_new(4097), acl_hier_new())) == 3;
+    check fcode(acl_policy_flatten(bytes_new(0), acl_hier_new())) == 3;
+    // a bad table is not repaired by an unrelated set: it is refused and the table is unchanged
+    check !acl_hier_set(c2, 20, 19);
+    check cell(c2, 20) == 0;
+    // but a set that removes the cycle is accepted
+    check acl_hier_drop(c2, 3);
+    check fcode(acl_policy_flatten(p, c2)) == 0;
+}
+
+test "a role 61 under a deep chain and an inherited right from a far ancestor" {
+    var p = acl_policy_new();
+    check acl_policy_allow(p, 53, 63);
+    var h = acl_hier_new();
+    // 61 -> 60 -> ... -> 54 -> 53: role 61 has eight ancestors (60 down to 53) and role 53 is the far one
+    var r = 61;
+    while r > 53 {
+        check acl_hier_set(h, r, r - 1);
+        r = r - 1;
+    }
+    check acl_hier_parent(h, 61) == 60;
+    let e = flat(p, h);
+    check cell(e, 61 * 64 + 63) == 1;
+    check cell(e, 54 * 64 + 63) == 1;
+    check cell(e, 52 * 64 + 63) == 0;
+    // one more level above the far role is refused
+    check !acl_hier_set(h, 53, 52);
+    check dcode(acl_authorize_bit(e, pr(1, p2(61)), 63)) == 0;
+    check dcode(acl_authorize_bit(p, pr(1, p2(61)), 63)) == 2;
+}
+
+test "model check: flatten equals the independent walk on 12 seeded trees (62 by 64 cells each)" {
+    var x = 376;
+    var cells = 0;
+    var cells1 = 0;
+    var mism = 0;
+    var links = 0;
+    var refused = 0;
+    var deepest = 0;
+    for t in 0..12 {
+        var h = acl_hier_new();
+        for n in 0..36 {
+            x = lcg(x);
+            let role = (x / 65536) % 62;
+            x = lcg(x);
+            var par = (x / 65536) % 62;
+            // a third of the attempts hang the role under the one before it, which builds long chains
+            if n % 3 == 0 && role > 0 {
+                par = role - 1;
+            }
+            if acl_hier_set(h, role, par) { links = links + 1; } else { refused = refused + 1; }
+        }
+        var p = acl_policy_new();
+        for n in 0..120 {
+            x = lcg(x);
+            let role = (x / 65536) % 62;
+            x = lcg(x);
+            discard acl_policy_allow(p, role, (x / 65536) % 64);
+        }
+        match acl_policy_flatten(p, h) {
+            Ok(e) => {
+                check bytes_len(e) == 4096;
+                for r in 0..62 {
+                    // the reference walk of the role: itself, then its parent, its grandparent, ... one at a time
+                    var up = bytes_new(10);
+                    var n = 0;
+                    var cur = r;
+                    var more = true;
+                    while more && n < 10 {
+                        bytes_put_be(up, n, 1, cur);
+                        n = n + 1;
+                        let par = widen(bytes_get(h, cur));
+                        if par == 0 { more = false; } else { cur = par - 1; }
+                    }
+                    // a policy cell is 0 or 1, so the OR of eight cells is the OR of the 8-byte words (and equal words are
+                    // eight equal cells); the first tree is also compared cell by cell below
+                    for w in 0..8 {
+                        var want = 0;
+                        for j in 0..n {
+                            want = want | bytes_get_be(p, widen(bytes_get(up, j)) * 64 + w * 8, 8);
+                        }
+                        cells = cells + 8;
+                        if bytes_get_be(e, r * 64 + w * 8, 8) != want { mism = mism + 1; }
+                    }
+                    if t == 0 {
+                        for k in 0..64 {
+                            var held = 0;
+                            for j in 0..n {
+                                if widen(bytes_get(p, widen(bytes_get(up, j)) * 64 + k)) == 1 { held = 1; }
+                            }
+                            cells1 = cells1 + 1;
+                            if widen(bytes_get(e, r * 64 + k)) != held { mism = mism + 1; }
+                        }
+                    }
+                }
+                // the rows beyond role 61 are copied
+                for k in 0..64 {
+                    if cell(e, 62 * 64 + k) != cell(p, 62 * 64 + k) { mism = mism + 1; }
+                    if cell(e, 63 * 64 + k) != cell(p, 63 * 64 + k) { mism = mism + 1; }
+                }
+            },
+            Err(_) => { mism = mism + 1; },
+        }
+        // the deepest chain of this tree, by the slow walk
+        for r in 0..62 {
+            var cur = r;
+            var d = 0;
+            while cell(h, cur) > 0 {
+                cur = cell(h, cur) - 1;
+                d = d + 1;
+            }
+            if d > deepest { deepest = d; }
+        }
+    }
+    print("model cells", cells, "cell by cell", cells1, "mismatches", mism, "links", links, "refused", refused, "deepest chain", deepest);
+    check cells == 12 * 62 * 64;
+    check cells1 == 62 * 64;
+    check mism == 0;
+    check deepest <= 8;
+    check deepest >= 4;
+    check links > 0;
+    check refused > 0;
+}

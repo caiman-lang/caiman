@@ -1,0 +1,73 @@
+// Adversarial HTTP test 20: pipelining across http_reset in 1024B window, compaction, absolute offset, Expect.
+import std.http;
+import std.data;
+import std.io;
+
+test "pipelined requests across http_reset maintain exact absolute http_offset and window compaction" {
+    var w = io_w_new(1500);
+    // Message 1: 42 bytes
+    io_w_text(w, "POST /one HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nxyz");
+    // Message 2: 29 bytes
+    io_w_text(w, "GET /two HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n\r\n");
+    // Message 3: bad version HTTP/2.0 (offset = len(m1) + len(m2) + 12)
+    let off3 = bytes_len(w);
+    io_w_text(w, "GET /bad HTTP/2.0\r\nHost: a\r\n\r\n");
+
+    var s = http_new(0, 1024, 16384, 64, 1024, 0);
+    let took = http_feed(s, w, 0, bytes_len(w));
+    check took == bytes_len(w);
+
+    // Parse message 1
+    var body1 = bytes_new(0);
+    var ev = http_next(s);
+    while ev > 0 && ev < 5 {
+        if ev == 4 { discard http_body_into(s, body1); }
+        ev = http_next(s);
+    }
+    check ev == 5;
+    check bytes_eq_str(body1, "xyz");
+    check !http_expect_continue(s);
+    http_reset(s);
+
+    // Parse message 2
+    ev = http_next(s);
+    while ev > 0 && ev < 5 {
+        ev = http_next(s);
+    }
+    check ev == 5;
+    check http_expect_continue(s);
+    check http_keep_alive(s);
+    http_reset(s);
+
+    // Message 3 fails with error 4 at exact absolute offset
+    check http_next(s) == -1;
+    check http_err(s) == 4;
+    check http_err_status(s) == 505;
+    check http_offset(s) == off3 + 9;
+}
+
+test "window compaction when tail is fed after http_reset" {
+    let m1 = bytes_from_str("GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+    var s = http_new(0, 1024, 16384, 64, 1024, 0);
+    // Feed m1 + partial m2
+    let combined = bd_cat(m1, bytes_from_str("GET /b HTTP/1.1\r\n"));
+    check http_feed(s, combined, 0, bytes_len(combined)) == bytes_len(combined);
+    while http_next(s) < 5 {}
+    http_reset(s);
+    check http_buffered(s) == 17;
+
+    // Now feed 1000 bytes of header to trigger _http_compact
+    var big = io_w_new(1024);
+    io_w_text(big, "Host: ");
+    var i = 0;
+    while i < 990 {
+        io_w_byte(big, 97);
+        i = i + 1;
+    }
+    io_w_text(big, "\r\n\r\n");
+    let took2 = http_feed(s, big, 0, bytes_len(big));
+    check took2 == bytes_len(big);
+    check http_next(s) == 1;
+    while http_next(s) < 5 {}
+    check http_err(s) == 0;
+}

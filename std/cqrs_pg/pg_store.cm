@@ -1,0 +1,179 @@
+// std/cqrs_pg/pg_store.cm: B-2453 Fenced PostgreSQL Event Store, Transactional Outbox CTEs,
+// monotonic projection checkpoints, and static Registry[Int, ProjectorFn] SQL projection dispatch.
+import std.data;
+import std.io;
+import std.cqrs.core;
+import std.cqrs.projector;
+import std.postgres.wire_v3;
+import std.postgres.postgres;
+import std.postgres.fenced;
+
+struct FencedCommitProof {
+    topic_hash: Int,
+    partition_id: Int,
+    committed_offset: Int,
+    epoch: Int,
+}
+
+struct PgFenceCtx {
+    fence_key: Str,
+    epoch: Int,
+    idem_key: Str,
+    deadline_ms: Int,
+}
+
+unique type PgAppendCmd {
+    stream_id: Str,
+    expected_ver: Int,
+    ev_rec: PodEventRec,
+    payload: Bytes,
+    topic: Str,
+    partition_key: Str,
+    producer_id: Int,
+}
+
+pub fn cqrs_pg_proof_offset(p: borrow FencedCommitProof): Int { p.committed_offset }
+pub fn cqrs_pg_proof_epoch(p: borrow FencedCommitProof): Int { p.epoch }
+pub fn cqrs_pg_proof_partition(p: borrow FencedCommitProof): Int { p.partition_id }
+
+fn _cqrs_pg_append_params(fctx: borrow PgFenceCtx, cmd: borrow PgAppendCmd): Result[PgError, Bytes] {
+    if cmd.expected_ver < 0 || cmd.expected_ver >= 9223372036854775807 || fctx.epoch < 0 || cmd.producer_id < 0 {
+        return Err(PgError::Protocol);
+    }
+    var p = pg_params_new();
+    discard pg_params_push_text(p, cmd.stream_id)?;
+    discard pg_params_push_int(p, cmd.expected_ver + 1)?;
+    discard pg_params_push_int(p, cmd.ev_rec.event_type)?;
+    discard pg_params_push_int(p, cmd.ev_rec.schema_ver)?;
+    discard pg_params_push_bytes(p, cmd.payload)?;
+    discard pg_params_push_int(p, fctx.epoch)?;
+    discard pg_params_push_text(p, cmd.topic)?;
+    discard pg_params_push_text(p, cmd.partition_key)?;
+    discard pg_params_push_int(p, cmd.producer_id)?;
+    discard pg_params_push_int(p, fctx.epoch & 32767)?;
+    Ok(p)
+}
+
+pub fn cqrs_pg_append_and_outbox(conn: borrow PgConn, fctx: borrow PgFenceCtx, cmd: borrow PgAppendCmd): Result[PgError, Bytes] with Net, Suspend, Clock {
+    if fctx.deadline_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    let p = _cqrs_pg_append_params(fctx, cmd)?;
+    let sql = "WITH ev AS (INSERT INTO caiman_events (stream_id, version, event_type, schema_ver, payload, fencing_epoch) VALUES ($1, $2, $3, $4, $5, $6) RETURNING version), ob AS (INSERT INTO caiman_outbox (topic, partition_key, event_type, schema_ver, payload, producer_id, producer_epoch, published) SELECT $7, $8, $3, $4, $5, $9, $10, FALSE FROM ev RETURNING seq) SELECT seq FROM ob";
+    pg_fenced_tx(conn, fctx.fence_key, fctx.epoch, fctx.idem_key, sql, p, fctx.deadline_ms)
+}
+
+pub fn cqrs_pg_commit_full_tx(conn: borrow PgConn, fctx: borrow PgFenceCtx, cmd: borrow PgAppendCmd, proj_id: borrow Str, part_id: Int, ckpt_offset: Int): Result[PgError, Bytes] with Net, Suspend, Clock {
+    if fctx.deadline_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    if part_id < 0 || ckpt_offset < 0 {
+        return Err(PgError::Protocol);
+    }
+    var p = _cqrs_pg_append_params(fctx, cmd)?;
+    discard pg_params_push_text(p, proj_id)?;
+    discard pg_params_push_int(p, part_id)?;
+    discard pg_params_push_int(p, ckpt_offset)?;
+    let sql = "WITH ev AS (INSERT INTO caiman_events (stream_id, version, event_type, schema_ver, payload, fencing_epoch) VALUES ($1, $2, $3, $4, $5, $6) RETURNING version), ob AS (INSERT INTO caiman_outbox (topic, partition_key, event_type, schema_ver, payload, producer_id, producer_epoch, published) SELECT $7, $8, $3, $4, $5, $9, $10, FALSE FROM ev RETURNING seq), ck AS (INSERT INTO caiman_proj_ckpt (projector_id, partition_id, last_offset, fencing_epoch) SELECT $11, $12, $13, $6 FROM ob ON CONFLICT (projector_id, partition_id) DO UPDATE SET last_offset = EXCLUDED.last_offset, fencing_epoch = EXCLUDED.fencing_epoch WHERE caiman_proj_ckpt.last_offset < EXCLUDED.last_offset RETURNING last_offset) SELECT seq FROM ob";
+    pg_fenced_tx(conn, fctx.fence_key, fctx.epoch, fctx.idem_key, sql, p, fctx.deadline_ms)
+}
+
+pub fn cqrs_pg_load_events(conn: borrow PgConn, stream_id: borrow Str, after_version: Int, max_rows: Int, deadline_ms: Int): Result[PgError, PgRows] with Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    if after_version < 0 || max_rows <= 0 {
+        return Err(PgError::Protocol);
+    }
+    var p = pg_params_new();
+    discard pg_params_push_text(p, stream_id)?;
+    discard pg_params_push_int(p, after_version)?;
+    discard pg_params_push_int(p, max_rows)?;
+    let sql = "SELECT stream_id, version, event_type, schema_ver, payload, fencing_epoch FROM caiman_events WHERE stream_id = $1 AND version > $2 ORDER BY version ASC LIMIT $3";
+    pg_query_params(conn, sql, p, max_rows, deadline_ms)
+}
+
+pub fn cqrs_pg_update_ckpt(conn: borrow PgConn, fctx: borrow PgFenceCtx, proof: FencedCommitProof, proj_id: borrow Str): Result[PgError, Bool] with Net, Suspend, Clock {
+    if fctx.deadline_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    if proof.partition_id < 0 || proof.committed_offset < 0 || fctx.epoch < 0 {
+        return Err(PgError::Protocol);
+    }
+    if proof.epoch < fctx.epoch {
+        return Err(PgError::Fenced);
+    }
+    var p = pg_params_new();
+    discard pg_params_push_text(p, proj_id)?;
+    discard pg_params_push_int(p, proof.partition_id)?;
+    discard pg_params_push_int(p, proof.committed_offset)?;
+    discard pg_params_push_int(p, proof.epoch)?;
+    let sql = "INSERT INTO caiman_proj_ckpt (projector_id, partition_id, last_offset, fencing_epoch) VALUES ($1, $2, $3, $4) ON CONFLICT (projector_id, partition_id) DO UPDATE SET last_offset = EXCLUDED.last_offset, fencing_epoch = EXCLUDED.fencing_epoch WHERE caiman_proj_ckpt.last_offset < EXCLUDED.last_offset RETURNING last_offset";
+    let res = pg_fenced_tx(conn, fctx.fence_key, fctx.epoch, fctx.idem_key, sql, p, fctx.deadline_ms)?;
+    let n = bytes_len(res);
+    if n == 0 || (n == 8 && bytes_get_be(res, 0, 8) == 0) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn _cqrs_pg_map_proj_err(e: PgError): ProjErr {
+    match e {
+        PgError::Fenced => ProjErr::Fenced,
+        PgError::Protocol => ProjErr::CorruptPayload,
+        _ => ProjErr::StorageFailed,
+    }
+}
+
+fn _cqrs_pg_proj_exec(conn: borrow PgConn, proj_id: borrow Str, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    var p = pg_params_new();
+    match pg_params_push_text(p, proj_id) { Ok(_) => {}, Err(e) => { return Err(_cqrs_pg_map_proj_err(e)); } }
+    match pg_params_push_int(p, ev.event_type) { Ok(_) => {}, Err(e) => { return Err(_cqrs_pg_map_proj_err(e)); } }
+    match pg_params_push_int(p, ev.version) { Ok(_) => {}, Err(e) => { return Err(_cqrs_pg_map_proj_err(e)); } }
+    match pg_params_push_int(p, ev.fencing_epoch) { Ok(_) => {}, Err(e) => { return Err(_cqrs_pg_map_proj_err(e)); } }
+    let sql = "INSERT INTO caiman_proj_ckpt (projector_id, partition_id, last_offset, fencing_epoch) VALUES ($1, $2, $3, $4) ON CONFLICT (projector_id, partition_id) DO UPDATE SET last_offset = EXCLUDED.last_offset, fencing_epoch = EXCLUDED.fencing_epoch WHERE caiman_proj_ckpt.last_offset < EXCLUDED.last_offset";
+    match pg_exec_params(conn, sql, p, 5000) {
+        Ok(n) => Ok(n),
+        Err(e) => Err(_cqrs_pg_map_proj_err(e)),
+    }
+}
+
+fn _cqrs_pg_proj_account_opened(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    _cqrs_pg_proj_exec(conn, ev.stream_id, ev)
+}
+
+fn _cqrs_pg_proj_deposited(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    _cqrs_pg_proj_exec(conn, ev.stream_id, ev)
+}
+
+fn _cqrs_pg_proj_hold_placed(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    _cqrs_pg_proj_exec(conn, ev.stream_id, ev)
+}
+
+fn _cqrs_pg_proj_hold_captured(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    _cqrs_pg_proj_exec(conn, ev.stream_id, ev)
+}
+
+fn _cqrs_pg_proj_hold_released(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    _cqrs_pg_proj_exec(conn, ev.stream_id, ev)
+}
+
+fn _cqrs_pg_proj_transferred_out(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    _cqrs_pg_proj_exec(conn, ev.stream_id, ev)
+}
+
+registry CQRS_PG_PROJECTORS: Registry[Int, fn(borrow PgConn, borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock] {
+    1 => _cqrs_pg_proj_account_opened,
+    2 => _cqrs_pg_proj_deposited,
+    3 => _cqrs_pg_proj_hold_placed,
+    4 => _cqrs_pg_proj_hold_captured,
+    5 => _cqrs_pg_proj_hold_released,
+    6 => _cqrs_pg_proj_transferred_out,
+};
+
+pub fn cqrs_pg_project_dispatch(conn: borrow PgConn, ev: borrow EventEnvelope): Result[ProjErr, Int] with Net, Suspend, Clock {
+    match CQRS_PG_PROJECTORS.call(ev.event_type, conn, ev) {
+        Some(res) => res,
+        None => Ok(0),
+    }
+}

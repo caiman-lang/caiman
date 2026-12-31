@@ -1,0 +1,185 @@
+// std/actor_mesh/directory.cm: 256-slot monotonic routing directory and epoch/fencing checks.
+import std.data;
+import camf;
+import lease_port;
+
+static DIR_SLOTS: Int = 256;
+
+unique type MeshDirectory {
+    self_node_id: Int,
+    owners: Vec[Int],
+    epochs: Vec[Int],
+    self_owned: Vec[Int],
+    valid_until: Vec[Int],
+}
+
+struct DirectoryEntry {
+    slot: Int,
+    owner_id: Int,
+    epoch: Int,
+    self_owned: Bool,
+    valid_until_ms: Int,
+}
+
+fn _dir_zeros(): Vec[Int] {
+    var v: Vec[Int] = [];
+    var i = 0;
+    while i < DIR_SLOTS {
+        vec_push(v, 0);
+        i = i + 1;
+    }
+    v
+}
+
+pub fn mesh_dir_new(self_node_id: Int): MeshDirectory {
+    MeshDirectory {
+        self_node_id: self_node_id,
+        owners: _dir_zeros(),
+        epochs: _dir_zeros(),
+        self_owned: _dir_zeros(),
+        valid_until: _dir_zeros(),
+    }
+}
+
+pub fn mesh_dir_self_id(dir: borrow MeshDirectory): Int {
+    dir.self_node_id
+}
+
+pub fn mesh_dir_get(dir: borrow MeshDirectory, slot: Int): Option[DirectoryEntry] {
+    if slot < 0 || slot >= DIR_SLOTS { return None; }
+    Some(DirectoryEntry {
+        slot: slot,
+        owner_id: dir.owners[slot],
+        epoch: dir.epochs[slot],
+        self_owned: dir.self_owned[slot] != 0,
+        valid_until_ms: dir.valid_until[slot],
+    })
+}
+
+pub fn mesh_dir_route_key(dir: borrow MeshDirectory, key: borrow Bytes): DirectoryEntry {
+    let slot = mesh_slot_for_key(key);
+    match mesh_dir_get(dir, slot) {
+        Some(e) => e,
+        None => DirectoryEntry { slot: slot, owner_id: 0, epoch: 0, self_owned: false, valid_until_ms: 0 },
+    }
+}
+
+pub fn mesh_dir_claim_local(dir: var MeshDirectory, slot: Int, grant: borrow LeaseGrant): Bool {
+    if slot < 0 || slot >= DIR_SLOTS { return false; }
+    let cur_ep = dir.epochs[slot];
+    let cur_own = dir.owners[slot];
+    if grant.epoch < cur_ep { return false; }
+    if grant.epoch == cur_ep && cur_own != 0 && cur_own != dir.self_node_id { return false; }
+    dir.owners[slot] = dir.self_node_id;
+    dir.epochs[slot] = grant.epoch;
+    dir.self_owned[slot] = 1;
+    dir.valid_until[slot] = grant.valid_until_ms;
+    true
+}
+
+pub fn mesh_dir_release_local(dir: var MeshDirectory, slot: Int, epoch: Int): Bool {
+    if slot < 0 || slot >= DIR_SLOTS { return false; }
+    if dir.self_owned[slot] == 0 || epoch < dir.epochs[slot] { return false; }
+    dir.owners[slot] = 0;
+    dir.self_owned[slot] = 0;
+    dir.valid_until[slot] = 0;
+    true
+}
+
+fn _dir_update_remote(dir: var MeshDirectory, slot: Int, owner_id: Int, epoch: Int): Bool {
+    if slot < 0 || slot >= DIR_SLOTS || epoch < 0 { return false; }
+    let cur_ep = dir.epochs[slot];
+    let cur_own = dir.owners[slot];
+    if epoch < cur_ep { return false; }
+    if epoch == cur_ep && cur_own == owner_id { return false; }
+    if epoch == cur_ep && cur_own != 0 && owner_id == 0 { return false; }
+    let is_self = owner_id == dir.self_node_id && owner_id != 0;
+    dir.owners[slot] = owner_id;
+    dir.epochs[slot] = epoch;
+    dir.self_owned[slot] = if is_self { 1 } else { 0 };
+    if !is_self { dir.valid_until[slot] = 0; }
+    true
+}
+
+pub fn mesh_dir_on_contended(dir: var MeshDirectory, slot: Int, higher_epoch: Int, owner_id: Int): Bool {
+    _dir_update_remote(dir, slot, owner_id, higher_epoch)
+}
+
+pub fn mesh_dir_on_not_owner(dir: var MeshDirectory, slot: Int, owner_id: Int, epoch: Int): Bool {
+    _dir_update_remote(dir, slot, owner_id, epoch)
+}
+
+pub fn mesh_dir_on_gossip(dir: var MeshDirectory, gossip_body: borrow Bytes): Result[MeshError, Int] {
+    let cnt = camf_decode_gossip_count(gossip_body)?;
+    var i = 0;
+    var updated = 0;
+    while i < cnt {
+        let g = camf_decode_gossip_at(gossip_body, i)?;
+        if _dir_update_remote(dir, g.slot, g.owner_id, g.epoch) {
+            updated = updated + 1;
+        }
+        i = i + 1;
+    }
+    Ok(updated)
+}
+
+pub fn mesh_dir_encode_gossip(dir: borrow MeshDirectory, out: var Bytes): Int {
+    var slot = 0;
+    var cnt = 0;
+    while slot < DIR_SLOTS {
+        if dir.self_owned[slot] != 0 {
+            if camf_encode_gossip_entry(out, slot, dir.owners[slot], dir.epochs[slot]) is Ok(_) {
+                cnt = cnt + 1;
+            }
+        }
+        slot = slot + 1;
+    }
+    cnt
+}
+
+pub fn mesh_dir_check_incoming(dir: borrow MeshDirectory, slot: Int, incoming_epoch: Int, now_ms: Int): Result[MeshError, Int] {
+    if slot < 0 || slot >= DIR_SLOTS { return Err(MeshError::BadFrame); }
+    let owner_id = dir.owners[slot];
+    let local_ep = dir.epochs[slot];
+    let self_owned = dir.self_owned[slot] != 0;
+    let valid_until = dir.valid_until[slot];
+    if self_owned && incoming_epoch > local_ep {
+        return Err(MeshError::Fenced);
+    }
+    if !self_owned {
+        return Err(MeshError::NotOwner(owner_id, local_ep));
+    }
+    if valid_until > 0 && now_ms >= valid_until {
+        return Err(MeshError::Fenced);
+    }
+    if incoming_epoch < local_ep {
+        return Err(MeshError::NotOwner(owner_id, local_ep));
+    }
+    Ok(local_ep)
+}
+
+test "MeshDirectory monotonic updates from claim, Contended, NotOwner, Gossip, and fencing" {
+    var d1 = mesh_dir_new(1);
+    let g1 = LeaseGrant { epoch: 5, valid_until_ms: 10000 };
+    check mesh_dir_claim_local(d1, 17, g1);
+    check mesh_dir_check_incoming(d1, 17, 5, 5000) == Ok(5);
+    check mesh_dir_check_incoming(d1, 17, 4, 5000) is Err(NotOwner(1, 5));
+    check mesh_dir_check_incoming(d1, 17, 6, 5000) is Err(Fenced);
+    check mesh_dir_check_incoming(d1, 17, 5, 10000) is Err(Fenced);
+
+    // Lower epoch claim or gossip never regresses
+    let stale_g = LeaseGrant { epoch: 4, valid_until_ms: 20000 };
+    check !mesh_dir_claim_local(d1, 17, stale_g);
+    check !mesh_dir_on_not_owner(d1, 17, 2, 4);
+
+    // Gossip from node 1 to node 2
+    var gossip = bytes_with_cap(64);
+    check mesh_dir_encode_gossip(d1, gossip) == 1;
+    var d2 = mesh_dir_new(2);
+    check mesh_dir_on_gossip(d2, gossip) == Ok(1);
+    check mesh_dir_check_incoming(d2, 17, 5, 0) is Err(NotOwner(1, 5));
+
+    // Contended higher epoch transfers ownership away from node 1
+    check mesh_dir_on_contended(d1, 17, 6, 2);
+    check mesh_dir_check_incoming(d1, 17, 6, 5000) is Err(NotOwner(2, 6));
+}

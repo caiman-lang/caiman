@@ -1,0 +1,221 @@
+// Backfill (lane 048, validator jsonZ): rows that kill the survivors of the json_a and json_b mutation run, plus new edges.
+// Survivors judged equivalent (no observable difference):
+//   js_valid line 264, js_arr_len 478, js_obj_len 622, js_val_of_key 698, js_obj_get 712, js_str_get 442 (< -> <=):
+//     // equivalent: a value end is always above its start (>= 1), so `e < 0` and `e <= 0` (or kp >= 0 vs > 0) agree.
+//   js_str_get line 442 (- -> +): // equivalent: only the initial capacity changes, never the content.
+//   js_str_get line 444 (delete bytes_clear): // equivalent: js_str_into leaves out unchanged on false, and out is fresh.
+//   js_str_eq line 457 (true -> false): // equivalent: the slow path returns the same answer as the plain fast path.
+//   js_arr_next 534 and js_obj_next_key 676 (last argument 1 -> +1): // equivalent: +1 is the same value 1.
+//   js_arr_next 531 and js_obj_next_key 673 (drop number branch): // equivalent: _js_val reaches js_num_end for numbers.
+import std.json;
+
+// Bytes of n values taken from a, b, c, d (n is 0 to 4).
+fn jz_of(n: Int, a: Int, b: Int, c: Int, d: Int): Bytes {
+    var w = bytes_with_cap(8);
+    if n >= 1 { bytes_push_be(w, 1, a); }
+    if n >= 2 { bytes_push_be(w, 1, b); }
+    if n >= 3 { bytes_push_be(w, 1, c); }
+    if n >= 4 { bytes_push_be(w, 1, d); }
+    w
+}
+
+// A JSON string whose body is the n bytes a, b, c, d.
+fn jz_q(n: Int, a: Int, b: Int, c: Int, d: Int): Bytes {
+    var w = bytes_with_cap(8);
+    bytes_push_be(w, 1, 34);
+    if n >= 1 { bytes_push_be(w, 1, a); }
+    if n >= 2 { bytes_push_be(w, 1, b); }
+    if n >= 3 { bytes_push_be(w, 1, c); }
+    if n >= 4 { bytes_push_be(w, 1, d); }
+    bytes_push_be(w, 1, 34);
+    w
+}
+
+// n opening brackets, the scalar 1 when scalar, n closing brackets.
+fn jz_nest(n: Int, scalar: Bool): Bytes {
+    var w = bytes_with_cap(2 * n + 2);
+    var k = 0;
+    while k < n {
+        bytes_push_be(w, 1, 91);
+        k = k + 1;
+    }
+    if scalar {
+        bytes_push_be(w, 1, 49);
+    }
+    k = 0;
+    while k < n {
+        bytes_push_be(w, 1, 93);
+        k = k + 1;
+    }
+    w
+}
+
+// ---------- survivors: literal readers at a negative position ----------
+
+test "bool_at and is_null do not match a literal at a position that would end at 0" {
+    check js_bool_at(bytes_from_str("true"), -4) == -1;
+    check js_bool_at(bytes_from_str("false"), -5) == -1;
+    check js_is_null(bytes_from_str("null"), -4) == false;
+    check js_bool_at(bytes_from_str("true"), 0) == 1;
+    check js_bool_at(bytes_from_str("false"), 0) == 0;
+    check js_is_null(bytes_from_str("null"), 0);
+}
+
+test "str_eq on a malformed string is false even when the arithmetic would give an empty key" {
+    check js_str_eq(bytes_from_str("abc"), -3, bytes_from_str("")) == false;
+    check js_str_eq(bytes_from_str("\"\""), 0, bytes_from_str(""));
+    check js_str_eq(bytes_from_str("\"ab"), 0, bytes_from_str("ab")) == false;
+    check js_str_eq(bytes_from_str("xyz"), 0, bytes_from_str("")) == false;
+}
+
+test "obj next key steps over whitespace before the comma" {
+    let b = bytes_from_str("{\"a\":1 ,\"b\":2}");
+    check js_obj_next_key(b, 5) == 8;
+    let c = bytes_from_str("{\"a\":1 , \"b\":2}");
+    check js_obj_next_key(c, 5) == 9;
+    let d = bytes_from_str("{\"a\":\"x\" \n,\"b\":2}");
+    check js_obj_next_key(d, 5) == 11;
+    let e = bytes_from_str("{\"a\":1 }");
+    check js_obj_next_key(e, 5) == -1;
+}
+
+test "canon accepts exactly 64 nested arrays around a scalar and refuses 65" {
+    var o1 = bytes_with_cap(8);
+    check js_canon(jz_nest(64, true), 0, o1);
+    check bytes_eq(o1, 0, jz_nest(64, true), 0, 129);
+    var o2 = bytes_with_cap(8);
+    check js_canon(jz_nest(65, true), 0, o2) == false;
+    var o3 = bytes_with_cap(8);
+    check js_canon(jz_nest(1, true), 0, o3);
+    check bytes_len(o3) == 3;
+}
+
+// B-718: canon refuses 65 nested containers whether the innermost is empty or holds a scalar, like js_valid.
+test "canon: depth 64 and 65 with an empty innermost (B-718)" {
+    var o1 = bytes_with_cap(8);
+    check js_canon(jz_nest(64, false), 0, o1);
+    check bytes_len(o1) == 128;
+    var o2 = bytes_with_cap(8);
+    check js_canon(jz_nest(65, false), 0, o2) == false;
+}
+
+// ---------- new rows: nesting depth (scalar innermost: 64 passes, 65 is refused) ----------
+
+examples js_valid {
+    (jz_nest(63, true)) => true;
+    (jz_nest(64, true)) => true;
+    (jz_nest(65, true)) => false;
+    (jz_nest(66, false)) => false;
+    (jz_nest(64, false)) => true;
+    // malformed structure
+    (bytes_from_str("[,]")) => false;
+    (bytes_from_str("[1 2]")) => false;
+    (bytes_from_str("[1,]")) => false;
+    (bytes_from_str("{\"a\"}")) => false;
+    (bytes_from_str("{\"a\":}")) => false;
+    (bytes_from_str("{\"a\":1,}")) => false;
+    (bytes_from_str("{a:1}")) => false;
+    (bytes_from_str("{\"a\" 1}")) => false;
+    (bytes_from_str("[1")) => false;
+    (bytes_from_str("{\"a\":1")) => false;
+    (bytes_from_str("1 2")) => false;
+    (bytes_from_str(" [ 1 , { \"a\" : [ ] } ] ")) => true;
+    // number edges
+    (bytes_from_str("-")) => false;
+    (bytes_from_str("01")) => false;
+    (bytes_from_str("1.")) => false;
+    (bytes_from_str(".5")) => false;
+    (bytes_from_str("+1")) => false;
+    (bytes_from_str("1e")) => false;
+    (bytes_from_str("1e+")) => false;
+    (bytes_from_str("1E-2")) => true;
+    (bytes_from_str("-0.0e0")) => true;
+    (bytes_from_str("0e5")) => true;
+    (bytes_from_str("-01")) => false;
+}
+
+// ---------- UTF-8 edge bytes inside a string ----------
+
+examples js_str_end {
+    (jz_q(2, 195, 169, 0, 0), 0) => 4;
+    (jz_q(1, 195, 0, 0, 0), 0) => -1;
+    (jz_q(2, 193, 128, 0, 0), 0) => -1;
+    (jz_q(2, 194, 128, 0, 0), 0) => 4;
+    (jz_q(2, 194, 191, 0, 0), 0) => 4;
+    (jz_q(2, 194, 192, 0, 0), 0) => -1;
+    (jz_q(2, 194, 127, 0, 0), 0) => -1;
+    (jz_q(1, 128, 0, 0, 0), 0) => -1;
+    (jz_q(1, 191, 0, 0, 0), 0) => -1;
+    (jz_q(3, 224, 128, 128, 0), 0) => -1;
+    (jz_q(3, 224, 159, 191, 0), 0) => -1;
+    (jz_q(3, 224, 160, 128, 0), 0) => 5;
+    (jz_q(3, 237, 159, 191, 0), 0) => 5;
+    (jz_q(3, 237, 160, 128, 0), 0) => -1;
+    (jz_q(3, 239, 191, 191, 0), 0) => 5;
+    (jz_q(3, 226, 130, 127, 0), 0) => -1;
+    (jz_q(3, 226, 130, 192, 0), 0) => -1;
+    (jz_q(2, 226, 130, 0, 0), 0) => -1;
+    (jz_q(4, 240, 128, 128, 128), 0) => -1;
+    (jz_q(4, 240, 143, 191, 191), 0) => -1;
+    (jz_q(4, 240, 144, 128, 128), 0) => 6;
+    (jz_q(4, 241, 128, 128, 128), 0) => 6;
+    (jz_q(4, 244, 143, 191, 191), 0) => 6;
+    (jz_q(4, 244, 144, 128, 128), 0) => -1;
+    (jz_q(4, 245, 128, 128, 128), 0) => -1;
+    (jz_q(4, 240, 144, 128, 127), 0) => -1;
+    (jz_q(4, 240, 144, 127, 128), 0) => -1;
+    (jz_q(3, 240, 144, 128, 0), 0) => -1;
+    (jz_q(1, 255, 0, 0, 0), 0) => -1;
+    (jz_q(1, 127, 0, 0, 0), 0) => 3;
+    (jz_q(1, 31, 0, 0, 0), 0) => -1;
+    (jz_q(1, 32, 0, 0, 0), 0) => 3;
+}
+
+// ---------- numbers: integer reader limits ----------
+
+examples js_int_at {
+    (bytes_from_str("9223372036854775807"), 0) => Some(9223372036854775807);
+    (bytes_from_str("9223372036854775808"), 0) => None;
+    (bytes_from_str("-9223372036854775807"), 0) => Some(-9223372036854775807);
+    (bytes_from_str("-9223372036854775808"), 0) => Some(-9223372036854775807 - 1);
+    (bytes_from_str("-9223372036854775809"), 0) => None;
+    (bytes_from_str("99999999999999999999"), 0) => None;
+    (bytes_from_str("-"), 0) => None;
+    (bytes_from_str("1e2"), 0) => None;
+    (bytes_from_str("1.5"), 0) => None;
+    (bytes_from_str("12,3"), 0) => Some(12);
+    (bytes_from_str("007"), 0) => Some(0);
+}
+
+// ---------- kinds and num_end edges ----------
+
+examples js_num_end {
+    (bytes_from_str("-0"), 0) => 2;
+    (bytes_from_str("0.5e-3x"), 0) => 6;
+    (bytes_from_str("1.e3"), 0) => -1;
+    (bytes_from_str("1e-"), 0) => -1;
+    (bytes_from_str("--1"), 0) => -1;
+    (bytes_from_str("x1"), 1) => 2;
+}
+
+// ---------- lane 161 (C3): UTF-8 rows missing from the examples above (C3 A9, ED A0 80, 80 and F4 90 80 80 are there) ----------
+
+test "js_utf8_161_overlong_c0_af_is_refused" {
+    check js_str_end(jz_q(2, 192, 175, 0, 0), 0) == -1;
+    check js_valid(jz_q(2, 192, 175, 0, 0)) == false;
+}
+
+test "js_utf8_161_truncated_e2_82_41_is_refused" {
+    check js_str_end(jz_q(3, 226, 130, 65, 0), 0) == -1;
+    check js_valid(jz_q(3, 226, 130, 65, 0)) == false;
+}
+
+test "js_utf8_161_valid_3_byte_e2_82_ac_is_accepted" {
+    check js_str_end(jz_q(3, 226, 130, 172, 0), 0) == 5;
+    check js_valid(jz_q(3, 226, 130, 172, 0));
+}
+
+test "js_utf8_161_valid_4_byte_f0_9f_98_80_is_accepted" {
+    check js_str_end(jz_q(4, 240, 159, 152, 128), 0) == 6;
+    check js_valid(jz_q(4, 240, 159, 152, 128));
+}

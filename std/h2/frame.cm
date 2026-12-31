@@ -1,0 +1,617 @@
+// std/h2/frame.cm: Pure-Caiman HTTP/2 (RFC 9113) binary frame codec and strict validator.
+import std.data;
+
+static H2_DATA: Int = 0;
+static H2_HEADERS: Int = 1;
+static H2_PRIORITY: Int = 2;
+static H2_RST_STREAM: Int = 3;
+static H2_SETTINGS: Int = 4;
+static H2_PUSH_PROMISE: Int = 5;
+static H2_PING: Int = 6;
+static H2_GOAWAY: Int = 7;
+static H2_WINDOW_UPDATE: Int = 8;
+static H2_CONTINUATION: Int = 9;
+
+static H2_FLAG_END_STREAM: Int = 1;
+static H2_FLAG_ACK: Int = 1;
+static H2_FLAG_END_HEADERS: Int = 4;
+static H2_FLAG_PADDED: Int = 8;
+static H2_FLAG_PRIORITY: Int = 32;
+
+static H2_DEFAULT_MAX_FRAME_SIZE: Int = 16384;
+static H2_MAX_FRAME_SIZE_CAP: Int = 16777215;
+static H2_MAX_WINDOW: Int = 2147483647;
+static H2_DEFAULT_INIT_WINDOW: Int = 65535;
+static H2_PREFACE_LEN: Int = 24;
+
+static H2_SET_HEADER_TABLE_SIZE: Int = 1;
+static H2_SET_ENABLE_PUSH: Int = 2;
+static H2_SET_MAX_CONCURRENT_STREAMS: Int = 3;
+static H2_SET_INITIAL_WINDOW_SIZE: Int = 4;
+static H2_SET_MAX_FRAME_SIZE: Int = 5;
+static H2_SET_MAX_HEADER_LIST_SIZE: Int = 6;
+
+static H2_ERR_NO_ERROR: Int = 0;
+static H2_ERR_PROTOCOL_ERROR: Int = 1;
+static H2_ERR_INTERNAL_ERROR: Int = 2;
+static H2_ERR_FLOW_CONTROL_ERROR: Int = 3;
+static H2_ERR_SETTINGS_TIMEOUT: Int = 4;
+static H2_ERR_STREAM_CLOSED: Int = 5;
+static H2_ERR_FRAME_SIZE_ERROR: Int = 6;
+static H2_ERR_REFUSED_STREAM: Int = 7;
+static H2_ERR_CANCEL: Int = 8;
+static H2_ERR_COMPRESSION_ERROR: Int = 9;
+static H2_ERR_ENHANCE_YOUR_CALM: Int = 11;
+
+enum H2Error {
+    Truncated,
+    ProtocolError,
+    InternalError,
+    FlowControlError,
+    SettingsTimeout,
+    StreamClosed,
+    FrameSizeError,
+    RefusedStream,
+    Cancel,
+    CompressionError,
+    EnhanceYourCalm,
+}
+
+impl Error for H2Error { code: "E_H2", retryable: false, personal: false }
+
+struct H2FrameHeader {
+    length: Int,
+    frame_type: Int,
+    flags: Int,
+    stream_id: Int,
+}
+
+// core: id=std.frame.h2_error_code cost=O1 alloc=no syscalls=0 hot=none tune=enum tag lookup
+/// Maps an H2Error value to its RFC 9113 numeric error code.
+pub fn h2_error_code(e: H2Error): Int {
+    match e {
+        H2Error::Truncated => H2_ERR_PROTOCOL_ERROR,
+        H2Error::ProtocolError => H2_ERR_PROTOCOL_ERROR,
+        H2Error::InternalError => H2_ERR_INTERNAL_ERROR,
+        H2Error::FlowControlError => H2_ERR_FLOW_CONTROL_ERROR,
+        H2Error::SettingsTimeout => H2_ERR_SETTINGS_TIMEOUT,
+        H2Error::StreamClosed => H2_ERR_STREAM_CLOSED,
+        H2Error::FrameSizeError => H2_ERR_FRAME_SIZE_ERROR,
+        H2Error::RefusedStream => H2_ERR_REFUSED_STREAM,
+        H2Error::Cancel => H2_ERR_CANCEL,
+        H2Error::CompressionError => H2_ERR_COMPRESSION_ERROR,
+        H2Error::EnhanceYourCalm => H2_ERR_ENHANCE_YOUR_CALM,
+    }
+}
+
+// core: id=std.frame.h2_frame_encode_header cost=O1 alloc=bounded syscalls=0 hot=hot tune=9-byte header push
+/// Appends a 9-byte big-endian HTTP/2 frame header to out.
+pub fn h2_frame_encode_header(out: var Bytes, len: Int, ftype: Int, flags: Int, stream_id: Int): Bool {
+    if len < 0 || len > H2_MAX_FRAME_SIZE_CAP || ftype < 0 || ftype > 255 || flags < 0 || flags > 255 || stream_id < 0 || stream_id > H2_MAX_WINDOW {
+        return false;
+    }
+    bytes_push_be(out, 3, len);
+    bytes_push_be(out, 1, ftype);
+    bytes_push_be(out, 1, flags);
+    bytes_push_be(out, 4, stream_id & H2_MAX_WINDOW);
+    true
+}
+
+// core: id=std.frame.h2_frame_decode_header cost=O1 alloc=no syscalls=0 hot=hot tune=9-byte header parse
+/// Decodes a 9-byte HTTP/2 frame header from wire at pos and checks max_frame_size.
+pub fn h2_frame_decode_header(wire: borrow Bytes, pos: Int, max_frame_size: Int): Result[H2Error, H2FrameHeader] {
+    if max_frame_size < H2_DEFAULT_MAX_FRAME_SIZE || max_frame_size > H2_MAX_FRAME_SIZE_CAP {
+        return Err(H2Error::ProtocolError);
+    }
+    if pos < 0 || pos + 9 > bytes_len(wire) {
+        return Err(H2Error::Truncated);
+    }
+    let length = bytes_get_be(wire, pos, 3);
+    let ftype = bd_u8(wire, pos + 3);
+    let flags = bd_u8(wire, pos + 4);
+    let sid = bytes_get_be(wire, pos + 5, 4) & H2_MAX_WINDOW;
+    if length > max_frame_size {
+        return Err(H2Error::FrameSizeError);
+    }
+    Ok(H2FrameHeader { length: length, frame_type: ftype, flags: flags, stream_id: sid })
+}
+
+// core: id=std.frame.h2_preface_check cost=O1 alloc=no syscalls=0 hot=none tune=24-byte preface match
+/// Returns true when wire at pos starts with the 24-byte HTTP/2 client connection preface.
+pub fn h2_preface_check(wire: borrow Bytes, pos: Int): Bool {
+    if pos < 0 || pos + H2_PREFACE_LEN > bytes_len(wire) {
+        return false;
+    }
+    let pref = bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    bytes_eq(wire, pos, pref, 0, H2_PREFACE_LEN)
+}
+
+fn _val_data(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    if hdr.stream_id == 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    let len = hdr.length;
+    if (hdr.flags & H2_FLAG_PADDED) == 0 {
+        return Ok(len);
+    }
+    if len < 1 {
+        return Err(H2Error::FrameSizeError);
+    }
+    let pad_bytes = 1 + bd_u8(payload, off);
+    if pad_bytes > len {
+        return Err(H2Error::ProtocolError);
+    }
+    Ok(len - pad_bytes)
+}
+
+fn _val_headers_dep_ok(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int, has_pad: Bool, has_prio: Bool): Bool {
+    if !has_prio {
+        return true;
+    }
+    let dep_off = off + (if has_pad { 1 } else { 0 });
+    let dep = bytes_get_be(payload, dep_off, 4) & H2_MAX_WINDOW;
+    dep != hdr.stream_id
+}
+
+fn _val_headers(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    if hdr.stream_id == 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+    let has_prio = (hdr.flags & H2_FLAG_PRIORITY) != 0;
+    let min_len = (if has_pad { 1 } else { 0 }) + (if has_prio { 5 } else { 0 });
+    if hdr.length < min_len {
+        return Err(H2Error::FrameSizeError);
+    }
+    let pad_bytes = if has_pad { 1 + bd_u8(payload, off) } else { 0 };
+    let prio_bytes = if has_prio { 5 } else { 0 };
+    if !_val_headers_dep_ok(hdr, payload, off, has_pad, has_prio) {
+        return Err(H2Error::ProtocolError);
+    }
+    if pad_bytes + prio_bytes > hdr.length {
+        return Err(H2Error::ProtocolError);
+    }
+    Ok(hdr.length - pad_bytes - prio_bytes)
+}
+
+fn _val_priority(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    if hdr.stream_id == 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    if hdr.length != 5 {
+        return Err(H2Error::FrameSizeError);
+    }
+    let dep = bytes_get_be(payload, off, 4) & H2_MAX_WINDOW;
+    if dep == hdr.stream_id {
+        return Err(H2Error::ProtocolError);
+    }
+    Ok(5)
+}
+
+fn _val_settings(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    if hdr.stream_id != 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    let len = hdr.length;
+    if (hdr.flags & H2_FLAG_ACK) != 0 && len != 0 {
+        return Err(H2Error::FrameSizeError);
+    }
+    if len % 6 != 0 {
+        return Err(H2Error::FrameSizeError);
+    }
+    var i = 0;
+    while i < len {
+        let sid = bytes_get_be(payload, off + i, 2);
+        let val = bytes_get_be(payload, off + i + 2, 4);
+        if sid == H2_SET_ENABLE_PUSH && val > 1 {
+            return Err(H2Error::ProtocolError);
+        }
+        if sid == H2_SET_INITIAL_WINDOW_SIZE && val > H2_MAX_WINDOW {
+            return Err(H2Error::FlowControlError);
+        }
+        if sid == H2_SET_MAX_FRAME_SIZE && (val < H2_DEFAULT_MAX_FRAME_SIZE || val > H2_MAX_FRAME_SIZE_CAP) {
+            return Err(H2Error::ProtocolError);
+        }
+        i = i + 6;
+    }
+    Ok(len)
+}
+
+fn _val_push_promise(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    if hdr.stream_id == 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+    let min_len = if has_pad { 5 } else { 4 };
+    let len = hdr.length;
+    if len < min_len {
+        return Err(H2Error::FrameSizeError);
+    }
+    let pad_bytes = if has_pad { 1 + bd_u8(payload, off) } else { 0 };
+    let prom_off = off + (if has_pad { 1 } else { 0 });
+    let promised_id = bytes_get_be(payload, prom_off, 4) & H2_MAX_WINDOW;
+    if promised_id <= 0 || promised_id % 2 != 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    if pad_bytes + 4 > len {
+        return Err(H2Error::ProtocolError);
+    }
+    Ok(len - pad_bytes - 4)
+}
+
+fn _val_rst_ping_goaway(hdr: borrow H2FrameHeader): Result[H2Error, Int] {
+    let ft = hdr.frame_type;
+    let len = hdr.length;
+    if ft == H2_RST_STREAM {
+        if hdr.stream_id == 0 { return Err(H2Error::ProtocolError); }
+        if len != 4 { return Err(H2Error::FrameSizeError); }
+        return Ok(4);
+    }
+    if hdr.stream_id != 0 { return Err(H2Error::ProtocolError); }
+    if ft == H2_PING && len != 8 { return Err(H2Error::FrameSizeError); }
+    if ft == H2_GOAWAY && len < 8 { return Err(H2Error::FrameSizeError); }
+    Ok(len)
+}
+
+fn _val_control_frame(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    let ft = hdr.frame_type;
+    let len = hdr.length;
+    if ft == H2_RST_STREAM || ft == H2_PING || ft == H2_GOAWAY {
+        return _val_rst_ping_goaway(hdr);
+    }
+    if ft == H2_WINDOW_UPDATE {
+        if len != 4 { return Err(H2Error::FrameSizeError); }
+        let inc = bytes_get_be(payload, off, 4) & H2_MAX_WINDOW;
+        if inc == 0 { return Err(H2Error::ProtocolError); }
+        return Ok(4);
+    }
+    if ft == H2_CONTINUATION && hdr.stream_id == 0 {
+        return Err(H2Error::ProtocolError);
+    }
+    Ok(len)
+}
+
+// core: id=std.frame.h2_frame_validate_payload cost=On alloc=no syscalls=0 hot=hot tune=RFC 9113 frame check
+/// Validates a frame payload against RFC 9113 rules and returns the effective payload length.
+pub fn h2_frame_validate_payload(hdr: borrow H2FrameHeader, payload: borrow Bytes, off: Int): Result[H2Error, Int] {
+    if hdr.length < 0 {
+        return Err(H2Error::FrameSizeError);
+    }
+    if off < 0 || off + hdr.length > bytes_len(payload) {
+        return Err(H2Error::Truncated);
+    }
+    let ft = hdr.frame_type;
+    if ft == H2_DATA { return _val_data(hdr, payload, off); }
+    if ft == H2_HEADERS { return _val_headers(hdr, payload, off); }
+    if ft == H2_PRIORITY { return _val_priority(hdr, payload, off); }
+    if ft == H2_SETTINGS { return _val_settings(hdr, payload, off); }
+    if ft == H2_PUSH_PROMISE { return _val_push_promise(hdr, payload, off); }
+    _val_control_frame(hdr, payload, off)
+}
+
+// core: id=std.frame.h2_frame_decode cost=On alloc=no syscalls=0 hot=hot tune=decode header and validate
+/// Decodes and validates one complete HTTP/2 frame at pos in wire.
+pub fn h2_frame_decode(wire: borrow Bytes, pos: Int, max_frame_size: Int): Result[H2Error, H2FrameHeader] {
+    let hdr = h2_frame_decode_header(wire, pos, max_frame_size)?;
+    discard h2_frame_validate_payload(hdr, wire, pos + 9)?;
+    Ok(hdr)
+}
+
+// core: id=std.frame.h2_encode_preface cost=O1 alloc=bounded syscalls=0 hot=none tune=24-byte preface push
+/// Appends the 24-byte HTTP/2 client connection preface to out.
+pub fn h2_encode_preface(out: var Bytes): Bool {
+    let pref = bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    bytes_push_copy(out, pref, 0, H2_PREFACE_LEN);
+    true
+}
+
+// core: id=std.frame.h2_encode_frame cost=On alloc=bounded syscalls=0 hot=hot tune=header plus payload copy
+/// Appends a complete HTTP/2 frame header and payload to out.
+pub fn h2_encode_frame(out: var Bytes, ftype: Int, flags: Int, stream_id: Int, payload: borrow Bytes): Bool {
+    let n = bytes_len(payload);
+    if !h2_frame_encode_header(out, n, ftype, flags, stream_id) {
+        return false;
+    }
+    bytes_push_copy(out, payload, 0, n);
+    true
+}
+
+// core: id=std.frame.h2_encode_window_update cost=O1 alloc=bounded syscalls=0 hot=hot tune=13-byte frame write
+/// Appends a 4-byte WINDOW_UPDATE frame for stream_id to out.
+pub fn h2_encode_window_update(out: var Bytes, stream_id: Int, inc: Int): Bool {
+    if inc <= 0 || inc > H2_MAX_WINDOW {
+        return false;
+    }
+    if !h2_frame_encode_header(out, 4, H2_WINDOW_UPDATE, 0, stream_id) {
+        return false;
+    }
+    bytes_push_be(out, 4, inc & H2_MAX_WINDOW);
+    true
+}
+
+// core: id=std.frame.h2_encode_rst_stream cost=O1 alloc=bounded syscalls=0 hot=none tune=13-byte frame write
+/// Appends a 4-byte RST_STREAM frame for stream_id with err_code to out.
+pub fn h2_encode_rst_stream(out: var Bytes, stream_id: Int, err_code: Int): Bool {
+    if stream_id <= 0 || err_code < 0 || err_code > 4294967295 {
+        return false;
+    }
+    if !h2_frame_encode_header(out, 4, H2_RST_STREAM, 0, stream_id) {
+        return false;
+    }
+    bytes_push_be(out, 4, err_code);
+    true
+}
+
+// core: id=std.frame.h2_encode_goaway cost=O1 alloc=bounded syscalls=0 hot=none tune=17-byte frame write
+/// Appends an 8-byte GOAWAY frame with last_stream_id and err_code to out.
+pub fn h2_encode_goaway(out: var Bytes, last_stream_id: Int, err_code: Int): Bool {
+    if last_stream_id < 0 || err_code < 0 || err_code > 4294967295 {
+        return false;
+    }
+    if !h2_frame_encode_header(out, 8, H2_GOAWAY, 0, 0) {
+        return false;
+    }
+    bytes_push_be(out, 4, last_stream_id & H2_MAX_WINDOW);
+    bytes_push_be(out, 4, err_code);
+    true
+}
+
+// core: id=std.frame.h2_encode_ping cost=O1 alloc=bounded syscalls=0 hot=none tune=17-byte frame write
+/// Appends an 8-byte PING frame with optional ACK flag and opaque payload to out.
+pub fn h2_encode_ping(out: var Bytes, ack: Bool, opaque: borrow Bytes): Bool {
+    if bytes_len(opaque) != 8 {
+        return false;
+    }
+    let flags = if ack { H2_FLAG_ACK } else { 0 };
+    if !h2_frame_encode_header(out, 8, H2_PING, flags, 0) {
+        return false;
+    }
+    bytes_push_copy(out, opaque, 0, 8);
+    true
+}
+
+// core: id=std.frame.h2_encode_settings_ack cost=O1 alloc=bounded syscalls=0 hot=none tune=9-byte frame write
+/// Appends an empty SETTINGS ACK frame to out.
+pub fn h2_encode_settings_ack(out: var Bytes): Bool {
+    h2_frame_encode_header(out, 0, H2_SETTINGS, H2_FLAG_ACK, 0)
+}
+
+examples h2_error_code {
+    (H2Error::ProtocolError) => 1;
+    (H2Error::FlowControlError) => 3;
+    (H2Error::FrameSizeError) => 6;
+    (H2Error::EnhanceYourCalm) => 11;
+}
+
+examples h2_preface_check {
+    (bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0) => true;
+    (bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r!"), 0) => false;
+    (bytes_from_str("PRI * HTTP/2.0"), 0) => false;
+}
+
+test "frame header encode decode and R-bit masking" {
+    var buf = bytes_new(0);
+    check h2_frame_encode_header(buf, 5, H2_DATA, H2_FLAG_END_STREAM, 1);
+    check bytes_len(buf) == 9;
+    check h2_frame_encode_header(buf, 16777216, H2_DATA, 0, 1) == false;
+    check h2_frame_encode_header(buf, 0, 256, 0, 1) == false;
+    check h2_frame_encode_header(buf, 0, H2_DATA, 0, 2147483648) == false;
+    let h = h2_frame_decode_header(buf, 0, H2_DEFAULT_MAX_FRAME_SIZE);
+    check h is Ok(_);
+    match h {
+        Ok(hdr) => {
+            check hdr.length == 5;
+            check hdr.frame_type == H2_DATA;
+            check hdr.flags == H2_FLAG_END_STREAM;
+            check hdr.stream_id == 1;
+        },
+        Err(_) => { check h is Ok(_); },
+    }
+    var rbit = bytes_new(9);
+    bytes_put_be(rbit, 0, 3, 0);
+    bytes_put_be(rbit, 3, 1, H2_SETTINGS);
+    bytes_put_be(rbit, 4, 1, H2_FLAG_ACK);
+    bytes_put_be(rbit, 5, 4, 2147483649);
+    let r_sid = match h2_frame_decode_header(rbit, 0, H2_DEFAULT_MAX_FRAME_SIZE) {
+        Ok(hdr) => hdr.stream_id,
+        Err(_) => -1,
+    };
+    check r_sid == 1;
+    check h2_frame_decode_header(buf, 1, H2_DEFAULT_MAX_FRAME_SIZE) is Err(Truncated);
+    check h2_frame_decode_header(buf, 0, 16383) is Err(ProtocolError);
+}
+
+test "preface and convenience encoders" {
+    var wire = bytes_new(0);
+    check h2_encode_preface(wire);
+    check bytes_len(wire) == 24;
+    check h2_preface_check(wire, 0);
+    check h2_preface_check(wire, 1) == false;
+    check h2_encode_settings_ack(wire);
+    let ack = h2_frame_decode(wire, 24, H2_DEFAULT_MAX_FRAME_SIZE);
+    check ack is Ok(_);
+    var op = bytes_from_str("12345678");
+    check h2_encode_ping(wire, false, op);
+    check h2_encode_ping(wire, true, bytes_from_str("short")) == false;
+    let ping = h2_frame_decode(wire, 33, H2_DEFAULT_MAX_FRAME_SIZE);
+    check ping is Ok(_);
+    check h2_encode_window_update(wire, 0, 1024);
+    check h2_encode_window_update(wire, 0, 0) == false;
+    check h2_encode_rst_stream(wire, 1, H2_ERR_CANCEL);
+    check h2_encode_rst_stream(wire, 0, H2_ERR_CANCEL) == false;
+    check h2_encode_goaway(wire, 7, H2_ERR_NO_ERROR);
+    check h2_encode_goaway(wire, -1, H2_ERR_NO_ERROR) == false;
+    check bytes_len(wire) == 24 + 9 + 17 + 13 + 13 + 17;
+}
+
+test "DATA and HEADERS padding priority and bounds" {
+    var buf = bytes_new(0);
+    var p = bytes_new(5);
+    bytes_put_be(p, 0, 1, 2);
+    check h2_encode_frame(buf, H2_DATA, H2_FLAG_PADDED, 1, p);
+    let d_res = match h2_frame_decode_header(buf, 0, H2_DEFAULT_MAX_FRAME_SIZE) {
+        Ok(hdr) => h2_frame_validate_payload(hdr, buf, 9),
+        Err(e) => Err(e),
+    };
+    check d_res == Ok(2);
+    var empty_pad = bytes_new(0);
+    check h2_encode_frame(empty_pad, H2_DATA, H2_FLAG_PADDED, 1, bytes_new(0));
+    check h2_frame_decode(empty_pad, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+    var bad_pad = bytes_new(0);
+    var bp = bytes_new(3);
+    bytes_put_be(bp, 0, 1, 3);
+    check h2_encode_frame(bad_pad, H2_DATA, H2_FLAG_PADDED, 1, bp);
+    check h2_frame_decode(bad_pad, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var hbuf = bytes_new(0);
+    var hp = bytes_new(8);
+    bytes_put_be(hp, 0, 1, 1);
+    bytes_put_be(hp, 1, 4, 3);
+    bytes_put_be(hp, 5, 1, 15);
+    check h2_encode_frame(hbuf, H2_HEADERS, H2_FLAG_PADDED | H2_FLAG_PRIORITY, 5, hp);
+    let h_res = match h2_frame_decode_header(hbuf, 0, H2_DEFAULT_MAX_FRAME_SIZE) {
+        Ok(hdr) => h2_frame_validate_payload(hdr, hbuf, 9),
+        Err(e) => Err(e),
+    };
+    check h_res == Ok(1);
+    var hself = bytes_new(0);
+    var sp = bytes_new(5);
+    bytes_put_be(sp, 0, 4, 2147483653);
+    check h2_encode_frame(hself, H2_HEADERS, H2_FLAG_PRIORITY, 5, sp);
+    check h2_frame_decode(hself, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+    var hshort = bytes_new(0);
+    check h2_encode_frame(hshort, H2_HEADERS, H2_FLAG_PADDED | H2_FLAG_PRIORITY, 5, bytes_new(5));
+    check h2_frame_decode(hshort, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+}
+
+test "all 10 frame types and RFC 9113 error conditions" {
+    var b = bytes_new(0);
+    var p5 = bytes_new(5);
+    bytes_put_be(p5, 0, 4, 1);
+    check h2_encode_frame(b, H2_PRIORITY, 0, 3, p5);
+    check h2_frame_decode(b, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Ok(_);
+
+    var pself = bytes_new(0);
+    var ps5 = bytes_new(5);
+    bytes_put_be(ps5, 0, 4, 3);
+    check h2_encode_frame(pself, H2_PRIORITY, 0, 3, ps5);
+    check h2_frame_decode(pself, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var pbad = bytes_new(0);
+    check h2_encode_frame(pbad, H2_PRIORITY, 0, 3, bytes_new(4));
+    check h2_frame_decode(pbad, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var sbuf = bytes_new(0);
+    var sp = bytes_new(18);
+    bytes_put_be(sp, 0, 2, H2_SET_ENABLE_PUSH);
+    bytes_put_be(sp, 2, 4, 0);
+    bytes_put_be(sp, 6, 2, H2_SET_MAX_FRAME_SIZE);
+    bytes_put_be(sp, 8, 4, 16384);
+    bytes_put_be(sp, 12, 2, 99);
+    bytes_put_be(sp, 14, 4, 12345);
+    check h2_encode_frame(sbuf, H2_SETTINGS, 0, 0, sp);
+    check h2_frame_decode(sbuf, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Ok(_);
+
+    var sbad1 = bytes_new(0);
+    var sb1 = bytes_new(6);
+    bytes_put_be(sb1, 0, 2, H2_SET_ENABLE_PUSH);
+    bytes_put_be(sb1, 2, 4, 2);
+    check h2_encode_frame(sbad1, H2_SETTINGS, 0, 0, sb1);
+    check h2_frame_decode(sbad1, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var sbad2 = bytes_new(0);
+    var sb2 = bytes_new(6);
+    bytes_put_be(sb2, 0, 2, H2_SET_INITIAL_WINDOW_SIZE);
+    bytes_put_be(sb2, 2, 4, 2147483648);
+    check h2_encode_frame(sbad2, H2_SETTINGS, 0, 0, sb2);
+    check h2_frame_decode(sbad2, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FlowControlError);
+
+    var sbad3 = bytes_new(0);
+    var sb3 = bytes_new(6);
+    bytes_put_be(sb3, 0, 2, H2_SET_MAX_FRAME_SIZE);
+    bytes_put_be(sb3, 2, 4, 16383);
+    check h2_encode_frame(sbad3, H2_SETTINGS, 0, 0, sb3);
+    check h2_frame_decode(sbad3, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var sbad4 = bytes_new(0);
+    check h2_encode_frame(sbad4, H2_SETTINGS, H2_FLAG_ACK, 0, bytes_new(6));
+    check h2_frame_decode(sbad4, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var sbad5 = bytes_new(0);
+    check h2_encode_frame(sbad5, H2_SETTINGS, 0, 0, bytes_new(5));
+    check h2_frame_decode(sbad5, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+}
+
+test "PUSH_PROMISE PING GOAWAY WINDOW_UPDATE CONTINUATION and unknown" {
+    var pp = bytes_new(0);
+    var pp_pay = bytes_new(7);
+    bytes_put_be(pp_pay, 0, 1, 1);
+    bytes_put_be(pp_pay, 1, 4, 2);
+    check h2_encode_frame(pp, H2_PUSH_PROMISE, H2_FLAG_PADDED, 1, pp_pay);
+    let pp_res = match h2_frame_decode_header(pp, 0, H2_DEFAULT_MAX_FRAME_SIZE) {
+        Ok(hdr) => h2_frame_validate_payload(hdr, pp, 9),
+        Err(e) => Err(e),
+    };
+    check pp_res == Ok(1);
+    var pp_odd = bytes_new(0);
+    var ppo = bytes_new(4);
+    bytes_put_be(ppo, 0, 4, 3);
+    check h2_encode_frame(pp_odd, H2_PUSH_PROMISE, 0, 1, ppo);
+    check h2_frame_decode(pp_odd, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var pp_short = bytes_new(0);
+    check h2_encode_frame(pp_short, H2_PUSH_PROMISE, H2_FLAG_PADDED, 1, bytes_new(4));
+    check h2_frame_decode(pp_short, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var wu_zero = bytes_new(0);
+    check h2_encode_frame(wu_zero, H2_WINDOW_UPDATE, 0, 0, bytes_new(4));
+    check h2_frame_decode(wu_zero, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var cont = bytes_new(0);
+    check h2_encode_frame(cont, H2_CONTINUATION, H2_FLAG_END_HEADERS, 1, bytes_from_str("hdr"));
+    check h2_frame_decode(cont, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Ok(_);
+    var cont0 = bytes_new(0);
+    check h2_encode_frame(cont0, H2_CONTINUATION, 0, 0, bytes_new(1));
+    check h2_frame_decode(cont0, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var unk = bytes_new(0);
+    check h2_encode_frame(unk, 42, 0, 0, bytes_from_str("ext"));
+    check h2_frame_decode(unk, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Ok(_);
+
+    var go_bad = bytes_new(0);
+    check h2_encode_frame(go_bad, H2_GOAWAY, 0, 0, bytes_new(7));
+    check h2_frame_decode(go_bad, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var max_hdr = bytes_new(0);
+    check h2_frame_encode_header(max_hdr, H2_MAX_FRAME_SIZE_CAP, H2_DATA, 0, 1);
+    check h2_frame_decode_header(max_hdr, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+    check h2_frame_decode_header(max_hdr, 0, H2_MAX_FRAME_SIZE_CAP) is Ok(_);
+
+    var trunc_body = bytes_new(0);
+    check h2_frame_encode_header(trunc_body, 10, H2_DATA, 0, 1);
+    check h2_frame_decode(trunc_body, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(Truncated);
+
+    var rst_bad = bytes_new(0);
+    check h2_encode_frame(rst_bad, H2_RST_STREAM, 0, 1, bytes_new(3));
+    check h2_frame_decode(rst_bad, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var ping_bad = bytes_new(0);
+    check h2_encode_frame(ping_bad, H2_PING, 0, 0, bytes_new(7));
+    check h2_frame_decode(ping_bad, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var wu_bad_len = bytes_new(0);
+    check h2_encode_frame(wu_bad_len, H2_WINDOW_UPDATE, 0, 0, bytes_new(5));
+    check h2_frame_decode(wu_bad_len, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(FrameSizeError);
+
+    var data_s0 = bytes_new(0);
+    check h2_encode_frame(data_s0, H2_DATA, 0, 0, bytes_from_str("hi"));
+    check h2_frame_decode(data_s0, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var hdr_s0 = bytes_new(0);
+    check h2_encode_frame(hdr_s0, H2_HEADERS, 0, 0, bytes_from_str("a"));
+    check h2_frame_decode(hdr_s0, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+
+    var set_s1 = bytes_new(0);
+    check h2_encode_frame(set_s1, H2_SETTINGS, 0, 1, bytes_new(0));
+    check h2_frame_decode(set_s1, 0, H2_DEFAULT_MAX_FRAME_SIZE) is Err(ProtocolError);
+}

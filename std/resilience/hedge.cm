@@ -1,0 +1,200 @@
+// std/resilience/hedge.cm: Hedged reads over structured 0-arg race with cooperative stagger and unwind safety (B-2477).
+import types;
+import breaker;
+import bulkhead;
+
+static _HEDGE_STAGGER_MS: Int = 25;
+
+/// core: id=std.resilience.hedge_wait_stagger_ms cost=On alloc=no syscalls=0 hot=none tune=cooperative stagger wait with cancellation checkpoint per yield
+pub fn hedge_wait_stagger_ms(delay_ms: Int) with Clock, Suspend {
+    if delay_ms <= 0 {
+        return {};
+    }
+    let t0 = monotonic_ms();
+    while monotonic_ms() - t0 < delay_ms {
+        yield();
+    }
+}
+
+fn hedge_primary_leg(): Result[ResilienceErr, Bytes] with Clock, Suspend {
+    let req = bytes_from_str("GET /read/primary");
+    let _w = hedge_read_witness(req);
+    yield();
+    Ok(bytes_from_str("hedge:primary"))
+}
+
+fn hedge_delayed_backup_leg(): Result[ResilienceErr, Bytes] with Clock, Suspend {
+    hedge_wait_stagger_ms(_HEDGE_STAGGER_MS);
+    let req = bytes_from_str("GET /read/backup");
+    let _w = hedge_read_witness(req);
+    Ok(bytes_from_str("hedge:backup"))
+}
+
+/// core: id=std.resilience.hedged_read_call cost=O1 alloc=bounded syscalls=0 hot=none tune=structured 0-arg race(primary, delayed_backup)
+pub fn hedged_read_call(): Result[ResilienceErr, Bytes] with Clock, Suspend, Spawn {
+    race(hedge_primary_leg, hedge_delayed_backup_leg)
+}
+
+fn _t6a_primary(): Result[ResilienceErr, Bytes] with Clock, Suspend {
+    let req = bytes_from_str("GET /trace6a");
+    let _w = hedge_read_witness(req);
+    yield();
+    Ok(bytes_from_str("t6a:primary"))
+}
+
+fn _t6a_backup(): Result[ResilienceErr, Bytes] with Clock, Suspend {
+    hedge_wait_stagger_ms(500);
+    Ok(bytes_from_str("t6a:backup"))
+}
+
+fn _t6b_stalled_primary(): Result[ResilienceErr, Bytes] with Clock, Suspend {
+    let cfg = BreakerConfig {
+        ring_len: 4, bucket_ns: 1000000000, min_samples: 1, failure_bps: 5000,
+        open_duration_ns: 1000000000, max_probes: 1, success_threshold: 1,
+    };
+    var cb = breaker_new(cfg)?;
+    let p_init = breaker_allow_at(cb, 1000000000)?;
+    breaker_finish_err_at(cb, p_init, 1000000000)?;
+    let probe = breaker_allow_at(cb, 2000000000)?;
+    let bcfg = BulkheadConfig {
+        max_concurrent: 1, queue_capacity: 1,
+        policy: BulkheadQueuePolicy::QueueBlock, retry_after_ms: 10,
+    };
+    let bh = match bulkhead_new(bcfg) {
+        Ok(x) => x,
+        Err(e) => {
+            let ProbePermit { epoch, is_probe, cancel_ch } = probe;
+            let _ = epoch; let _ = is_probe; let _ = cancel_ch;
+            return Err(e);
+        },
+    };
+    let bperm = match bulkhead_acquire(bh) {
+        Ok(p) => p,
+        Err(e) => {
+            let ProbePermit { epoch, is_probe, cancel_ch } = probe;
+            let _ = epoch; let _ = is_probe; let _ = cancel_ch;
+            return Err(e);
+        },
+    };
+    var i = 0;
+    while i < 200 {
+        yield();
+        i = i + 1;
+    }
+    discard bulkhead_release(bh, bperm);
+    discard breaker_finish_ok_at(cb, probe, 2000000000);
+    Ok(bytes_from_str("t6b:primary"))
+}
+
+fn _t6b_delayed_backup(): Result[ResilienceErr, Bytes] with Clock, Suspend {
+    yield();
+    yield();
+    let req = bytes_from_str("GET /trace6b/backup");
+    let _w = hedge_read_witness(req);
+    Ok(bytes_from_str("t6b:backup"))
+}
+
+fn _t6c_tie_primary(): Result[ResilienceErr, Bytes] {
+    Ok(bytes_from_str("t6c:primary"))
+}
+
+fn _t6c_tie_backup(): Result[ResilienceErr, Bytes] {
+    Ok(bytes_from_str("t6c:backup"))
+}
+
+fn _t6b_hold_both(probe: ProbePermit, bperm: BulkheadPermit, ready: Channel[Int]) with Suspend {
+    discard send(ready, permit_epoch(probe));
+    var i = 0;
+    while i < 200 {
+        yield();
+        i = i + 1;
+    }
+    let BulkheadPermit { tok, slots_ch } = bperm;
+    let _ = tok; let _ = slots_ch;
+    let ProbePermit { epoch, is_probe, cancel_ch } = probe;
+    let _ = epoch; let _ = is_probe; let _ = cancel_ch;
+}
+
+fn _t6_verify_live_unwind(): Bool with Spawn, Suspend {
+    let cfg = BreakerConfig {
+        ring_len: 4, bucket_ns: 1000000000, min_samples: 1, failure_bps: 5000,
+        open_duration_ns: 1000000000, max_probes: 1, success_threshold: 1,
+    };
+    var cb = match breaker_new(cfg) {
+        Ok(x) => x,
+        Err(_) => { return false; },
+    };
+    match breaker_allow_at(cb, 1000000000) {
+        Ok(p) => { discard breaker_finish_err_at(cb, p, 1000000000); },
+        Err(_) => { return false; },
+    }
+    let probe = match breaker_allow_at(cb, 2000000000) {
+        Ok(p) => p,
+        Err(_) => { return false; },
+    };
+    let bcfg = BulkheadConfig {
+        max_concurrent: 1, queue_capacity: 1,
+        policy: BulkheadQueuePolicy::QueueBlock, retry_after_ms: 10,
+    };
+    let bh = match bulkhead_new(bcfg) {
+        Ok(x) => x,
+        Err(_) => {
+            let ProbePermit { epoch, is_probe, cancel_ch } = probe;
+            let _ = epoch; let _ = is_probe; let _ = cancel_ch;
+            return false;
+        },
+    };
+    let bperm = match bulkhead_acquire(bh) {
+        Ok(p) => p,
+        Err(_) => {
+            let ProbePermit { epoch, is_probe, cancel_ch } = probe;
+            let _ = epoch; let _ = is_probe; let _ = cancel_ch;
+            return false;
+        },
+    };
+    let ready: Channel[Int] = channel(1, Block);
+    let h = spawn _t6b_hold_both(probe, bperm, ready.clone());
+    let ep = recv(ready);
+    cancel(h);
+    var w = 0;
+    while w < 8 {
+        yield();
+        breaker_drain_cancels(cb);
+        w = w + 1;
+    }
+    let probe_freed = breaker_state(cb) == BreakerState::HalfOpen(0, 0, ep);
+    let bh_freed = bulkhead_available(bh) == 1;
+    probe_freed && bh_freed
+}
+
+fn _t6_res_eq(r: Result[ResilienceErr, Bytes], want: Str): Bool {
+    match r {
+        Ok(b) => bytes_eq_str(b, want),
+        Err(_) => false,
+    }
+}
+
+/// core: id=std.resilience.hedge_sim_trace6 cost=On alloc=bounded syscalls=0 hot=none tune=deterministic Trace 6 verification (primary win, stalled unwind, same-wave tie)
+pub fn hedge_sim_trace6(seed: Int): Int with Clock, Suspend, Spawn {
+    var req = bytes_new(8);
+    bytes_put_be(req, 0, 8, seed);
+    let w1 = hedge_read_witness(req);
+    let w2 = hedge_read_witness(req);
+    if w1.digest != w2.digest { return 0; }
+    if !_t6_res_eq(hedged_read_call(), "hedge:primary") { return 0; }
+    if !_t6_res_eq(race(_t6a_primary, _t6a_backup), "t6a:primary") { return 0; }
+    if !_t6_res_eq(race(_t6b_stalled_primary, _t6b_delayed_backup), "t6b:backup") { return 0; }
+    if !_t6_verify_live_unwind() { return 0; }
+    let tie_ok = match race(_t6c_tie_primary, _t6c_tie_backup) {
+        Ok(b) => bytes_eq_str(b, "t6c:primary") || bytes_eq_str(b, "t6c:backup"),
+        Err(_) => false,
+    };
+    if !tie_ok { return 0; }
+    1
+}
+
+test "hedge Trace 6 primary-win, stalled-primary unwind, and same-wave tie" {
+    check _t6_res_eq(race(_t6c_tie_primary, _t6c_tie_backup), "t6c:primary");
+    check hedge_sim_trace6(42) == 1;
+    check hedge_sim_trace6(99) == 1;
+}

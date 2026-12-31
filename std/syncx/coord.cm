@@ -1,0 +1,406 @@
+// std/syncx/coord.cm: O(1) Semaphore, dynamic WaitGroup, non-poisoning OnceCell, Barrier, Latch, and Notify (B-2496).
+import std.ctx.ctx;
+import types;
+import mutex;
+import watch;
+
+fn _coord_pulse(ch: Channel[Int]) { select { send(ch, 1) => {}, default => {} } }
+fn _coord_take_int(ch: Channel[Int]): Int { match try_recv(ch) { Some(v) => v, None => 0 } }
+fn _coord_put_int(ch: Channel[Int], v: Int) { select { send(ch, v) => {}, default => {} } }
+
+fn _coord_wake_all(waiters: Channel[Channel[Int]]) {
+    while true {
+        match try_recv(waiters) {
+            Some(wch) => { _coord_pulse(wch); },
+            None => { break; },
+        }
+    }
+}
+
+// ---------- Semaphore ----------
+
+struct _SemReq { need: Int, alive: Channel[Int], wake: Channel[Int] }
+struct Semaphore { count_ch: Channel[Int], waiters: Channel[_SemReq], head_ch: Channel[_SemReq], max_permits: Int }
+
+resource type SemaphorePermit closes SyncxErr {
+    count_ch: Channel[Int],
+    waiters: Channel[_SemReq],
+    head_ch: Channel[_SemReq],
+    count: Int,
+    on_unwind(self) deadline 16 {
+        let SemaphorePermit { count_ch, waiters, head_ch, count } = self;
+        _sem_release_raw(count_ch, waiters, head_ch, count);
+    }
+}
+
+resource type _SemWaitGuard closes SyncxErr {
+    count_ch: Channel[Int],
+    waiters: Channel[_SemReq],
+    head_ch: Channel[_SemReq],
+    alive: Channel[Int],
+    on_unwind(self) deadline 16 {
+        let _SemWaitGuard { count_ch, waiters, head_ch, alive } = self;
+        discard try_recv(alive);
+        let avail = _coord_take_int(count_ch);
+        _coord_put_int(count_ch, avail);
+        if avail > 0 { _sem_wake_ready(waiters, head_ch, avail); }
+    }
+}
+
+fn _sem_try_wake_req(head_ch: Channel[_SemReq], req: _SemReq, rem: Int): Int {
+    match try_recv(req.alive) {
+        None => rem,
+        Some(_) => {
+            if rem >= req.need {
+                _coord_pulse(req.wake);
+                rem - req.need
+            } else {
+                _coord_pulse(req.alive);
+                select { send(head_ch, req) => {}, default => {} }
+                -1
+            }
+        },
+    }
+}
+
+fn _sem_wake_ready(waiters: Channel[_SemReq], head_ch: Channel[_SemReq], avail: Int) {
+    var rem = match try_recv(head_ch) { None => avail, Some(req) => _sem_try_wake_req(head_ch, req, avail) };
+    while rem > 0 {
+        match try_recv(waiters) {
+            None => { rem = 0; },
+            Some(req) => { rem = _sem_try_wake_req(head_ch, req, rem); },
+        }
+    }
+}
+
+fn _sem_release_raw(count_ch: Channel[Int], waiters: Channel[_SemReq], head_ch: Channel[_SemReq], count: Int) {
+    let avail = _coord_take_int(count_ch) + count;
+    _coord_put_int(count_ch, avail);
+    _sem_wake_ready(waiters, head_ch, avail);
+}
+
+/// Creates a counting semaphore initialized with `permits` (`O(1)` startup, `permits >= 1`).
+pub fn sem_new_cap(permits: Int): Result[SyncxErr, Semaphore] {
+    if permits < 1 || permits > 1073741824 { return Err(SyncxErr::InvalidConfig); }
+    let count_ch: Channel[Int] = channel(1, Block);
+    _coord_put_int(count_ch, permits);
+    Ok(Semaphore { count_ch: count_ch, waiters: channel(4096, Fail), head_ch: channel(1, Fail), max_permits: permits })
+}
+
+/// Non-blocking weighted acquire of `n` permits (`1 <= n <= max_permits`).
+pub fn sem_try_acquire_n(s: borrow Semaphore, n: Int): Option[SemaphorePermit] {
+    if n < 1 || n > s.max_permits { return None; }
+    let avail = _coord_take_int(s.count_ch);
+    if avail >= n {
+        _coord_put_int(s.count_ch, avail - n);
+        Some(SemaphorePermit { count_ch: s.count_ch.clone(), waiters: s.waiters.clone(), head_ch: s.head_ch.clone(), count: n })
+    } else {
+        _coord_put_int(s.count_ch, avail);
+        None
+    }
+}
+
+fn _sem_wait_step(ctx: borrow Context, s: borrow Semaphore, n: Int): Result[SyncxErr, Bool] with Suspend, Clock {
+    let alive: Channel[Int] = channel(1, Fail);
+    _coord_pulse(alive);
+    let wake: Channel[Int] = channel(1, DropNewest);
+    let req = _SemReq { need: n, alive: alive.clone(), wake: wake.clone() };
+    if !(select { send(s.waiters, req) => true, default => false }) { return Err(SyncxErr::Full); }
+    let guard = _SemWaitGuard { count_ch: s.count_ch.clone(), waiters: s.waiters.clone(), head_ch: s.head_ch.clone(), alive: alive };
+    let woke: Result[SyncxErr, Bool] = select {
+        _ <- recv(wake) => Ok(true),
+        ce <- ctx_done(ctx) => { let se: SyncxErr = convert(ce); Err(se) },
+    };
+    let _SemWaitGuard { count_ch, waiters, head_ch, alive } = guard;
+    let _ = count_ch;
+    let _ = waiters;
+    let _ = head_ch;
+    discard try_recv(alive);
+    woke
+}
+
+/// Acquires `n` permits cooperatively, honoring `ctx` deadlines and cancellation.
+pub fn sem_acquire_n(ctx: borrow Context, s: borrow Semaphore, n: Int): Result[SyncxErr, SemaphorePermit] with Suspend, Clock {
+    if n < 1 || n > s.max_permits { return Err(SyncxErr::InvalidConfig); }
+    ctx_check(ctx)?;
+    match sem_try_acquire_n(s, n) { Some(p) => { return Ok(p); }, None => {} }
+    while true {
+        discard _sem_wait_step(ctx, s, n)?;
+        match sem_try_acquire_n(s, n) { Some(p) => { return Ok(p); }, None => {} }
+    }
+    Err(SyncxErr::Closed)
+}
+
+/// Releases `p` and returns its permits back to the semaphore, waking FIFO contenders.
+pub fn sem_release_permit(own p: SemaphorePermit) {
+    let SemaphorePermit { count_ch, waiters, head_ch, count } = p;
+    _sem_release_raw(count_ch, waiters, head_ch, count);
+}
+
+/// Returns the current number of available permits.
+pub fn sem_available(s: borrow Semaphore): Int {
+    let avail = _coord_take_int(s.count_ch);
+    _coord_put_int(s.count_ch, avail);
+    avail
+}
+
+// ---------- WaitGroup ----------
+
+struct WaitGroup { count: Mutex[Int], tx: WatchTx[Int], rx: WatchRx[Int] }
+
+resource type WgWorker closes SyncxErr {
+    count: Mutex[Int],
+    tx: WatchTx[Int],
+    on_unwind(self) deadline 64 {
+        let WgWorker { count, tx } = self;
+        _wg_done_raw(count, tx);
+    }
+}
+
+fn _wg_done_raw(count: Mutex[Int], tx: WatchTx[Int]) {
+    let cur = match __syncx_vault_take(count) { Some(n) => n, None => 0 };
+    let next = if cur > 0 { cur - 1 } else { 0 };
+    __syncx_vault_put(count, next);
+    watch_publish(tx, next);
+}
+
+/// Creates a dynamic `WaitGroup` initialized to zero active workers.
+pub fn wg_create(): WaitGroup {
+    let (tx, rx) = watch_new(0);
+    WaitGroup { count: mutex_new(0), tx: tx, rx: rx }
+}
+
+/// Registers one worker and returns a linear `WgWorker` guard (`on_unwind` always signals completion).
+pub fn wg_worker(wg: borrow WaitGroup): WgWorker {
+    let cur = match __syncx_vault_take(wg.count) { Some(n) => n, None => 0 };
+    __syncx_vault_put(wg.count, cur + 1);
+    WgWorker { count: wg.count, tx: wg.tx }
+}
+
+/// Completes a worker guard, waking all waiting riverflows when the count reaches zero.
+pub fn wg_worker_done(own w: WgWorker) {
+    let WgWorker { count, tx } = w;
+    _wg_done_raw(count, tx);
+}
+
+/// Waits until all registered workers have completed or unwound, or `ctx` finishes.
+pub fn wg_await(ctx: borrow Context, wg: borrow WaitGroup): Result[SyncxErr, Unit] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let rx = watch_subscribe(wg.tx);
+    while true {
+        let seq = __syncx_rcu_seq(rx);
+        let cur = match __syncx_vault_take(wg.count) { Some(n) => n, None => 0 };
+        __syncx_vault_put(wg.count, cur);
+        if cur == 0 { return Ok({}); }
+        __syncx_rcu_mark_seen(rx, seq);
+        discard watch_changed(ctx, rx)?;
+    }
+    Err(SyncxErr::Closed)
+}
+
+// ---------- Non-Poisoning OnceCell[T] ----------
+
+/// Creates an empty non-poisoning `OnceCell[T]`.
+pub fn once_cell_new[T](): OnceCell[T] { __syncx_once_new() }
+
+/// Lock-free initialized fast-path peek (`<= 6 instructions:u`).
+pub fn once_cell_peek[T](oc: borrow OnceCell[T]): Option[T] { __syncx_once_get(oc) }
+
+/// Returns `Ready(val)` if already initialized, or `Init(ticket)` to the single initializer (retrying if prior initializer aborted/unwound).
+pub fn once_cell_acquire[T](ctx: borrow Context, oc: borrow OnceCell[T]): Result[SyncxErr, OnceAcquire[T]] with Suspend, Clock {
+    match __syncx_once_get(oc) { Some(v) => { return Ok(OnceAcquire::Ready(v)); }, None => {} }
+    ctx_check(ctx)?;
+    while true {
+        match __syncx_once_start(oc) {
+            Some(acq) => { return Ok(acq); },
+            None => {
+                let wch = __syncx_once_wait_chan(oc);
+                select {
+                    _ <- recv(wch) => {},
+                    ce <- ctx_done(ctx) => { let se: SyncxErr = convert(ce); return Err(se); },
+                }
+            },
+        }
+    }
+    Err(SyncxErr::Closed)
+}
+
+/// Commits `val` into the `OnceCell` and wakes any waiting contenders.
+pub fn once_cell_commit[T](own ticket: OnceTicket[T], val: T): T {
+    discard __syncx_once_commit(ticket, val);
+    val
+}
+
+/// Explicitly aborts initialization without poisoning, resetting the cell to `Uninit` for the next contender.
+pub fn once_cell_abort[T](own ticket: OnceTicket[T]) { discard __syncx_once_abort(ticket); }
+
+// ---------- Barrier, Latch, Notify ----------
+
+struct _BarState { gen: Int, arrived: Int, waiters: Channel[Channel[Int]] }
+struct Barrier { parties: Int, state_ch: Channel[_BarState] }
+
+fn _bar_dec_if_gen(state_ch: Channel[_BarState], my_gen: Int) {
+    match try_recv(state_ch) {
+        Some(st) => {
+            let next_arr = if st.gen == my_gen && st.arrived > 0 { st.arrived - 1 } else { st.arrived };
+            select { send(state_ch, _BarState { gen: st.gen, arrived: next_arr, waiters: st.waiters }) => {}, default => {} }
+        },
+        None => {},
+    }
+}
+
+resource type _BarGuard closes SyncxErr {
+    state_ch: Channel[_BarState],
+    my_gen: Int,
+    on_unwind(self) deadline 16 {
+        let _BarGuard { state_ch, my_gen } = self;
+        _bar_dec_if_gen(state_ch, my_gen);
+    }
+}
+
+/// Creates a cyclic barrier for `parties` (`parties >= 1`) riverflows.
+pub fn barrier_new(parties: Int): Result[SyncxErr, Barrier] {
+    if parties < 1 || parties > 65536 { return Err(SyncxErr::InvalidConfig); }
+    let st = _BarState { gen: 0, arrived: 0, waiters: channel(1024, Fail) };
+    let state_ch: Channel[_BarState] = channel(1, Block);
+    select { send(state_ch, st) => {}, default => {} }
+    Ok(Barrier { parties: parties, state_ch: state_ch })
+}
+
+/// Waits until `parties` arrive at the barrier; returns `Ok(true)` to the single leader party that trips the generation.
+pub fn barrier_wait(ctx: borrow Context, b: borrow Barrier): Result[SyncxErr, Bool] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let st = match try_recv(b.state_ch) { Some(s) => s, None => { return Err(SyncxErr::Closed); } };
+    if st.arrived + 1 >= b.parties {
+        let _BarState { gen, arrived, waiters } = st;
+        let _ = arrived;
+        _coord_wake_all(waiters);
+        select { send(b.state_ch, _BarState { gen: gen + 1, arrived: 0, waiters: waiters }) => {}, default => {} }
+        return Ok(true);
+    }
+    let wake: Channel[Int] = channel(1, DropNewest);
+    let cur_gen = st.gen;
+    let q = select { send(st.waiters, wake.clone()) => true, default => false };
+    let next_arr = if q { st.arrived + 1 } else { st.arrived };
+    select { send(b.state_ch, _BarState { gen: st.gen, arrived: next_arr, waiters: st.waiters }) => {}, default => {} }
+    if !q { return Err(SyncxErr::Full); }
+    let guard = _BarGuard { state_ch: b.state_ch.clone(), my_gen: cur_gen };
+    let res: Result[SyncxErr, Bool] = select {
+        _ <- recv(wake) => Ok(false),
+        ce <- ctx_done(ctx) => { let se: SyncxErr = convert(ce); Err(se) },
+    };
+    let _BarGuard { state_ch, my_gen } = guard;
+    let _ = state_ch;
+    let _ = my_gen;
+    if res is Err(_) { _bar_dec_if_gen(b.state_ch.clone(), cur_gen); }
+    res
+}
+
+struct Latch { state_ch: Channel[Int], waiters: Channel[Channel[Int]] }
+
+/// Creates a one-shot countdown latch initialized to `count` (`count >= 0`).
+pub fn latch_new(count: Int): Result[SyncxErr, Latch] {
+    if count < 0 || count > 1073741824 { return Err(SyncxErr::InvalidConfig); }
+    let state_ch: Channel[Int] = channel(1, Block);
+    _coord_put_int(state_ch, count);
+    Ok(Latch { state_ch: state_ch, waiters: channel(1024, Fail) })
+}
+
+fn _latch_done_raw(state_ch: Channel[Int], waiters: Channel[Channel[Int]]) {
+    let cur = _coord_take_int(state_ch);
+    let next = if cur > 0 { cur - 1 } else { 0 };
+    _coord_put_int(state_ch, next);
+    if next == 0 { _coord_wake_all(waiters); }
+}
+
+/// Decrements `l` by 1 and wakes all waiting riverflows when the count reaches zero.
+pub fn latch_count_down(l: borrow Latch) { _latch_done_raw(l.state_ch.clone(), l.waiters.clone()); }
+
+/// Waits until `l` reaches zero or `ctx` completes.
+pub fn latch_wait(ctx: borrow Context, l: borrow Latch): Result[SyncxErr, Unit] with Suspend, Clock {
+    ctx_check(ctx)?;
+    while true {
+        let cur = _coord_take_int(l.state_ch);
+        _coord_put_int(l.state_ch, cur);
+        if cur == 0 { return Ok({}); }
+        let wake: Channel[Int] = channel(1, DropNewest);
+        if !(select { send(l.waiters, wake.clone()) => true, default => false }) { return Err(SyncxErr::Full); }
+        select {
+            _ <- recv(wake) => {},
+            ce <- ctx_done(ctx) => { let se: SyncxErr = convert(ce); return Err(se); },
+        }
+    }
+    Ok({})
+}
+
+struct _NotifyReq { alive: Channel[Int], wake: Channel[Int] }
+struct _NotifyState { permit: Int, waiters: Channel[_NotifyReq] }
+struct Notify { state_ch: Channel[_NotifyState] }
+
+resource type _NotifyGuard closes SyncxErr {
+    alive: Channel[Int],
+    on_unwind(self) deadline 16 { let _NotifyGuard { alive } = self; discard try_recv(alive); }
+}
+
+/// Creates a lost-wakeup-free `Notify` with a 1-permit buffer.
+pub fn notify_new(): Notify {
+    let st = _NotifyState { permit: 0, waiters: channel(1024, Fail) };
+    let state_ch: Channel[_NotifyState] = channel(1, Block);
+    select { send(state_ch, st) => {}, default => {} }
+    Notify { state_ch: state_ch }
+}
+
+/// Wakes one waiting riverflow or stores 1 buffered permit when none is waiting.
+pub fn notify_one(n: borrow Notify) {
+    let st = match try_recv(n.state_ch) { Some(s) => s, None => { return {}; } };
+    var woke = false;
+    while !woke {
+        match try_recv(st.waiters) {
+            None => { break; },
+            Some(req) => {
+                if try_recv(req.alive) is Some(_) { _coord_pulse(req.wake); woke = true; }
+            },
+        }
+    }
+    let next = _NotifyState { permit: if woke { st.permit } else { 1 }, waiters: st.waiters };
+    select { send(n.state_ch, next) => {}, default => {} }
+}
+
+/// Wakes all currently waiting riverflows.
+pub fn notify_all(n: borrow Notify) {
+    let st = match try_recv(n.state_ch) { Some(s) => s, None => { return {}; } };
+    while true {
+        match try_recv(st.waiters) {
+            None => { break; },
+            Some(req) => {
+                if try_recv(req.alive) is Some(_) { _coord_pulse(req.wake); }
+            },
+        }
+    }
+    select { send(n.state_ch, _NotifyState { permit: st.permit, waiters: st.waiters }) => {}, default => {} }
+}
+
+/// Waits for a buffered or future notification, or `ctx` deadline/cancellation.
+pub fn notify_wait(ctx: borrow Context, n: borrow Notify): Result[SyncxErr, Unit] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let st = match try_recv(n.state_ch) { Some(s) => s, None => { return Err(SyncxErr::Closed); } };
+    if st.permit > 0 {
+        select { send(n.state_ch, _NotifyState { permit: 0, waiters: st.waiters }) => {}, default => {} }
+        return Ok({});
+    }
+    let n_alive: Channel[Int] = channel(1, Fail);
+    _coord_pulse(n_alive);
+    let wake: Channel[Int] = channel(1, DropNewest);
+    let req = _NotifyReq { alive: n_alive.clone(), wake: wake.clone() };
+    let q = select { send(st.waiters, req) => true, default => false };
+    select { send(n.state_ch, _NotifyState { permit: 0, waiters: st.waiters }) => {}, default => {} }
+    if !q { return Err(SyncxErr::Full); }
+    let guard = _NotifyGuard { alive: n_alive };
+    let res: Result[SyncxErr, Unit] = select {
+        _ <- recv(wake) => Ok({}),
+        ce <- ctx_done(ctx) => { let se: SyncxErr = convert(ce); Err(se) },
+    };
+    let _NotifyGuard { alive } = guard;
+    discard try_recv(alive);
+    res
+}

@@ -1,0 +1,227 @@
+// Lane 378, C2 (B-1109): Money gets Encode (16 fixed bytes: minor as 8 bytes big-endian two's complement, then ccy as
+// 8 bytes), Decode (T::decode(r, at), reads the same 16 bytes), Eq and Hash, so it can be a key of the keyed table
+// (hk_new(n, 16)), plus money_decode for bytes that come from outside: BadText for a short buffer or a bad offset,
+// Overflow for the most negative Int. Decimal text needs no Decode: a JSON string field goes through money_parse
+// (the recipe row at the end). The impls live in std/moneycodec.cm so that importers of std.money do not pay for std.data.
+// No loop in this file has more than 20 steps.
+import std.io;
+import std.data;
+import std.money;
+import std.moneycodec;
+import std.jsondecode;
+
+fn minint(): Int {
+    0 - 9223372036854775807 - 1
+}
+
+fn usd(n: Int): Money {
+    Money { minor: n, ccy: 840 }
+}
+
+// The generic reader the spec shows: T::decode(r, at) for a T bounded by Decode.
+fn dec[T: Decode](r: borrow Bytes, at: Int): T {
+    T::decode(r, at)
+}
+
+fn enc(m: Money): Bytes {
+    var w = io_w_new(16);
+    m.encode(w);
+    w
+}
+
+fn byte_at(w: borrow Bytes, i: Int): Int {
+    widen(bytes_get(w, i))
+}
+
+// 1 when the 16 bytes of the encoding of m are exactly the stated ones (the 8 bytes of minor, then 8 of ccy).
+fn bytes_are(m: Money, b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int, b6: Int, b7: Int, c6: Int, c7: Int): Bool {
+    let w = enc(m);
+    bytes_len(w) == 16
+        && byte_at(w, 0) == b0 && byte_at(w, 1) == b1 && byte_at(w, 2) == b2 && byte_at(w, 3) == b3
+        && byte_at(w, 4) == b4 && byte_at(w, 5) == b5 && byte_at(w, 6) == b6 && byte_at(w, 7) == b7
+        && byte_at(w, 8) == 0 && byte_at(w, 9) == 0 && byte_at(w, 10) == 0 && byte_at(w, 11) == 0
+        && byte_at(w, 12) == 0 && byte_at(w, 13) == 0 && byte_at(w, 14) == c6 && byte_at(w, 15) == c7
+}
+
+// A round trip through the generic reader.
+fn round(m: Money): Bool {
+    let w = enc(m);
+    let back: Money = dec(w, 0);
+    back == m && bytes_len(w) == 16
+}
+
+fn decoded(w: borrow Bytes, at: Int): Result[MoneyError, Int] {
+    let m = money_decode(w, at)?;
+    Ok(m.minor)
+}
+
+test "the encoding is 16 bytes: minor big-endian, then ccy big-endian" {
+    let w = enc(usd(12345));
+    check bytes_len(w) == 16;
+    // 12345 = 4839, 840 = 0x0348
+    check bytes_are(usd(12345), 0, 0, 0, 0, 0, 0, 48, 57, 3, 72);
+    check byte_at(w, 6) == 48;
+    check byte_at(w, 7) == 57;
+    check byte_at(w, 14) == 3;
+    check byte_at(w, 15) == 72;
+    check bytes_are(usd(0), 0, 0, 0, 0, 0, 0, 0, 0, 3, 72);
+    check bytes_are(Money { minor: 1, ccy: 392 }, 0, 0, 0, 0, 0, 0, 0, 1, 1, 136);
+}
+
+test "a negative amount is two's complement: minor -1 is eight bytes ff then the currency" {
+    check bytes_are(usd(0 - 1), 255, 255, 255, 255, 255, 255, 255, 255, 3, 72);
+    check bytes_are(usd(0 - 2), 255, 255, 255, 255, 255, 255, 255, 254, 3, 72);
+    check bytes_are(usd(9223372036854775807), 127, 255, 255, 255, 255, 255, 255, 255, 3, 72);
+    check bytes_are(usd(minint()), 128, 0, 0, 0, 0, 0, 0, 0, 3, 72);
+}
+
+test "a round trip through T::decode returns an equal value" {
+    check round(usd(0));
+    check round(usd(1));
+    check round(usd(0 - 1));
+    check round(usd(12345));
+    check round(usd(0 - 12345));
+    check round(usd(9223372036854775807));
+    check round(usd(0 - 9223372036854775807));
+    check round(Money { minor: 12345, ccy: 0 });
+    check round(Money { minor: 12345, ccy: 392 });
+    check round(Money { minor: 0 - 12345, ccy: 392 });
+    check round(Money { minor: 9223372036854775807, ccy: 0 });
+    check round(Money { minor: 0 - 9223372036854775807, ccy: 392 });
+    check round(Money { minor: 7, ccy: 9223372036854775807 });
+}
+
+test "an encoding after a 3-byte prefix decodes at offset 3, and two values side by side decode at 0 and 16" {
+    var w = io_w_new(40);
+    io_w_byte(w, 1);
+    io_w_byte(w, 2);
+    io_w_byte(w, 3);
+    let m = Money { minor: 0 - 4242, ccy: 978 };
+    m.encode(w);
+    check bytes_len(w) == 19;
+    let back: Money = dec(w, 3);
+    check back == m;
+    check money_decode(w, 3) == Ok(m);
+    var two = io_w_new(32);
+    let five = usd(5);
+    let six = Money { minor: 6, ccy: 392 };
+    five.encode(two);
+    six.encode(two);
+    check bytes_len(two) == 32;
+    let a: Money = dec(two, 0);
+    let b: Money = dec(two, 16);
+    check a == usd(5);
+    check b == Money { minor: 6, ccy: 392 };
+}
+
+test "the most negative Int survives the byte round trip but money_decode rejects it" {
+    let m = usd(minint());
+    let w = enc(m);
+    let back: Money = dec(w, 0);
+    check back.minor == minint();
+    check back.ccy == 840;
+    check money_decode(w, 0) is Err(Overflow);
+    check decoded(w, 0) is Err(Overflow);
+    // the next value up is fine
+    check decoded(enc(usd(0 - 9223372036854775807)), 0) == Ok(0 - 9223372036854775807);
+}
+
+test "money_decode: a short buffer, a bad offset and the exact end" {
+    let w = enc(usd(77));
+    check money_decode(w, 0) == Ok(usd(77));
+    check decoded(w, 0) == Ok(77);
+    // a 15-byte buffer
+    var short = io_w_new(16);
+    var i = 0;
+    while i < 15 {
+        io_w_byte(short, 0);
+        i = i + 1;
+    }
+    check bytes_len(short) == 15;
+    check money_decode(short, 0) is Err(BadText);
+    // the empty buffer
+    check money_decode(io_w_new(1), 0) is Err(BadText);
+    // offsets: below 0, one past the last valid, at the end, far past the end, the largest Int
+    check money_decode(w, 0 - 1) is Err(BadText);
+    check money_decode(w, minint()) is Err(BadText);
+    check money_decode(w, 1) is Err(BadText);
+    check money_decode(w, 16) is Err(BadText);
+    check money_decode(w, 17) is Err(BadText);
+    check money_decode(w, 9223372036854775807) is Err(BadText);
+    // 16 bytes that end exactly at the length, inside a longer buffer
+    var long = io_w_new(40);
+    io_w_byte(long, 9);
+    io_w_byte(long, 9);
+    io_w_byte(long, 9);
+    let v31 = usd(31);
+    v31.encode(long);
+    check bytes_len(long) == 19;
+    check money_decode(long, 3) == Ok(usd(31));
+    check money_decode(long, 4) is Err(BadText);
+}
+
+test "Eq and Hash: equal values hash equal, a different amount or currency hashes differently" {
+    let a = usd(100);
+    let b = usd(100);
+    let c = Money { minor: 100, ccy: 978 };
+    let d = usd(101);
+    check a.hash() == b.hash();
+    check a.hash() != c.hash();
+    check a.hash() != d.hash();
+    let n5 = usd(0 - 5);
+    let p5 = usd(5);
+    let lo = usd(0 - 9223372036854775807);
+    let bottom = usd(minint());
+    check n5.hash() != p5.hash();
+    check a.hash() >= 0;
+    check lo.hash() >= 0;
+    check bottom.hash() >= 0;
+}
+
+test "a keyed table with 16-byte Money keys: same minor with another currency is another entry" {
+    var h = hk_new(8, 16);
+    let a = usd(100);
+    let c = Money { minor: 100, ccy: 978 };
+    check hk_put(h, a, 1);
+    check hk_put(h, c, 2);
+    check hk_len(h) == 2;
+    check opt_or(hk_get(h, a), 0 - 1) == 1;
+    check opt_or(hk_get(h, c), 0 - 1) == 2;
+    // a repeated key is one entry with the new value
+    check hk_put(h, usd(100), 9);
+    check hk_len(h) == 2;
+    check opt_or(hk_get(h, a), 0 - 1) == 9;
+    check hk_has(h, c);
+    check !hk_has(h, usd(101));
+    check !hk_has(h, Money { minor: 100, ccy: 392 });
+    // a negative amount is a key of its own
+    check hk_put(h, usd(0 - 100), 3);
+    check hk_len(h) == 3;
+    check opt_or(hk_get(h, usd(0 - 100)), 0 - 1) == 3;
+    check hk_remove(h, a);
+    check !hk_has(h, a);
+    check hk_len(h) == 2;
+    check hk_has(h, c);
+    check !hk_remove(h, a);
+}
+
+// The recipe for text that is already a decimal string: a JSON string field and the currency as an Int field,
+// read through money_parse, which uses the places of the currency. No Decode impl reads text.
+fn from_json(text: Str): Result[MoneyError, Money] {
+    var sc = jd_schema(4);
+    let amount = jd_add_str(sc, -1, "amount", 0, 24);
+    let ccy = jd_add_int(sc, -1, "ccy", 0);
+    let o = jd_decode(sc, bytes_from_str(text), 0);
+    if !jd_ok(o) {
+        return Err(MoneyError::BadText);
+    }
+    money_parse(bytes_from_str(jd_get_str(o, amount)), jd_get_int(o, ccy))
+}
+
+test "recipe: decimal text from JSON goes through money_parse, not through Decode" {
+    check from_json("{\"amount\":\"123.45\",\"ccy\":840}") == Ok(Money { minor: 12345, ccy: 840 });
+    check from_json("{\"amount\":\"-0.05\",\"ccy\":840}") == Ok(Money { minor: 0 - 5, ccy: 840 });
+    check from_json("{\"amount\":\"500\",\"ccy\":392}") == Ok(Money { minor: 500, ccy: 392 });
+    check from_json("{\"amount\":\"1.234\",\"ccy\":840}") is Err(BadText);
+    check from_json("{\"amount\":12,\"ccy\":840}") is Err(BadText);
+}

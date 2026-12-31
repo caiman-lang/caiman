@@ -1,0 +1,764 @@
+// Lane 335 (DECISIONS 117.335, B-967; docs/spec/STD_TLS.md): TLS through the FFI F2 handle API over OpenSSL memory BIOs.
+// Extended by B-2410 (32-slot context table, mTLS, peer URI SAN, SHA-256 thumbprint, ALPN), B-2417 (TlsProfile::ManyIdle,
+// drained BIO shrink, OpenSSL heap accounting), B-2424 (opaque TlsStekRing & stateless 1-RTT psk_dhe_ke resumption, no 0-RTT),
+// and B-2444 (AUD-G01, AUD-CE07, AUD-G13).
+// OpenSSL never touches a descriptor. A session owns two memory BIOs; the shim cm_tls.c moves bytes between them and Caiman, and the
+// pump below moves them between the BIOs and the socket with tcp_read and tcp_write, so the one scheduler, the reactor, net_deadline and
+// cancellation work unchanged and no shim call waits. A client context always verifies the chain and the host name: nothing in this
+// package clears that. No cryptography is written in Caiman, and there is no stand-in (a stand-in would pretend to encrypt), so
+// programs that use a session run on the C engine only (--run-c, caiman test --engine c).
+
+/// Why a call failed. `Io`: a socket call failed, or a context file could not be read. `Timeout`: the deadline passed. `Verify`: the
+/// peer certificate was refused (read the code with tls_verify_code). `Handshake`: the handshake failed for another reason.
+/// `Protocol`: the record layer failed after the handshake, or a call was misused. `Closed`: the peer sent close_notify (a clean end).
+/// `Truncated`: the byte stream ended without a close_notify (the truncation attack, never reported as a clean end).
+enum TlsError { Io, Timeout, Verify, Handshake, Protocol, Closed, Truncated }
+impl Error for TlsError { code: "tls", retryable: false, personal: false }
+
+/// Memory profile for TLS contexts. `HighThroughput`: retains record and BIO buffers for zero-realloc streaming (default).
+/// `ManyIdle`: enables SSL_MODE_RELEASE_BUFFERS and shrinks drained BIOs above 4096 bytes for dense idle connection pools.
+enum TlsProfile { HighThroughput, ManyIdle }
+
+/// Opaque server TLS session-ticket encryption key (STEK) ring handle (`E0706` outside package `tls`).
+/// Raw key material stays inside C memory and is cleansed on rotation and wipe.
+struct TlsStekRing { slot: Int }
+
+/// One TLS session. A handle (F2): closed once by cm_tls_free through close(), a `with` block, or the unwind of a cancelled riverflow;
+/// never Send; it lives in a local, an Option or a Result and never in a struct. Close the connection with tls_shutdown_send first
+/// when the end must be clean: closing the handle sends nothing.
+@foreign(lib: Tls, reason: "frees the session and the two memory BIOs it owns; takes the one pointer cm_tls_new returned", closes: cm_tls_free)
+resource type TlsSession closes TlsError { }
+
+/// One saved TLS 1.3 client session ticket handle (F2): closed once by cm_tls_ticket_free. Never carries 0-RTT early data.
+@foreign(lib: Tls, reason: "frees one saved TLS 1.3 client session ticket handle", closes: cm_tls_ticket_free)
+resource type TlsTicket closes TlsError { }
+
+@foreign(lib: Tls, reason: "reads a certificate path and a key path inside their lengths, reads those files and keeps one context in the shim's table for the life of the process; a failure keeps nothing", symbol: "cm_tls_ctx_server")
+fn tls_raw_ctx_server(cert: borrow Str, key: borrow Str): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads a certificate path and a key path inside their lengths with profile and ticket flags and keeps one server context; a failure keeps nothing", symbol: "cm_tls_ctx_server_opts")
+fn tls_raw_ctx_server_opts(cert: borrow Str, key: borrow Str, profile: Int, tickets: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads certificate, key, and client CA paths inside their lengths and keeps one mTLS server context requiring verified client certificates; a failure keeps nothing", symbol: "cm_tls_ctx_server_mtls")
+fn tls_raw_ctx_server_mtls(cert: borrow Str, key: borrow Str, client_ca: borrow Str): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads certificate, key, and client CA paths inside their lengths with profile and ticket flags and keeps one mTLS server context; a failure keeps nothing", symbol: "cm_tls_ctx_server_mtls_opts")
+fn tls_raw_ctx_server_mtls_opts(cert: borrow Str, key: borrow Str, client_ca: borrow Str, profile: Int, tickets: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads a trust-file path inside its length (length 0 means the system store), reads that file and keeps one verifying context in the shim's table; a failure keeps nothing", symbol: "cm_tls_ctx_client")
+fn tls_raw_ctx_client(ca: borrow Str): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads a trust-file path inside its length with profile flag and keeps one verifying client context; a failure keeps nothing", symbol: "cm_tls_ctx_client_opts")
+fn tls_raw_ctx_client_opts(ca: borrow Str, profile: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads CA, client cert, and client key paths inside their lengths and keeps one verifying mTLS client context; a failure keeps nothing", symbol: "cm_tls_ctx_client_mtls")
+fn tls_raw_ctx_client_mtls(ca: borrow Str, cert: borrow Str, key: borrow Str): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "configures ALPN h2/http1.1 advertisement or server selector on one existing context; keeps nothing", symbol: "cm_tls_ctx_set_alpn_h2")
+fn tls_raw_ctx_set_alpn_h2(ctx: Int, prefer_h2: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads the host name inside its length; returns NULL for an unknown context id, a client with no host name or short memory, else a new session that owns two memory BIOs", symbol: "cm_tls_new")
+fn tls_raw_new(ctx: Int, host: borrow Str): Option[TlsSession] with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads n bytes of b from off (n up to 16384, inside the length) and copies them into the session's read BIO; keeps nothing", symbol: "cm_tls_feed")
+fn tls_raw_feed(s: borrow TlsSession, b: borrow Bytes, off: Int, n: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "writes pending ciphertext from the session's write BIO into b, at most max and the length of b and 16384; keeps nothing", symbol: "cm_tls_out")
+fn tls_raw_out(s: borrow TlsSession, b: var Bytes, max: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "advances the handshake as far as the bytes already fed allow, after checking the session has the role asked for; reads and writes only the session's BIOs; never waits; keeps nothing", symbol: "cm_tls_handshake")
+fn tls_raw_handshake(s: borrow TlsSession, role: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "decrypts into b, at most its length and 16384, from the bytes already fed; never waits; keeps nothing", symbol: "cm_tls_read")
+fn tls_raw_read(s: borrow TlsSession, b: var Bytes): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads n bytes of b from off (n up to 16384, inside the length) and encrypts them into the session's write BIO; keeps nothing", symbol: "cm_tls_write")
+fn tls_raw_write(s: borrow TlsSession, b: borrow Bytes, off: Int, n: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "mode 0 queues a close_notify alert in the session's write BIO and sends nothing itself; mode 1 marks the session failed; keeps nothing", symbol: "cm_tls_shutdown")
+fn tls_raw_shutdown(s: borrow TlsSession, mode: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads the X509 verify result of the session; keeps nothing", symbol: "cm_tls_verify")
+fn tls_raw_verify(s: borrow TlsSession): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads the negotiated protocol of the session; keeps nothing", symbol: "cm_tls_version")
+fn tls_raw_version(s: borrow TlsSession): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "writes the first error text of the session into b, at most its length; keeps nothing", symbol: "cm_tls_error")
+fn tls_raw_error(s: borrow TlsSession, b: var Bytes): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "writes the first GEN_URI SAN of the verified peer certificate into out without truncation; keeps nothing", symbol: "cm_tls_peer_uri_san")
+fn tls_raw_peer_uri_san(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "writes the 32-byte SHA-256 digest of the verified peer certificate into out; keeps nothing", symbol: "cm_tls_peer_sha256")
+fn tls_raw_peer_sha256(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "writes the negotiated ALPN protocol bytes into out without truncation; keeps nothing", symbol: "cm_tls_alpn")
+fn tls_raw_alpn(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads one counter of the shim", symbol: "cm_tls_live")
+fn tls_raw_live(): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads the atomic OpenSSL live heap byte counter", symbol: "cm_tls_heap_bytes_live")
+fn tls_raw_heap_bytes_live(): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "reads the atomic OpenSSL live heap block counter", symbol: "cm_tls_heap_blocks_live")
+fn tls_raw_heap_blocks_live(): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "extracts a refcounted resumable TLS 1.3 client ticket handle or NULL; keeps no Caiman pointer", symbol: "cm_tls_ticket_take")
+fn tls_raw_ticket_take(s: borrow TlsSession): Option[TlsTicket] with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "attaches a saved TLS 1.3 ticket handle to a fresh client session with 0-RTT disabled; keeps no Caiman pointer", symbol: "cm_tls_ticket_use")
+fn tls_raw_ticket_use(s: borrow TlsSession, tk: borrow TlsTicket): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "returns 1 when the negotiated session resumed via ticket else 0; keeps nothing", symbol: "cm_tls_session_reused")
+fn tls_raw_session_reused(s: borrow TlsSession): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "copies 80-byte STEK into a static ring slot, records epoch/seq/timestamp, and cleanses caller buffer; keeps no Caiman pointer", symbol: "cm_tls_stek_ring_new")
+fn tls_raw_stek_new(key_80b: var Bytes, lease_epoch: Int, rotation_seq: Int, now_ms: Int, use_override: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "fences epoch/seq, cleanses retired previous STEK, rotates current to previous, installs new 80-byte STEK, and cleanses caller buffer", symbol: "cm_tls_stek_rotate")
+fn tls_raw_stek_rotate(slot: Int, key_80b: var Bytes, lease_epoch: Int, rotation_seq: Int, now_ms: Int, use_override: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "binds one active STEK ring slot to one ticket-enabled server context; keeps nothing", symbol: "cm_tls_stek_attach")
+fn tls_raw_stek_attach(ctx: Int, slot: Int): Int with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "sets the deterministic millisecond clock override on one STEK ring slot; keeps nothing", symbol: "cm_tls_stek_set_now_ms")
+fn tls_raw_stek_set_now_ms(slot: Int, now_ms: Int) with Foreign[Tls];
+
+@foreign(lib: Tls, reason: "cleanses current and previous STEK key material in one ring slot; keeps nothing", symbol: "cm_tls_stek_wipe")
+fn tls_raw_stek_wipe(slot: Int) with Foreign[Tls];
+
+fn tls_ctx_result(id: Int): Result[TlsError, Int] {
+    if id >= 0 { Ok(id) } else { Err(TlsError::Io) }
+}
+
+fn tls_profile_code(profile: TlsProfile): Int {
+    match profile {
+        TlsProfile::HighThroughput => 0,
+        TlsProfile::ManyIdle => 1,
+    }
+}
+
+fn tls_stek_new_result(slot: Int): Result[TlsError, TlsStekRing] {
+    if slot >= 0 {
+        Ok(TlsStekRing { slot: slot })
+    } else if slot == -5 {
+        Err(TlsError::Io)
+    } else {
+        Err(TlsError::Protocol)
+    }
+}
+
+fn tls_stek_unit_result(st: Int): Result[TlsError, Unit] {
+    if st == 0 { Ok({}) } else { Err(TlsError::Protocol) }
+}
+
+// core: id=std.tls.tls_ctx_server cost=syscall alloc=yes syscalls=4 hot=none tune=reads two files once per context
+/// A server context from a certificate chain file and a PEM private key file (read by OpenSSL; the key never enters Caiman memory). The
+/// context id (0 to 31, kept for the life of the process) is what each connection's riverflow passes to tls_session_new. `Err(Io)`: a file
+/// is missing, unreadable, malformed or protected by a passphrase, the key does not match the certificate, or the table of 32 contexts is
+/// full. A failure keeps no context. This reads two files on the scheduler thread: call it at start.
+pub fn tls_ctx_server(cert_path: borrow Str, key_path: borrow Str): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_server(cert_path, key_path))
+}
+
+// core: id=std.tls.tls_ctx_server_opts cost=syscall alloc=yes syscalls=4 hot=none tune=reads cert and key files once with profile and ticket options
+/// A server context with explicit memory profile (`HighThroughput` or `ManyIdle`) and stateless TLS 1.3 ticket toggle.
+/// When `tickets` is true, TLS 1.3 is required, 0-RTT stays disabled, and a STEK ring must be attached via `tls_stek_attach`.
+pub fn tls_ctx_server_opts(cert_path: borrow Str, key_path: borrow Str, profile: TlsProfile, tickets: Bool): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_server_opts(cert_path, key_path, tls_profile_code(profile), if tickets { 1 } else { 0 }))
+}
+
+// core: id=std.tls.tls_ctx_server_mtls cost=syscall alloc=yes syscalls=6 hot=none tune=reads cert, key and client CA files once per context
+/// An mTLS server context requiring a verified client certificate signed by `client_ca_path` (`HighThroughput`, tickets off).
+pub fn tls_ctx_server_mtls(cert_path: borrow Str, key_path: borrow Str, client_ca_path: borrow Str): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_server_mtls(cert_path, key_path, client_ca_path))
+}
+
+// core: id=std.tls.tls_ctx_server_mtls_opts cost=syscall alloc=yes syscalls=6 hot=none tune=reads cert, key and client CA files once with profile and ticket options
+/// An mTLS server context requiring verified client certificates, with explicit memory profile and stateless TLS 1.3 ticket toggle.
+pub fn tls_ctx_server_mtls_opts(cert_path: borrow Str, key_path: borrow Str, client_ca_path: borrow Str, profile: TlsProfile, tickets: Bool): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_server_mtls_opts(cert_path, key_path, client_ca_path, tls_profile_code(profile), if tickets { 1 } else { 0 }))
+}
+
+// core: id=std.tls.tls_ctx_client cost=syscall alloc=yes syscalls=4 hot=none tune=reads the trust file or store once per context
+/// A client context that always verifies the chain and the host name (nothing clears it). A path trusts exactly that PEM file; an empty
+/// path trusts the system store. `Err(Io)`: the file or store cannot be loaded (there is no fallback to trusting anything) or the table
+/// is full.
+pub fn tls_ctx_client(ca_path: borrow Str): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_client(ca_path))
+}
+
+// core: id=std.tls.tls_ctx_client_opts cost=syscall alloc=yes syscalls=4 hot=none tune=reads trust file or store once with profile option
+/// A verifying client context with explicit memory profile (`HighThroughput` or `ManyIdle`). Does not share the cached system-store slot.
+pub fn tls_ctx_client_opts(ca_path: borrow Str, profile: TlsProfile): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_client_opts(ca_path, tls_profile_code(profile)))
+}
+
+// core: id=std.tls.tls_ctx_client_mtls cost=syscall alloc=yes syscalls=6 hot=none tune=reads CA, client cert and client key files once per context
+/// An mTLS client context that always verifies the server chain (using `ca_path`, or system store when empty) and presents `cert_path`/`key_path`.
+pub fn tls_ctx_client_mtls(ca_path: borrow Str, cert_path: borrow Str, key_path: borrow Str): Result[TlsError, Int] with Foreign[Tls] {
+    tls_ctx_result(tls_raw_ctx_client_mtls(ca_path, cert_path, key_path))
+}
+
+// core: id=std.tls.tls_ctx_set_alpn_h2 cost=O1 alloc=bounded syscalls=0 hot=none tune=sets ALPN protocol list or server selector on one context
+/// Configures ALPN negotiation on `ctx`. When `prefer_h2` is true, advertises or selects `h2` ahead of `http/1.1`; otherwise `http/1.1`.
+pub fn tls_ctx_set_alpn_h2(ctx: Int, prefer_h2: Bool): Bool with Foreign[Tls] {
+    tls_raw_ctx_set_alpn_h2(ctx, if prefer_h2 { 1 } else { 0 }) == 1
+}
+
+// core: id=std.tls.tls_session_new cost=O1 alloc=yes syscalls=0 hot=none tune=one SSL object and two memory BIOs
+/// A session on context `ctx`. For a client context `host` is the name the certificate must match (and the SNI name, unless it is an IP
+/// address): an empty host is `None`, and so is a name that starts with a dot, has an empty label or contains `*`. For a server context
+/// `host` must be empty (a non-empty one is `None`, so a server context id passed where a client one was meant is caught). `None` also
+/// for an unknown context id.
+pub fn tls_session_new(ctx: Int, host: borrow Str): Option[TlsSession] with Foreign[Tls] {
+    tls_raw_new(ctx, host)
+}
+
+// core: id=std.tls.tls_verify_code cost=O1 alloc=no syscalls=0 hot=none tune=none
+/// The X509 verify result of the session: 0 is OK, 62 a host name mismatch, 18 a self-signed certificate, 10 an expired one, 20 an issuer
+/// that is not trusted (OpenSSL's X509_V_ERR numbers). 0 does not mean "verified": it is also the answer on a server session, before any
+/// handshake and after a failure that was not about the certificate. A client was verified when tls_connect answered `Ok`.
+pub fn tls_verify_code(s: borrow TlsSession): Int with Foreign[Tls] {
+    tls_raw_verify(s)
+}
+
+// core: id=std.tls.tls_version cost=O1 alloc=no syscalls=0 hot=none tune=none
+/// The negotiated protocol: 771 (0x0303, TLS 1.2) or 772 (0x0304, TLS 1.3); 0 until the handshake has finished.
+pub fn tls_version(s: borrow TlsSession): Int with Foreign[Tls] {
+    tls_raw_version(s)
+}
+
+// core: id=std.tls.tls_error_into cost=O1 alloc=no syscalls=0 hot=none tune=none
+/// Writes the first error text of the session (for logs; never key material) into `out`, at most its length; the bytes written.
+pub fn tls_error_into(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls] {
+    tls_raw_error(s, out)
+}
+
+// core: id=std.tls.tls_peer_uri_san_into cost=On alloc=yes syscalls=0 hot=none tune=decodes SAN extension of verified peer certificate and copies first URI
+/// Copies the first `GEN_URI` SAN from the verified peer certificate into `out` and returns its length. Returns 0 before a verified
+/// handshake or when no URI SAN is present, and -1 when `out` is too small or the URI contains an embedded NUL.
+pub fn tls_peer_uri_san_into(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls] {
+    tls_raw_peer_uri_san(s, out)
+}
+
+// core: id=std.tls.tls_peer_sha256_into cost=On alloc=no syscalls=0 hot=none tune=hashes verified peer certificate with SHA-256 into 32-byte buffer
+/// Writes the 32-byte SHA-256 thumbprint of the verified peer certificate into `out` and returns 32. Returns 0 before a verified handshake
+/// (or when no peer certificate exists) and -1 if `out` has fewer than 32 bytes.
+pub fn tls_peer_sha256_into(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls] {
+    tls_raw_peer_sha256(s, out)
+}
+
+// core: id=std.tls.tls_alpn_into cost=O1 alloc=no syscalls=0 hot=none tune=copies selected ALPN protocol string from negotiated session
+/// Copies the negotiated ALPN protocol bytes into `out` and returns the length. Returns 0 if none negotiated, or -1 if `out` is too small.
+pub fn tls_alpn_into(s: borrow TlsSession, out: var Bytes): Int with Foreign[Tls] {
+    tls_raw_alpn(s, out)
+}
+
+// core: id=std.tls.tls_sessions_live cost=O1 alloc=no syscalls=0 hot=none tune=none
+/// The number of sessions made and not yet closed, for tests.
+pub fn tls_sessions_live(): Int with Foreign[Tls] {
+    tls_raw_live()
+}
+
+// core: id=std.tls.tls_heap_bytes_live cost=O1 alloc=no syscalls=0 hot=none tune=atomic load of OpenSSL live heap byte counter
+/// Live bytes currently allocated by OpenSSL via the installed memory hooks.
+pub fn tls_heap_bytes_live(): Int with Foreign[Tls] {
+    tls_raw_heap_bytes_live()
+}
+
+// core: id=std.tls.tls_heap_blocks_live cost=O1 alloc=no syscalls=0 hot=none tune=atomic load of OpenSSL live heap block counter
+/// Live allocation blocks currently held by OpenSSL via the installed memory hooks.
+pub fn tls_heap_blocks_live(): Int with Foreign[Tls] {
+    tls_raw_heap_blocks_live()
+}
+
+// core: id=std.tls.tls_ticket_take cost=O1 alloc=yes syscalls=0 hot=none tune=increments refcount on resumable TLS 1.3 client session ticket
+/// Extracts a resumable TLS 1.3 client session ticket handle from `s` after handshake (and ticket receipt), or `None` if unavailable.
+pub fn tls_ticket_take(s: borrow TlsSession): Option[TlsTicket] with Foreign[Tls] {
+    tls_raw_ticket_take(s)
+}
+
+// core: id=std.tls.tls_ticket_use cost=O1 alloc=no syscalls=0 hot=none tune=attaches saved TLS 1.3 ticket to a fresh client session
+/// Attaches a saved TLS 1.3 ticket handle to a fresh client session before its handshake (1-RTT `psk_dhe_ke` only; 0-RTT is always off).
+pub fn tls_ticket_use(s: borrow TlsSession, tk: borrow TlsTicket): Bool with Foreign[Tls] {
+    tls_raw_ticket_use(s, tk) == 1
+}
+
+// core: id=std.tls.tls_session_reused cost=O1 alloc=no syscalls=0 hot=none tune=checks whether handshake resumed via stateless ticket
+/// True when the finished handshake resumed from a session ticket.
+pub fn tls_session_reused(s: borrow TlsSession): Bool with Foreign[Tls] {
+    tls_raw_session_reused(s) == 1
+}
+
+// core: id=std.tls.tls_stek_ring_new_at cost=O1 alloc=no syscalls=0 hot=none tune=installs 80-byte STEK in static table and cleanses caller buffer
+/// Creates an opaque STEK ring with an explicit timestamp `now_ms`. `key_80b` must be 80 bytes (`16B name | 32B AES-256 | 32B HMAC-SHA256`)
+/// with a non-zero 16-byte key name, and is unconditionally cleansed to zero before returning.
+pub fn tls_stek_ring_new_at(key_80b: var Bytes, lease_epoch: Int, rotation_seq: Int, now_ms: Int): Result[TlsError, TlsStekRing] with Foreign[Tls] {
+    tls_stek_new_result(tls_raw_stek_new(key_80b, lease_epoch, rotation_seq, now_ms, 1))
+}
+
+// core: id=std.tls.tls_stek_ring_new cost=O1 alloc=no syscalls=0 hot=none tune=installs 80-byte STEK using monotonic clock and cleanses caller buffer
+/// Creates an opaque STEK ring using the monotonic clock. `key_80b` is unconditionally cleansed to zero before returning.
+pub fn tls_stek_ring_new(key_80b: var Bytes, lease_epoch: Int, rotation_seq: Int): Result[TlsError, TlsStekRing] with Foreign[Tls], Clock {
+    tls_stek_new_result(tls_raw_stek_new(key_80b, lease_epoch, rotation_seq, monotonic_ms(), 0))
+}
+
+// core: id=std.tls.tls_stek_rotate_at cost=O1 alloc=no syscalls=0 hot=none tune=fences epoch/seq, wipes retired key, promotes current to previous
+/// Rotates `ring` at explicit timestamp `now_ms`. Enforces monotonic `(lease_epoch, rotation_seq)`, cleanses the retired previous key,
+/// promotes `current` to `previous`, installs the new 80-byte key, and unconditionally cleanses `key_80b`.
+pub fn tls_stek_rotate_at(ring: borrow TlsStekRing, key_80b: var Bytes, lease_epoch: Int, rotation_seq: Int, now_ms: Int): Result[TlsError, Unit] with Foreign[Tls] {
+    tls_stek_unit_result(tls_raw_stek_rotate(ring.slot, key_80b, lease_epoch, rotation_seq, now_ms, 1))
+}
+
+// core: id=std.tls.tls_stek_rotate cost=O1 alloc=no syscalls=0 hot=none tune=fences epoch/seq with monotonic clock, wipes retired key, rotates STEK
+/// Rotates `ring` using the monotonic clock. Enforces monotonic `(lease_epoch, rotation_seq)` and unconditionally cleanses `key_80b`.
+pub fn tls_stek_rotate(ring: borrow TlsStekRing, key_80b: var Bytes, lease_epoch: Int, rotation_seq: Int): Result[TlsError, Unit] with Foreign[Tls], Clock {
+    tls_stek_unit_result(tls_raw_stek_rotate(ring.slot, key_80b, lease_epoch, rotation_seq, monotonic_ms(), 0))
+}
+
+// core: id=std.tls.tls_stek_attach cost=O1 alloc=no syscalls=0 hot=none tune=binds STEK ring slot to a ticket-enabled server context
+/// Attaches `ring` to a ticket-enabled server context `ctx`. Multiple server contexts may share one ring.
+pub fn tls_stek_attach(ctx: Int, ring: borrow TlsStekRing): Result[TlsError, Unit] with Foreign[Tls] {
+    tls_stek_unit_result(tls_raw_stek_attach(ctx, ring.slot))
+}
+
+// core: id=std.tls.tls_stek_set_now_ms cost=O1 alloc=no syscalls=0 hot=none tune=sets deterministic millisecond clock override on a STEK ring
+/// Sets the deterministic millisecond clock value on `ring` for rotation and 2-hour expiry testing.
+pub fn tls_stek_set_now_ms(ring: borrow TlsStekRing, now_ms: Int): Unit with Foreign[Tls] {
+    tls_raw_stek_set_now_ms(ring.slot, now_ms);
+}
+
+// core: id=std.tls.tls_stek_wipe cost=O1 alloc=no syscalls=0 hot=none tune=cleanses current and previous STEK material from a ring
+/// Cleanses all current and previous STEK key material from `ring` so attached contexts stop issuing and resuming tickets.
+pub fn tls_stek_wipe(ring: borrow TlsStekRing): Unit with Foreign[Tls] {
+    tls_raw_stek_wipe(ring.slot);
+}
+
+// The memory path: the in-process stand-in. These calls move bytes between one session and the caller's Bytes and never touch a socket,
+// so two sessions in one program can talk through Bytes (the tests do this at several piece sizes). The pump below is built on them.
+
+// core: id=std.tls.tls_mem_feed cost=On alloc=no syscalls=0 hot=none tune=copies n bytes (n up to 16384) into the read BIO
+/// Hands `n` bytes of ciphertext from `b` (starting at `off`) to the session; `n` from 0 to 16384. The count taken, or a negative number
+/// for a bad size.
+pub fn tls_mem_feed(s: borrow TlsSession, b: borrow Bytes, off: Int, n: Int): Int with Foreign[Tls] {
+    tls_raw_feed(s, b, off, n)
+}
+
+// core: id=std.tls.tls_mem_out cost=On alloc=no syscalls=0 hot=none tune=copies up to 16384 bytes out of the write BIO
+/// Takes pending ciphertext from the session into `b` (from index 0), at most `max` bytes (and at most 16384 and the length of `b`).
+/// The count; 0 when there is none.
+pub fn tls_mem_out(s: borrow TlsSession, b: var Bytes, max: Int): Int with Foreign[Tls] {
+    tls_raw_out(s, b, max)
+}
+
+// core: id=std.tls.tls_mem_handshake cost=On alloc=no syscalls=0 hot=none tune=one handshake step: CPU work, never waits
+/// Advances the handshake as far as the bytes fed allow. `Ok(true)`: finished (a client has checked the chain and host name). `Ok(false)`:
+/// it needs more input or the output must be drained. With `eof` true, a handshake that still needs input is `Err(Truncated)`.
+/// `Err(Verify)`: the peer certificate was refused. `Err(Handshake)`: any other failure (the session is then unusable).
+/// This step takes either role; tls_connect and tls_accept check it.
+pub fn tls_mem_handshake(s: borrow TlsSession, eof: Bool): Result[TlsError, Bool] with Foreign[Tls] {
+    tls_handshake_step(s, eof, 0)
+}
+
+fn tls_handshake_step(s: borrow TlsSession, eof: Bool, role: Int): Result[TlsError, Bool] with Foreign[Tls] {
+    let r = tls_raw_handshake(s, role);
+    if r == 1 {
+        Ok(true)
+    } else if r == 0 {
+        if eof { Err(TlsError::Truncated) } else { Ok(false) }
+    } else if r == -2 {
+        Err(TlsError::Verify)
+    } else if r == -3 {
+        Err(TlsError::Protocol)
+    } else {
+        Err(TlsError::Handshake)
+    }
+}
+
+// core: id=std.tls.tls_mem_send cost=On alloc=no syscalls=0 hot=none tune=encrypts at most 16384 bytes
+/// Encrypts at most 16384 bytes of `b` (from `off`, at most `n`) into the session's output and returns the count taken (0 for `n` 0, or
+/// when `n` is above 0 and the session first needs input: feed it and call again);
+/// the caller drains the output with tls_mem_out and calls again for the rest. `Err(Protocol)`: the handshake is not finished, the session
+/// failed, it was shut down, or the range is outside `b`.
+pub fn tls_mem_send(s: borrow TlsSession, b: borrow Bytes, off: Int, n: Int): Result[TlsError, Int] with Foreign[Tls] {
+    if n < 0 || off < 0 || off > bytes_len(b) || n > bytes_len(b) - off {
+        Err(TlsError::Protocol)
+    } else {
+        let want = if n > 16384 { 16384 } else { n };
+        let r = tls_raw_write(s, b, off, want);
+        if r >= 0 { Ok(r) } else { Err(TlsError::Protocol) }
+    }
+}
+
+// core: id=std.tls.tls_mem_recv cost=On alloc=no syscalls=0 hot=none tune=decrypts at most 16384 bytes
+/// Decrypts what has been fed into `out` (from index 0, at most 16384 bytes). `Ok(n)` with n above 0: data. `Ok(0)`: it needs more input.
+/// `Err(Closed)`: the peer sent close_notify, a clean end. With `eof` true (the byte stream has ended), a session that needs more input is
+/// `Err(Truncated)`: an end without close_notify is never a clean end. `Err(Protocol)`: a record error, the handshake not finished, or an
+/// empty `out`.
+pub fn tls_mem_recv(s: borrow TlsSession, out: var Bytes, eof: Bool): Result[TlsError, Int] with Foreign[Tls] {
+    if bytes_len(out) == 0 {
+        Err(TlsError::Protocol)
+    } else {
+        let r = tls_raw_read(s, out);
+        if r > 0 {
+            Ok(r)
+        } else if r == 0 {
+            if eof { Err(TlsError::Truncated) } else { Ok(0) }
+        } else if r == -1 {
+            Err(TlsError::Closed)
+        } else {
+            Err(TlsError::Protocol)
+        }
+    }
+}
+
+// core: id=std.tls.tls_mem_shutdown cost=O1 alloc=no syscalls=0 hot=none tune=queues one alert
+/// Queues a close_notify in the session's output; the caller drains and sends it. `Err(Protocol)` before the handshake has finished.
+pub fn tls_mem_shutdown(s: borrow TlsSession): Result[TlsError, Int] with Foreign[Tls] {
+    if tls_raw_shutdown(s, 0) >= 0 { Ok(0) } else { Err(TlsError::Protocol) }
+}
+
+// The pump: bytes between the memory path and the socket. Every wait is bounded by one deadline per call (`deadline_ms` from the start of
+// the call, over all the waits it makes); a deadline of 0 or less has already passed. net_deadline is set just before a socket call and
+// cleared just after it, on every path, because a deadline set before a call that does not wait stays armed for the next wait.
+
+// A socket wait that ended by its net_deadline is IoError::TimedOut, set by the runtime (lane 369, B-1132); no clock is read.
+fn tls_io_class(e: IoError): TlsError {
+    match e {
+        IoError::TimedOut => TlsError::Timeout,
+        IoError::Closed => TlsError::Io,
+        IoError::NotFound => TlsError::Io,
+        IoError::Denied => TlsError::Io,
+        IoError::Failed => TlsError::Io,
+    }
+}
+
+// The time left of the call, at most one day for one wait (a longer wait would overflow the runtime's nanosecond arithmetic).
+fn tls_left(t0: Int, total: Int): Int with Clock {
+    let left = total - (monotonic_ms() - t0);
+    if left > 86400000 { 86400000 } else { left }
+}
+
+fn tls_sock_read(c: borrow Conn, buf: var Bytes, t0: Int, total: Int): Result[TlsError, Int] with Net, Suspend, Clock {
+    let left = tls_left(t0, total);
+    if left <= 0 {
+        Err(TlsError::Timeout)
+    } else {
+        net_deadline(left);
+        let r = tcp_read(c, buf, 0, bytes_len(buf));
+        net_deadline(0);
+        match r {
+            Ok(n) => Ok(n),
+            Err(e) => Err(tls_io_class(e)),
+        }
+    }
+}
+
+fn tls_sock_write(c: borrow Conn, buf: borrow Bytes, off: Int, n: Int, t0: Int, total: Int): Result[TlsError, Int] with Net, Suspend, Clock {
+    let left = tls_left(t0, total);
+    if left <= 0 {
+        Err(TlsError::Timeout)
+    } else {
+        net_deadline(left);
+        let r = tcp_write(c, buf, off, n);
+        net_deadline(0);
+        match r {
+            Ok(w) => if w > 0 { Ok(w) } else { Err(TlsError::Io) },
+            Err(e) => Err(tls_io_class(e)),
+        }
+    }
+}
+
+// Sends everything the session has queued, one record at a time. The bytes sent. If a socket call fails part way, the tail that was
+// taken out of the session is lost and the stream can no longer be repaired, so the session is aborted: every later call on it fails.
+fn tls_flush(c: borrow Conn, s: borrow TlsSession, scratch: var Bytes, t0: Int, total: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let r = tls_flush_all(c, s, scratch, t0, total);
+    match r {
+        Ok(_) => {},
+        Err(_) => { discard tls_raw_shutdown(s, 1); },
+    }
+    r
+}
+
+fn tls_flush_all(c: borrow Conn, s: borrow TlsSession, scratch: var Bytes, t0: Int, total: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    var moved = 0;
+    var n = tls_raw_out(s, scratch, 16384);
+    while n > 0 {
+        var sent = 0;
+        while sent < n {
+            sent = sent + tls_sock_write(c, scratch, sent, n - sent, t0, total)?;
+        }
+        moved = moved + n;
+        n = tls_raw_out(s, scratch, 16384);
+    }
+    Ok(moved)
+}
+
+fn tls_handshake_pump(c: borrow Conn, s: borrow TlsSession, deadline_ms: Int, role: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(TlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    var done = false;
+    while !done {
+        match tls_handshake_step(s, false, role) {
+            Err(e) => {
+                // The fatal alert OpenSSL queued goes out on a best effort basis; the failure is what the caller sees.
+                discard tls_flush(c, s, scratch, t0, deadline_ms);
+                return Err(e);
+            },
+            Ok(finished) => {
+                discard tls_flush(c, s, scratch, t0, deadline_ms)?;
+                if finished {
+                    done = true;
+                } else {
+                    let n = tls_sock_read(c, scratch, t0, deadline_ms)?;
+                    if n == 0 {
+                        return Err(TlsError::Truncated);
+                    }
+                    if tls_raw_feed(s, scratch, 0, n) != n {
+                        return Err(TlsError::Protocol);
+                    }
+                }
+            },
+        }
+    }
+    Ok(0)
+}
+
+// core: id=std.tls.tls_connect cost=syscall alloc=yes syscalls=4 hot=none tune=handshake CPU on the scheduler thread plus socket waits
+/// Runs the client handshake over `c` (connect the socket first with tcp_connect_to), within `deadline_ms`. `Ok(0)` when it has finished and
+/// the chain and host name verified. A session made on a server context is refused (`Err(Protocol)`, nothing is sent): a server never
+/// authenticates its peer. `Err(Verify)`: refused (see tls_verify_code); `Err(Handshake)`; `Err(Timeout)`; `Err(Io)`;
+/// `Err(Truncated)`: the socket ended before the handshake did. The session is not usable after an error.
+pub fn tls_connect(c: borrow Conn, s: borrow TlsSession, deadline_ms: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    tls_handshake_pump(c, s, deadline_ms, 1)
+}
+
+// core: id=std.tls.tls_accept cost=syscall alloc=yes syscalls=4 hot=none tune=handshake CPU on the scheduler thread plus socket waits
+/// Runs the server handshake over `c` (an accepted socket), within `deadline_ms`. The results are those of tls_connect; a session made on a
+/// client context is refused (`Err(Protocol)`).
+pub fn tls_accept(c: borrow Conn, s: borrow TlsSession, deadline_ms: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    tls_handshake_pump(c, s, deadline_ms, 2)
+}
+
+// core: id=std.tls.tls_send cost=syscall alloc=yes syscalls=2 hot=none tune=encrypts one record and writes it
+/// Encrypts at most 16384 bytes of `b` (from `off`, at most `n`) and sends them within `deadline_ms`; the count taken. The caller loops for
+/// the rest. One record at a time, so the session's output never holds more than one record.
+pub fn tls_send(c: borrow Conn, s: borrow TlsSession, b: borrow Bytes, off: Int, n: Int, deadline_ms: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(TlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    var k = tls_mem_send(s, b, off, n)?;
+    while k == 0 && n > 0 {
+        // The session is in the middle of a post-handshake message (TLS 1.3) and wants input before it can take data.
+        discard tls_flush(c, s, scratch, t0, deadline_ms)?;
+        let m = tls_sock_read(c, scratch, t0, deadline_ms)?;
+        if m == 0 {
+            return Err(TlsError::Truncated);
+        }
+        if tls_raw_feed(s, scratch, 0, m) != m {
+            return Err(TlsError::Protocol);
+        }
+        k = tls_mem_send(s, b, off, n)?;
+    }
+    discard tls_flush(c, s, scratch, t0, deadline_ms)?;
+    Ok(k)
+}
+
+// core: id=std.tls.tls_recv cost=syscall alloc=yes syscalls=2 hot=none tune=reads the socket until a record decrypts or the deadline passes
+/// Reads decrypted data into `out` (from index 0, at most 16384 bytes) within `deadline_ms`; the count (above 0). `Err(Closed)`: the peer
+/// sent close_notify. `Err(Truncated)`: the socket ended without one. `Err(Timeout)`, `Err(Io)`, `Err(Protocol)`.
+pub fn tls_recv(c: borrow Conn, s: borrow TlsSession, out: var Bytes, deadline_ms: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(TlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    while true {
+        match tls_mem_recv(s, out, false) {
+            Ok(n) => {
+                if n > 0 {
+                    return Ok(n);
+                }
+            },
+            Err(e) => {
+                discard tls_flush(c, s, scratch, t0, deadline_ms);
+                return Err(e);
+            },
+        }
+        discard tls_flush(c, s, scratch, t0, deadline_ms)?;
+        let m = tls_sock_read(c, scratch, t0, deadline_ms)?;
+        if m == 0 {
+            // The socket ended. Whatever was decrypted has been returned already; no close_notify arrived, so this is a truncation.
+            return tls_mem_recv(s, out, true);
+        }
+        if tls_raw_feed(s, scratch, 0, m) != m {
+            return Err(TlsError::Protocol);
+        }
+    }
+    Err(TlsError::Protocol)
+}
+
+// core: id=std.tls.tls_shutdown_send cost=syscall alloc=yes syscalls=1 hot=none tune=queues and writes one alert
+/// Sends a close_notify within `deadline_ms`. Closing the handle sends nothing, so call this first when the end must be clean; the peer
+/// then reads `Err(Closed)`. Reading may continue afterwards until the peer's own close_notify.
+pub fn tls_shutdown_send(c: borrow Conn, s: borrow TlsSession, deadline_ms: Int): Result[TlsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(TlsError::Timeout);
+    }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    discard tls_mem_shutdown(s)?;
+    discard tls_flush(c, s, scratch, t0, deadline_ms)?;
+    Ok(0)
+}
+
+// ---- tests: no certificate and no socket needed; run with `caiman-proto test --engine c std/tls/tls.cm` (a session has no stand-in) ----
+
+fn tls_t_is(r: Result[TlsError, Int], want: TlsError): Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => tls_t_same(e, want),
+    }
+}
+
+fn tls_t_same(a: TlsError, b: TlsError): Bool {
+    match a {
+        TlsError::Io => match b { TlsError::Io => true, _ => false },
+        TlsError::Timeout => match b { TlsError::Timeout => true, _ => false },
+        TlsError::Verify => match b { TlsError::Verify => true, _ => false },
+        TlsError::Handshake => match b { TlsError::Handshake => true, _ => false },
+        TlsError::Protocol => match b { TlsError::Protocol => true, _ => false },
+        TlsError::Closed => match b { TlsError::Closed => true, _ => false },
+        TlsError::Truncated => match b { TlsError::Truncated => true, _ => false },
+        _ => false,
+    }
+}
+
+fn tls_t_client(): Int {
+    match tls_ctx_client("") {
+        Ok(id) => id,
+        Err(_) => -1,
+    }
+}
+
+test "tls_ctx_server refuses a missing certificate file and keeps no context" {
+    check tls_t_is(tls_ctx_server("no_such_cert.pem", "no_such_key.pem"), TlsError::Io);
+    check tls_t_is(tls_ctx_server("", ""), TlsError::Io);
+}
+
+test "tls_ctx_client with an empty path loads the system store; a missing file does not fall back to it" {
+    check tls_t_client() >= 0;
+    check tls_t_is(tls_ctx_client("no_such_ca.pem"), TlsError::Io);
+}
+
+test "tls_session_new needs a known context and, for a client, a host name" {
+    let id = tls_t_client();
+    check id >= 0;
+    check match tls_session_new(id, "") { Some(s) => { discard s.close(); false }, None => true };
+    check match tls_session_new(99, "localhost") { Some(s) => { discard s.close(); false }, None => true };
+    check match tls_session_new(-1, "localhost") { Some(s) => { discard s.close(); false }, None => true };
+    check match tls_session_new(id, ".com") { Some(s) => { discard s.close(); false }, None => true };
+    check match tls_session_new(id, "a..b") { Some(s) => { discard s.close(); false }, None => true };
+    check match tls_session_new(id, "*.example.com") { Some(s) => { discard s.close(); false }, None => true };
+    check match tls_session_new(id, "127.0.0.1") { Some(s) => { discard s.close(); true }, None => false };
+    check tls_t_client() == id;
+}
+
+test "a fresh client session counts as live until closed, has verify code 0 and no version yet" {
+    let id = tls_t_client();
+    let before = tls_sessions_live();
+    match tls_session_new(id, "localhost") {
+        Some(s) => {
+            check tls_sessions_live() == before + 1;
+            check tls_verify_code(s) == 0;
+            check tls_version(s) == 0;
+            discard s.close();
+        },
+        None => { check false; },
+    }
+    check tls_sessions_live() == before;
+}
+
+test "the first handshake step of a client queues a ClientHello and wants input" {
+    let id = tls_t_client();
+    match tls_session_new(id, "localhost") {
+        Some(s) => {
+            var buf = bytes_new(16384);
+            check match tls_mem_handshake(s, false) { Ok(done) => !done, Err(_) => false };
+            let n = tls_mem_out(s, buf, 16384);
+            check n > 50;
+            check tls_mem_out(s, buf, 16384) == 0;
+            check tls_mem_out(s, buf, 0) == 0;
+            check tls_mem_out(s, buf, -1) < 0;
+            check match tls_mem_handshake(s, true) { Ok(_) => false, Err(e) => tls_t_same(e, TlsError::Truncated) };
+            discard s.close();
+        },
+        None => { check false; },
+    }
+}
+
+test "data calls before the handshake has finished are Protocol errors" {
+    let id = tls_t_client();
+    match tls_session_new(id, "localhost") {
+        Some(s) => {
+            var buf = bytes_new(64);
+            check tls_t_is(tls_mem_send(s, bytes_from_str("x"), 0, 1), TlsError::Protocol);
+            check tls_t_is(tls_mem_recv(s, buf, false), TlsError::Protocol);
+            check tls_t_is(tls_mem_shutdown(s), TlsError::Protocol);
+            check tls_t_is(tls_mem_send(s, bytes_from_str("x"), 0, 5), TlsError::Protocol);
+            check tls_t_is(tls_mem_send(s, bytes_from_str("x"), 9223372036854775807, 1), TlsError::Protocol);
+            check tls_t_is(tls_mem_send(s, bytes_from_str("x"), 1, 9223372036854775807), TlsError::Protocol);
+            discard s.close();
+        },
+        None => { check false; },
+    }
+}
+
+test "tls_mem_feed takes up to 16384 bytes inside the buffer and refuses bad sizes" {
+    let id = tls_t_client();
+    match tls_session_new(id, "localhost") {
+        Some(s) => {
+            let b = bytes_new(20000);
+            check tls_mem_feed(s, b, 0, 0) == 0;
+            check tls_mem_feed(s, b, 0, 100) == 100;
+            check tls_mem_feed(s, b, 0, 16385) < 0;
+            check tls_mem_feed(s, b, 19990, 20) < 0;
+            check tls_mem_feed(s, b, -1, 5) < 0;
+            check tls_mem_feed(s, b, 0, -5) < 0;
+            discard s.close();
+        },
+        None => { check false; },
+    }
+}
+
+test "bytes that are not a handshake fail it, and the text of the failure is readable" {
+    let id = tls_t_client();
+    match tls_session_new(id, "localhost") {
+        Some(s) => {
+            var junk = bytes_new(300);
+            var i = 0;
+            while i < 300 {
+                bytes_put_be(junk, i, 1, (i * 37 + 11) % 256);
+                i = i + 1;
+            }
+            var buf = bytes_new(16384);
+            discard tls_mem_handshake(s, false);
+            discard tls_mem_out(s, buf, 16384);
+            discard tls_mem_feed(s, junk, 0, 300);
+            check match tls_mem_handshake(s, false) { Ok(_) => false, Err(e) => tls_t_same(e, TlsError::Handshake) };
+            check match tls_mem_handshake(s, false) { Ok(_) => false, Err(e) => tls_t_same(e, TlsError::Handshake) };
+            var msg = bytes_new(64);
+            check tls_error_into(s, msg) > 0;
+            discard s.close();
+        },
+        None => { check false; },
+    }
+}

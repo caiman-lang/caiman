@@ -1,0 +1,989 @@
+// std/httpnet.cm: the transport pieces of an HTTP/1.1 server and a client over TCP, in Caiman (lane 333; B-966, HTTP half;
+// docs/design/HTTP_REST_DESIGN.md sections 5 and 6). C backend only: the interpreter has no sockets, so every function here that
+// touches a Conn answers an error there (the parser, writer and helpers of std/http.cm run in both engines).
+// The library takes no handler (there are no function values): the application owns the accept loop, the `match` on its own
+// route enum and the call to hn_respond. It supplies hn_read_request (one request, the deadlines of the connection state
+// machine, 100-continue), hn_respond, hn_write_all, the limits record, the connection permits (a Channel[Int] made by
+// hn_permits_new) and the client (hn_request, hn_get).
+// Every socket call is bracketed: net_deadline(ms) is set just before it and net_deadline(0) just after it on every path, so
+// no deadline stays armed for an unrelated wait (rt_net.h, DECISIONS 114.135). A deadline and another socket error are both
+// Err(IoError) from the runtime; a failed call whose wait lasted at least the deadline (less 5 ms) is read as a deadline.
+// The limits record (hn_lim_new) holds 8-byte fields: 0 keep-alive idle ms, 1 head total ms, 2 idle ms per read, 3 body total
+// ms, 4 write ms, 5 requests per connection, 6 requests served, 7 close after the next response.
+// allow: file_too_long reason="the request reader, the responder and the client share the limits record and the read helper; the split into files waits for the import lane"
+import std.data;
+import std.text;
+import std.io;
+import std.http;
+import std.ctx.ctx;
+
+fn _hn_g(lim: borrow Bytes, k: Int): Int {
+    bytes_get_be(lim, k * 8, 8)
+}
+
+fn _hn_p(lim: var Bytes, k: Int, v: Int) {
+    bytes_put_be(lim, k * 8, 8, v);
+}
+
+fn _hn_min(a: Int, b: Int): Int {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// A limits record. keep_ms, head_ms, idle_ms, body_ms and write_ms are 1 to 3,600,000; max_requests is 1 to 100,000 (the
+// defaults are 5,000, 10,000, 5,000, 30,000, 10,000 and 1,000). A value out of range is replaced by its default.
+// core: id=std.httpnet.hn_lim_new cost=O1 alloc=yes syscalls=0 hot=none
+fn hn_lim_new(keep_ms: Int, head_ms: Int, idle_ms: Int, body_ms: Int, write_ms: Int, max_requests: Int): Bytes {
+    var lim = bytes_new(64);
+    _hn_p(lim, 0, if keep_ms >= 1 && keep_ms <= 3600000 { keep_ms } else { 5000 });
+    _hn_p(lim, 1, if head_ms >= 1 && head_ms <= 3600000 { head_ms } else { 10000 });
+    _hn_p(lim, 2, if idle_ms >= 1 && idle_ms <= 3600000 { idle_ms } else { 5000 });
+    _hn_p(lim, 3, if body_ms >= 1 && body_ms <= 3600000 { body_ms } else { 30000 });
+    _hn_p(lim, 4, if write_ms >= 1 && write_ms <= 3600000 { write_ms } else { 10000 });
+    _hn_p(lim, 5, if max_requests >= 1 && max_requests <= 100000 { max_requests } else { 1000 });
+    lim
+}
+
+// Tells the connection to close after the next response (the application calls this when the server is draining).
+// core: id=std.httpnet.hn_lim_close cost=O1 alloc=no syscalls=0 hot=none
+fn hn_lim_close(lim: var Bytes) {
+    _hn_p(lim, 7, 1);
+}
+
+// Requests served on the connection so far.
+// core: id=std.httpnet.hn_lim_served cost=O1 alloc=no syscalls=0 hot=none
+fn hn_lim_served(lim: borrow Bytes): Int {
+    _hn_g(lim, 6)
+}
+
+// The connection permits: a Channel[Int] of max_conns (1 to 65,536) tokens. The acceptor does recv(permits) before each
+// tcp_accept and passes a clone to the connection riverflow, which does send(permits, 1) as its last act; the drain is
+// cancel(acceptor) followed by max_conns receives.
+// core: id=std.httpnet.hn_permits_new cost=On alloc=yes syscalls=0 hot=none
+fn hn_permits_new(max_conns: Int): Channel[Int] with Suspend {
+    var n = max_conns;
+    if n < 1 || n > 65536 {
+        n = 1024;
+    }
+    let permits = channel(n, Block);
+    var i = 0;
+    while i < n {
+        discard send(permits, 1);
+        i = i + 1;
+    }
+    permits
+}
+
+// One read of up to cap bytes (at most the length of buf) with a deadline of ms: the count read (0 at the end of the stream), -1 for a deadline, -2
+// for another error.
+fn _hn_read(c: borrow Conn, buf: var Bytes, ms: Int, cap: Int): Int with Net, Suspend, Clock {
+    net_deadline(ms);
+    let r = tcp_read(c, buf, 0, cap);
+    net_deadline(0);
+    match r {
+        Ok(n) => n,
+        Err(IoError::TimedOut) => -1,
+        Err(_) => -2,
+    }
+}
+
+// Writes all of b, each write bounded by ms: 0, -1 for a deadline, -2 for another error (a closed peer included).
+// core: id=std.httpnet.hn_write_all cost=On alloc=no syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_write_all(c: borrow Conn, b: borrow Bytes, ms: Int): Int with Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    var code = 0;
+    while sent < n && code == 0 {
+        net_deadline(ms);
+        let r = tcp_write(c, b, sent, n - sent);
+        net_deadline(0);
+        match r {
+            Ok(k) => {
+                if k <= 0 {
+                    code = -2;
+                } else {
+                    sent = sent + k;
+                }
+            },
+            Err(IoError::TimedOut) => {
+                code = -1;
+            },
+            Err(_) => {
+                code = -2;
+            },
+        }
+    }
+    code
+}
+
+// Feeds the bytes buf[from, n) to the parser; answers the new position.
+fn _hn_feed(st: var Bytes, buf: borrow Bytes, from: Int, n: Int): Int {
+    from + http_feed(st, buf, from, n - from)
+}
+
+// allow: too_deep reason="one state machine over the socket reads"
+// Reads one request into the parser st (made by http_new with kind 0) and its body into body (cleared first). It starts with
+// http_reset, so the bytes of a pipelined next request that are already in the window are parsed before the socket is read.
+// The deadlines are those of lim: the keep-alive idle time while no byte of a request has arrived, then the head total and the
+// idle time per read, then, after the head, the body total. An HTTP/1.1 "Expect: 100-continue" is answered with
+// "HTTP/1.1 100 Continue" once the head is accepted, when a body is announced and none of it has arrived (a declared length over
+// max_body was refused as 413 before).
+// Answers 1 when a request is complete (head in st, body in body), 0 for a clean close before a request, -1 for a transport
+// error (close without an answer), -2 for a parse error (answer http_err_status(st), then close), -3 for a deadline inside a
+// request (answer 408, then close), -4 for the keep-alive idle deadline (close without an answer). lim field 7 is set on every
+// answer but 1, so hn_respond says "Connection: close".
+// allow: too_long reason="one state machine over the socket reads: the AWAIT, HEAD and BODY states share the pending bytes and the clocks, and splitting would hide the transitions"
+// allow: too_complex reason="one state machine over the socket reads: the AWAIT, HEAD and BODY states share the pending bytes and the clocks, and splitting would hide the transitions"
+// core: id=std.httpnet.hn_read_request cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_read_request(c: borrow Conn, st: var Bytes, body: var Bytes, lim: var Bytes): Int with Net, Suspend, Clock {
+    bytes_clear(body);
+    http_reset(st);
+    var buf = bytes_new(8192);
+    var have = 0;
+    var pos = 0;
+    var stage = 0;
+    var ended = false;
+    var t_start = monotonic_ms();
+    var result = 9;
+    while result == 9 {
+        let ev = http_next(st);
+        if ev == 0 {
+            if pos < have {
+                pos = _hn_feed(st, buf, pos, have);
+            } else if ended {
+                result = 0;
+            } else {
+                let now = monotonic_ms();
+                let waiting = stage == 0 && http_buffered(st) == 0;
+                var wait = 0;
+                if waiting {
+                    wait = _hn_g(lim, 0);
+                } else if stage == 0 {
+                    wait = _hn_min(_hn_g(lim, 2), _hn_g(lim, 1) - (now - t_start));
+                } else {
+                    wait = _hn_min(_hn_g(lim, 2), _hn_g(lim, 3) - (now - t_start));
+                }
+                let cap = _hn_min(bytes_len(buf), http_room(st));
+                if wait <= 0 {
+                    result = -3;
+                } else if cap <= 0 {
+                    result = -1;
+                } else {
+                    let n = _hn_read(c, buf, wait, cap);
+                    if n > 0 {
+                        if waiting {
+                            t_start = monotonic_ms();
+                        }
+                        have = n;
+                        pos = _hn_feed(st, buf, 0, n);
+                    } else if n == 0 {
+                        http_end(st);
+                        ended = true;
+                    } else if n == -1 {
+                        result = if waiting { -4 } else { -3 };
+                    } else {
+                        result = -1;
+                    }
+                }
+            }
+        } else if ev == 3 {
+            stage = 1;
+            t_start = monotonic_ms();
+            if http_expect_continue(st) && (http_content_length(st) > 0 || http_chunked(st)) && http_buffered(st) == 0 {
+                var cont = bytes_with_cap(32);
+                io_w_text(cont, "HTTP/1.1 100 Continue\r\n\r\n");
+                if hn_write_all(c, cont, _hn_g(lim, 4)) != 0 {
+                    result = -1;
+                }
+            }
+        } else if ev == 4 {
+            discard http_body_into(st, body);
+        } else if ev == 5 {
+            result = 1;
+        } else if ev < 0 {
+            result = if http_err(st) == 14 { -1 } else { -2 };
+        }
+    }
+    if result == 1 {
+        let served = _hn_g(lim, 6) + 1;
+        _hn_p(lim, 6, served);
+    } else {
+        _hn_p(lim, 7, 1);
+    }
+    result
+}
+
+// True when the connection may serve another request: the request allowed keep-alive, fewer than max_requests have been
+// served and nobody asked to close (hn_lim_close, or any answer of hn_read_request but 1).
+// core: id=std.httpnet.hn_keep_going cost=O1 alloc=no syscalls=0 hot=none
+fn hn_keep_going(st: borrow Bytes, lim: borrow Bytes): Bool {
+    http_keep_alive(st) && _hn_g(lim, 6) < _hn_g(lim, 5) && _hn_g(lim, 7) == 0
+}
+
+// Writes one response and answers hn_write_all's code. headers is zero or more complete header lines ("Name: value" and CRLF,
+// for example made with http_w_header); the library adds Date, Content-Length and, when hn_keep_going is false, "Connection:
+// close" (or "Connection: keep-alive" to an HTTP/1.0 request that kept the connection). The body is not sent for an answer to
+// HEAD or for a 1xx, 204 or 304 (and those carry no Content-Length except for HEAD and 304, which carry the length the body
+// would have). Answers -6 and writes nothing when headers is not whole lines (a blank line, a bare CR or LF or a NUL would let
+// the caller break the framing) or names Content-Length, Transfer-Encoding or Connection, which the library writes itself.
+// core: id=std.httpnet.hn_respond cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_respond(c: borrow Conn, st: borrow Bytes, lim: borrow Bytes, status: Int, headers: borrow Bytes, body: borrow Bytes): Int with Net, Suspend, Clock {
+    if !_hn_headers_ok(headers) || _hn_has_name(headers, "content-length") || _hn_has_name(headers, "transfer-encoding")
+        || _hn_has_name(headers, "connection") {
+        return -6;
+    }
+    var w = bytes_with_cap(256 + bytes_len(headers) + bytes_len(body));
+    if !http_w_status(w, 11, status) {
+        return -2;
+    }
+    io_w_text(w, "Date: ");
+    discard http_w_date(w, wall_clock_ms());
+    io_w_text(w, "\r\n");
+    io_w_bytes(w, headers);
+    let no_body = status < 200 || status == 204 || status == 304 || http_method(st) == 2;
+    if status >= 200 && status != 204 {
+        discard http_w_content_length(w, bytes_len(body));
+    }
+    if !hn_keep_going(st, lim) {
+        io_w_text(w, "Connection: close\r\n");
+    } else if http_version(st) == 10 {
+        io_w_text(w, "Connection: keep-alive\r\n");
+    }
+    http_w_head_end(w);
+    if !no_body {
+        io_w_bytes(w, body);
+    }
+    hn_write_all(c, w, _hn_g(lim, 4))
+}
+
+// ---------- the client ----------
+
+// True when h is empty or zero or more complete header lines: every line is "token:" followed by any text and ends with CRLF
+// (so no obsolete fold, no space before the colon, no line without a colon), there is no NUL, no bare CR or LF and no empty
+// line (a blank line would end the head early: request splitting).
+fn _hn_headers_ok(h: borrow Bytes): Bool {
+    let n = bytes_len(h);
+    var i = 0;
+    var line_start = 0;
+    var colon = false;
+    while i < n {
+        let c = widen(bytes_get(h, i));
+        if (c < 32 && c != 9 && c != 13 && c != 10) || c == 127 {
+            return false;
+        }
+        if c == 13 {
+            if i + 1 >= n || widen(bytes_get(h, i + 1)) != 10 || i == line_start || !colon {
+                return false;
+            }
+            i = i + 2;
+            line_start = i;
+            colon = false;
+        } else if c == 10 {
+            return false;
+        } else {
+            if !colon {
+                if c == 58 {
+                    if i == line_start {
+                        return false;
+                    }
+                    colon = true;
+                } else if !_http_tchar(c) {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    line_start == n
+}
+
+// True when a header line of h is called name (compared ignoring case; name is lower case ASCII).
+fn _hn_has_name(h: borrow Bytes, name: Str): Bool {
+    let want = bytes_from_str(name);
+    let n = bytes_len(h);
+    var i = 0;
+    var start = 0;
+    while i <= n {
+        if i == n || widen(bytes_get(h, i)) == 10 {
+            var colon = start;
+            while colon < i && widen(bytes_get(h, colon)) != 58 {
+                colon = colon + 1;
+            }
+            if colon < i && text_eq_ignore_case(bd_sub(h, start, colon - start), want) {
+                return true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// True when the n bytes of b are all visible ASCII (33 to 126), and there is at least one.
+fn _hn_visible(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 33 || c > 126 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _hn_token(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        if !_http_tchar(widen(bytes_get(b, i))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// allow: too_deep reason="one state machine over the socket reads; the nine parameters are the signature fixed by the lane goal (D5)"
+// allow: too_many_params reason="one state machine over the socket reads; the nine parameters are the signature fixed by the lane goal (D5)"
+// Sends one request on c and reads its response with the response parser st (made by http_new with kind 1, and with flag
+// 1,048,576 when method is HEAD; its max_body is the largest response body accepted). method is a token ("GET"), host the Host
+// value (validated by the same RFC 9110 Host = uri-host [ ":" port ] grammar as std/http.cm, without trimming), target the request target; headers is zero or more complete header lines (checked: no blank line, no bare CR or LF,
+// no NUL, and none named Host, Content-Length or Transfer-Encoding, which the library writes itself); st must not be in error;
+// the request has Content-Length when body is not empty or the method is POST, PUT or PATCH, and "Accept-Encoding: identity". Interim 1xx responses (not 101) are skipped, at most 4. A 204, a 304, a 1xx and the answer to HEAD have no body;
+// otherwise chunked, then Content-Length, else the body runs to the close (http_keep_alive is then false). The body is
+// appended to resp_body. Nothing is followed, retried or decompressed.
+// Answers the status (100 to 599), or -1 transport error (a close before a complete response included), -2 deadline (lim: head
+// total, idle per read, body total, write), -3 malformed response, -4 body over max_body, -5 more than 4 interim responses,
+// -6 bad argument (nothing sent). After the answer the status line and headers of the response are readable through st until
+// the next http_reset (hn_request resets st itself first, so one st serves the requests of a connection in turn).
+// allow: too_long reason="one state machine over the socket reads, as hn_read_request; the interim, head and body states share the pending bytes and the clocks"
+// allow: too_complex reason="one state machine over the socket reads, as hn_read_request; the interim, head and body states share the pending bytes and the clocks"
+// core: id=std.httpnet.hn_request cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_request(c: borrow Conn, st: var Bytes, method: borrow Bytes, host: borrow Bytes, target: borrow Bytes, headers: borrow Bytes, body: borrow Bytes, resp_body: var Bytes, lim: borrow Bytes): Int with Net, Suspend, Clock {
+    if !_hn_token(method) || !_hn_host_ok(host) || !_hn_visible(target) || !_hn_headers_ok(headers) || http_err(st) != 0
+        || _hn_has_name(headers, "host") || _hn_has_name(headers, "content-length") || _hn_has_name(headers, "transfer-encoding") {
+        return -6;
+    }
+    http_reset(st);
+    http_set_head_request(st, bytes_eq_str(method, "HEAD"));
+    var w = bytes_with_cap(256 + bytes_len(headers) + bytes_len(body) + bytes_len(target) + bytes_len(host));
+    io_w_bytes(w, method);
+    io_w_text(w, " ");
+    io_w_bytes(w, target);
+    io_w_text(w, " HTTP/1.1\r\nHost: ");
+    io_w_bytes(w, host);
+    io_w_text(w, "\r\nAccept-Encoding: identity\r\n");
+    io_w_bytes(w, headers);
+    if bytes_len(body) > 0 || bytes_eq_str(method, "POST") || bytes_eq_str(method, "PUT") || bytes_eq_str(method, "PATCH") {
+        discard http_w_content_length(w, bytes_len(body));
+    }
+    http_w_head_end(w);
+    io_w_bytes(w, body);
+    let wc = hn_write_all(c, w, _hn_g(lim, 4));
+    if wc != 0 {
+        return if wc == -1 { -2 } else { -1 };
+    }
+    var buf = bytes_new(8192);
+    var have = 0;
+    var pos = 0;
+    var stage = 0;
+    var interim = 0;
+    var ended = false;
+    var t_start = monotonic_ms();
+    var result = 9999;
+    while result == 9999 {
+        let ev = http_next(st);
+        if ev == 0 {
+            if pos < have {
+                pos = _hn_feed(st, buf, pos, have);
+            } else if ended {
+                result = -1;
+            } else {
+                let now = monotonic_ms();
+                var wait = 0;
+                if stage == 0 {
+                    wait = _hn_min(_hn_g(lim, 2), _hn_g(lim, 1) - (now - t_start));
+                } else {
+                    wait = _hn_min(_hn_g(lim, 2), _hn_g(lim, 3) - (now - t_start));
+                }
+                let cap = _hn_min(bytes_len(buf), http_room(st));
+                if wait <= 0 {
+                    result = -2;
+                } else if cap <= 0 {
+                    result = -1;
+                } else {
+                    let n = _hn_read(c, buf, wait, cap);
+                    if n > 0 {
+                        have = n;
+                        pos = _hn_feed(st, buf, 0, n);
+                    } else if n == 0 {
+                        http_end(st);
+                        ended = true;
+                    } else if n == -1 {
+                        result = -2;
+                    } else {
+                        result = -1;
+                    }
+                }
+            }
+        } else if ev == 3 {
+            if http_status(st) >= 200 || http_status(st) == 101 {
+                stage = 1;
+                t_start = monotonic_ms();
+            }
+        } else if ev == 4 {
+            discard http_body_into(st, resp_body);
+        } else if ev == 5 {
+            let status = http_status(st);
+            if status < 200 && status != 101 {
+                interim = interim + 1;
+                if interim > 4 {
+                    result = -5;
+                } else {
+                    http_reset(st);
+    http_set_head_request(st, bytes_eq_str(method, "HEAD"));
+                    t_start = monotonic_ms();
+                }
+            } else {
+                result = status;
+            }
+        } else if ev < 0 {
+            let e = http_err(st);
+            result = if e == 9 { -4 } else if e == 14 { -1 } else { -3 };
+        }
+    }
+    result
+}
+
+// True when host looks like dotted-quad IPv4 text: four parts of 1 to 3 digits, each at most 255. (The runtime parses the
+// address again; this check only keeps an unparsable host from reaching a socket call.)
+fn _hn_ipv4(host: Str): Bool {
+    let b = bytes_from_str(host);
+    let n = bytes_len(b);
+    var parts = 0;
+    var digits = 0;
+    var val = 0;
+    var i = 0;
+    while i <= n {
+        let c = if i < n { widen(bytes_get(b, i)) } else { 46 };
+        if c == 46 {
+            if digits == 0 || val > 255 {
+                return false;
+            }
+            parts = parts + 1;
+            digits = 0;
+            val = 0;
+        } else if c >= 48 && c <= 57 && digits < 3 {
+            digits = digits + 1;
+            val = val * 10 + (c - 48);
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    parts == 4
+}
+
+// A GET on a new connection to host (dotted-quad IPv4 text, a subset of valid Host values) and port, closed afterwards: the status or hn_request's negative
+// codes, -1 when the connection cannot be made (including a non-IPv4 host such as a@b, before any socket call; -2 when it takes longer than the head time of lim). The response body is
+// appended to resp_body (at most 1,048,576 bytes: more is -4); "Connection: close" is sent and the Host value is host.
+// core: id=std.httpnet.hn_get cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_get(host: Str, port: Int, target: borrow Bytes, resp_body: var Bytes, lim: borrow Bytes): Int with Net, Suspend, Clock {
+    if !_hn_ipv4(host) {
+        return -1;
+    }
+    let ms = _hn_g(lim, 1);
+    net_deadline(ms);
+    let r = tcp_connect_to(host, port);
+    net_deadline(0);
+    match r {
+        Ok(c) => {
+            var st = http_new(1, 65536, 16384, 64, 1048576, 0);
+            var hdr = bytes_with_cap(32);
+            io_w_text(hdr, "Connection: close\r\n");
+            let code = hn_request(c, st, bytes_from_str("GET"), bytes_from_str(host), target, hdr, bytes_with_cap(1), resp_body, lim);
+            discard c.close();
+            code
+        },
+        Err(IoError::TimedOut) => -2,
+        Err(_) => -1,
+    }
+}
+
+// True when c is an RFC 3986 unreserved or sub-delims byte other than '.' and '%'.
+fn _hn_reg_char(c: Int): Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 38 && c <= 45) || c == 33
+        || c == 36 || c == 59 || c == 61 || c == 95 || c == 126
+}
+
+// True when [lo, hi) is a valid decimal port in 0..=65535 (1 to 5 ASCII digits).
+fn _hn_port_ok(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    if lo >= hi {
+        return false;
+    }
+    var val = 0;
+    var k = lo;
+    while k < hi {
+        let c = widen(bytes_get(b, k));
+        if c < 48 || c > 57 || k - lo >= 5 {
+            return false;
+        }
+        val = val * 10 + (c - 48);
+        if val > 65535 {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+// True when [lo, hi) is an RFC 3986 IPv4address (four dotted decimal octets 0..=255, no leading zeros).
+fn _hn_ipv4_ok(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    var i = lo;
+    var octets = 0;
+    while octets < 4 {
+        if i >= hi {
+            return false;
+        }
+        var val = 0;
+        var len = 0;
+        while i < hi {
+            let c = widen(bytes_get(b, i));
+            if c == 46 {
+                break;
+            }
+            if c < 48 || c > 57 || len >= 3 || (len == 1 && val == 0) {
+                return false;
+            }
+            val = val * 10 + (c - 48);
+            if val > 255 {
+                return false;
+            }
+            len = len + 1;
+            i = i + 1;
+        }
+        if len == 0 {
+            return false;
+        }
+        octets = octets + 1;
+        if octets < 4 {
+            if i >= hi || widen(bytes_get(b, i)) != 46 {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    i == hi
+}
+
+// True when [lo, hi) is 1 to 4 hex digits.
+fn _hn_h16_ok(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    if lo >= hi {
+        return false;
+    }
+    var k = lo;
+    while k < hi {
+        if tx_hex_val(widen(bytes_get(b, k))) < 0 || k - lo >= 4 {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+// True when [lo, hi) is an RFC 3986 IPv6address.
+fn _hn_ipv6_ok(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    if lo >= hi {
+        return false;
+    }
+    var i = lo;
+    var groups = 0;
+    var dcolon = false;
+    if widen(bytes_get(b, i)) == 58 {
+        if i + 1 >= hi || widen(bytes_get(b, i + 1)) != 58 {
+            return false;
+        }
+        dcolon = true;
+        i = i + 2;
+    }
+    while i < hi {
+        var j = i;
+        while j < hi && widen(bytes_get(b, j)) != 58 && widen(bytes_get(b, j)) != 46 {
+            j = j + 1;
+        }
+        if j < hi && widen(bytes_get(b, j)) == 46 {
+            if !_hn_ipv4_ok(b, i, hi) {
+                return false;
+            }
+            groups = groups + 2;
+            break;
+        }
+        if !_hn_h16_ok(b, i, j) {
+            return false;
+        }
+        groups = groups + 1;
+        if groups > 8 {
+            return false;
+        }
+        if j == hi {
+            break;
+        }
+        if j + 1 >= hi {
+            return false;
+        }
+        if widen(bytes_get(b, j + 1)) == 58 {
+            if dcolon {
+                return false;
+            }
+            dcolon = true;
+            i = j + 2;
+        } else {
+            i = j + 1;
+        }
+    }
+    if (!dcolon && groups != 8) || (dcolon && groups > 7) {
+        return false;
+    }
+    true
+}
+
+// True when [lo, hi) is an RFC 3986 reg-name without empty labels (no leading '.', no '..').
+fn _hn_regname_ok(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    var i = lo;
+    while i < hi {
+        let c = widen(bytes_get(b, i));
+        if c == 46 {
+            if i == lo || widen(bytes_get(b, i - 1)) == 46 {
+                return false;
+            }
+            i = i + 1;
+        } else if c == 37 {
+            if i + 2 >= hi {
+                return false;
+            }
+            if tx_hex_val(widen(bytes_get(b, i + 1))) < 0 || tx_hex_val(widen(bytes_get(b, i + 2))) < 0 {
+                return false;
+            }
+            i = i + 3;
+        } else if _hn_reg_char(c) {
+            i = i + 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// B-1637: true when b matches RFC 9110 Host = uri-host [ ":" port ] (same rule as _http_host_ok in std/http.cm).
+fn _hn_host_ok(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n == 0 {
+        return true;
+    }
+    if widen(bytes_get(b, 0)) == 91 {
+        var rb = 1;
+        while rb < n && widen(bytes_get(b, rb)) != 93 {
+            if widen(bytes_get(b, rb)) == 91 {
+                return false;
+            }
+            rb = rb + 1;
+        }
+        if rb >= n {
+            return false;
+        }
+        if !_hn_ipv6_ok(b, 1, rb) {
+            return false;
+        }
+        if rb + 1 == n {
+            return true;
+        }
+        if widen(bytes_get(b, rb + 1)) != 58 {
+            return false;
+        }
+        return _hn_port_ok(b, rb + 2, n);
+    }
+    var colon = 0;
+    while colon < n && widen(bytes_get(b, colon)) != 58 {
+        colon = colon + 1;
+    }
+    if colon == 0 {
+        return false;
+    }
+    if !_hn_regname_ok(b, 0, colon) {
+        return false;
+    }
+    if colon < n {
+        return _hn_port_ok(b, colon + 1, n);
+    }
+    true
+}
+
+// ---------- Scoped Context (*_ctx) Entry Points (B-2498) ----------
+
+fn _hn_ctx_budget_ms(ctx: borrow Context, cap_ms: Int): Int with Clock {
+    match ctx_check(ctx) {
+        Err(CtxErr::Canceled) => -2,
+        Err(_) => -1,
+        Ok(_) => match ctx_remaining_ms(ctx) {
+            None => cap_ms,
+            Some(rem) => if rem <= 0 { -1 } else { _hn_min(cap_ms, rem) },
+        },
+    }
+}
+
+fn _hn_read_scoped(ctx: borrow Context, c: borrow Conn, buf: var Bytes, ms: Int, cap: Int): Result[CtxErr, Int] with Net, Suspend, Clock {
+    ctx_check(ctx)?;
+    with sub = ctx_timeout(ctx, ms)? {
+        let _sc = scope_ctx(sub);
+        match tcp_read(c, buf, 0, cap) {
+            Ok(n) => Ok(n),
+            Err(IoError::TimedOut) => if ctx_was_canceled() { Err(CtxErr::Canceled) } else { Err(CtxErr::DeadlineExceeded) },
+            Err(_) => {
+                if ctx_was_canceled() { return Err(CtxErr::Canceled); }
+                match ctx_check(ctx) { Err(ce) => Err(ce), Ok(_) => Ok(-2) }
+            },
+        }
+    }
+}
+
+fn _hn_read_ctx(ctx: borrow Context, c: borrow Conn, buf: var Bytes, ms: Int, cap: Int): Int with Net, Suspend, Clock {
+    let eff = _hn_ctx_budget_ms(ctx, ms);
+    if eff < 0 { return eff; }
+    match _hn_read_scoped(ctx, c, buf, eff, cap) {
+        Ok(n) => n,
+        Err(CtxErr::DeadlineExceeded) => -1,
+        Err(_) => -2,
+    }
+}
+
+fn _hn_write_step_scoped(ctx: borrow Context, c: borrow Conn, b: borrow Bytes, sent: Int, rem: Int, ms: Int): Result[CtxErr, Int] with Net, Suspend, Clock {
+    ctx_check(ctx)?;
+    with sub = ctx_timeout(ctx, ms)? {
+        let _sc = scope_ctx(sub);
+        match tcp_write(c, b, sent, rem) {
+            Ok(k) => Ok(if k <= 0 { -2 } else { k }),
+            Err(IoError::TimedOut) => if ctx_was_canceled() { Err(CtxErr::Canceled) } else { Err(CtxErr::DeadlineExceeded) },
+            Err(_) => {
+                if ctx_was_canceled() { return Err(CtxErr::Canceled); }
+                match ctx_check(ctx) { Err(ce) => Err(ce), Ok(_) => Ok(-2) }
+            },
+        }
+    }
+}
+
+fn _hn_write_all_ctx(ctx: borrow Context, c: borrow Conn, b: borrow Bytes, ms: Int): Int with Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        let eff = _hn_ctx_budget_ms(ctx, ms);
+        if eff < 0 { return eff; }
+        match _hn_write_step_scoped(ctx, c, b, sent, n - sent, eff) {
+            Ok(k) => { if k < 0 { return k; } sent = sent + k; },
+            Err(CtxErr::DeadlineExceeded) => { return -1; },
+            Err(_) => { return -2; },
+        }
+    }
+    0
+}
+
+fn _hn_read_step_ctx(ctx: borrow Context, c: borrow Conn, st: var Bytes, buf: var Bytes, wait: Int): Int with Net, Suspend, Clock {
+    if wait <= 0 { return -2; }
+    let cap = _hn_min(bytes_len(buf), http_room(st));
+    if cap <= 0 { return -3; }
+    let n = _hn_read_ctx(ctx, c, buf, wait, cap);
+    if n == 0 { http_end(st); }
+    if n < -1 { -3 } else { n }
+}
+
+fn _hn_read_wait_ms(st: borrow Bytes, lim: borrow Bytes, stage: Int, t_start: Int): Int with Clock {
+    if stage == 0 && http_buffered(st) == 0 {
+        _hn_g(lim, 0)
+    } else if stage == 0 {
+        _hn_min(_hn_g(lim, 2), _hn_g(lim, 1) - (monotonic_ms() - t_start))
+    } else {
+        _hn_min(_hn_g(lim, 2), _hn_g(lim, 3) - (monotonic_ms() - t_start))
+    }
+}
+
+fn _hn_req_wait_ms(lim: borrow Bytes, stage: Int, t_start: Int): Int with Clock {
+    let now = monotonic_ms();
+    if stage == 0 {
+        _hn_min(_hn_g(lim, 2), _hn_g(lim, 1) - (now - t_start))
+    } else {
+        _hn_min(_hn_g(lim, 2), _hn_g(lim, 3) - (now - t_start))
+    }
+}
+
+fn _hn_send_continue_ctx(ctx: borrow Context, c: borrow Conn, lim: borrow Bytes): Bool with Net, Suspend, Clock {
+    var cont = bytes_with_cap(32);
+    io_w_text(cont, "HTTP/1.1 100 Continue\r\n\r\n");
+    _hn_write_all_ctx(ctx, c, cont, _hn_g(lim, 4)) == 0
+}
+
+// Reads one HTTP/1.1 request within `ctx` (`DeadlineScope` restored on exit).
+// core: id=std.httpnet.hn_read_request_ctx cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_read_request_ctx(ctx: borrow Context, c: borrow Conn, st: var Bytes, body: var Bytes, lim: var Bytes): Int with Net, Suspend, Clock {
+    bytes_clear(body);
+    http_reset(st);
+    var buf = bytes_new(8192);
+    var have = 0; var pos = 0; var stage = 0; var ended = false;
+    var t_start = monotonic_ms();
+    var result = 9;
+    while result == 9 {
+        let ev = http_next(st);
+        if ev == 0 && pos < have {
+            pos = _hn_feed(st, buf, pos, have);
+        } else if ev == 0 && ended {
+            result = 0;
+        } else if ev == 0 {
+            let waiting = stage == 0 && http_buffered(st) == 0;
+            let wait = _hn_read_wait_ms(st, lim, stage, t_start);
+            let r = _hn_read_step_ctx(ctx, c, st, buf, wait);
+            if r > 0 && waiting { t_start = monotonic_ms(); }
+            if r > 0 { have = r; pos = _hn_feed(st, buf, 0, r); }
+            else if r == 0 { ended = true; }
+            else if r == -1 { result = if waiting { -4 } else { -3 }; }
+            else if r == -2 { result = -3; }
+            else { result = -1; }
+        } else if ev == 3 {
+            stage = 1; t_start = monotonic_ms();
+            if http_expect_continue(st) && (http_content_length(st) > 0 || http_chunked(st)) && http_buffered(st) == 0 {
+                if !_hn_send_continue_ctx(ctx, c, lim) { result = -1; }
+            }
+        } else if ev == 4 { discard http_body_into(st, body); }
+        else if ev == 5 { result = 1; }
+        else if ev < 0 { result = if http_err(st) == 14 { -1 } else { -2 }; }
+    }
+    if result == 1 {
+        let next_ok = _hn_g(lim, 6) + 1;
+        _hn_p(lim, 6, next_ok);
+    } else { _hn_p(lim, 7, 1); }
+    result
+}
+
+// Writes one HTTP/1.1 response within `ctx` (`DeadlineScope` restored on exit).
+// allow: too_many_params reason="mirrors hn_respond with leading ctx"
+// core: id=std.httpnet.hn_respond_ctx cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_respond_ctx(ctx: borrow Context, c: borrow Conn, st: borrow Bytes, lim: borrow Bytes, status: Int, headers: borrow Bytes, body: borrow Bytes): Int with Net, Suspend, Clock {
+    if !_hn_headers_ok(headers) || _hn_has_name(headers, "content-length") || _hn_has_name(headers, "transfer-encoding")
+        || _hn_has_name(headers, "connection") {
+        return -6;
+    }
+    var w = bytes_with_cap(256 + bytes_len(headers) + bytes_len(body));
+    if !http_w_status(w, 11, status) { return -2; }
+    io_w_text(w, "Date: "); discard http_w_date(w, wall_clock_ms()); io_w_text(w, "\r\n");
+    io_w_bytes(w, headers);
+    let no_body = status < 200 || status == 204 || status == 304 || http_method(st) == 2;
+    if status >= 200 && status != 204 { discard http_w_content_length(w, bytes_len(body)); }
+    if !hn_keep_going(st, lim) { io_w_text(w, "Connection: close\r\n"); }
+    else if http_version(st) == 10 { io_w_text(w, "Connection: keep-alive\r\n"); }
+    http_w_head_end(w);
+    if !no_body { io_w_bytes(w, body); }
+    _hn_write_all_ctx(ctx, c, w, _hn_g(lim, 4))
+}
+
+fn _hn_req_wire_head(method: borrow Bytes, host: borrow Bytes, target: borrow Bytes, headers: borrow Bytes, body: borrow Bytes): Bytes {
+    var w = bytes_with_cap(256 + bytes_len(headers) + bytes_len(body) + bytes_len(target) + bytes_len(host));
+    io_w_bytes(w, method); io_w_text(w, " "); io_w_bytes(w, target);
+    io_w_text(w, " HTTP/1.1\r\nHost: "); io_w_bytes(w, host);
+    io_w_text(w, "\r\nAccept-Encoding: identity\r\n"); io_w_bytes(w, headers);
+    if bytes_len(body) > 0 || bytes_eq_str(method, "POST") || bytes_eq_str(method, "PUT") || bytes_eq_str(method, "PATCH") {
+        discard http_w_content_length(w, bytes_len(body));
+    }
+    http_w_head_end(w);
+    io_w_bytes(w, body);
+    w
+}
+
+fn _hn_req_loop_ctx(ctx: borrow Context, c: borrow Conn, st: var Bytes, method: borrow Bytes, resp_body: var Bytes, lim: borrow Bytes): Int with Net, Suspend, Clock {
+    var buf = bytes_new(8192);
+    var have = 0; var pos = 0; var stage = 0; var interim = 0; var ended = false;
+    var t_start = monotonic_ms();
+    var result = 9999;
+    while result == 9999 {
+        let ev = http_next(st);
+        if ev == 0 && pos < have { pos = _hn_feed(st, buf, pos, have); }
+        else if ev == 0 && ended { result = -1; }
+        else if ev == 0 {
+            let wait = _hn_req_wait_ms(lim, stage, t_start);
+            let r = _hn_read_step_ctx(ctx, c, st, buf, wait);
+            if r > 0 { have = r; pos = _hn_feed(st, buf, 0, r); }
+            else if r == 0 { ended = true; }
+            else if r == -1 || r == -2 { result = -2; }
+            else { result = -1; }
+        } else if ev == 3 {
+            if http_status(st) >= 200 || http_status(st) == 101 { stage = 1; t_start = monotonic_ms(); }
+        } else if ev == 4 { discard http_body_into(st, resp_body); }
+        else if ev == 5 {
+            let status = http_status(st);
+            if status < 200 && status != 101 {
+                interim = interim + 1;
+                if interim > 4 { result = -5; }
+                else { http_reset(st); http_set_head_request(st, bytes_eq_str(method, "HEAD")); t_start = monotonic_ms(); }
+            } else { result = status; }
+        } else if ev < 0 {
+            let e = http_err(st);
+            result = if e == 9 { -4 } else if e == 14 { -1 } else { -3 };
+        }
+    }
+    result
+}
+
+// Sends one HTTP/1.1 request and reads its response within `ctx` (`DeadlineScope` restored on exit).
+// allow: too_many_params reason="mirrors hn_request with leading ctx"
+// core: id=std.httpnet.hn_request_ctx cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_request_ctx(ctx: borrow Context, c: borrow Conn, st: var Bytes, method: borrow Bytes, host: borrow Bytes, target: borrow Bytes, headers: borrow Bytes, body: borrow Bytes, resp_body: var Bytes, lim: borrow Bytes): Int with Net, Suspend, Clock {
+    if !_hn_token(method) || !_hn_host_ok(host) || !_hn_visible(target) || !_hn_headers_ok(headers) || http_err(st) != 0
+        || _hn_has_name(headers, "host") || _hn_has_name(headers, "content-length") || _hn_has_name(headers, "transfer-encoding") {
+        return -6;
+    }
+    http_reset(st);
+    http_set_head_request(st, bytes_eq_str(method, "HEAD"));
+    let w = _hn_req_wire_head(method, host, target, headers, body);
+    let wc = _hn_write_all_ctx(ctx, c, w, _hn_g(lim, 4));
+    if wc != 0 { return if wc == -1 { -2 } else { -1 }; }
+    _hn_req_loop_ctx(ctx, c, st, method, resp_body, lim)
+}
+
+fn _hn_get_scoped(ctx: borrow Context, host: Str, port: Int, target: borrow Bytes, resp_body: var Bytes, lim: borrow Bytes): Result[CtxErr, Int] with Net, Suspend, Clock {
+    ctx_check(ctx)?;
+    let eff = _hn_ctx_budget_ms(ctx, _hn_g(lim, 1));
+    if eff < 0 { return Ok(if eff == -1 { -2 } else { -1 }); }
+    with sub = ctx_timeout(ctx, eff)? {
+        let sc = scope_ctx(sub);
+        match tcp_connect_to(host, port) {
+            Err(IoError::TimedOut) => Ok(if ctx_was_canceled() { -1 } else { -2 }),
+            Err(_) => Ok(-1),
+            Ok(c) => {
+                var st = http_new(1, 65536, 16384, 64, 1048576, 0);
+                var hdr = bytes_with_cap(32);
+                io_w_text(hdr, "Connection: close\r\n");
+                let code = hn_request_ctx(sc, c, st, bytes_from_str("GET"), bytes_from_str(host), target, hdr, bytes_with_cap(1), resp_body, lim);
+                discard c.close();
+                Ok(code)
+            },
+        }
+    }
+}
+
+// Performs an HTTP/1.1 GET on a fresh IPv4 connection bounded by `ctx` (`DeadlineScope` restored on exit).
+// core: id=std.httpnet.hn_get_ctx cost=On alloc=yes syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn hn_get_ctx(ctx: borrow Context, host: Str, port: Int, target: borrow Bytes, resp_body: var Bytes, lim: borrow Bytes): Int with Net, Suspend, Clock {
+    if !_hn_ipv4(host) { return -1; }
+    match _hn_get_scoped(ctx, host, port, target, resp_body, lim) {
+        Err(CtxErr::DeadlineExceeded) => -2,
+        Err(_) => -1,
+        Ok(code) => code,
+    }
+}

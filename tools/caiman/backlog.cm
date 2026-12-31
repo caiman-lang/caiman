@@ -1,0 +1,1534 @@
+// tools/caiman/backlog.cm: the BACKLOG.md tool (list, next, set, check) written in Caiman. The Python tool
+// tools/backlog.py is the oracle: for these commands the output is the same bytes (lane 066).
+//
+// Layer reached: 4 vocabulary (Bytes, borrow and var parameters, Result and match, `with Disk`); no unique, arena,
+// riverflow, channel or trait. Layer 3 (List, Str slicing) does not exist yet, which is why: BACKLOG_TOOL_BENCH.md section 4.
+//
+// Run (the file is real, so use the C backend):
+//   caiman-proto --run-c tools/caiman/backlog.cm [--root DIR] [--files FILE | --files-text LIST] list [--stream F] [--cat X] ...
+//   caiman-proto --run-c tools/caiman/backlog.cm next [--stream X] [-n 10]
+//   caiman-proto --run-c tools/caiman/backlog.cm --files-text "$(find ...)" set B-012 Pri P2
+//   caiman-proto --run-c tools/caiman/backlog.cm --files-text "$(find ...)" check
+// tools/caiman/backlog.sh builds the --files-text list and runs this file.
+//
+// Test mode: `--inline N CHUNK1 .. CHUNKN` takes the text of BACKLOG.md from N arguments (joined) instead of the
+// disk, so the interpreter, which cannot read real files, runs the same code. In that mode `set` also prints the
+// new file after its message line, because the interpreter cannot write the real file either.
+//
+// Differences from tools/backlog.py (each is a finding in lanes/done/066-HANDOFF.md):
+//  - Rows are lines split at "\n" only; text is read as bytes, so widths count bytes (ASCII files).
+//  - Whether a source file or a lane file exists comes from `--files FILE` or `--files-text LIST` (one root-relative
+//    path per line; repeated `--files-text` pieces are joined; without either the existence rules are skipped), because
+//    a path read from the table is Bytes and every file call wants a Str.
+//  - The "ids removed since the committed version" rule needs git, which a Caiman program cannot start; not checked.
+//  - Errors in the command line exit 2 with a line on stdout (there is no stderr writer); `add` and `report` are not
+//    ported; no abbreviated options (`--str` for `--stream`).
+import std.io;
+import std.data;
+
+// ---------- bytes and text helpers ----------
+
+fn bl_at(b: borrow Bytes, i: Int): Int {
+    widen(bytes_get(b, i))
+}
+examples bl_at {
+    (bytes_from_str("A"), 0) => 65;
+    (bytes_from_str("é"), 0) => 195;
+}
+
+fn bl_ws(c: Int): Bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+examples bl_ws {
+    (32) => true;
+    (10) => true;
+    (65) => false;
+    (0) => false;
+}
+
+fn bl_skip_ws(b: borrow Bytes, p: Int, e: Int): Int {
+    var i = p;
+    while i < e && bl_ws(bl_at(b, i)) {
+        i = i + 1;
+    }
+    i
+}
+examples bl_skip_ws {
+    (bytes_from_str("  ab"), 0, 4) => 2;
+    (bytes_from_str("ab"), 0, 2) => 0;
+    (bytes_from_str("   "), 0, 3) => 3;
+    (bytes_from_str(""), 0, 0) => 0;
+}
+
+fn bl_trim_end(b: borrow Bytes, lo: Int, hi: Int): Int {
+    var e = hi;
+    while e > lo && bl_ws(bl_at(b, e - 1)) {
+        e = e - 1;
+    }
+    e
+}
+examples bl_trim_end {
+    (bytes_from_str("ab  "), 0, 4) => 2;
+    (bytes_from_str("  "), 0, 2) => 0;
+    (bytes_from_str("ab"), 0, 2) => 2;
+}
+
+// Does [lo, hi) of b equal the whole of lit?
+fn bl_eq(b: borrow Bytes, lo: Int, hi: Int, lit: borrow Bytes): Bool {
+    hi - lo == bytes_len(lit) && bytes_eq(b, lo, lit, 0, hi - lo)
+}
+examples bl_eq {
+    (bytes_from_str("xabcx"), 1, 4, bytes_from_str("abc")) => true;
+    (bytes_from_str("xabcx"), 1, 3, bytes_from_str("abc")) => false;
+    (bytes_from_str("abc"), 0, 0, bytes_from_str("")) => true;
+}
+
+fn bl_eq_str(b: borrow Bytes, lo: Int, hi: Int, lit: Str): Bool {
+    bl_eq(b, lo, hi, bytes_from_str(lit))
+}
+examples bl_eq_str {
+    (bytes_from_str("open"), 0, 4, "open") => true;
+    (bytes_from_str("Open"), 0, 4, "open") => false;
+}
+
+// Same as bl_eq, ignoring ASCII case.
+fn bl_eq_ci(b: borrow Bytes, lo: Int, hi: Int, lit: borrow Bytes): Bool {
+    if hi - lo != bytes_len(lit) {
+        return false;
+    }
+    var i = 0;
+    while i < hi - lo {
+        if tx_lower(bl_at(b, lo + i)) != tx_lower(bl_at(lit, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+examples bl_eq_ci {
+    (bytes_from_str("OpEn"), 0, 4, bytes_from_str("open")) => true;
+    (bytes_from_str("open"), 0, 3, bytes_from_str("open")) => false;
+}
+
+// Does [lo, hi) of b start with the ASCII-lowercase text of lit (lit is lowercase)?
+fn bl_starts_ci(b: borrow Bytes, lo: Int, hi: Int, lit: Str): Bool {
+    let l = bytes_from_str(lit);
+    hi - lo >= bytes_len(l) && bl_eq_ci(b, lo, lo + bytes_len(l), l)
+}
+examples bl_starts_ci {
+    (bytes_from_str("REOPEN: later"), 2, 13, "open:") => true;
+    (bytes_from_str("Reopen: later"), 0, 13, "reopen:") => true;
+    (bytes_from_str("reop"), 0, 4, "reopen:") => false;
+}
+
+// Appends [lo, hi) of b to the writer.
+fn bl_put(out: var Bytes, b: borrow Bytes, lo: Int, hi: Int) {
+    bytes_push_copy(out, b, lo, hi - lo);
+}
+test "bl_put and bl_put_lower append a range" {
+    var out = io_w_new(16);
+    bl_put(out, bytes_from_str("xAbCx"), 1, 4);
+    bl_put_lower(out, bytes_from_str("xAbCx"), 1, 4);
+    check out == bytes_from_str("AbCabc");
+}
+
+fn bl_put_lower(out: var Bytes, b: borrow Bytes, lo: Int, hi: Int) {
+    var i = lo;
+    while i < hi {
+        io_w_byte(out, tx_lower(bl_at(b, i)));
+        i = i + 1;
+    }
+}
+
+// Characters in [lo, hi) of UTF-8 text: the bytes that are not continuation bytes.
+fn bl_chars(b: borrow Bytes, lo: Int, hi: Int): Int {
+    var n = 0;
+    var i = lo;
+    while i < hi {
+        if (bl_at(b, i) & 192) != 128 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+examples bl_chars {
+    (bytes_from_str("abc"), 0, 3) => 3;
+    (bytes_from_str("café"), 0, 5) => 4;
+    (bytes_from_str(""), 0, 0) => 0;
+}
+
+fn bl_spaces(out: var Bytes, n: Int) {
+    io_w_repeat(out, 32, n);
+}
+test "bl_spaces and bl_put_pad pad to a width in characters" {
+    var out = io_w_new(32);
+    bl_spaces(out, 2);
+    bl_put_pad(out, bytes_from_str("ab"), 0, 2, 5);
+    bl_put_pad(out, bytes_from_str("é"), 0, 2, 3);
+    bl_put_pad(out, bytes_from_str("toolong"), 0, 7, 3);
+    check out == bytes_from_str("  ab   é  toolong");
+}
+
+// [lo, hi) left-aligned in a field of `width` characters.
+fn bl_put_pad(out: var Bytes, b: borrow Bytes, lo: Int, hi: Int, width: Int) {
+    bl_put(out, b, lo, hi);
+    bl_spaces(out, width - bl_chars(b, lo, hi));
+}
+
+fn bl_has_byte(b: borrow Bytes, lo: Int, hi: Int, c: Int): Bool {
+    let at = bd_find_byte(b, lo, c);
+    at >= 0 && at < hi
+}
+examples bl_has_byte {
+    (bytes_from_str("a|b"), 0, 3, 124) => true;
+    (bytes_from_str("a|b"), 0, 1, 124) => false;
+    (bytes_from_str("ab"), 0, 2, 124) => false;
+}
+
+// Python's repr of a short str: single quotes unless the text has a single quote and no double quote.
+fn bl_repr(out: var Bytes, b: borrow Bytes, lo: Int, hi: Int) {
+    let dq = bl_has_byte(b, lo, hi, 34);
+    let sq = bl_has_byte(b, lo, hi, 39);
+    var quote = 39;
+    if sq && !dq {
+        quote = 34;
+    }
+    io_w_byte(out, quote);
+    var i = lo;
+    while i < hi {
+        let c = bl_at(b, i);
+        if c == 92 || c == quote {
+            io_w_byte(out, 92);
+            io_w_byte(out, c);
+        } else if c == 10 {
+            io_w_text(out, "\\n");
+        } else if c == 9 {
+            io_w_text(out, "\\t");
+        } else if c == 13 {
+            io_w_text(out, "\\r");
+        } else {
+            io_w_byte(out, c);
+        }
+        i = i + 1;
+    }
+    io_w_byte(out, quote);
+}
+test "bl_repr quotes like Python" {
+    var out = io_w_new(32);
+    bl_repr(out, bytes_from_str("open"), 0, 4);
+    io_w_byte(out, 32);
+    bl_repr(out, bytes_from_str("it's"), 0, 4);
+    io_w_byte(out, 32);
+    bl_repr(out, bytes_from_str("a\\b"), 0, 3);
+    check out == bytes_from_str("'open' \"it's\" 'a\\\\b'");
+}
+
+// Is [lo, hi) one of the items of a ", "-joined list (an item with a comma never matches)?
+fn bl_in_list(joined: Str, b: borrow Bytes, lo: Int, hi: Int): Bool {
+    if bl_has_byte(b, lo, hi, 44) {
+        return false;
+    }
+    var hay = io_w_new(256);
+    io_w_text(hay, ", ");
+    io_w_text(hay, joined);
+    io_w_text(hay, ", ");
+    var needle = io_w_new(32);
+    io_w_text(needle, ", ");
+    bl_put(needle, b, lo, hi);
+    io_w_text(needle, ", ");
+    bd_find(hay, needle, 0) >= 0
+}
+examples bl_in_list {
+    ("F, O, S, B", bytes_from_str("O"), 0, 1) => true;
+    ("F, O, S, B", bytes_from_str("X"), 0, 1) => false;
+    ("F, O, S, B", bytes_from_str("F, O"), 0, 4) => false;
+    ("F, O, S, B", bytes_from_str(""), 0, 0) => false;
+}
+
+// Position in the list "a, b, c" of [lo, hi), or `missing` when it is not there.
+fn bl_index_in(items: Str, b: borrow Bytes, lo: Int, hi: Int, missing: Int): Int {
+    if !bl_in_list(items, b, lo, hi) {
+        return missing;
+    }
+    var hay = io_w_new(128);
+    io_w_text(hay, items);
+    let want = bd_sub(b, lo, hi - lo);
+    var i = 0;
+    var at = 0;
+    while at <= bytes_len(hay) {
+        var e = bd_find_byte(hay, at, 44);
+        if e < 0 {
+            e = bytes_len(hay);
+        }
+        if bl_eq(hay, at, e, want) {
+            return i;
+        }
+        i = i + 1;
+        at = e + 2;
+    }
+    missing
+}
+examples bl_index_in {
+    ("P0, P1, P2, P3", bytes_from_str("P2"), 0, 2, 9) => 2;
+    ("P0, P1, P2, P3", bytes_from_str("P9"), 0, 2, 9) => 9;
+}
+
+// The text as Python's text mode reads it: "\r\n" and a lone "\r" become "\n".
+fn bl_newlines(t: borrow Bytes): Bytes {
+    var out = io_w_new(bytes_len(t) + 16);
+    let n = bytes_len(t);
+    var i = 0;
+    while i < n {
+        let c = bl_at(t, i);
+        if c == 13 {
+            io_w_byte(out, 10);
+            if i + 1 < n && bl_at(t, i + 1) == 10 {
+                i = i + 1;
+            }
+        } else {
+            io_w_byte(out, c);
+        }
+        i = i + 1;
+    }
+    out
+}
+test "bl_newlines turns CRLF and CR into LF" {
+    var w = io_w_new(16);
+    io_w_text(w, "a");
+    io_w_byte(w, 13);
+    io_w_byte(w, 10);
+    io_w_text(w, "b");
+    io_w_byte(w, 13);
+    io_w_text(w, "c\n");
+    check bl_newlines(w) == bytes_from_str("a\nb\nc\n");
+    check bl_newlines(bytes_from_str("plain")) == bytes_from_str("plain");
+}
+
+// ---------- the table: rows of BACKLOG.md ----------
+//
+// A row line is `| B-NNN | cell | ... | cell |` (the same lines tools/backlog_check.py takes). rows is a vector of
+// Int, six per row: line start, line end, id start, id end, body start, body end (the body is between the bar after
+// the id and the last bar). A cell is the text between two bars with the spaces cut off.
+
+fn bl_match_row(t: borrow Bytes, ls: Int, le: Int, rows: var Bytes): Bool {
+    if le - ls < 2 || bl_at(t, ls) != 124 {
+        return false;
+    }
+    let ids = bl_skip_ws(t, ls + 1, le);
+    if ids + 2 >= le || bl_at(t, ids) != 66 || bl_at(t, ids + 1) != 45 {
+        return false;
+    }
+    var p = ids + 2;
+    while p < le && tx_is_digit(bl_at(t, p)) {
+        p = p + 1;
+    }
+    if p == ids + 2 {
+        return false;
+    }
+    let ide = p;
+    p = bl_skip_ws(t, p, le);
+    if p >= le || bl_at(t, p) != 124 {
+        return false;
+    }
+    let bs = p + 1;
+    let q = bl_trim_end(t, bs, le);
+    if q <= bs || bl_at(t, q - 1) != 124 {
+        return false;
+    }
+    discard vi_push(rows, ls);
+    discard vi_push(rows, le);
+    discard vi_push(rows, ids);
+    discard vi_push(rows, ide);
+    discard vi_push(rows, bs);
+    discard vi_push(rows, q - 1);
+    true
+}
+test "bl_match_row takes row lines and nothing else" {
+    var rows = vi_new(12);
+    let ok = bytes_from_str("| B-007 | a | b |");
+    check bl_match_row(ok, 0, bytes_len(ok), rows);
+    check vi_len(rows) == 6;
+    check vi_get(rows, 2) == 2;
+    check vi_get(rows, 3) == 7;
+    let bad = bytes_from_str("| B-7x | a | b |");
+    check !bl_match_row(bad, 0, bytes_len(bad), rows);
+    let no_end = bytes_from_str("| B-007 | a | b");
+    check !bl_match_row(no_end, 0, bytes_len(no_end), rows);
+    let spaced = bytes_from_str("|  B-008  |x| ");
+    check bl_match_row(spaced, 0, bytes_len(spaced), rows);
+    check vi_len(rows) == 12;
+}
+
+// Fills rows from every line of t that looks like a row.
+fn bl_scan(t: borrow Bytes, rows: var Bytes) {
+    let n = bytes_len(t);
+    var ls = 0;
+    while ls <= n {
+        var le = bd_find_byte(t, ls, 10);
+        if le < 0 {
+            le = n;
+        }
+        discard bl_match_row(t, ls, le, rows);
+        ls = le + 1;
+    }
+}
+test "bl_scan finds the row lines, with or without a final newline" {
+    let t = bytes_from_str("head\n| B-001 | a |\ntext | not a row\n| B-002 | b |");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_count(rows) == 2;
+    check bl_f(rows, 1, 2) == bd_find(t, bytes_from_str("B-002"), 0);
+}
+
+fn bl_new_rows(t: borrow Bytes): Bytes {
+    vi_new((bd_count_byte(t, 10) + 1) * 6)
+}
+test "bl_new_rows has room for six numbers per line" {
+    let t = bytes_from_str("a\nb\n");
+    let rows = bl_new_rows(t);
+    check bytes_cap(rows) >= 3 * 6 * 8;
+    check bl_count(rows) == 0;
+}
+
+fn bl_count(rows: borrow Bytes): Int {
+    vi_len(rows) / 6
+}
+test "bl_count and bl_f read the vector six at a time" {
+    var rows = vi_new(12);
+    var i = 0;
+    while i < 12 {
+        discard vi_push(rows, i);
+        i = i + 1;
+    }
+    check bl_count(rows) == 2;
+    check bl_f(rows, 1, 3) == 9;
+}
+
+fn bl_f(rows: borrow Bytes, r: Int, k: Int): Int {
+    vi_get(rows, r * 6 + k)
+}
+
+struct Span { lo: Int, hi: Int }
+
+// Cell k (0 is the item) of row r without surrounding spaces, [lo, hi), in one scan of the row.
+fn bl_span(t: borrow Bytes, rows: borrow Bytes, r: Int, k: Int): Span {
+    let e = bl_f(rows, r, 5);
+    var s = bl_f(rows, r, 4);
+    if k > 0 {
+        s = e + 1;
+    }
+    var stop = e;
+    var p = bl_f(rows, r, 4);
+    var seen = 0;
+    while p < e {
+        if bl_at(t, p) == 124 {
+            seen = seen + 1;
+            if seen == k {
+                s = p + 1;
+            }
+            if seen == k + 1 {
+                stop = p;
+                break;
+            }
+        }
+        p = p + 1;
+    }
+    let lo = bl_skip_ws(t, s, stop);
+    Span { lo: lo, hi: bl_trim_end(t, lo, stop) }
+}
+
+test "bl_span cuts the spaces off a cell in one scan" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    let c0 = bl_span(t, rows, 0, 0);
+    check bl_eq_str(t, c0.lo, c0.hi, "first item");
+    let c1 = bl_span(t, rows, 1, 0);
+    check bl_eq_str(t, c1.lo, c1.hi, "spaced");
+    let c2 = bl_span(t, rows, 1, 7);
+    check bl_eq_str(t, c2.lo, c2.hi, "");
+    let c3 = bl_span(t, rows, 1, 3);
+    check bl_eq_str(t, c3.lo, c3.hi, "Scheduled in lane 050");
+    let c4 = bl_span(t, rows, 0, 1);
+    check bl_eq_str(t, c4.lo, c4.hi, "lanes/done/001-HANDOFF.md#x");
+}
+
+fn bl_cells(t: borrow Bytes, rows: borrow Bytes, r: Int): Int {
+    let s = bl_f(rows, r, 4);
+    let e = bl_f(rows, r, 5);
+    var n = 1;
+    var p = s;
+    while p < e {
+        if bl_at(t, p) == 124 {
+            n = n + 1;
+        }
+        p = p + 1;
+    }
+    n
+}
+test "bl_cells counts the cells after the id" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_count(rows) == 3;
+    check bl_cells(t, rows, 0) == 8;
+    check bl_cells(t, rows, 1) == 8;
+    check bl_cells(t, rows, 2) == 3;
+}
+
+// The cell names, to read the code: 0 item, 1 source, 2 severity, 3 state, 4 stream, 5 category, 6 pri, 7 note.
+fn bl_id_num(t: borrow Bytes, rows: borrow Bytes, r: Int): Int {
+    let s = bl_f(rows, r, 2) + 2;
+    opt_or(tx_parse_int(t, s, bl_f(rows, r, 3) - s), 0)
+}
+test "bl_id_num reads the digits of the id" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_id_num(t, rows, 0) == 1;
+    check bl_id_num(t, rows, 2) == 3;
+}
+
+// End of the first word of the state cell (the state word is that word in lowercase; empty when the cell is empty).
+fn bl_word_end(t: borrow Bytes, lo: Int, hi: Int): Int {
+    var e = lo;
+    while e < hi && !bl_ws(bl_at(t, e)) {
+        e = e + 1;
+    }
+    e
+}
+examples bl_word_end {
+    (bytes_from_str("scheduled in lane 050"), 0, 21) => 9;
+    (bytes_from_str("open"), 0, 4) => 4;
+    (bytes_from_str(""), 0, 0) => 0;
+}
+
+fn bl_is_state(t: borrow Bytes, rows: borrow Bytes, r: Int, word: Str): Bool {
+    let c3 = bl_span(t, rows, r, 3);
+    bl_eq_ci(t, c3.lo, bl_word_end(t, c3.lo, c3.hi), bytes_from_str(word))
+}
+test "bl_is_state compares the first word of the state, ignoring case" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_is_state(t, rows, 0, "open");
+    check bl_is_state(t, rows, 1, "scheduled");
+    check !bl_is_state(t, rows, 1, "open");
+}
+
+// ---------- check (tools/backlog_check.py) ----------
+
+fn bl_ext_ok(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    var exts = io_w_new(64);
+    io_w_text(exts, "md txt json py sh rs c h cm tsv toml");
+    var at = 0;
+    while at <= bytes_len(exts) {
+        var e = bd_find_byte(exts, at, 32);
+        if e < 0 {
+            e = bytes_len(exts);
+        }
+        let n = e - at + 1;
+        if hi - lo >= n && bl_at(b, hi - n) == 46 && bytes_eq(b, hi - n + 1, exts, at, n - 1) {
+            return true;
+        }
+        at = e + 1;
+    }
+    false
+}
+examples bl_ext_ok {
+    (bytes_from_str("a.md"), 0, 4) => true;
+    (bytes_from_str(".md"), 0, 3) => true;
+    (bytes_from_str("a.docx"), 0, 6) => false;
+    (bytes_from_str("md"), 0, 2) => false;
+    (bytes_from_str("src/x.toml"), 0, 10) => true;
+}
+
+// Does the file list (one path per line, a newline before the first) name the path [lo, hi)?
+fn bl_listed(files: borrow Bytes, b: borrow Bytes, lo: Int, hi: Int): Bool {
+    var l = lo;
+    if hi - l > 2 && bl_at(b, l) == 46 && bl_at(b, l + 1) == 47 {
+        l = l + 2;
+    }
+    var needle = io_w_new(64);
+    io_w_byte(needle, 10);
+    bl_put(needle, b, l, hi);
+    io_w_byte(needle, 10);
+    bd_find(files, needle, 0) >= 0
+}
+examples bl_listed {
+    (bytes_from_str("\na.md\nb/c.rs\n"), bytes_from_str("b/c.rs"), 0, 6) => true;
+    (bytes_from_str("\na.md\nb/c.rs\n"), bytes_from_str("./a.md"), 0, 6) => true;
+    (bytes_from_str("\na.md\nb/c.rs\n"), bytes_from_str("c.rs"), 0, 4) => false;
+}
+
+// The lane number (three digits after `lane` and spaces) in the state cell [lo, hi), or "" (empty) when none.
+fn bl_lane_digits(t: borrow Bytes, lo: Int, hi: Int): Bytes {
+    var at = bd_find(t, bytes_from_str("lane"), lo);
+    while at >= 0 && at + 4 < hi {
+        var p = at + 4;
+        while p < hi && bl_ws(bl_at(t, p)) {
+            p = p + 1;
+        }
+        if p > at + 4 && p + 3 <= hi && tx_is_digit(bl_at(t, p)) && tx_is_digit(bl_at(t, p + 1)) && tx_is_digit(bl_at(t, p + 2)) {
+            return bd_sub(t, p, 3);
+        }
+        at = bd_find(t, bytes_from_str("lane"), at + 1);
+    }
+    bytes_new(0)
+}
+test "bl_lane_digits finds three digits after lane" {
+    check bl_lane_digits(bytes_from_str("scheduled in lane 050"), 0, 21) == bytes_from_str("050");
+    check bl_lane_digits(bytes_from_str("scheduled in lane 0501"), 0, 22) == bytes_from_str("050");
+    check bytes_len(bl_lane_digits(bytes_from_str("scheduled in lane 50"), 0, 20)) == 0;
+    check bytes_len(bl_lane_digits(bytes_from_str("scheduled lane050"), 0, 17)) == 0;
+}
+
+// Is there a file lanes/queue/NNN-* (queue) or lanes/done/NNN-HANDOFF.md (done) in the list?
+fn bl_lane_file(files: borrow Bytes, nn: borrow Bytes, queue_only: Bool): Bool {
+    var q = io_w_new(32);
+    io_w_text(q, "\nlanes/queue/");
+    io_w_bytes(q, nn);
+    io_w_text(q, "-");
+    if bd_find(files, q, 0) >= 0 {
+        return true;
+    }
+    if queue_only {
+        return false;
+    }
+    var d = io_w_new(40);
+    io_w_text(d, "\nlanes/done/");
+    io_w_bytes(d, nn);
+    io_w_text(d, "-HANDOFF.md\n");
+    bd_find(files, d, 0) >= 0
+}
+examples bl_lane_file {
+    (bytes_from_str("\nlanes/queue/050-x.md\n"), bytes_from_str("050"), true) => true;
+    (bytes_from_str("\nlanes/done/001-HANDOFF.md\n"), bytes_from_str("001"), false) => true;
+    (bytes_from_str("\nlanes/done/001-HANDOFF.md\n"), bytes_from_str("001"), true) => false;
+    (bytes_from_str("\n"), bytes_from_str("050"), false) => false;
+}
+
+fn bl_problem(out: var Bytes, prefix: Str) {
+    io_w_text(out, prefix);
+}
+test "bl_problem writes the prefix" {
+    var out = io_w_new(16);
+    bl_problem(out, "  ");
+    check out == bytes_from_str("  ");
+}
+
+// Problems of row r (cells are the 8 after the id). Each problem is one line in out; the answer is how many.
+fn bl_check_cells(t: borrow Bytes, rows: borrow Bytes, r: Int, files: borrow Bytes, prefix: Str, out: var Bytes): Int {
+    let ids = bl_f(rows, r, 2);
+    let ide = bl_f(rows, r, 3);
+    var n = 0;
+    var k = 0;
+    var empty = false;
+    while k < 7 {
+        let ck = bl_span(t, rows, r, k);
+        if ck.lo == ck.hi {
+            empty = true;
+        }
+        k = k + 1;
+    }
+    if empty {
+        bl_problem(out, prefix);
+        bl_put(out, t, ids, ide);
+        io_w_text(out, ": item, source, severity, state, stream, category and pri are all required\n");
+        return 1;
+    }
+    let c3 = bl_span(t, rows, r, 3);
+    let wend = bl_word_end(t, c3.lo, c3.hi);
+    var known = false;
+    var states = io_w_new(64);
+    io_w_text(states, "open scheduled parked done rejected");
+    var w = io_w_new(16);
+    bl_put_lower(w, t, c3.lo, wend);
+    var at = 0;
+    while at <= bytes_len(states) {
+        var e = bd_find_byte(states, at, 32);
+        if e < 0 {
+            e = bytes_len(states);
+        }
+        if bl_eq(states, at, e, w) {
+            known = true;
+        }
+        at = e + 1;
+    }
+    if !known {
+        bl_problem(out, prefix);
+        bl_put(out, t, ids, ide);
+        io_w_text(out, ": state ");
+        bl_repr(out, t, c3.lo, c3.hi);
+        io_w_text(out, " is not one of open, scheduled, parked, done, rejected\n");
+        n = n + 1;
+    }
+    if bl_eq_str(w, 0, bytes_len(w), "scheduled") {
+        let nn = bl_lane_digits(t, c3.lo, c3.hi);
+        if bytes_len(nn) == 0 {
+            bl_problem(out, prefix);
+            bl_put(out, t, ids, ide);
+            io_w_text(out, ": `scheduled` must say `scheduled in lane NNN`\n");
+            n = n + 1;
+        } else if bytes_len(files) > 0 && !bl_lane_file(files, nn, false) {
+            bl_problem(out, prefix);
+            bl_put(out, t, ids, ide);
+            io_w_text(out, ": scheduled lane ");
+            io_w_bytes(out, nn);
+            io_w_text(out, " has no file in lanes/queue or lanes/done\n");
+            n = n + 1;
+        }
+    }
+    let c7 = bl_span(t, rows, r, 7);
+    if bl_eq_str(w, 0, bytes_len(w), "parked") {
+        var low = io_w_new(32);
+        bl_put_lower(low, t, c7.lo, c7.hi);
+        if bd_find(low, bytes_from_str("reopen:"), 0) < 0 {
+            bl_problem(out, prefix);
+            bl_put(out, t, ids, ide);
+            io_w_text(out, ": parked needs `reopen:` in the note\n");
+            n = n + 1;
+        }
+    }
+    let c4 = bl_span(t, rows, r, 4);
+    if !bl_in_list("F, O, S, B", t, c4.lo, c4.hi) {
+        bl_problem(out, prefix);
+        bl_put(out, t, ids, ide);
+        io_w_text(out, ": stream ");
+        bl_repr(out, t, c4.lo, c4.hi);
+        io_w_text(out, " is not one of F, O, S, B\n");
+        n = n + 1;
+    }
+    let c5 = bl_span(t, rows, r, 5);
+    if !bl_in_list(bl_categories(), t, c5.lo, c5.hi) {
+        bl_problem(out, prefix);
+        bl_put(out, t, ids, ide);
+        io_w_text(out, ": category ");
+        bl_repr(out, t, c5.lo, c5.hi);
+        io_w_text(out, " is not one of the 15 categories in backlog_check.py\n");
+        n = n + 1;
+    }
+    let c6 = bl_span(t, rows, r, 6);
+    if !bl_in_list("P0, P1, P2, P3", t, c6.lo, c6.hi) {
+        bl_problem(out, prefix);
+        bl_put(out, t, ids, ide);
+        io_w_text(out, ": pri ");
+        bl_repr(out, t, c6.lo, c6.hi);
+        io_w_text(out, " is not one of P0, P1, P2, P3\n");
+        n = n + 1;
+    }
+    let c1 = bl_span(t, rows, r, 1);
+    var a = c1.lo;
+    while a < c1.hi && bl_at(t, a) == 96 {
+        a = a + 1;
+    }
+    var z = c1.hi;
+    while z > a && bl_at(t, z - 1) == 96 {
+        z = z - 1;
+    }
+    var e = a;
+    while e < z && bl_at(t, e) != 35 && !bl_ws(bl_at(t, e)) {
+        e = e + 1;
+    }
+    if bytes_len(files) > 0 && bl_ext_ok(t, a, e) && !bl_listed(files, t, a, e) {
+        bl_problem(out, prefix);
+        bl_put(out, t, ids, ide);
+        io_w_text(out, ": source file ");
+        bl_put(out, t, a, e);
+        io_w_text(out, " does not exist\n");
+        n = n + 1;
+    }
+    n
+}
+
+fn bl_categories(): Str {
+    "language-core, types-traits, checker-soundness, runtime, codegen, measurement-method, benchmarks, profiling, testing, tooling-devex, docs-process, broker-product, platform, publication-security, owner-decision"
+}
+
+fn bl_header(): Str {
+    "| ID | Item | Source | Severity | State | Stream | Category | Pri | Note |"
+}
+
+// How many lines of t start with `| ID |`, and (when exactly one) is it the schema header once stripped?
+fn bl_header_ok(t: borrow Bytes): Bool {
+    var count = 0;
+    var ok = false;
+    let want = bytes_from_str(bl_header());
+    let n = bytes_len(t);
+    var ls = 0;
+    while ls <= n {
+        var le = bd_find_byte(t, ls, 10);
+        if le < 0 {
+            le = n;
+        }
+        if le - ls >= 6 && bytes_eq(t, ls, bytes_from_str("| ID |"), 0, 6) {
+            count = count + 1;
+            let lo = bl_skip_ws(t, ls, le);
+            ok = bl_eq(t, lo, bl_trim_end(t, lo, le), want);
+        }
+        ls = le + 1;
+    }
+    count == 1 && ok
+}
+test "bl_header_ok wants exactly one schema header line" {
+    let h = bytes_from_str(bl_header());
+    var w = io_w_new(256);
+    io_w_text(w, "title\n  ");
+    io_w_text(w, "x");
+    check !bl_header_ok(w);
+    var good = io_w_new(256);
+    io_w_text(good, "title\n");
+    io_w_text(good, bl_header());
+    io_w_text(good, "  \n|---|\n");
+    check bl_header_ok(good);
+    io_w_text(good, bl_header());
+    check !bl_header_ok(good);
+}
+
+// Every blocking rule of tools/backlog_check.py except "ids removed since the committed version" (that needs git).
+// One line per problem goes to out after `prefix`; the answer is the number of problems.
+fn bl_check(t: borrow Bytes, rows: borrow Bytes, files: borrow Bytes, prefix: Str, out: var Bytes): Int {
+    let total = bl_count(rows);
+    if total == 0 {
+        bl_problem(out, prefix);
+        io_w_text(out, "BACKLOG.md missing or has no B-### rows\n");
+        return 1;
+    }
+    var n = 0;
+    if !bl_header_ok(t) {
+        bl_problem(out, prefix);
+        io_w_text(out, "table header must be exactly: ");
+        io_w_text(out, bl_header());
+        io_w_text(out, "\n");
+        n = n + 1;
+    }
+    var last = 0;
+    var r = 0;
+    while r < total {
+        let ids = bl_f(rows, r, 2);
+        let ide = bl_f(rows, r, 3);
+        let num = bl_id_num(t, rows, r);
+        var dup = false;
+        var q = 0;
+        while q < r {
+            if bl_f(rows, q, 3) - bl_f(rows, q, 2) == ide - ids && bytes_eq(t, bl_f(rows, q, 2), t, ids, ide - ids) {
+                dup = true;
+            }
+            q = q + 1;
+        }
+        if dup {
+            bl_problem(out, prefix);
+            bl_put(out, t, ids, ide);
+            io_w_text(out, ": duplicate id\n");
+            n = n + 1;
+        } else if num <= last {
+            bl_problem(out, prefix);
+            bl_put(out, t, ids, ide);
+            io_w_text(out, ": ids must be ascending (after B-");
+            io_w_int_zpad(out, last, 3);
+            io_w_text(out, ")\n");
+            n = n + 1;
+        }
+        if num > last {
+            last = num;
+        }
+        let cells = bl_cells(t, rows, r);
+        if cells != 8 {
+            bl_problem(out, prefix);
+            bl_put(out, t, ids, ide);
+            io_w_text(out, ": expected 8 cells after the id (item, source, severity, state, stream, category, pri, note), got ");
+            io_w_int(out, cells);
+            io_w_text(out, "\n");
+            n = n + 1;
+        } else {
+            n = n + bl_check_cells(t, rows, r, files, prefix, out);
+        }
+        r = r + 1;
+    }
+    n
+}
+test "bl_check counts the problems of a table" {
+    let files = bytes_from_str("\nlanes/done/001-HANDOFF.md\n");
+    var out = io_w_new(256);
+    var t = io_w_new(512);
+    io_w_text(t, bl_header());
+    io_w_text(t, "\n|---|\n| B-001 | a | lanes/done/001-HANDOFF.md | high | open | F | runtime | P1 | |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_check(t, rows, files, "p: ", out) == 0;
+    io_w_text(t, "| B-001 | b | lanes/done/001-HANDOFF.md | high | open | X | runtime | P1 | |\n");
+    var rows2 = bl_new_rows(t);
+    bl_scan(t, rows2);
+    check bl_check(t, rows2, files, "p: ", out) == 2;
+}
+
+// ---------- command line ----------
+
+// 0 when arg a is not the option `name`; 1 for `name` (the value is the next argument); 2 for `name=value`.
+fn bl_opt(a: borrow Bytes, name: Str): Int {
+    let nb = bytes_from_str(name);
+    let n = bytes_len(nb);
+    if bytes_len(a) == n && bytes_eq(a, 0, nb, 0, n) {
+        return 1;
+    }
+    if bytes_len(a) > n && bytes_eq(a, 0, nb, 0, n) && bl_at(a, n) == 61 {
+        return 2;
+    }
+    0
+}
+examples bl_opt {
+    (bytes_from_str("--stream"), "--stream") => 1;
+    (bytes_from_str("--stream=F"), "--stream") => 2;
+    (bytes_from_str("--streams"), "--stream") => 0;
+    (bytes_from_str("-n"), "--stream") => 0;
+}
+
+fn bl_val(a: borrow Bytes, mode: Int, next: Str): Bytes {
+    if mode == 1 {
+        bytes_from_str(next)
+    } else {
+        bd_sub(a, bd_find_byte(a, 0, 61) + 1, bytes_len(a) - bd_find_byte(a, 0, 61) - 1)
+    }
+}
+test "bl_val takes the next argument or the text after =" {
+    check bl_val(bytes_from_str("--cat"), 1, "runtime") == bytes_from_str("runtime");
+    check bl_val(bytes_from_str("--cat=codegen"), 2, "ignored") == bytes_from_str("codegen");
+}
+
+// How many arguments option mode m uses.
+fn bl_used(m: Int): Int {
+    if m == 1 { 2 } else { 1 }
+}
+examples bl_used {
+    (1) => 2;
+    (2) => 1;
+}
+
+fn bl_error(msg: Str, word: borrow Bytes): Int {
+    var w = io_w_new(64);
+    io_w_text(w, "backlog.cm: error: ");
+    io_w_text(w, msg);
+    io_w_bytes(w, word);
+    raw_line(w);
+    2
+}
+examples bl_error {
+    ("bad", bytes_from_str("x")) => 2;
+}
+
+fn bl_choice(joined: Str, name: Str, v: borrow Bytes): Int {
+    if bytes_len(v) > 0 && !bl_in_list(joined, v, 0, bytes_len(v)) {
+        var w = io_w_new(64);
+        io_w_text(w, "backlog.cm: error: argument ");
+        io_w_text(w, name);
+        io_w_text(w, ": invalid choice: ");
+        bl_repr(w, v, 0, bytes_len(v));
+        raw_line(w);
+        return 2;
+    }
+    0
+}
+examples bl_choice {
+    ("F, O", "--stream", bytes_from_str("F")) => 0;
+    ("F, O", "--stream", bytes_from_str("")) => 0;
+    ("F, O", "--stream", bytes_from_str("Z")) => 2;
+}
+
+// ---------- list and next ----------
+
+// Byte position after the first n characters of [lo, hi).
+fn bl_cut_chars(b: borrow Bytes, lo: Int, hi: Int, n: Int): Int {
+    var seen = 0;
+    var i = lo;
+    while i < hi {
+        if (bl_at(b, i) & 192) != 128 {
+            if seen == n {
+                return i;
+            }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    hi
+}
+examples bl_cut_chars {
+    (bytes_from_str("abcdef"), 0, 6, 3) => 3;
+    (bytes_from_str("éééé"), 0, 8, 2) => 4;
+    (bytes_from_str("ab"), 0, 2, 5) => 2;
+}
+
+// One output line of list and next for row r.
+fn bl_put_row(out: var Bytes, t: borrow Bytes, rows: borrow Bytes, r: Int) {
+    bl_put_pad(out, t, bl_f(rows, r, 2), bl_f(rows, r, 3), 6);
+    io_w_byte(out, 32);
+    var w = io_w_new(16);
+    let c3 = bl_span(t, rows, r, 3);
+    bl_put_lower(w, t, c3.lo, bl_word_end(t, c3.lo, c3.hi));
+    bl_put_pad(out, w, 0, bytes_len(w), 9);
+    io_w_byte(out, 32);
+    let c4 = bl_span(t, rows, r, 4);
+    bl_put(out, t, c4.lo, c4.hi);
+    io_w_text(out, "  ");
+    let c5 = bl_span(t, rows, r, 5);
+    bl_put_pad(out, t, c5.lo, c5.hi, 19);
+    io_w_byte(out, 32);
+    let c6 = bl_span(t, rows, r, 6);
+    bl_put(out, t, c6.lo, c6.hi);
+    io_w_text(out, "  ");
+    let c2 = bl_span(t, rows, r, 2);
+    bl_put_pad(out, t, c2.lo, c2.hi, 8);
+    io_w_byte(out, 32);
+    let c0 = bl_span(t, rows, r, 0);
+    if bl_chars(t, c0.lo, c0.hi) > 90 {
+        bl_put(out, t, c0.lo, bl_cut_chars(t, c0.lo, c0.hi, 87));
+        io_w_text(out, "...");
+    } else {
+        bl_put(out, t, c0.lo, c0.hi);
+    }
+}
+test "bl_put_row lays a row out like tools/backlog.py" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    var out = io_w_new(128);
+    bl_put_row(out, t, rows, 0);
+    check out == bytes_from_str("B-001  open      F  language-core       P1  high     first item");
+}
+
+// Does cell k of row r equal want (an empty want matches everything: the option was not given)?
+fn bl_cell_is(t: borrow Bytes, rows: borrow Bytes, r: Int, k: Int, want: borrow Bytes): Bool {
+    if bytes_len(want) == 0 {
+        return true;
+    }
+    let ck = bl_span(t, rows, r, k);
+    bl_eq(t, ck.lo, ck.hi, want)
+}
+test "bl_cell_is treats an empty wanted value as not given" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_cell_is(t, rows, 0, 4, bytes_from_str("F"));
+    check bl_cell_is(t, rows, 0, 4, bytes_from_str(""));
+    check !bl_cell_is(t, rows, 1, 4, bytes_from_str("F"));
+}
+
+fn bl_has_text(t: borrow Bytes, rows: borrow Bytes, r: Int, needle: borrow Bytes): Bool {
+    if bytes_len(needle) == 0 {
+        return true;
+    }
+    var hay = io_w_new(256);
+    let c0 = bl_span(t, rows, r, 0);
+    bl_put_lower(hay, t, c0.lo, c0.hi);
+    io_w_byte(hay, 32);
+    let c1 = bl_span(t, rows, r, 1);
+    bl_put_lower(hay, t, c1.lo, c1.hi);
+    io_w_byte(hay, 32);
+    let c7 = bl_span(t, rows, r, 7);
+    bl_put_lower(hay, t, c7.lo, c7.hi);
+    var low = io_w_new(32);
+    bl_put_lower(low, needle, 0, bytes_len(needle));
+    bd_find(hay, low, 0) >= 0
+}
+test "bl_has_text looks in item, source and note, ignoring case" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    check bl_has_text(t, rows, 0, bytes_from_str("FIRST"));
+    check bl_has_text(t, rows, 0, bytes_from_str("handoff.md#x"));
+    check bl_has_text(t, rows, 0, bytes_from_str("n1"));
+    check !bl_has_text(t, rows, 0, bytes_from_str("spaced"));
+}
+
+fn bl_cmd_list(t: borrow Bytes, rows: borrow Bytes, first: Int): Int {
+    var stream = bytes_new(0);
+    var cat = bytes_new(0);
+    var pri = bytes_new(0);
+    var state = bytes_new(0);
+    var text = bytes_new(0);
+    var i = first;
+    while arg(i) != "" {
+        let a = bytes_from_str(arg(i));
+        let m1 = bl_opt(a, "--stream");
+        let m2 = bl_opt(a, "--cat");
+        let m3 = bl_opt(a, "--pri");
+        let m4 = bl_opt(a, "--state");
+        let m5 = bl_opt(a, "--text");
+        if m1 > 0 {
+            stream = bl_val(a, m1, arg(i + 1));
+            i = i + bl_used(m1);
+        } else if m2 > 0 {
+            cat = bl_val(a, m2, arg(i + 1));
+            i = i + bl_used(m2);
+        } else if m3 > 0 {
+            pri = bl_val(a, m3, arg(i + 1));
+            i = i + bl_used(m3);
+        } else if m4 > 0 {
+            state = bl_val(a, m4, arg(i + 1));
+            i = i + bl_used(m4);
+        } else if m5 > 0 {
+            text = bl_val(a, m5, arg(i + 1));
+            i = i + bl_used(m5);
+        } else {
+            return bl_error("unrecognized arguments: ", a);
+        }
+    }
+    let bad = bl_choice("F, O, S, B", "--stream", stream) + bl_choice(bl_categories(), "--cat", cat) + bl_choice("P0, P1, P2, P3", "--pri", pri);
+    if bad > 0 {
+        return 2;
+    }
+    var out = io_w_new(4096);
+    var first_line = true;
+    var r = 0;
+    while r < bl_count(rows) {
+        if bl_cells(t, rows, r) == 8 && bl_cell_is(t, rows, r, 4, stream) && bl_cell_is(t, rows, r, 5, cat) && bl_cell_is(t, rows, r, 6, pri) {
+            let c3 = bl_span(t, rows, r, 3);
+            let sw = bl_word_end(t, c3.lo, c3.hi);
+            if (bytes_len(state) == 0 || bl_eq_ci(t, c3.lo, sw, state)) && bl_has_text(t, rows, r, text) {
+                if !first_line {
+                    io_w_byte(out, 10);
+                }
+                first_line = false;
+                bl_put_row(out, t, rows, r);
+            }
+        }
+        r = r + 1;
+    }
+    raw_line(out);
+    0
+}
+
+fn bl_cmd_next(t: borrow Bytes, rows: borrow Bytes, first: Int): Int {
+    var stream = bytes_new(0);
+    var limit = 10;
+    var i = first;
+    while arg(i) != "" {
+        let a = bytes_from_str(arg(i));
+        let m1 = bl_opt(a, "--stream");
+        let m2 = bl_opt(a, "-n");
+        if m1 > 0 {
+            stream = bl_val(a, m1, arg(i + 1));
+            i = i + bl_used(m1);
+        } else if m2 > 0 {
+            var bad_n = false;
+            match parse_int(arg(i + 1)) {
+                Ok(n) => { limit = n; },
+                Err(_) => { bad_n = true; },
+            }
+            if bad_n {
+                return bl_error("argument -n: invalid int value: ", bytes_from_str(arg(i + 1)));
+            }
+            i = i + 2;
+        } else {
+            return bl_error("unrecognized arguments: ", a);
+        }
+    }
+    if bl_choice("F, O, S, B", "--stream", stream) > 0 {
+        return 2;
+    }
+    var keys = vi_new(bl_count(rows) + 1);
+    var r = 0;
+    while r < bl_count(rows) {
+        if bl_cells(t, rows, r) == 8 && bl_is_state(t, rows, r, "open") && bl_cell_is(t, rows, r, 4, stream) {
+            let c6 = bl_span(t, rows, r, 6);
+            let pi = bl_index_in("P0, P1, P2, P3", t, c6.lo, c6.hi, 9);
+            discard vi_push(keys, (pi * 1073741824 + bl_id_num(t, rows, r)) * 1048576 + r);
+        }
+        r = r + 1;
+    }
+    vi_sort(keys);
+    var take = limit;
+    if take < 0 {
+        take = vi_len(keys) + limit;
+    }
+    if take > vi_len(keys) {
+        take = vi_len(keys);
+    }
+    var out = io_w_new(2048);
+    var k = 0;
+    while k < take {
+        if k > 0 {
+            io_w_byte(out, 10);
+        }
+        bl_put_row(out, t, rows, vi_get(keys, k) % 1048576);
+        k = k + 1;
+    }
+    raw_line(out);
+    0
+}
+
+// ---------- check and set ----------
+
+fn bl_cmd_check(t: borrow Bytes, rows: borrow Bytes, files: borrow Bytes): Int {
+    var out = io_w_new(1024);
+    let problems = bl_check(t, rows, files, "backlog_check: ", out);
+    if problems > 0 {
+        // every problem line ends with a newline and raw_line adds one more: leave the last one off
+        raw_line(slice(out, 0, bytes_len(out) - 1));
+        return 1;
+    }
+    var line = io_w_new(128);
+    var good = 0;
+    var open = 0;
+    var sched = 0;
+    var parked = 0;
+    var done = 0;
+    var rejected = 0;
+    var r = 0;
+    while r < bl_count(rows) {
+        if bl_cells(t, rows, r) == 8 {
+            good = good + 1;
+            if bl_is_state(t, rows, r, "open") { open = open + 1; }
+            if bl_is_state(t, rows, r, "scheduled") { sched = sched + 1; }
+            if bl_is_state(t, rows, r, "parked") { parked = parked + 1; }
+            if bl_is_state(t, rows, r, "done") { done = done + 1; }
+            if bl_is_state(t, rows, r, "rejected") { rejected = rejected + 1; }
+        }
+        r = r + 1;
+    }
+    io_w_text(line, "backlog_check: ");
+    io_w_int(line, good);
+    io_w_text(line, " items (");
+    var first = true;
+    bl_put_count(line, first, open, "open");
+    first = first && open == 0;
+    bl_put_count(line, first, sched, "scheduled");
+    first = first && sched == 0;
+    bl_put_count(line, first, parked, "parked");
+    first = first && parked == 0;
+    bl_put_count(line, first, done, "done");
+    first = first && done == 0;
+    bl_put_count(line, first, rejected, "rejected");
+    io_w_text(line, ")");
+    raw_line(line);
+    0
+}
+
+fn bl_put_count(line: var Bytes, first: Bool, n: Int, word: Str) {
+    if n > 0 {
+        if !first {
+            io_w_text(line, ", ");
+        }
+        io_w_int(line, n);
+        io_w_byte(line, 32);
+        io_w_text(line, word);
+    }
+}
+test "bl_put_count writes nothing for zero" {
+    var line = io_w_new(32);
+    bl_put_count(line, true, 0, "open");
+    check bytes_len(line) == 0;
+    bl_put_count(line, true, 3, "open");
+    bl_put_count(line, false, 2, "done");
+    check line == bytes_from_str("3 open, 2 done");
+}
+
+// ---------- set (tools/backlog.py cmd_set) ----------
+
+// The rules for a new state and note (state_problem in tools/backlog.py). True, after printing why, when one fails.
+fn bl_state_problem(sb: borrow Bytes, nb: borrow Bytes, files: borrow Bytes): Bool {
+    let sn = bytes_len(sb);
+    var plain = false;
+    if bl_eq_str(sb, 0, sn, "open") || bl_eq_str(sb, 0, sn, "parked") || bl_eq_str(sb, 0, sn, "done") || bl_eq_str(sb, 0, sn, "rejected") {
+        plain = true;
+    }
+    var sched = false;
+    if sn == 21 && bl_eq_str(sb, 0, 18, "scheduled in lane ") && tx_is_digit(bl_at(sb, 18)) && tx_is_digit(bl_at(sb, 19)) && tx_is_digit(bl_at(sb, 20)) {
+        sched = true;
+    }
+    var w = io_w_new(160);
+    if !plain && !sched {
+        io_w_text(w, "set refused: state ");
+        bl_repr(w, sb, 0, sn);
+        io_w_text(w, " must be open, parked, done, rejected or `scheduled in lane NNN`");
+        raw_line(w);
+        return true;
+    }
+    if sched && bytes_len(files) > 0 && !bl_lane_file(files, bd_sub(sb, 18, 3), true) {
+        io_w_text(w, "set refused: scheduled in lane ");
+        bl_put(w, sb, 18, 21);
+        io_w_text(w, " needs lanes/queue/");
+        bl_put(w, sb, 18, 21);
+        io_w_text(w, "-*.md");
+        raw_line(w);
+        return true;
+    }
+    if bl_eq_str(sb, 0, sn, "parked") && !bl_starts_ci(nb, 0, bytes_len(nb), "reopen:") {
+        raw_line(bytes_from_str("set refused: parked needs a note that starts with `reopen:` (the trigger)"));
+        return true;
+    }
+    false
+}
+test "bl_state_problem refuses what tools/backlog.py refuses" {
+    let files = bytes_from_str("\nlanes/queue/050-x.md\n");
+    check !bl_state_problem(bytes_from_str("open"), bytes_from_str(""), files);
+    check !bl_state_problem(bytes_from_str("scheduled in lane 050"), bytes_from_str(""), files);
+    check bl_state_problem(bytes_from_str("scheduled in lane 051"), bytes_from_str(""), files);
+    check bl_state_problem(bytes_from_str("Open"), bytes_from_str(""), files);
+    check bl_state_problem(bytes_from_str("parked"), bytes_from_str("later"), files);
+    check !bl_state_problem(bytes_from_str("parked"), bytes_from_str("Reopen: when"), files);
+}
+
+// Index into the cells of the field a user named (lowercase): 3 state, 4 stream, 5 category, 6 pri, 7 note;
+// 100 for the fixed fields (id, item, source, severity); -1 for anything else.
+fn bl_field(fl: borrow Bytes): Int {
+    let n = bytes_len(fl);
+    if bl_eq_str(fl, 0, n, "state") { return 3; }
+    if bl_eq_str(fl, 0, n, "stream") { return 4; }
+    if bl_eq_str(fl, 0, n, "category") { return 5; }
+    if bl_eq_str(fl, 0, n, "pri") { return 6; }
+    if bl_eq_str(fl, 0, n, "note") { return 7; }
+    if bl_eq_str(fl, 0, n, "id") || bl_eq_str(fl, 0, n, "item") || bl_eq_str(fl, 0, n, "source") || bl_eq_str(fl, 0, n, "severity") {
+        return 100;
+    }
+    -1
+}
+examples bl_field {
+    (bytes_from_str("state")) => 3;
+    (bytes_from_str("note")) => 7;
+    (bytes_from_str("item")) => 100;
+    (bytes_from_str("colour")) => -1;
+}
+
+fn bl_say(msg: Str): Int {
+    print(msg);
+    1
+}
+examples bl_say {
+    ("") => 1;
+}
+
+// Cell k of row r, or the new value vb[vlo, vhi) when k is the cell being set.
+fn bl_put_cell(w: var Bytes, t: borrow Bytes, rows: borrow Bytes, r: Int, k: Int, at: Int, vb: borrow Bytes, vlo: Int, vhi: Int) {
+    if k == at {
+        bl_put(w, vb, vlo, vhi);
+    } else {
+        let ck = bl_span(t, rows, r, k);
+        bl_put(w, t, ck.lo, ck.hi);
+    }
+}
+test "bl_put_cell writes the new value for the cell being set" {
+    let t = bytes_from_str("| B-001 | first item | lanes/done/001-HANDOFF.md#x | high | open | F | language-core | P1 | n1 |\n| B-002 |  spaced  |a.md|low| Scheduled in lane 050 |O|benchmarks|P3||\n| B-3 | short | a | b |\n");
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    let v = bytes_from_str("NEW");
+    var out = io_w_new(32);
+    bl_put_cell(out, t, rows, 0, 0, 7, v, 0, 3);
+    bl_put_cell(out, t, rows, 0, 7, 7, v, 0, 3);
+    check out == bytes_from_str("first itemNEW");
+}
+
+fn bl_cmd_set(t: borrow Bytes, rows: borrow Bytes, files: borrow Bytes, first: Int, inline_mode: Bool, path: Str): Int with Disk {
+    if arg(first) == "" || arg(first + 1) == "" {
+        return bl_error("the following arguments are required: id, field, value", bytes_new(0));
+    }
+    if arg(first + 3) != "" {
+        return bl_error("unrecognized arguments: ", bytes_from_str(arg(first + 3)));
+    }
+    let idb = bytes_from_str(arg(first));
+    let fb = bytes_from_str(arg(first + 1));
+    var fl = io_w_new(16);
+    bl_put_lower(fl, fb, 0, bytes_len(fb));
+    let at = bl_field(fl);
+    if at == 100 {
+        var w = io_w_new(160);
+        io_w_text(w, "set: ");
+        io_w_bytes(w, fb);
+        io_w_text(w, " is fixed; only State, Stream, Category, Pri or Note can be set (use add for a new item)");
+        raw_line(w);
+        return 1;
+    }
+    if at < 0 {
+        return bl_say("set: field must be State, Stream, Category, Pri or Note");
+    }
+    let vb = bytes_from_str(arg(first + 2));
+    let vlo = bl_skip_ws(vb, 0, bytes_len(vb));
+    let vhi = bl_trim_end(vb, vlo, bytes_len(vb));
+    if at == 4 && !bl_in_list("F, O, S, B", vb, vlo, vhi) {
+        return bl_say("set: stream must be one of F, O, S, B");
+    }
+    if at == 5 && !bl_in_list(bl_categories(), vb, vlo, vhi) {
+        var w = io_w_new(256);
+        io_w_text(w, "set: category must be one of ");
+        io_w_text(w, bl_categories());
+        raw_line(w);
+        return 1;
+    }
+    if at == 6 && !bl_in_list("P0, P1, P2, P3", vb, vlo, vhi) {
+        return bl_say("set: pri must be one of P0, P1, P2, P3");
+    }
+    if at == 7 && (bl_has_byte(vb, vlo, vhi, 124) || bl_has_byte(vb, vlo, vhi, 10) || bl_has_byte(vb, vlo, vhi, 13)) {
+        return bl_say("set: note must not contain '|' or a line break");
+    }
+    var r = 0;
+    var found = -1;
+    while r < bl_count(rows) && found < 0 {
+        if bl_eq(t, bl_f(rows, r, 2), bl_f(rows, r, 3), idb) {
+            found = r;
+        }
+        r = r + 1;
+    }
+    if found < 0 || bl_cells(t, rows, found) != 8 {
+        var w = io_w_new(64);
+        io_w_text(w, "set: ");
+        io_w_bytes(w, idb);
+        io_w_text(w, " is not a row of BACKLOG.md");
+        raw_line(w);
+        return 1;
+    }
+    if at == 3 || at == 7 {
+        var sb = io_w_new(64);
+        var nb = io_w_new(64);
+        bl_put_cell(sb, t, rows, found, 3, at, vb, vlo, vhi);
+        bl_put_cell(nb, t, rows, found, 7, at, vb, vlo, vhi);
+        if bl_state_problem(sb, nb, files) {
+            return 1;
+        }
+    }
+    // the new row line, then the whole new text
+    var row = io_w_new(512);
+    io_w_text(row, "| ");
+    bl_put(row, t, bl_f(rows, found, 2), bl_f(rows, found, 3));
+    var k = 0;
+    while k < 8 {
+        io_w_text(row, " | ");
+        bl_put_cell(row, t, rows, found, k, at, vb, vlo, vhi);
+        k = k + 1;
+    }
+    io_w_text(row, " |");
+    var nt = io_w_new(bytes_len(t) + 512);
+    bl_put(nt, t, 0, bl_f(rows, found, 0));
+    io_w_bytes(nt, row);
+    bl_put(nt, t, bl_f(rows, found, 1), bytes_len(t));
+    var rows2 = bl_new_rows(nt);
+    bl_scan(nt, rows2);
+    var probs = io_w_new(512);
+    let n = bl_check(nt, rows2, files, "  ", probs);
+    if n > 0 {
+        print("set refused, BACKLOG.md unchanged:");
+        raw_line(slice(probs, 0, bytes_len(probs) - 1));
+        return 1;
+    }
+    var msg = io_w_new(128);
+    bl_put(msg, idb, 0, bytes_len(idb));
+    io_w_byte(msg, 32);
+    io_w_bytes(msg, fl);
+    io_w_text(msg, " = ");
+    bl_put(msg, vb, vlo, vhi);
+    if inline_mode {
+        raw_line(msg);
+        raw_line(nt);
+        return 0;
+    }
+    var code = 0;
+    match io_file_write_new(path, nt) {
+        Ok(_) => { raw_line(msg); },
+        Err(_) => { code = bl_say("set: cannot write BACKLOG.md"); },
+    }
+    code
+}
+
+// ---------- main ----------
+
+fn bl_run(): Int with Disk {
+    var root = ".";
+    var files_text = "";
+    var files_path = "";
+    var inline_n = -1;
+    var inline_at = 0;
+    var i = 0;
+    var more = true;
+    while more {
+        let a = arg(i);
+        if a == "--root" {
+            root = arg(i + 1);
+            i = i + 2;
+        } else if a == "--files-text" {
+            // repeats are joined: a listing over the 128 KiB limit of one argument comes in pieces
+            files_text = files_text + arg(i + 1);
+            i = i + 2;
+        } else if a == "--files" {
+            files_path = arg(i + 1);
+            i = i + 2;
+        } else if a == "--inline" {
+            match parse_int(arg(i + 1)) {
+                Ok(n) => { inline_n = n; },
+                Err(_) => { inline_n = -2; },
+            }
+            if inline_n < 0 {
+                return bl_error("argument --inline: invalid int value: ", bytes_from_str(arg(i + 1)));
+            }
+            inline_at = i + 2;
+            i = i + 2 + inline_n;
+        } else {
+            more = false;
+        }
+    }
+    let cmd = arg(i);
+    if cmd == "" {
+        return bl_error("the following arguments are required: cmd", bytes_new(0));
+    }
+    if cmd != "list" && cmd != "next" && cmd != "set" && cmd != "check" {
+        if cmd == "add" || cmd == "report" {
+            return bl_error("not ported to Caiman yet: ", bytes_from_str(cmd));
+        }
+        return bl_error("argument cmd: invalid choice: ", bytes_from_str(cmd));
+    }
+    let path = root + "/BACKLOG.md";
+    var t = bytes_new(0);
+    if inline_n >= 0 {
+        var w = io_w_new(262144);
+        var k = 0;
+        while k < inline_n {
+            io_w_text(w, arg(inline_at + k));
+            k = k + 1;
+        }
+        t = w;
+    } else {
+        match io_file_read_path(path, 4194304) {
+            Ok(b) => { t = b; },
+            Err(_) => { },
+        }
+        if bytes_len(t) == 0 && cmd != "check" {
+            return bl_say("backlog.cm: cannot read " + path);
+        }
+    }
+    var files = io_w_new(16);
+    if files_text != "" {
+        io_w_byte(files, 10);
+        io_w_text(files, files_text);
+        io_w_byte(files, 10);
+    }
+    if files_path != "" {
+        match io_file_read_path(files_path, 4194304) {
+            Ok(b) => {
+                io_w_byte(files, 10);
+                io_w_bytes(files, b);
+                io_w_byte(files, 10);
+            },
+            Err(_) => { return bl_say("backlog.cm: cannot read " + files_path); },
+        }
+    }
+    if bd_find_byte(t, 0, 13) >= 0 {
+        t = bl_newlines(t);
+    }
+    var rows = bl_new_rows(t);
+    bl_scan(t, rows);
+    if cmd == "list" {
+        return bl_cmd_list(t, rows, i + 1);
+    }
+    if cmd == "next" {
+        return bl_cmd_next(t, rows, i + 1);
+    }
+    if cmd == "set" {
+        return bl_cmd_set(t, rows, files, i + 1, inline_n >= 0, path);
+    }
+    bl_cmd_check(t, rows, files)
+}
+
+pub fn main() with Disk {
+    let code = bl_run();
+    if code != 0 {
+        exit(code);
+    }
+}

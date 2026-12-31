@@ -1,0 +1,157 @@
+// Lane 347 (B-987 second part), check C1, part 2: the sink record and the scan of docs/design/STREAM_CORE_DESIGN.md section 9.
+// One record = one frc_ frame of 80 bytes: u32 size (72), u32 CRC-32C, nine 8-byte big-endian slots (kind, partition, offset,
+// rule-set digest, key, event time, amount, score or reason, fired mask). A bad frame is a torn tail (status 1) when it is the
+// last frame position (pos + 80 >= length), else corruption (status 2). Frame i starts at 80 * i, so a log of 40 frames is 3200 bytes.
+import std.streamstore;
+import std.data;
+import std.frame;
+
+fn rec(w: var Bytes, i: Int) {
+    ss_rec_put(w, 1 + i % 4, 3, 1000 + 37 * i, 555, 9000 + i, 1700000000 + 1000 * i, 100 + i, i % 10, i % 4);
+}
+
+fn log(n: Int): Bytes {
+    var w = bytes_with_cap(n * 80 + 16);
+    var i = 0;
+    while i < n {
+        rec(w, i);
+        i = i + 1;
+    }
+    w
+}
+
+fn flip(b: borrow Bytes, pos: Int): Bytes {
+    var c = bytes_with_cap(bytes_len(b) + 1);
+    bytes_push_copy(c, b, 0, bytes_len(b));
+    bytes_put_be(c, pos, 1, widen(bytes_get(b, pos)) ^ 1);
+    c
+}
+
+test "a record is 80 bytes and carries its nine slots in order" {
+    let b = log(3);
+    check bytes_len(b) == 240;
+    check bytes_get_be(b, 0, 4) == 72;
+    check ss_rec_field(b, 80, 0) == 2;
+    check ss_rec_field(b, 80, 1) == 3;
+    check ss_rec_field(b, 80, 2) == 1037;
+    check ss_rec_field(b, 80, 3) == 555;
+    check ss_rec_field(b, 80, 4) == 9001;
+    check ss_rec_field(b, 80, 5) == 1700001000;
+    check ss_rec_field(b, 80, 6) == 101;
+    check ss_rec_field(b, 80, 7) == 1;
+    check ss_rec_field(b, 80, 8) == 1;
+    check ss_rec_ok(b, 0);
+    check ss_rec_ok(b, 160);
+    check !ss_rec_ok(b, 161);
+    check !ss_rec_ok(b, 240);
+}
+
+test "the scan of a log of 40 frames is clean: status 0, 40 frames, 3200 good bytes" {
+    let s = ss_rec_scan(log(40));
+    check s.status == 0;
+    check s.count == 40;
+    check s.good_len == 3200;
+}
+
+test "the scan of an empty log is status 0, 0 frames, 0 bytes" {
+    let s = ss_rec_scan(bytes_new(0));
+    check s.status == 0;
+    check s.count == 0;
+    check s.good_len == 0;
+}
+
+test "a cut at every byte of the last frame gives status 1 and the previous boundary" {
+    let b = log(40);
+    var n = 3121;
+    while n < 3200 {
+        let s = ss_rec_scan(bd_sub(b, 0, n));
+        check s.status == 1;
+        check s.count == 39;
+        check s.good_len == 3120;
+        n = n + 1;
+    }
+}
+
+test "a cut at every byte of the first frame of a one-frame log gives status 1 and 0 good bytes" {
+    let b = log(1);
+    var n = 1;
+    while n < 80 {
+        let s = ss_rec_scan(bd_sub(b, 0, n));
+        check s.status == 1;
+        check s.count == 0;
+        check s.good_len == 0;
+        n = n + 1;
+    }
+}
+
+test "a flipped byte anywhere in the last frame gives status 1 and the previous boundary" {
+    let b = log(40);
+    var p = 3120;
+    while p < 3200 {
+        let s = ss_rec_scan(flip(b, p));
+        check s.status == 1;
+        check s.count == 39;
+        check s.good_len == 3120;
+        p = p + 1;
+    }
+}
+
+test "a flipped byte in any earlier frame gives status 2 and the good frames before it" {
+    let b = log(40);
+    var i = 0;
+    while i < 39 {
+        let s = ss_rec_scan(flip(b, 80 * i + (i * 7) % 80));
+        check s.status == 2;
+        check s.count == i;
+        check s.good_len == 80 * i;
+        i = i + 1;
+    }
+}
+
+test "every byte position of the second to last frame is corruption, not a torn tail" {
+    let b = log(40);
+    var p = 3040;
+    while p < 3120 {
+        let s = ss_rec_scan(flip(b, p));
+        check s.status == 2;
+        check s.count == 38;
+        check s.good_len == 3040;
+        p = p + 1;
+    }
+}
+
+test "a bad full frame followed by a partial frame is corruption" {
+    let b = flip(log(3), 80);
+    var t = bytes_with_cap(300);
+    bytes_push_copy(t, b, 0, 240);
+    bytes_push_copy(t, log(1), 0, 30);
+    let s = ss_rec_scan(t);
+    check s.status == 2;
+    check s.count == 1;
+    check s.good_len == 80;
+}
+
+test "a frame with a good CRC but a body that is not 72 bytes is a bad frame" {
+    var w = log(5);
+    var body = bytes_new(64);
+    frc_put(w, body);
+    let s = ss_rec_scan(w);
+    check s.status == 1;
+    check s.count == 5;
+    check s.good_len == 400;
+    rec(w, 6);
+    let t = ss_rec_scan(w);
+    check t.status == 2;
+    check t.count == 5;
+}
+
+test "a clean log followed by a torn tail keeps its records; the good prefix is the same as the clean one" {
+    let b = log(10);
+    var t = bytes_with_cap(900);
+    bytes_push_copy(t, b, 0, 800);
+    bytes_push_copy(t, b, 0, 79);
+    let s = ss_rec_scan(t);
+    check s.status == 1;
+    check s.count == 10;
+    check s.good_len == 800;
+}

@@ -1,0 +1,663 @@
+// std/actor_mesh/host.cm: ActorHost, 256-slot bounded mailbox, Registry dispatch, 4096-entry idempotency ring & CMSNAP01.
+import std.data;
+import camf;
+import lease_port;
+import directory;
+
+static ACTOR_MAILBOX_CAP: Int = 256;
+static ACTOR_IDEM_CAP: Int = 4096;
+static ACTOR_IDEM_SLOTS: Int = 8192;
+static ACTOR_IDEM_MASK: Int = 8191;
+
+static CMSNAP_MAGIC: Int = 4849623969316220977;
+static CMSNAP_FORMAT: Int = 1;
+static CMSNAP_HDR: Int = 80;
+
+unique type MeshEnvelope { kind: Int, slot_epoch: Int, corr_id: Int, traceparent: Bytes, key: Bytes, idem_key: Bytes, body: Bytes, reply: Channel[Bytes] }
+
+unique type ActorIdem { count: Int, head: Int, next_write: Int, key_hi: Vec[Int], key_lo: Vec[Int], idx_hash: Vec[Int], reply_off: Vec[Int], reply_len: Vec[Int], idx: Vec[Int], slab: Vec[Int] }
+
+struct ActorSnapMeta { gen: Int, slot_id: Int, epoch: Int, input_chk: Int, cfg_digest: Int, rule_digest: Int, idem_count: Int, actor_state_off: Int, actor_state_len: Int }
+
+unique type ActorHost { mailbox: Channel[MeshEnvelope], done: Channel[Int], gate: Channel[Int], slot: Int, node_id: Int }
+
+enum MeshTestCmd { Echo, Add, FailBadFrame }
+
+fn _test_cmd_from_code(c: Int): MeshTestCmd {
+    match c {
+        1 => MeshTestCmd::Echo,
+        2 => MeshTestCmd::Add,
+        _ => MeshTestCmd::FailBadFrame,
+    }
+}
+
+fn _mesh_test_echo(env: borrow MeshEnvelope, reply_ch: Channel[Bytes]): Result[MeshError, Int] with Suspend {
+    let n = bytes_len(env.body);
+    let cp = if n > 0 { bd_sub(env.body, 0, n) } else { bytes_new(0) };
+    discard send(reply_ch, cp);
+    Ok(n)
+}
+
+fn _mesh_test_add(env: borrow MeshEnvelope, reply_ch: Channel[Bytes]): Result[MeshError, Int] with Suspend {
+    if bytes_len(env.body) < 20 { return Err(MeshError::BadFrame); }
+    let a = widen(bytes_get_i64(env.body, 4));
+    let b = widen(bytes_get_i64(env.body, 12));
+    var out = bytes_with_cap(8);
+    bytes_push_be(out, 8, a + b);
+    discard send(reply_ch, out);
+    Ok(8)
+}
+
+registry MESH_TEST_HANDLERS: Registry[Int, fn(borrow MeshEnvelope, Channel[Bytes]): Result[MeshError, Int] with Suspend] {
+    1 => _mesh_test_echo,
+    2 => _mesh_test_add,
+};
+
+pub fn mesh_env_make(slot_epoch: Int, corr_id: Int, key: Bytes, idem_key: Bytes, body: Bytes, reply: Channel[Bytes]): MeshEnvelope {
+    MeshEnvelope { kind: CAMF_KIND_ASK, slot_epoch: slot_epoch, corr_id: corr_id, traceparent: bytes_new(0), key: key, idem_key: idem_key, body: body, reply: reply }
+}
+
+pub fn mesh_env_ctrl(kind: Int, slot_epoch: Int, corr_id: Int, body: Bytes, reply: Channel[Bytes]): MeshEnvelope {
+    MeshEnvelope { kind: kind, slot_epoch: slot_epoch, corr_id: corr_id, traceparent: bytes_new(0), key: bytes_new(0), idem_key: bytes_new(0), body: body, reply: reply }
+}
+
+pub fn mesh_reply_encode_ok(payload: borrow Bytes): Bytes {
+    let n = bytes_len(payload);
+    var b = bytes_with_cap(1 + n);
+    bytes_push_be(b, 1, 0);
+    if n > 0 { bytes_push_copy(b, payload, 0, n); }
+    b
+}
+
+pub fn mesh_reply_encode_err(err: MeshError): Bytes {
+    var b = bytes_with_cap(18);
+    bytes_push_be(b, 1, 1);
+    match err {
+        MeshError::NotOwner(own_id, ep) => { bytes_push_be(b, 1, 1); bytes_push_be(b, 8, own_id); bytes_push_be(b, 8, ep); },
+        MeshError::Timeout => { bytes_push_be(b, 1, 2); },
+        MeshError::Unreachable => { bytes_push_be(b, 1, 3); },
+        MeshError::Fenced => { bytes_push_be(b, 1, 4); },
+        MeshError::Overloaded => { bytes_push_be(b, 1, 5); },
+        MeshError::BadFrame => { bytes_push_be(b, 1, 6); },
+    }
+    b
+}
+
+pub fn mesh_reply_decode(raw: borrow Bytes): Result[MeshError, Bytes] {
+    let n = bytes_len(raw);
+    if n < 1 { return Err(MeshError::BadFrame); }
+    let kind = widen(bytes_get(raw, 0));
+    if kind == 0 {
+        return Ok(if n > 1 { bd_sub(raw, 1, n - 1) } else { bytes_new(0) });
+    }
+    if kind != 1 || n < 2 { return Err(MeshError::BadFrame); }
+    let code = widen(bytes_get(raw, 1));
+    if code == 1 {
+        if n != 18 { return Err(MeshError::BadFrame); }
+        return Err(MeshError::NotOwner(widen(bytes_get_i64(raw, 2)), widen(bytes_get_i64(raw, 10))));
+    }
+    if code == 2 { return Err(MeshError::Timeout); }
+    if code == 3 { return Err(MeshError::Unreachable); }
+    if code == 4 { return Err(MeshError::Fenced); }
+    if code == 5 { return Err(MeshError::Overloaded); }
+    Err(MeshError::BadFrame)
+}
+
+fn _idem_zeros(n: Int): Vec[Int] {
+    var v: Vec[Int] = [];
+    var i = 0;
+    while i < n { vec_push(v, 0); i = i + 1; }
+    v
+}
+
+pub fn actor_idem_new(slab_cap: Int): ActorIdem {
+    let _ = slab_cap;
+    var slab: Vec[Int] = [];
+    ActorIdem {
+        count: 0, head: 0, next_write: 0,
+        key_hi: _idem_zeros(ACTOR_IDEM_CAP), key_lo: _idem_zeros(ACTOR_IDEM_CAP),
+        idx_hash: _idem_zeros(ACTOR_IDEM_CAP), reply_off: _idem_zeros(ACTOR_IDEM_CAP),
+        reply_len: _idem_zeros(ACTOR_IDEM_CAP), idx: _idem_zeros(ACTOR_IDEM_SLOTS), slab: slab,
+    }
+}
+
+pub fn actor_idem_len(tbl: borrow ActorIdem): Int {
+    tbl.count
+}
+
+pub fn actor_idem_clear(tbl: var ActorIdem) {
+    tbl.count = 0;
+    tbl.head = 0;
+    tbl.next_write = 0;
+    var i = 0;
+    while i < ACTOR_IDEM_SLOTS { tbl.idx[i] = 0; i = i + 1; }
+    vec_clear(tbl.slab);
+}
+
+fn _idem_find_idx_slot(tbl: borrow ActorIdem, khi: Int, klo: Int, h: Int): Int {
+    var i = h;
+    while true {
+        let v = tbl.idx[i];
+        if v == 0 { return 0 - i - 1; }
+        let s = v - 1;
+        if tbl.key_hi[s] == khi && tbl.key_lo[s] == klo { return i; }
+        i = (i + 1) & ACTOR_IDEM_MASK;
+    }
+    -1
+}
+
+fn _idem_idx_remove(tbl: var ActorIdem, s: Int) {
+    var i = tbl.idx_hash[s];
+    while tbl.idx[i] != s + 1 { i = (i + 1) & ACTOR_IDEM_MASK; }
+    var hole = i;
+    var j = i;
+    while true {
+        j = (j + 1) & ACTOR_IDEM_MASK;
+        let v = tbl.idx[j];
+        if v == 0 { break; }
+        let home = tbl.idx_hash[v - 1];
+        let between = if hole <= j { home > hole && home <= j } else { home > hole || home <= j };
+        if !between {
+            tbl.idx[hole] = v;
+            hole = j;
+        }
+    }
+    tbl.idx[hole] = 0;
+}
+
+fn _idem_compact_slab(tbl: var ActorIdem) {
+    var ns: Vec[Int] = [];
+    var k = 0;
+    while k < tbl.count {
+        let s = (tbl.head + k) & (ACTOR_IDEM_CAP - 1);
+        let ro = tbl.reply_off[s];
+        let nw = (tbl.reply_len[s] + 7) / 8;
+        tbl.reply_off[s] = vec_len(ns);
+        var w = 0;
+        while w < nw {
+            vec_push(ns, tbl.slab[ro + w]);
+            w = w + 1;
+        }
+        k = k + 1;
+    }
+    tbl.slab = ns;
+}
+
+fn _idem_read_reply(tbl: borrow ActorIdem, s: Int): Bytes {
+    let rlen = tbl.reply_len[s];
+    if rlen <= 0 { return bytes_new(0); }
+    let ro = tbl.reply_off[s];
+    let nw = (rlen + 7) / 8;
+    var out = bytes_with_cap(nw * 8);
+    var w = 0;
+    while w < nw {
+        bytes_push_be(out, 8, tbl.slab[ro + w]);
+        w = w + 1;
+    }
+    bytes_truncate(out, rlen);
+    out
+}
+
+fn _idem_push_reply(tbl: var ActorIdem, reply: borrow Bytes): Int {
+    let rlen = bytes_len(reply);
+    let ro = vec_len(tbl.slab);
+    var p = 0;
+    while p + 8 <= rlen {
+        vec_push(tbl.slab, widen(bytes_get_i64(reply, p)));
+        p = p + 8;
+    }
+    let rem = rlen - p;
+    if rem > 0 {
+        vec_push(tbl.slab, bytes_get_be(reply, p, rem) << ((8 - rem) * 8));
+    }
+    ro
+}
+
+pub fn actor_idem_lookup(tbl: borrow ActorIdem, idem_key: borrow Bytes): Option[Bytes] {
+    if bytes_len(idem_key) != 16 || tbl.count == 0 { return None; }
+    let khi = widen(bytes_get_i64(idem_key, 0));
+    let klo = widen(bytes_get_i64(idem_key, 8));
+    let h = ch64(idem_key, 0, 16) & ACTOR_IDEM_MASK;
+    let pos = _idem_find_idx_slot(tbl, khi, klo, h);
+    if pos < 0 { return None; }
+    Some(_idem_read_reply(tbl, tbl.idx[pos] - 1))
+}
+
+pub fn actor_idem_insert(tbl: var ActorIdem, idem_key: borrow Bytes, reply: borrow Bytes): Bool {
+    if bytes_len(idem_key) != 16 { return false; }
+    let khi = widen(bytes_get_i64(idem_key, 0));
+    let klo = widen(bytes_get_i64(idem_key, 8));
+    let h = ch64(idem_key, 0, 16) & ACTOR_IDEM_MASK;
+    if _idem_find_idx_slot(tbl, khi, klo, h) >= 0 { return false; }
+    if vec_len(tbl.slab) > 65536 { _idem_compact_slab(tbl); }
+    var s = tbl.next_write;
+    if tbl.count == ACTOR_IDEM_CAP {
+        let ev = tbl.head;
+        _idem_idx_remove(tbl, ev);
+        s = ev;
+        tbl.head = (tbl.head + 1) & (ACTOR_IDEM_CAP - 1);
+        tbl.next_write = tbl.head;
+    } else {
+        tbl.next_write = (tbl.next_write + 1) & (ACTOR_IDEM_CAP - 1);
+        tbl.count = tbl.count + 1;
+    }
+    tbl.key_hi[s] = khi;
+    tbl.key_lo[s] = klo;
+    tbl.idx_hash[s] = h;
+    tbl.reply_off[s] = _idem_push_reply(tbl, reply);
+    tbl.reply_len[s] = bytes_len(reply);
+    let miss = 0 - _idem_find_idx_slot(tbl, khi, klo, h) - 1;
+    tbl.idx[miss] = s + 1;
+    true
+}
+
+pub fn actor_idem_snapshot_encode(
+    out: var Bytes,
+    tbl: borrow ActorIdem,
+    meta: borrow ActorSnapMeta,
+    actor_state: borrow Bytes
+): Result[MeshError, Int] {
+    let at = bytes_len(out);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 8, CMSNAP_MAGIC);
+    bytes_push_be(out, 8, CMSNAP_FORMAT);
+    bytes_push_be(out, 8, meta.gen);
+    bytes_push_be(out, 8, meta.slot_id);
+    bytes_push_be(out, 8, meta.epoch);
+    bytes_push_be(out, 8, meta.input_chk);
+    bytes_push_be(out, 8, meta.cfg_digest);
+    bytes_push_be(out, 8, meta.rule_digest);
+    bytes_push_be(out, 8, tbl.count);
+    bytes_push_be(out, 8, 0);
+    let st_start = bytes_len(out);
+    bytes_push_be(out, 4, tbl.count);
+    var i = 0;
+    while i < tbl.count {
+        let s = (tbl.head + i) & (ACTOR_IDEM_CAP - 1);
+        let rep = _idem_read_reply(tbl, s);
+        bytes_push_be(out, 8, tbl.key_hi[s]);
+        bytes_push_be(out, 8, tbl.key_lo[s]);
+        bytes_push_be(out, 4, bytes_len(rep));
+        if bytes_len(rep) > 0 { bytes_push_copy(out, rep, 0, bytes_len(rep)); }
+        i = i + 1;
+    }
+    let as_len = bytes_len(actor_state);
+    if as_len > 0 { bytes_push_copy(out, actor_state, 0, as_len); }
+    let st_len = bytes_len(out) - st_start;
+    let payload_len = CMSNAP_HDR + st_len;
+    bytes_put_be(out, at, 4, payload_len);
+    bytes_put_be(out, at + 80, 8, st_len);
+    bytes_put_be(out, at + 4, 4, widen(crc32c(out, at + 8, payload_len)));
+    Ok(8 + payload_len)
+}
+
+fn _snap_check_hdr(buf: borrow Bytes): Result[MeshError, Int] {
+    let blen = bytes_len(buf);
+    if blen < 8 + CMSNAP_HDR + 4 { return Err(MeshError::BadFrame); }
+    let plen = bytes_get_be(buf, 0, 4);
+    if plen < CMSNAP_HDR + 4 || 8 + plen > blen { return Err(MeshError::BadFrame); }
+    if widen(crc32c(buf, 8, plen)) != bytes_get_be(buf, 4, 4) { return Err(MeshError::BadFrame); }
+    if widen(bytes_get_i64(buf, 8)) != CMSNAP_MAGIC || widen(bytes_get_i64(buf, 16)) != CMSNAP_FORMAT {
+        return Err(MeshError::BadFrame);
+    }
+    let st_len = widen(bytes_get_i64(buf, 80));
+    if st_len != plen - CMSNAP_HDR || st_len < 4 { return Err(MeshError::BadFrame); }
+    Ok(plen)
+}
+
+pub fn actor_idem_snapshot_decode(buf: borrow Bytes, tbl: var ActorIdem): Result[MeshError, ActorSnapMeta] {
+    let plen = _snap_check_hdr(buf)?;
+    let nrec = widen(bytes_get_i64(buf, 72));
+    let icnt = bytes_get_be(buf, 88, 4);
+    if nrec < 0 || nrec > ACTOR_IDEM_CAP || icnt != nrec { return Err(MeshError::BadFrame); }
+    actor_idem_clear(tbl);
+    let end = 8 + plen;
+    var p = 92;
+    var i = 0;
+    while i < icnt {
+        if p + 20 > end { return Err(MeshError::BadFrame); }
+        let rlen = bytes_get_be(buf, p + 16, 4);
+        if rlen < 0 || p + 20 + rlen > end { return Err(MeshError::BadFrame); }
+        let key = bd_sub(buf, p, 16);
+        let rep = if rlen > 0 { bd_sub(buf, p + 20, rlen) } else { bytes_new(0) };
+        discard actor_idem_insert(tbl, key, rep);
+        p = p + 20 + rlen;
+        i = i + 1;
+    }
+    Ok(ActorSnapMeta {
+        gen: widen(bytes_get_i64(buf, 24)),
+        slot_id: widen(bytes_get_i64(buf, 32)),
+        epoch: widen(bytes_get_i64(buf, 40)),
+        input_chk: widen(bytes_get_i64(buf, 48)),
+        cfg_digest: widen(bytes_get_i64(buf, 56)),
+        rule_digest: widen(bytes_get_i64(buf, 64)),
+        idem_count: icnt,
+        actor_state_off: p,
+        actor_state_len: end - p,
+    })
+}
+
+pub fn mesh_actor_gate(dir: borrow MeshDirectory, env: borrow MeshEnvelope, now_ms: Int): Result[MeshError, Int] {
+    let slot = mesh_slot_for_key(env.key);
+    discard mesh_dir_check_incoming(dir, slot, env.slot_epoch, now_ms)?;
+    let ilen = bytes_len(env.idem_key);
+    if ilen != 0 && ilen != 16 { return Err(MeshError::BadFrame); }
+    Ok(slot)
+}
+
+fn _actor_exec_ask(idem: var ActorIdem, env: borrow MeshEnvelope, rbuf_ch: Channel[Bytes]): Int with Suspend {
+    let cmd_code = if bytes_len(env.body) >= 4 { bytes_get_be(env.body, 0, 4) } else { 0 };
+    let res = match _test_cmd_from_code(cmd_code) {
+        MeshTestCmd::Echo => match MESH_TEST_HANDLERS.call(1, env, rbuf_ch.clone()) { Some(r) => r, None => Err(MeshError::BadFrame) },
+        MeshTestCmd::Add => match MESH_TEST_HANDLERS.call(2, env, rbuf_ch.clone()) { Some(r) => r, None => Err(MeshError::BadFrame) },
+        MeshTestCmd::FailBadFrame => Err(MeshError::BadFrame),
+    };
+    match res {
+        Ok(_) => {
+            let payload = match try_recv(rbuf_ch) { Some(b) => b, None => bytes_new(0) };
+            if bytes_len(env.idem_key) == 16 { discard actor_idem_insert(idem, env.idem_key, payload); }
+            let msg = mesh_reply_encode_ok(payload);
+            discard send(env.reply, msg);
+            1
+        },
+        Err(e) => {
+            let msg = mesh_reply_encode_err(e);
+            discard send(env.reply, msg);
+            0
+        },
+    }
+}
+
+fn _actor_run_ask(dir: borrow MeshDirectory, idem: var ActorIdem, env: borrow MeshEnvelope, rbuf_ch: Channel[Bytes]): Int with Suspend, Clock {
+    let gr = mesh_actor_gate(dir, env, monotonic_ms());
+    if gr is Err(e) {
+        let msg = mesh_reply_encode_err(e);
+        discard send(env.reply, msg);
+        return 0;
+    }
+    if bytes_len(env.idem_key) == 16 {
+        let hit = actor_idem_lookup(idem, env.idem_key);
+        match hit {
+            Some(cached) => {
+                let msg = mesh_reply_encode_ok(cached);
+                discard send(env.reply, msg);
+                return 0;
+            },
+            None => {},
+        }
+    }
+    _actor_exec_ask(idem, env, rbuf_ch)
+}
+
+fn _actor_handle_one(dir: var MeshDirectory, idem: var ActorIdem, env: borrow MeshEnvelope, slot: Int, rbuf_ch: Channel[Bytes]): Int with Suspend, Clock {
+    if env.kind == CAMF_KIND_GOSSIP {
+        let msg = match mesh_dir_on_gossip(dir, env.body) {
+            Ok(_) => { let z = bytes_new(0); mesh_reply_encode_ok(z) },
+            Err(e) => mesh_reply_encode_err(e),
+        };
+        discard send(env.reply, msg);
+        return 0;
+    }
+    if env.kind == CAMF_KIND_PING {
+        let ep = match mesh_dir_get(dir, slot) { Some(d) => d.epoch, None => 0 };
+        let meta = ActorSnapMeta {
+            gen: env.corr_id, slot_id: slot, epoch: ep, input_chk: 0,
+            cfg_digest: 0, rule_digest: 0, idem_count: actor_idem_len(idem),
+            actor_state_off: 0, actor_state_len: 0,
+        };
+        var snap = bytes_with_cap(256 + actor_idem_len(idem) * 32);
+        let empty = bytes_new(0);
+        discard actor_idem_snapshot_encode(snap, idem, meta, empty);
+        let msg = mesh_reply_encode_ok(snap);
+        discard send(env.reply, msg);
+        return 0;
+    }
+    _actor_run_ask(dir, idem, env, rbuf_ch)
+}
+
+fn _actor_test_loop(
+    mailbox: Channel[MeshEnvelope],
+    done: Channel[Int],
+    gate: Channel[Int],
+    own dir_in: MeshDirectory,
+    own idem_in: ActorIdem,
+    slot: Int
+) with Suspend, Clock {
+    discard recv(gate);
+    var dir = dir_in;
+    var idem = idem_in;
+    let rbuf_ch: Channel[Bytes] = channel(1, Block);
+    var exec_count = 0;
+    var running = true;
+    while running {
+        let env = recv(mailbox);
+        if env.kind == CAMF_KIND_CANCEL {
+            let z = bytes_new(0);
+            let msg = mesh_reply_encode_ok(z);
+            discard send(env.reply, msg);
+            running = false;
+        } else {
+            exec_count = exec_count + _actor_handle_one(dir, idem, env, slot, rbuf_ch.clone());
+        }
+    }
+    discard send(done, exec_count);
+}
+
+pub fn actor_host_spawn(own dir: MeshDirectory, own idem: ActorIdem, slot: Int, paused: Bool): ActorHost with Spawn, Suspend, Clock {
+    let mailbox: Channel[MeshEnvelope] = channel(ACTOR_MAILBOX_CAP, Fail);
+    let done: Channel[Int] = channel(1, Block);
+    let gate: Channel[Int] = channel(1, Block);
+    let nid = mesh_dir_self_id(dir);
+    spawn _actor_test_loop(mailbox.clone(), done.clone(), gate.clone(), dir, idem, slot);
+    if !paused { discard send(gate, 1); }
+    ActorHost { mailbox: mailbox, done: done, gate: gate, slot: slot, node_id: nid }
+}
+
+pub fn actor_host_resume(host: borrow ActorHost) with Suspend {
+    discard send(host.gate, 1);
+}
+
+pub fn mesh_submit(host: borrow ActorHost, own env: MeshEnvelope): Result[MeshError, Unit] with Suspend {
+    match send(host.mailbox, env) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(MeshError::Overloaded),
+    }
+}
+
+pub fn mesh_recv_reply(rep: Channel[Bytes]): Result[MeshError, Bytes] with Suspend {
+    let raw = recv(rep);
+    mesh_reply_decode(raw)
+}
+
+pub fn mesh_ask(host: borrow ActorHost, slot_epoch: Int, corr_id: Int, key: Bytes, idem_key: Bytes, body: Bytes): Result[MeshError, Bytes] with Suspend {
+    let rep: Channel[Bytes] = channel(1, Block);
+    let env = mesh_env_make(slot_epoch, corr_id, key, idem_key, body, rep.clone());
+    mesh_submit(host, env)?;
+    mesh_recv_reply(rep)
+}
+
+pub fn actor_host_gossip(host: borrow ActorHost, gossip_body: Bytes): Result[MeshError, Bytes] with Suspend {
+    let rep: Channel[Bytes] = channel(1, Block);
+    let env = mesh_env_ctrl(CAMF_KIND_GOSSIP, 0, 0, gossip_body, rep.clone());
+    mesh_submit(host, env)?;
+    mesh_recv_reply(rep)
+}
+
+pub fn actor_host_snapshot(host: borrow ActorHost, gen: Int): Result[MeshError, Bytes] with Suspend {
+    let rep: Channel[Bytes] = channel(1, Block);
+    let empty = bytes_new(0);
+    let env = mesh_env_ctrl(CAMF_KIND_PING, 0, gen, empty, rep.clone());
+    mesh_submit(host, env)?;
+    mesh_recv_reply(rep)
+}
+
+pub fn actor_host_stop(own host: ActorHost): Int with Suspend {
+    let rep: Channel[Bytes] = channel(1, Block);
+    let empty = bytes_new(0);
+    let env = mesh_env_ctrl(CAMF_KIND_CANCEL, 0, 0, empty, rep.clone());
+    discard send(host.mailbox, env);
+    discard recv(rep);
+    recv(host.done)
+}
+
+test "ActorIdem 4096-entry wrap eviction and CMSNAP01 roundtrip" {
+    var tbl = actor_idem_new(4096);
+    var i = 0;
+    while i < 4100 {
+        var k = bytes_new(16);
+        bytes_put_be(k, 8, 8, i);
+        var v = bytes_new(8);
+        bytes_put_be(v, 0, 8, i * 3 + 7);
+        check actor_idem_insert(tbl, k, v);
+        i = i + 1;
+    }
+    check actor_idem_len(tbl) == 4096;
+
+    var k0 = bytes_new(16);
+    bytes_put_be(k0, 8, 8, 0);
+    check actor_idem_lookup(tbl, k0) is None;
+    var k4 = bytes_new(16);
+    bytes_put_be(k4, 8, 8, 4);
+    check actor_idem_lookup(tbl, k4) is Some(_);
+
+    let meta = ActorSnapMeta {
+        gen: 12, slot_id: 33, epoch: 5, input_chk: 99, cfg_digest: 77, rule_digest: 88,
+        idem_count: actor_idem_len(tbl), actor_state_off: 0, actor_state_len: 0,
+    };
+    var snap = bytes_with_cap(150000);
+    check actor_idem_snapshot_encode(snap, tbl, meta, bytes_from_str("ST")) is Ok(_);
+    check widen(bytes_get_i64(snap, 8)) == CMSNAP_MAGIC;
+
+    var tbl2 = actor_idem_new(4096);
+    let dec = actor_idem_snapshot_decode(snap, tbl2);
+    check dec is Ok(_);
+    match dec {
+        Ok(m) => {
+            check m.gen == 12 && m.slot_id == 33 && m.epoch == 5 && m.idem_count == 4096;
+            check bytes_eq_str(bd_sub(snap, m.actor_state_off, m.actor_state_len), "ST");
+        },
+        Err(_) => { check false; },
+    }
+    check actor_idem_len(tbl2) == 4096;
+    check actor_idem_lookup(tbl2, k0) is None;
+    match actor_idem_lookup(tbl2, k4) {
+        Some(v) => { check widen(bytes_get_i64(v, 0)) == 19; },
+        None => { check false; },
+    }
+}
+
+test "ActorHost bounded mailbox 256 Overloaded, Registry dispatch, idem replay, NotOwner/Fenced, snapshot restore" {
+    let key = bytes_from_str("section/17");
+    let slot = mesh_slot_for_key(key);
+    var dir = mesh_dir_new(1);
+    check mesh_dir_claim_local(dir, slot, LeaseGrant { epoch: 5, valid_until_ms: 0 });
+    let idem = actor_idem_new(4096);
+
+    let h = actor_host_spawn(dir, idem, slot, true);
+    let last_rep: Channel[Bytes] = channel(1, Block);
+    var i = 0;
+    while i < 256 {
+        let rep: Channel[Bytes] = if i == 255 { last_rep.clone() } else { channel(1, Block) };
+        var b = bytes_new(20);
+        bytes_put_be(b, 0, 4, 2);
+        bytes_put_be(b, 4, 8, i);
+        bytes_put_be(b, 12, 8, 100);
+        let kcp = bd_sub(key, 0, bytes_len(key));
+        let eik = bytes_new(0);
+        let env = mesh_env_make(5, i, kcp, eik, b, rep);
+        let sr = mesh_submit(h, env);
+        check sr is Ok(_);
+        i = i + 1;
+    }
+    let rep_over: Channel[Bytes] = channel(1, Block);
+    var b_over = bytes_new(4);
+    bytes_put_be(b_over, 0, 4, 1);
+    let kcp_over = bd_sub(key, 0, bytes_len(key));
+    let eik_over = bytes_new(0);
+    let env_over = mesh_env_make(5, 999, kcp_over, eik_over, b_over, rep_over);
+    let ov = mesh_submit(h, env_over);
+    check ov is Err(Overloaded);
+    actor_host_resume(h);
+    match mesh_recv_reply(last_rep) {
+        Ok(pl) => { check widen(bytes_get_i64(pl, 0)) == 355; },
+        Err(_) => { check false; },
+    }
+
+    var ik = bytes_new(16);
+    bytes_put_be(ik, 8, 8, 777);
+    var b1 = bytes_with_cap(8);
+    bytes_push_be(b1, 4, 1);
+    bytes_push_be(b1, 4, 1094861636);
+    let k1 = bd_sub(key, 0, bytes_len(key));
+    let ik1 = bd_sub(ik, 0, 16);
+    let r1 = mesh_ask(h, 5, 1, k1, ik1, b1);
+    check r1 is Ok(_);
+
+    var b2 = bytes_with_cap(8);
+    bytes_push_be(b2, 4, 1);
+    bytes_push_be(b2, 4, 1482184792);
+    let k2 = bd_sub(key, 0, bytes_len(key));
+    let ik2 = bd_sub(ik, 0, 16);
+    let r2 = mesh_ask(h, 5, 2, k2, ik2, b2);
+    match r2 {
+        Ok(pl) => { check bytes_get_be(pl, 4, 4) == 1094861636; },
+        Err(_) => { check false; },
+    }
+
+    let k_no = bd_sub(key, 0, bytes_len(key));
+    let e_no = bytes_new(0);
+    let b_no = bytes_new(4);
+    let r_no = mesh_ask(h, 4, 3, k_no, e_no, b_no);
+    check r_no is Err(NotOwner(1, 5));
+
+    let k_fn = bd_sub(key, 0, bytes_len(key));
+    let e_fn = bytes_new(0);
+    let b_fn = bytes_new(4);
+    let r_fn = mesh_ask(h, 6, 4, k_fn, e_fn, b_fn);
+    check r_fn is Err(Fenced);
+
+    let snap_res = actor_host_snapshot(h, 1);
+    check snap_res is Ok(_);
+    let execs = actor_host_stop(h);
+    check execs == 257;
+
+    match snap_res {
+        Ok(snap) => {
+            var dir2 = mesh_dir_new(1);
+            check mesh_dir_claim_local(dir2, slot, LeaseGrant { epoch: 5, valid_until_ms: 0 });
+            var idem2 = actor_idem_new(4096);
+            check actor_idem_snapshot_decode(snap, idem2) is Ok(_);
+            let h2 = actor_host_spawn(dir2, idem2, slot, false);
+            var b3 = bytes_with_cap(8);
+            bytes_push_be(b3, 4, 1);
+            bytes_push_be(b3, 4, 1482184792);
+            let k3 = bd_sub(key, 0, bytes_len(key));
+            let r3 = mesh_ask(h2, 5, 5, k3, ik, b3);
+            match r3 {
+                Ok(pl) => { check bytes_get_be(pl, 4, 4) == 1094861636; },
+                Err(_) => { check false; },
+            }
+            let ex2 = actor_host_stop(h2);
+            check ex2 == 0;
+        },
+        Err(_) => { check false; },
+    }
+}
+
+test "ActorHost fences ask on expired LeaseGrant" {
+    while monotonic_ms() < 2 { yield(); }
+    let key = bytes_from_str("section/expired");
+    let slot = mesh_slot_for_key(key);
+    var dir = mesh_dir_new(1);
+    check mesh_dir_claim_local(dir, slot, LeaseGrant { epoch: 5, valid_until_ms: 1 });
+    let h = actor_host_spawn(dir, actor_idem_new(4096), slot, false);
+    var body = bytes_with_cap(8);
+    bytes_push_be(body, 4, 1);
+    bytes_push_be(body, 4, 42);
+    let kcp = bd_sub(key, 0, bytes_len(key));
+    let ik = bytes_new(0);
+    let res = mesh_ask(h, 5, 1, kcp, ik, body);
+    check res is Err(Fenced);
+    check actor_host_stop(h) == 0;
+}

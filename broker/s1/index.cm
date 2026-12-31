@@ -1,0 +1,352 @@
+// broker/s1/index.cm: Sparse per-partition offset index (1 entry per 64 KiB + dense tail
+// of >= 1,024 recent batches) and 16-entry leader-epoch cache inside a single Bytes slab.
+import std.data;
+import std.lease.lease;
+
+static IX_HDR_BYTES: Int = 32;
+static IX_PART_BYTES: Int = 64;
+static IX_EPOCH_CAP: Int = 16;
+static IX_EPOCH_BYTES: Int = 256;
+static IX_BLK_HDR: Int = 16;
+static IX_ENT_BYTES: Int = 32;
+static IX_BLK_CAP: Int = 64;
+static IX_BLK_BYTES: Int = 2064;
+static IX_SPARSE_STRIDE: Int = 65536;
+static IX_MAX_TAIL_BLKS: Int = 17;
+
+struct IxEntry {
+    base: Int,
+    seg: Int,
+    pos: Int,
+    epoch: Int,
+    blen: Int,
+}
+
+struct IxLoc {
+    found: Bool,
+    seg_seq: Int,
+    wal_pos: Int,
+    base_offset: Int,
+    exact: Bool,
+}
+
+fn _ix_i32(b: borrow Bytes, off: Int): Int { widen(bytes_get_i32(b, off)) }
+fn _ix_i64(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _ix_pm(ix: borrow Bytes, pid: Int): Int { IX_HDR_BYTES + pid * IX_PART_BYTES }
+fn _ix_ep_off(ix: borrow Bytes, pid: Int): Int { _ix_i64(ix, 8) + pid * IX_EPOCH_BYTES }
+fn _ix_blk_off(ix: borrow Bytes, blk: Int): Int { _ix_i64(ix, 16) + blk * IX_BLK_BYTES }
+
+pub fn ix_new(num_parts: Int): Bytes {
+    let n = if num_parts < 0 { 0 } else { num_parts };
+    let ep_off = IX_HDR_BYTES + n * IX_PART_BYTES;
+    let blks_off = ep_off + n * IX_EPOCH_BYTES;
+    var ix = bytes_new(blks_off);
+    bytes_put_be(ix, 0, 8, n);
+    bytes_put_be(ix, 8, 8, ep_off);
+    bytes_put_be(ix, 16, 8, blks_off);
+    bytes_put_be(ix, 24, 8, 0);
+    var pid = 0;
+    while pid < n {
+        let m = IX_HDR_BYTES + pid * IX_PART_BYTES;
+        bytes_put_be(ix, m + 32, 4, -1);
+        bytes_put_be(ix, m + 36, 4, -1);
+        bytes_put_be(ix, m + 44, 4, -1);
+        bytes_put_be(ix, m + 48, 4, -1);
+        pid = pid + 1;
+    }
+    ix
+}
+
+pub fn ix_num_parts(ix: borrow Bytes): Int { _ix_i64(ix, 0) }
+pub fn ix_next(ix: borrow Bytes, pid: Int): Int { _ix_i64(ix, _ix_pm(ix, pid)) }
+pub fn ix_hw(ix: borrow Bytes, pid: Int): Int { _ix_i64(ix, _ix_pm(ix, pid) + 8) }
+pub fn ix_sparse_count(ix: borrow Bytes, pid: Int): Int { _ix_i64(ix, _ix_pm(ix, pid) + 24) }
+pub fn ix_tail_count(ix: borrow Bytes, pid: Int): Int { _ix_i32(ix, _ix_pm(ix, pid) + 40) }
+pub fn ix_epoch_count(ix: borrow Bytes, pid: Int): Int { _ix_i32(ix, _ix_pm(ix, pid) + 56) }
+
+pub fn ix_set_next(ix: var Bytes, pid: Int, v: Int) {
+    let m = _ix_pm(ix, pid);
+    bytes_put_be(ix, m, 8, v);
+}
+pub fn ix_set_hw(ix: var Bytes, pid: Int, v: Int) {
+    let m = _ix_pm(ix, pid);
+    bytes_put_be(ix, m + 8, 8, v);
+}
+
+pub fn ix_epoch_at(ix: borrow Bytes, pid: Int, idx: Int): Int {
+    _ix_i32(ix, _ix_ep_off(ix, pid) + idx * 16)
+}
+
+pub fn ix_epoch_start_at(ix: borrow Bytes, pid: Int, idx: Int): Int {
+    _ix_i64(ix, _ix_ep_off(ix, pid) + idx * 16 + 8)
+}
+
+pub fn ix_epoch_push(ix: var Bytes, pid: Int, epoch: Int, start_offset: Int) {
+    let m = _ix_pm(ix, pid);
+    let cnt = _ix_i32(ix, m + 56);
+    let base = _ix_ep_off(ix, pid);
+    if cnt == 0 || _ix_i32(ix, base + (cnt - 1) * 16) < epoch {
+        if cnt < IX_EPOCH_CAP {
+            bytes_put_be(ix, base + cnt * 16, 4, epoch);
+            bytes_put_be(ix, base + cnt * 16 + 8, 8, start_offset);
+            bytes_put_be(ix, m + 56, 4, cnt + 1);
+        } else {
+            var i = 0;
+            while i < IX_EPOCH_CAP - 1 {
+                let src = base + (i + 1) * 16;
+                let e_val = _ix_i32(ix, src);
+                let s_val = _ix_i64(ix, src + 8);
+                bytes_put_be(ix, base + i * 16, 4, e_val);
+                bytes_put_be(ix, base + i * 16 + 8, 8, s_val);
+                i = i + 1;
+            }
+            bytes_put_be(ix, base + 15 * 16, 4, epoch);
+            bytes_put_be(ix, base + 15 * 16 + 8, 8, start_offset);
+        }
+    }
+}
+
+fn _ix_alloc_blk(ix: var Bytes): Int {
+    let idx = _ix_i64(ix, 24);
+    let z = bytes_new(IX_BLK_BYTES);
+    bytes_push_copy(ix, z, 0, IX_BLK_BYTES);
+    let off = _ix_blk_off(ix, idx);
+    bytes_put_be(ix, off, 4, -1);
+    bytes_put_be(ix, off + 4, 4, 0);
+    bytes_put_be(ix, 24, 8, idx + 1);
+    idx
+}
+
+fn _ix_write_ent(ix: var Bytes, blk: Int, slot: Int, e: IxEntry) {
+    let off = _ix_blk_off(ix, blk) + IX_BLK_HDR + slot * IX_ENT_BYTES;
+    bytes_put_be(ix, off, 8, e.base);
+    bytes_put_be(ix, off + 8, 8, e.seg);
+    bytes_put_be(ix, off + 16, 8, e.pos);
+    bytes_put_be(ix, off + 24, 4, e.epoch);
+    bytes_put_be(ix, off + 28, 4, e.blen);
+}
+
+fn _ix_read_ent(ix: borrow Bytes, blk: Int, slot: Int): IxEntry {
+    let off = _ix_blk_off(ix, blk) + IX_BLK_HDR + slot * IX_ENT_BYTES;
+    IxEntry {
+        base: _ix_i64(ix, off),
+        seg: _ix_i64(ix, off + 8),
+        pos: _ix_i64(ix, off + 16),
+        epoch: _ix_i32(ix, off + 24),
+        blen: _ix_i32(ix, off + 28),
+    }
+}
+
+fn _ix_append_sparse(ix: var Bytes, pid: Int, e: IxEntry) {
+    let m = _ix_pm(ix, pid);
+    var tail = _ix_i32(ix, m + 36);
+    if tail < 0 {
+        let b = _ix_alloc_blk(ix);
+        bytes_put_be(ix, m + 32, 4, b);
+        bytes_put_be(ix, m + 36, 4, b);
+        tail = b;
+    }
+    var cnt = _ix_i32(ix, _ix_blk_off(ix, tail) + 4);
+    if cnt >= IX_BLK_CAP {
+        let nb = _ix_alloc_blk(ix);
+        let toff = _ix_blk_off(ix, tail);
+        bytes_put_be(ix, toff, 4, nb);
+        bytes_put_be(ix, m + 36, 4, nb);
+        tail = nb;
+        cnt = 0;
+    }
+    _ix_write_ent(ix, tail, cnt, e);
+    let toff2 = _ix_blk_off(ix, tail);
+    let nsc = _ix_i64(ix, m + 24) + 1;
+    bytes_put_be(ix, toff2 + 4, 4, cnt + 1);
+    bytes_put_be(ix, m + 24, 8, nsc);
+}
+
+fn _ix_rotate_tail_blk(ix: var Bytes, pid: Int, tail: Int): Int {
+    let m = _ix_pm(ix, pid);
+    let nb_cnt = _ix_i32(ix, m + 52);
+    var nb = -1;
+    if nb_cnt < IX_MAX_TAIL_BLKS {
+        nb = _ix_alloc_blk(ix);
+        bytes_put_be(ix, m + 52, 4, nb_cnt + 1);
+    } else {
+        let head = _ix_i32(ix, m + 44);
+        let hoff = _ix_blk_off(ix, head);
+        let next_head = _ix_i32(ix, hoff);
+        let dropped = _ix_i32(ix, hoff + 4);
+        let ntc = _ix_i32(ix, m + 40) - dropped;
+        bytes_put_be(ix, m + 44, 4, next_head);
+        bytes_put_be(ix, m + 40, 4, ntc);
+        bytes_put_be(ix, hoff, 4, -1);
+        bytes_put_be(ix, hoff + 4, 4, 0);
+        nb = head;
+    }
+    let toff = _ix_blk_off(ix, tail);
+    bytes_put_be(ix, toff, 4, nb);
+    bytes_put_be(ix, m + 48, 4, nb);
+    nb
+}
+
+fn _ix_append_tail(ix: var Bytes, pid: Int, e: IxEntry) {
+    let m = _ix_pm(ix, pid);
+    var tail = _ix_i32(ix, m + 48);
+    if tail < 0 {
+        let b = _ix_alloc_blk(ix);
+        bytes_put_be(ix, m + 44, 4, b);
+        bytes_put_be(ix, m + 48, 4, b);
+        bytes_put_be(ix, m + 52, 4, 1);
+        tail = b;
+    }
+    var cnt = _ix_i32(ix, _ix_blk_off(ix, tail) + 4);
+    if cnt >= IX_BLK_CAP {
+        tail = _ix_rotate_tail_blk(ix, pid, tail);
+        cnt = 0;
+    }
+    _ix_write_ent(ix, tail, cnt, e);
+    let toff2 = _ix_blk_off(ix, tail);
+    let ntc = _ix_i32(ix, m + 40) + 1;
+    bytes_put_be(ix, toff2 + 4, 4, cnt + 1);
+    bytes_put_be(ix, m + 40, 4, ntc);
+}
+
+pub fn ix_record_batch(ix: var Bytes, pid: Int, e: IxEntry, rec_bytes: Int, batch_count: Int) {
+    ix_epoch_push(ix, pid, e.epoch, e.base);
+    let m = _ix_pm(ix, pid);
+    let sc = _ix_i64(ix, m + 24);
+    let since = _ix_i64(ix, m + 16);
+    if sc == 0 || since >= IX_SPARSE_STRIDE {
+        _ix_append_sparse(ix, pid, e);
+        bytes_put_be(ix, m + 16, 8, rec_bytes);
+    } else {
+        bytes_put_be(ix, m + 16, 8, since + rec_bytes);
+    }
+    _ix_append_tail(ix, pid, e);
+    bytes_put_be(ix, m, 8, e.base + batch_count);
+}
+
+pub fn ix_record_sparse(ix: var Bytes, pid: Int, e: IxEntry) {
+    _ix_append_sparse(ix, pid, e);
+}
+
+fn _ix_bsearch_blk(ix: borrow Bytes, blk: Int, off: Int, exact: Bool): IxLoc {
+    let cnt = _ix_i32(ix, _ix_blk_off(ix, blk) + 4);
+    if cnt <= 0 {
+        return IxLoc { found: false, seg_seq: 0, wal_pos: 0, base_offset: -1, exact: false };
+    }
+    var lo = 0;
+    var hi = cnt - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let ent = _ix_read_ent(ix, blk, mid);
+        if off >= ent.base {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let best = _ix_read_ent(ix, blk, lo);
+    if off < best.base {
+        return IxLoc { found: false, seg_seq: 0, wal_pos: 0, base_offset: -1, exact: false };
+    }
+    IxLoc { found: true, seg_seq: best.seg, wal_pos: best.pos, base_offset: best.base, exact: exact }
+}
+
+fn _ix_seek_chain(ix: borrow Bytes, head_blk: Int, off: Int, exact: Bool): IxLoc {
+    if head_blk < 0 {
+        return IxLoc { found: false, seg_seq: 0, wal_pos: 0, base_offset: -1, exact: false };
+    }
+    let first = _ix_read_ent(ix, head_blk, 0);
+    if off < first.base {
+        return IxLoc { found: false, seg_seq: 0, wal_pos: 0, base_offset: -1, exact: false };
+    }
+    var cur = head_blk;
+    var nxt = _ix_i32(ix, _ix_blk_off(ix, cur));
+    while nxt >= 0 {
+        let ne = _ix_read_ent(ix, nxt, 0);
+        if off < ne.base {
+            return _ix_bsearch_blk(ix, cur, off, exact);
+        }
+        cur = nxt;
+        nxt = _ix_i32(ix, _ix_blk_off(ix, cur));
+    }
+    _ix_bsearch_blk(ix, cur, off, exact)
+}
+
+pub fn ix_seek(ix: borrow Bytes, pid: Int, off: Int): IxLoc {
+    let n = ix_num_parts(ix);
+    if pid < 0 || pid >= n || off < 0 || off >= ix_next(ix, pid) {
+        return IxLoc { found: false, seg_seq: 0, wal_pos: 0, base_offset: -1, exact: false };
+    }
+    let m = _ix_pm(ix, pid);
+    let t_head = _ix_i32(ix, m + 44);
+    let t_res = _ix_seek_chain(ix, t_head, off, true);
+    if t_res.found {
+        return t_res;
+    }
+    let s_head = _ix_i32(ix, m + 32);
+    _ix_seek_chain(ix, s_head, off, false)
+}
+
+pub fn ix_export_sparse(ix: borrow Bytes, pid: Int, out: var Bytes) {
+    let m = _ix_pm(ix, pid);
+    let sc = _ix_i64(ix, m + 24);
+    bytes_push_be(out, 4, sc);
+    var cur = _ix_i32(ix, m + 32);
+    while cur >= 0 {
+        let cnt = _ix_i32(ix, _ix_blk_off(ix, cur) + 4);
+        var i = 0;
+        while i < cnt {
+            let e = _ix_read_ent(ix, cur, i);
+            bytes_push_be(out, 8, e.base);
+            bytes_push_be(out, 8, e.seg);
+            bytes_push_be(out, 8, e.pos);
+            bytes_push_be(out, 4, e.epoch);
+            bytes_push_be(out, 4, e.blen);
+            i = i + 1;
+        }
+        cur = _ix_i32(ix, _ix_blk_off(ix, cur));
+    }
+}
+
+// ---------- module unit tests (dual engine: interp + c) ----------
+
+test "sparse index 64 KiB stride and dense tail > 1024 ring across 500 partitions" {
+    var ix = ix_new(500);
+    check ix_num_parts(ix) == 500;
+
+    // Record 1,200 batches of 1,000 bytes each on partition 499 -> tail rotates, sparse has ~19 entries
+    var i = 0;
+    while i < 1200 {
+        let e = IxEntry { base: i * 2, seg: i / 500, pos: i * 1000, epoch: i / 400, blen: 968 };
+        ix_record_batch(ix, 499, e, 1000, 2);
+        i = i + 1;
+    }
+    ix_set_hw(ix, 499, 2400);
+    check ix_next(ix, 499) == 2400;
+    check ix_hw(ix, 499) == 2400;
+    check ix_tail_count(ix, 499) >= 1024;
+    check ix_sparse_count(ix, 499) >= 18;
+    check ix_epoch_count(ix, 499) == 3;
+    check ix_epoch_at(ix, 499, 2) == 2;
+    check ix_epoch_start_at(ix, 499, 2) == 1600;
+
+    // Seek in dense tail -> exact batch
+    let l1 = ix_seek(ix, 499, 2101);
+    check l1.found && l1.exact && l1.base_offset == 2100 && l1.wal_pos == 1050000;
+    // Seek older offset -> sparse entry
+    let l0 = ix_seek(ix, 499, 5);
+    check l0.found && !l0.exact && l0.base_offset <= 5;
+    // Out of range -> not found
+    let l2 = ix_seek(ix, 499, 2400);
+    check !l2.found;
+
+    // Leader-epoch cache caps at 16 most recent epochs
+    var ep = 10;
+    while ep < 30 {
+        ix_epoch_push(ix, 0, ep, ep * 100);
+        ep = ep + 1;
+    }
+    check ix_epoch_count(ix, 0) == 16;
+    check ix_epoch_at(ix, 0, 0) == 14;
+    check ix_epoch_at(ix, 0, 15) == 29;
+}

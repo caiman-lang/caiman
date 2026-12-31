@@ -1,0 +1,510 @@
+// std/mlnn_batch/minibatch_standin.cm: Bit-exact pure-Caiman stand-in kernels for [foreign.MlnnBatchSimd].
+import std.num;
+import std.mlnn.layers;
+
+static SI_SLAB_THETA: Int = 128;
+static SI_SLAB_GRAD: Int = 188736;
+static SI_SLAB_M: Int = 377344;
+static SI_SLAB_V: Int = 565952;
+static SI_SLAB_TOKS: Int = 943168;
+static SI_SLAB_FNV: Int = 1019968;
+static SI_SLAB_SCRATCH: Int = 1118272;
+static SI_TOK_SLOT: Int = 400;
+
+unique type _SiActs {
+    tok_ids: Vec[Int], tok_lens: Vec[Int], argmax_p: Vec[Int],
+    cnn_pre: Vec[Float], tok_emb: Vec[Float], ln1_out: Vec[Float], ln1_inv: Vec[Float],
+    qkv: Vec[Float], attn_p: Vec[Float], attn_out: Vec[Float], res1: Vec[Float],
+    ln2_out: Vec[Float], ln2_inv: Vec[Float], ffn_pre: Vec[Float], ffn_hid: Vec[Float],
+    res2: Vec[Float], pool_p: Vec[Float], raw_emb: Vec[Float], out_emb: Vec[Float],
+    norm: Float, n_tok: Int,
+}
+unique type _SiBatch { vn_all: Vec[Float], out_embs: Vec[Float], norm_u: Vec[Float], d_emb: Vec[Float] }
+
+fn _si_rd(b: borrow Bytes, off: Int): Float { float_from_bits(widen(bytes_get_i64(b, off))) }
+fn _si_wr(b: var Bytes, off: Int, x: Float) { bytes_put_be(b, off, 8, float_bits(x)); }
+fn _si_fin(x: Float): Bool { x - x == 0.0 }
+fn _si_vfin(v: borrow Vec[Float]): Bool {
+    var i = 0; while i < vec_len(v) { if !_si_fin(v[i]) { return false; } i = i + 1; } true
+}
+fn _si_acts_new(): _SiActs {
+    _SiActs {
+        tok_ids: vec_fill(384, 0), tok_lens: vec_fill(12, 0), argmax_p: vec_fill(768, 0),
+        cnn_pre: vec_fill(768, 0.0), tok_emb: vec_fill(768, 0.0), ln1_out: vec_fill(768, 0.0), ln1_inv: vec_fill(12, 0.0),
+        qkv: vec_fill(2304, 0.0), attn_p: vec_fill(576, 0.0), attn_out: vec_fill(768, 0.0), res1: vec_fill(768, 0.0),
+        ln2_out: vec_fill(768, 0.0), ln2_inv: vec_fill(12, 0.0), ffn_pre: vec_fill(384, 0.0), ffn_hid: vec_fill(384, 0.0),
+        res2: vec_fill(768, 0.0), pool_p: vec_fill(12, 0.0), raw_emb: vec_fill(64, 0.0), out_emb: vec_fill(64, 0.0),
+        norm: 1.0, n_tok: 0,
+    }
+}
+
+/// Pure-Caiman bit-exact stand-in for `cm_mb_gemm_f64_simd`.
+pub fn mb_si_gemm(slab: var Bytes, a_off: Int, b_off: Int, c_off: Int, m: Int, n_k_packed: Int): Int {
+    if a_off < 0 || b_off < 0 || c_off < 0 || m < 0 { return -1; }
+    let n = (n_k_packed >> 32) & 4294967295; let k = n_k_packed & 4294967295;
+    if m > 4096 || n < 0 || n > 4096 || k < 0 || k > 4096 { return -1; }
+    let sl = bytes_len(slab); let na = m * k * 8; let nb = k * n * 8; let nc = m * n * 8;
+    if a_off > sl || na > sl - a_off || b_off > sl || nb > sl - b_off || c_off > sl || nc > sl - c_off { return -2; }
+    if nc > 0 && ((na > 0 && c_off < a_off + na && a_off < c_off + nc) || (nb > 0 && c_off < b_off + nb && b_off < c_off + nc)) { return -3; }
+    var i = 0;
+    while i < m {
+        var j = 0;
+        while j < n {
+            var acc = 0.0; var p = 0;
+            while p < k { acc = acc + _si_rd(slab, a_off + (i * k + p) * 8) * _si_rd(slab, b_off + (p * n + j) * 8); p = p + 1; }
+            _si_wr(slab, c_off + (i * n + j) * 8, acc); j = j + 1;
+        }
+        i = i + 1;
+    }
+    m * n
+}
+
+/// Pure-Caiman bit-exact stand-in for `cm_mb_tokenize_into_slab`.
+pub fn mb_si_tokenize(s: borrow Str, slab: var Bytes, slot_off: Int): Int {
+    if slot_off < 0 { return -1; }
+    if slot_off > bytes_len(slab) || SI_TOK_SLOT > bytes_len(slab) - slot_off { return -2; }
+    var z = 0; while z < SI_TOK_SLOT { bytes_put_be(slab, slot_off + z, 8, 0); z = z + 8; }
+    let b = bytes_from_str(s); let n = bytes_len(b); var nt = 0; var i = 0;
+    while i < n && nt < 12 {
+        while i < n { let c = widen(bytes_get(b, i)); if c != 32 && c != 9 && c != 10 && c != 13 { break; } i = i + 1; }
+        if i >= n { break; }
+        var len = 0; let base = slot_off + 16 + nt * 32;
+        while i < n {
+            let rc = widen(bytes_get(b, i)); if rc == 32 || rc == 9 || rc == 10 || rc == 13 { break; }
+            if len < 32 {
+                let fc = if rc >= 97 && rc <= 122 { rc - 32 } else { rc };
+                bytes_put_be(slab, base + len, 1, (fc ^ (fc >> 6)) & 63); len = len + 1;
+            }
+            i = i + 1;
+        }
+        bytes_put_be(slab, slot_off + 1 + nt, 1, len); nt = nt + 1;
+    }
+    bytes_put_be(slab, slot_off, 1, nt); nt
+}
+
+fn _si_adamw_chk(slab: borrow Bytes, n: Int, th_off: Int, g_off: Int, m_off: Int, v_off: Int): Int {
+    var i = 0;
+    while i < n {
+        let ti = _si_rd(slab, th_off + i * 8); let gi = _si_rd(slab, g_off + i * 8);
+        let mi = _si_rd(slab, m_off + i * 8); let vi = _si_rd(slab, v_off + i * 8);
+        if !_si_fin(ti) || !_si_fin(gi) || !_si_fin(mi) || !_si_fin(vi) { return -4; }
+        if vi < 0.0 { return -1; }
+        i = i + 1;
+    }
+    0
+}
+
+fn _si_adamw_core(slab: var Bytes, n: Int, th_off: Int, g_off: Int, mv_off: Int, hp_off: Int): Int {
+    let lr = _si_rd(slab, hp_off); let wd = _si_rd(slab, hp_off + 8); let clip = _si_rd(slab, hp_off + 16);
+    let bc1 = _si_rd(slab, hp_off + 24); let bc2 = _si_rd(slab, hp_off + 32);
+    if !_si_fin(lr) || !_si_fin(wd) || !_si_fin(clip) || !_si_fin(bc1) || !_si_fin(bc2) { return -4; }
+    if lr < 0.0 || wd < 0.0 || clip < 0.0 || bc1 <= 0.0 || bc2 <= 0.0 { return -1; }
+    let decay = 1.0 - lr * wd; if !_si_fin(decay) { return -4; }
+    let m_off = (mv_off >> 32) & 4294967295; let v_off = mv_off & 4294967295;
+    let chk = _si_adamw_chk(slab, n, th_off, g_off, m_off, v_off); if chk != 0 { return chk; }
+    var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0; var i = 0;
+    while i + 4 <= n {
+        let g0 = _si_rd(slab, g_off + i * 8); let g1 = _si_rd(slab, g_off + (i + 1) * 8);
+        let g2 = _si_rd(slab, g_off + (i + 2) * 8); let g3 = _si_rd(slab, g_off + (i + 3) * 8);
+        a0 = a0 + g0 * g0; a1 = a1 + g1 * g1; a2 = a2 + g2 * g2; a3 = a3 + g3 * g3; i = i + 4;
+    }
+    while i < n { let gi = _si_rd(slab, g_off + i * 8); a0 = a0 + gi * gi; i = i + 1; }
+    let gn2 = (a0 + a1) + (a2 + a3); if !_si_fin(gn2) { return -4; }
+    let gn = sqrt(gn2); let sc = if gn > clip && clip > 0.0 { clip / gn } else { 1.0 };
+    var nth = vec_fill(n, 0.0); var nm = vec_fill(n, 0.0); var nv = vec_fill(n, 0.0);
+    i = 0;
+    while i < n {
+        let gi = _si_rd(slab, g_off + i * 8) * sc;
+        let mi = 0.9 * _si_rd(slab, m_off + i * 8) + 0.1 * gi;
+        let vi = 0.999 * _si_rd(slab, v_off + i * 8) + (0.001 * gi) * gi;
+        let th_i = _si_rd(slab, th_off + i * 8) * decay - (lr * (mi / bc1)) / (sqrt(vi / bc2) + 1e-8);
+        if !_si_fin(mi) || !_si_fin(vi) || !_si_fin(th_i) { return -4; }
+        nm[i] = mi; nv[i] = vi; nth[i] = th_i; i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        _si_wr(slab, m_off + i * 8, nm[i]); _si_wr(slab, v_off + i * 8, nv[i]); _si_wr(slab, th_off + i * 8, nth[i]);
+        i = i + 1;
+    }
+    0
+}
+
+/// Pure-Caiman bit-exact stand-in for `cm_mb_adamw_step_slab`.
+pub fn mb_si_adamw(slab: var Bytes, n: Int, data_off: Int, hp_off: Int): Int {
+    if n < 1 || n > 1048576 || data_off < 0 || hp_off < 0 { return -1; }
+    let sl = bytes_len(slab); let vb = n * 8;
+    if hp_off > sl || 40 > sl - hp_off || data_off > sl || vb * 4 > sl - data_off { return -2; }
+    _si_adamw_core(slab, n, data_off, data_off + vb, ((data_off + vb * 2) << 32) | (data_off + vb * 3), hp_off)
+}
+
+fn _si_load_slot(slab: borrow Bytes, s: Int, acts: var _SiActs): Int {
+    let so = SI_SLAB_TOKS + s * SI_TOK_SLOT; let nt = widen(bytes_get(slab, so));
+    if nt < 1 || nt > 12 { return -3; }
+    var t = 0;
+    while t < nt {
+        let tl = widen(bytes_get(slab, so + 1 + t)); if tl < 1 || tl > 32 { return -3; }
+        acts.tok_lens[t] = tl; var p = 0;
+        while p < tl {
+            let cid = widen(bytes_get(slab, so + 16 + t * 32 + p)); if cid >= 64 { return -1; }
+            acts.tok_ids[t * 32 + p] = cid; p = p + 1;
+        }
+        t = t + 1;
+    }
+    acts.n_tok = nt; 0
+}
+
+fn _si_cnn_acc(th: borrow Vec[Float], acts: borrow _SiActs, t: Int, f: Int, k: Int, p: Int): Float {
+    let wo = if k == 3 { 512 } else if k == 4 { 1040 } else { 1712 };
+    let co = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };
+    let tl = acts.tok_lens[t]; var acc = th[2552 + co + f]; var tap = 0;
+    while tap < k {
+        if p + tap < tl {
+            let cid = acts.tok_ids[t * 32 + p + tap]; var d = 0;
+            while d < 8 { acc = acc + th[wo + (f * k + tap) * 8 + d] * th[cid * 8 + d]; d = d + 1; }
+        }
+        tap = tap + 1;
+    }
+    acc
+}
+
+fn _si_cnn_bank(th: borrow Vec[Float], t: Int, k: Int, acts: var _SiActs) {
+    let nf = if k == 3 { 22 } else { 21 }; let co = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };
+    let tl = acts.tok_lens[t]; let span = if tl >= k { tl - k + 1 } else { 1 }; var f = 0;
+    while f < nf {
+        var best = -1e30; var bp = 0; var p = 0;
+        while p < span { let acc = _si_cnn_acc(th, acts, t, f, k, p); if acc > best { best = acc; bp = p; } p = p + 1; }
+        acts.argmax_p[t * 64 + co + f] = bp; acts.cnn_pre[t * 64 + co + f] = best; acts.tok_emb[t * 64 + co + f] = mlnn_gelu(best); f = f + 1;
+    }
+}
+
+fn _si_ln_fwd(th: borrow Vec[Float], which: Int, nt: Int, acts: var _SiActs) {
+    let go = if which == 1 { 2616 } else { 19128 }; var t = 0;
+    while t < nt {
+        let base = t * 64; var mu = 0.0; var d = 0;
+        while d < 64 { mu = mu + (if which == 1 { acts.tok_emb[base + d] } else { acts.res1[base + d] }); d = d + 1; }
+        mu = mu / 64.0; var vs = 0.0; d = 0;
+        while d < 64 { let x = if which == 1 { acts.tok_emb[base + d] } else { acts.res1[base + d] }; let df = x - mu; vs = vs + df * df; d = d + 1; }
+        let inv = 1.0 / sqrt(vs / 64.0 + 1e-5); if which == 1 { acts.ln1_inv[t] = inv; } else { acts.ln2_inv[t] = inv; }
+        d = 0;
+        while d < 64 {
+            let x = if which == 1 { acts.tok_emb[base + d] } else { acts.res1[base + d] };
+            let y = ((x - mu) * inv) * th[go + d] + th[go + 64 + d];
+            if which == 1 { acts.ln1_out[base + d] = y; } else { acts.ln2_out[base + d] = y; } d = d + 1;
+        }
+        t = t + 1;
+    }
+}
+
+fn _si_attn_h(nt: Int, h: Int, acts: var _SiActs) {
+    let ho = h * 16; var qi = 0;
+    while qi < nt {
+        let ab = h * 144 + qi * 12; var mx = -1e30; var kj = 0;
+        while kj < nt {
+            var dot = 0.0; var d = 0; while d < 16 { dot = dot + acts.qkv[qi * 192 + ho + d] * acts.qkv[kj * 192 + 64 + ho + d]; d = d + 1; }
+            let sc = dot * 0.25; acts.attn_p[ab + kj] = sc; if sc > mx { mx = sc; } kj = kj + 1;
+        }
+        var den = 0.0; kj = 0; while kj < nt { let e = num_exp(acts.attn_p[ab + kj] - mx); acts.attn_p[ab + kj] = e; den = den + e; kj = kj + 1; }
+        kj = 0; while kj < nt { acts.attn_p[ab + kj] = acts.attn_p[ab + kj] / den; kj = kj + 1; }
+        var d = 0;
+        while d < 16 {
+            var sm = 0.0; kj = 0; while kj < nt { sm = sm + acts.attn_p[ab + kj] * acts.qkv[kj * 192 + 128 + ho + d]; kj = kj + 1; }
+            acts.attn_out[qi * 64 + ho + d] = sm; d = d + 1;
+        }
+        qi = qi + 1;
+    }
+}
+
+fn _si_qkv_wo_fwd(th: borrow Vec[Float], nt: Int, acts: var _SiActs) {
+    var t = 0;
+    while t < nt {
+        var r = 0;
+        while r < 64 {
+            var sq = 0.0; var sk = 0.0; var sv = 0.0; var c = 0;
+            while c < 64 { let x = acts.ln1_out[t * 64 + c]; sq = sq + th[2744 + r * 64 + c] * x; sk = sk + th[6840 + r * 64 + c] * x; sv = sv + th[10936 + r * 64 + c] * x; c = c + 1; }
+            acts.qkv[t * 192 + r] = sq; acts.qkv[t * 192 + 64 + r] = sk; acts.qkv[t * 192 + 128 + r] = sv; r = r + 1;
+        }
+        t = t + 1;
+    }
+    var h = 0; while h < 4 { _si_attn_h(nt, h, acts); h = h + 1; }
+    t = 0;
+    while t < nt {
+        var r = 0;
+        while r < 64 {
+            var sm = 0.0; var c = 0; while c < 64 { sm = sm + th[15032 + r * 64 + c] * acts.attn_out[t * 64 + c]; c = c + 1; }
+            acts.res1[t * 64 + r] = sm + acts.tok_emb[t * 64 + r]; r = r + 1;
+        }
+        t = t + 1;
+    }
+}
+
+fn _si_enc_fwd(th: borrow Vec[Float], acts: var _SiActs) {
+    let nt = acts.n_tok; var t = 0;
+    while t < nt { _si_cnn_bank(th, t, 3, acts); _si_cnn_bank(th, t, 4, acts); _si_cnn_bank(th, t, 5, acts); t = t + 1; }
+    _si_ln_fwd(th, 1, nt, acts); _si_qkv_wo_fwd(th, nt, acts); _si_ln_fwd(th, 2, nt, acts);
+    var mx = -1e30; t = 0;
+    while t < nt {
+        var r = 0;
+        while r < 32 {
+            var sm = th[21304 + r]; var c = 0; while c < 64 { sm = sm + th[19256 + r * 64 + c] * acts.ln2_out[t * 64 + c]; c = c + 1; }
+            acts.ffn_pre[t * 32 + r] = sm; acts.ffn_hid[t * 32 + r] = mlnn_gelu(sm); r = r + 1;
+        }
+        var pl = 0.0; r = 0;
+        while r < 64 {
+            var sm = th[23384 + r]; var c = 0; while c < 32 { sm = sm + th[21336 + r * 32 + c] * acts.ffn_hid[t * 32 + c]; c = c + 1; }
+            let rv = acts.res1[t * 64 + r] + sm; acts.res2[t * 64 + r] = rv; pl = pl + rv * th[23448 + r]; r = r + 1;
+        }
+        acts.pool_p[t] = pl; if pl > mx { mx = pl; } t = t + 1;
+    }
+    var den = 0.0; t = 0; while t < nt { let e = num_exp(acts.pool_p[t] - mx); acts.pool_p[t] = e; den = den + e; t = t + 1; }
+    t = 0; while t < nt { acts.pool_p[t] = acts.pool_p[t] / den; t = t + 1; }
+    var d = 0; var n2 = 1e-12;
+    while d < 64 { var acc = 0.0; t = 0; while t < nt { acc = acc + acts.pool_p[t] * acts.res2[t * 64 + d]; t = t + 1; } acts.raw_emb[d] = acc; n2 = n2 + acc * acc; d = d + 1; }
+    acts.norm = sqrt(n2); d = 0; while d < 64 { acts.out_emb[d] = acts.raw_emb[d] / acts.norm; d = d + 1; }
+}
+
+fn _si_ln_bwd(d_out: borrow Vec[Float], x: borrow Vec[Float], inv: borrow Vec[Float], nt_go: Int, th: borrow Vec[Float], grad: var Vec[Float]): Vec[Float] {
+    let nt = (nt_go >> 32) & 4294967295; let go = nt_go & 4294967295; var d_x = vec_fill(768, 0.0); var t = 0;
+    while t < nt {
+        let b = t * 64; var mu = 0.0; var d = 0; while d < 64 { mu = mu + x[b + d]; d = d + 1; } mu = mu / 64.0;
+        var s1 = 0.0; var s2 = 0.0; d = 0;
+        while d < 64 {
+            let xh = (x[b + d] - mu) * inv[t]; let dy = d_out[b + d];
+            grad[go + d] = grad[go + d] + dy * xh; grad[go + 64 + d] = grad[go + 64 + d] + dy;
+            let dxh = dy * th[go + d]; s1 = s1 + dxh; s2 = s2 + dxh * xh; d = d + 1;
+        }
+        d = 0; while d < 64 { let xh = (x[b + d] - mu) * inv[t]; d_x[b + d] = (inv[t] / 64.0) * (64.0 * d_out[b + d] * th[go + d] - s1 - xh * s2); d = d + 1; }
+        t = t + 1;
+    }
+    d_x
+}
+
+fn _si_bwd_pool_ffn(th: borrow Vec[Float], acts: borrow _SiActs, d_out: borrow Vec[Float], grad: var Vec[Float]): Vec[Float] {
+    let nt = acts.n_tok; var dot = 0.0; var d = 0; while d < 64 { dot = dot + d_out[d] * acts.out_emb[d]; d = d + 1; }
+    var d_r2 = vec_fill(768, 0.0); var d_p = vec_fill(12, 0.0); var sdp = 0.0; var t = 0;
+    while t < nt {
+        var s = 0.0; d = 0;
+        while d < 64 { let dr = (d_out[d] - dot * acts.out_emb[d]) / acts.norm; d_r2[t * 64 + d] = acts.pool_p[t] * dr; s = s + dr * acts.res2[t * 64 + d]; d = d + 1; }
+        d_p[t] = s; sdp = sdp + acts.pool_p[t] * s; t = t + 1;
+    }
+    t = 0; while t < nt {
+        let dl = acts.pool_p[t] * (d_p[t] - sdp); d = 0;
+        while d < 64 { grad[23448 + d] = grad[23448 + d] + dl * acts.res2[t * 64 + d]; d_r2[t * 64 + d] = d_r2[t * 64 + d] + dl * th[23448 + d]; d = d + 1; }
+        t = t + 1;
+    }
+    var d_ln2 = vec_fill(768, 0.0); t = 0;
+    while t < nt {
+        var dh = vec_fill(32, 0.0); var r = 0;
+        while r < 64 {
+            let dr = d_r2[t * 64 + r]; grad[23384 + r] = grad[23384 + r] + dr; var c = 0;
+            while c < 32 { grad[21336 + r * 32 + c] = grad[21336 + r * 32 + c] + dr * acts.ffn_hid[t * 32 + c]; dh[c] = dh[c] + dr * th[21336 + r * 32 + c]; c = c + 1; }
+            r = r + 1;
+        }
+        r = 0; while r < 32 {
+            let dg = dh[r] * mlnn_gelu_grad(acts.ffn_pre[t * 32 + r]); grad[21304 + r] = grad[21304 + r] + dg; var c = 0;
+            while c < 64 { grad[19256 + r * 64 + c] = grad[19256 + r * 64 + c] + dg * acts.ln2_out[t * 64 + c]; d_ln2[t * 64 + c] = d_ln2[t * 64 + c] + dg * th[19256 + r * 64 + c]; c = c + 1; }
+            r = r + 1;
+        }
+        t = t + 1;
+    }
+    let d_r1 = _si_ln_bwd(d_ln2, acts.res1, acts.ln2_inv, (nt << 32) | 19128, th, grad);
+    var out = vec_fill(768, 0.0); var i = 0; while i < nt * 64 { out[i] = d_r2[i] + d_r1[i]; i = i + 1; } out
+}
+
+fn _si_bwd_attn_h(acts: borrow _SiActs, h: Int, d_attn: borrow Vec[Float], d_qkv: var Vec[Float]) {
+    let nt = acts.n_tok; let ho = h * 16; var qi = 0;
+    while qi < nt {
+        let ab = h * 144 + qi * 12; var sda = 0.0; var dar = vec_fill(12, 0.0); var kj = 0;
+        while kj < nt {
+            var da = 0.0; var d = 0;
+            while d < 16 { let g = d_attn[qi * 64 + ho + d]; da = da + g * acts.qkv[kj * 192 + 128 + ho + d]; d_qkv[kj * 192 + 128 + ho + d] = d_qkv[kj * 192 + 128 + ho + d] + acts.attn_p[ab + kj] * g; d = d + 1; }
+            dar[kj] = da; sda = sda + acts.attn_p[ab + kj] * da; kj = kj + 1;
+        }
+        kj = 0; while kj < nt {
+            let ds = acts.attn_p[ab + kj] * (dar[kj] - sda) * 0.25; var d = 0;
+            while d < 16 { d_qkv[qi * 192 + ho + d] = d_qkv[qi * 192 + ho + d] + ds * acts.qkv[kj * 192 + 64 + ho + d]; d_qkv[kj * 192 + 64 + ho + d] = d_qkv[kj * 192 + 64 + ho + d] + ds * acts.qkv[qi * 192 + ho + d]; d = d + 1; }
+            kj = kj + 1;
+        }
+        qi = qi + 1;
+    }
+}
+
+fn _si_bwd_cnn_tap(th: borrow Vec[Float], cid: Int, w_idx: Int, g: Float, grad: var Vec[Float]) {
+    var d = 0; while d < 8 { grad[w_idx + d] = grad[w_idx + d] + g * th[cid * 8 + d]; grad[cid * 8 + d] = grad[cid * 8 + d] + g * th[w_idx + d]; d = d + 1; }
+}
+
+fn _si_bwd_cnn_k(th: borrow Vec[Float], acts: borrow _SiActs, d_tok: borrow Vec[Float], kk: Int, grad: var Vec[Float]) {
+    let nf = if kk == 3 { 22 } else { 21 }; let co = if kk == 3 { 0 } else if kk == 4 { 22 } else { 43 };
+    let wo = if kk == 3 { 512 } else if kk == 4 { 1040 } else { 1712 }; let nt = acts.n_tok; var t = 0;
+    while t < nt {
+        let tl = acts.tok_lens[t]; var f = 0;
+        while f < nf {
+            let g = d_tok[t * 64 + co + f] * mlnn_gelu_grad(acts.cnn_pre[t * 64 + co + f]); grad[2552 + co + f] = grad[2552 + co + f] + g;
+            let bp = acts.argmax_p[t * 64 + co + f]; var tap = 0;
+            while tap < kk { if bp + tap < tl { _si_bwd_cnn_tap(th, acts.tok_ids[t * 32 + bp + tap], wo + (f * kk + tap) * 8, g, grad); } tap = tap + 1; }
+            f = f + 1;
+        }
+        t = t + 1;
+    }
+}
+
+fn _si_enc_bwd(th: borrow Vec[Float], acts: borrow _SiActs, d_out: borrow Vec[Float], grad: var Vec[Float]) {
+    let d_r1 = _si_bwd_pool_ffn(th, acts, d_out, grad); let nt = acts.n_tok;
+    var d_tok = vec_fill(768, 0.0); var d_attn = vec_fill(768, 0.0); var t = 0;
+    while t < nt {
+        var r = 0; while r < 64 {
+            let dr = d_r1[t * 64 + r]; d_tok[t * 64 + r] = dr; var c = 0;
+            while c < 64 { grad[15032 + r * 64 + c] = grad[15032 + r * 64 + c] + dr * acts.attn_out[t * 64 + c]; d_attn[t * 64 + c] = d_attn[t * 64 + c] + dr * th[15032 + r * 64 + c]; c = c + 1; }
+            r = r + 1;
+        } t = t + 1;
+    }
+    var d_qkv = vec_fill(2304, 0.0); var h = 0; while h < 4 { _si_bwd_attn_h(acts, h, d_attn, d_qkv); h = h + 1; }
+    var d_ln1 = vec_fill(768, 0.0); t = 0;
+    while t < nt {
+        var r = 0; while r < 64 {
+            let dq = d_qkv[t * 192 + r]; let dk = d_qkv[t * 192 + 64 + r]; let dv = d_qkv[t * 192 + 128 + r]; var c = 0;
+            while c < 64 {
+                let xv = acts.ln1_out[t * 64 + c];
+                grad[2744 + r * 64 + c] = grad[2744 + r * 64 + c] + dq * xv; grad[6840 + r * 64 + c] = grad[6840 + r * 64 + c] + dk * xv; grad[10936 + r * 64 + c] = grad[10936 + r * 64 + c] + dv * xv;
+                d_ln1[t * 64 + c] = d_ln1[t * 64 + c] + dq * th[2744 + r * 64 + c] + dk * th[6840 + r * 64 + c] + dv * th[10936 + r * 64 + c]; c = c + 1;
+            } r = r + 1;
+        } t = t + 1;
+    }
+    let d_t2 = _si_ln_bwd(d_ln1, acts.tok_emb, acts.ln1_inv, (nt << 32) | 2616, th, grad);
+    var i = 0; while i < nt * 64 { d_tok[i] = d_tok[i] + d_t2[i]; i = i + 1; }
+    _si_bwd_cnn_k(th, acts, d_tok, 3, grad); _si_bwd_cnn_k(th, acts, d_tok, 4, grad); _si_bwd_cnn_k(th, acts, d_tok, 5, grad);
+}
+
+fn _si_dot64(v: borrow Vec[Float], o1: Int, o2: Int): Float {
+    var s = 0.0; var d = 0; while d < 64 { s = s + v[o1 + d] * v[o2 + d]; d = d + 1; } s
+}
+fn _si_cand_off(bi: Int, k: Int, bs: Int): Int {
+    if k == 0 { return bs * 64 + bi * 64; } if k == 1 { return 2 * bs * 64 + bi * 64; }
+    bs * 64 + (if k - 2 < bi { k - 2 } else { k - 1 }) * 64
+}
+
+fn _si_loss_row(bi: Int, bs: Int, cfg_v: borrow Vec[Float], bt: var _SiBatch): Float {
+    let tau = cfg_v[0]; let hn_w = cfg_v[1]; let margin = cfg_v[2]; let po = bs * 64; let no = 2 * bs * 64; let ao = bi * 64;
+    var pr = vec_fill(bs + 1, 0.0); var mx = -1e30; var sp = 0.0; var sn = 0.0; var k = 0;
+    while k <= bs {
+        let dot = _si_dot64(bt.out_embs, ao, _si_cand_off(bi, k, bs)); if k == 0 { sp = dot; } if k == 1 { sn = dot; }
+        let z = if k == 1 { (dot + margin) / tau } else { dot / tau }; pr[k] = z; if z > mx { mx = z; } k = k + 1;
+    }
+    let p0s = pr[0] - mx; var den = 0.0; k = 0; while k <= bs { let e = num_exp(pr[k] - mx); pr[k] = e; den = den + e; k = k + 1; }
+    var row_loss = (num_ln(den) - p0s) / float(bs); k = 0;
+    while k <= bs {
+        let off = _si_cand_off(bi, k, bs); let w = (pr[k] / den - (if k == 0 { 1.0 } else { 0.0 })) / (tau * float(bs)); var d = 0;
+        while d < 64 { bt.d_emb[ao + d] = bt.d_emb[ao + d] + w * bt.out_embs[off + d]; bt.d_emb[off + d] = bt.d_emb[off + d] + w * bt.out_embs[ao + d]; d = d + 1; } k = k + 1;
+    }
+    if hn_w > 0.0 {
+        let delta = (sn - sp + margin) / tau;
+        let spv = if delta > 0.0 { delta + num_ln(1.0 + num_exp(0.0 - delta)) } else { num_ln(1.0 + num_exp(delta)) };
+        row_loss = row_loss + (hn_w * tau * spv) / float(bs); let hw = (hn_w * num_sigmoid(delta)) / float(bs); var d = 0;
+        while d < 64 {
+            let ea = bt.out_embs[ao + d]; bt.d_emb[ao + d] = bt.d_emb[ao + d] + hw * (bt.out_embs[no + ao + d] - bt.out_embs[po + ao + d]);
+            bt.d_emb[po + ao + d] = bt.d_emb[po + ao + d] - hw * ea; bt.d_emb[no + ao + d] = bt.d_emb[no + ao + d] + hw * ea; d = d + 1;
+        }
+    }
+    row_loss
+}
+
+fn _si_cal_sum(embs: borrow Vec[Float], bs: Int, cfg_v: borrow Vec[Float]): Float {
+    let tau = cfg_v[0]; let hn_w = cfg_v[1]; let margin = cfg_v[2]; var tot = 0.0; var bi = 0;
+    while bi < bs {
+        let sp = _si_dot64(embs, bi * 64, (bs + bi) * 64); let sn = _si_dot64(embs, bi * 64, (2 * bs + bi) * 64);
+        let zp = sp / tau; let zn = (sn + margin) / tau; let mx = if zp > zn { zp } else { zn };
+        tot = tot + (num_ln(num_exp(zp - mx) + num_exp(zn - mx)) - (zp - mx));
+        if hn_w > 0.0 {
+            let delta = (sn - sp + margin) / tau;
+            let spv = if delta > 0.0 { delta + num_ln(1.0 + num_exp(0.0 - delta)) } else { num_ln(1.0 + num_exp(delta)) };
+            tot = tot + hn_w * tau * spv;
+        }
+        bi = bi + 1;
+    }
+    tot
+}
+
+fn _si_skip_fwd(slab: borrow Bytes, th: borrow Vec[Float], s: Int, vn: borrow Vec[Float], bt: var _SiBatch): Float {
+    var nu2 = 1e-12; var u = vec_fill(64, 0.0); var d = 0;
+    while d < 64 {
+        let fv = _si_rd(slab, SI_SLAB_FNV + (s * 64 + d) * 8); if !_si_fin(fv) { return -1.0; }
+        let uv = fv + th[23512 + d] * vn[d]; u[d] = uv; nu2 = nu2 + uv * uv; d = d + 1;
+    }
+    let nu = sqrt(nu2); d = 0; while d < 64 { bt.out_embs[s * 64 + d] = u[d] / nu; d = d + 1; } nu
+}
+
+fn _si_skip_bwd(th: borrow Vec[Float], s: Int, bt: var _SiBatch, grad: var Vec[Float]) {
+    let so = s * 64; var dot = 0.0; var d = 0; while d < 64 { dot = dot + bt.d_emb[so + d] * bt.out_embs[so + d]; d = d + 1; }
+    let nu = bt.norm_u[s]; d = 0;
+    while d < 64 {
+        let du = (bt.d_emb[so + d] - dot * bt.out_embs[so + d]) / nu;
+        grad[23512 + d] = grad[23512 + d] + du * bt.vn_all[so + d]; bt.d_emb[so + d] = du * th[23512 + d]; d = d + 1;
+    }
+}
+
+fn _si_run_fwd_all(slab: borrow Bytes, th: borrow Vec[Float], n_seq: Int, use_skip: Bool, bt: var _SiBatch): Int {
+    var acts = _si_acts_new(); var s = 0;
+    while s < n_seq {
+        let rc = _si_load_slot(slab, s, acts); if rc != 0 { return rc; }
+        _si_enc_fwd(th, acts); var d = 0; while d < 64 { bt.vn_all[s * 64 + d] = acts.out_emb[d]; d = d + 1; }
+        if use_skip {
+            let nu = _si_skip_fwd(slab, th, s, acts.out_emb, bt); if nu < 0.0 { return -4; } bt.norm_u[s] = nu;
+        } else { d = 0; while d < 64 { bt.out_embs[s * 64 + d] = acts.out_emb[d]; d = d + 1; } }
+        s = s + 1;
+    }
+    0
+}
+
+fn _si_run_bwd_all(slab: borrow Bytes, th: borrow Vec[Float], n_seq: Int, d_emb: borrow Vec[Float], grad: var Vec[Float]) {
+    var acts = _si_acts_new(); var s = 0;
+    while s < n_seq {
+        discard _si_load_slot(slab, s, acts); _si_enc_fwd(th, acts);
+        var ds = vec_fill(64, 0.0); var d = 0; while d < 64 { ds[d] = d_emb[s * 64 + d]; d = d + 1; }
+        _si_enc_bwd(th, acts, ds, grad); s = s + 1;
+    }
+}
+
+/// Pure-Caiman bit-exact stand-in for `cm_mb_batch_step_slab`.
+pub fn mb_si_batch_step(slab: var Bytes, batch_size: Int, mode_flags: Int): Int {
+    if batch_size < 1 || batch_size > 64 { return -1; }
+    if bytes_len(slab) < SI_SLAB_SCRATCH + 561152 + 278528 * batch_size { return -2; }
+    let use_skip = (mode_flags & 1) != 0; let do_adamw = (mode_flags & 2) != 0; let eval_cal = (mode_flags & 4) != 0;
+    let np = if use_skip { 23576 } else { 23512 }; let n_seq = 3 * batch_size;
+    let cfg_v: Vec[Float] = [_si_rd(slab, 0), _si_rd(slab, 8), _si_rd(slab, 16)];
+    if !_si_vfin(cfg_v) { return -4; }
+    if cfg_v[0] <= 0.0 || cfg_v[1] < 0.0 || cfg_v[2] < 0.0 { return -1; }
+    var th = vec_fill(np, 0.0); var i = 0;
+    while i < np { th[i] = _si_rd(slab, SI_SLAB_THETA + i * 8); if !_si_fin(th[i]) { return -4; } i = i + 1; }
+    var bt = _SiBatch { vn_all: vec_fill(n_seq * 64, 0.0), out_embs: vec_fill(n_seq * 64, 0.0), norm_u: vec_fill(n_seq, 1.0), d_emb: vec_fill(n_seq * 64, 0.0) };
+    let rc_f = _si_run_fwd_all(slab, th, n_seq, use_skip, bt); if rc_f != 0 { return rc_f; }
+    if eval_cal { let cs = _si_cal_sum(bt.out_embs, batch_size, cfg_v); if !_si_fin(cs) { return -4; } _si_wr(slab, 64, cs); return 0; }
+    var grad = vec_fill(np, 0.0); var loss = 0.0; var bi = 0;
+    while bi < batch_size { loss = loss + _si_loss_row(bi, batch_size, cfg_v, bt); bi = bi + 1; }
+    if !_si_fin(loss) { return -4; }
+    if use_skip { var s = 0; while s < n_seq { _si_skip_bwd(th, s, bt, grad); s = s + 1; } }
+    _si_run_bwd_all(slab, th, n_seq, bt.d_emb, grad); if !_si_vfin(grad) { return -4; }
+    _si_wr(slab, 64, loss); i = 0; while i < np { _si_wr(slab, SI_SLAB_GRAD + i * 8, grad[i]); i = i + 1; }
+    if do_adamw { return _si_adamw_core(slab, np, SI_SLAB_THETA, SI_SLAB_GRAD, (SI_SLAB_M << 32) | SI_SLAB_V, 24); }
+    0
+}
+
+test "minibatch_standin: gemm, tokenize, and 4-lane adamw tail exactness" {
+    var slab = bytes_new(4096);
+    _si_wr(slab, 0, 1.0); _si_wr(slab, 8, 2.0); _si_wr(slab, 16, 3.0);
+    _si_wr(slab, 24, 4.0); _si_wr(slab, 32, 5.0); _si_wr(slab, 40, 6.0);
+    _si_wr(slab, 64, 7.0); _si_wr(slab, 72, 8.0); _si_wr(slab, 80, 9.0);
+    _si_wr(slab, 88, 10.0); _si_wr(slab, 96, 11.0); _si_wr(slab, 104, 12.0);
+    check mb_si_gemm(slab, 0, 64, 128, 2, (2 << 32) | 3) == 4;
+    check _si_rd(slab, 128) == 58.0 && _si_rd(slab, 136) == 64.0;
+    check _si_rd(slab, 144) == 139.0 && _si_rd(slab, 152) == 154.0;
+    check mb_si_tokenize("hello World", slab, 512) == 2;
+    check widen(bytes_get(slab, 512)) == 2 && widen(bytes_get(slab, 513)) == 5 && widen(bytes_get(slab, 514)) == 5;
+    _si_wr(slab, 0, 0.01); _si_wr(slab, 8, 0.0); _si_wr(slab, 16, 1.0);
+    _si_wr(slab, 24, 0.1); _si_wr(slab, 32, 0.001);
+    var k = 0;
+    while k < 6 {
+        _si_wr(slab, 128 + k * 8, 1.0); _si_wr(slab, 128 + 48 + k * 8, 0.5);
+        _si_wr(slab, 128 + 96 + k * 8, 0.0); _si_wr(slab, 128 + 144 + k * 8, 0.0); k = k + 1;
+    }
+    check mb_si_adamw(slab, 6, 128, 0) == 0;
+    check _si_rd(slab, 128) < 1.0;
+}

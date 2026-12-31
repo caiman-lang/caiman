@@ -1,0 +1,409 @@
+// Lane 334 (B-966, router half): the content-type rule, the decode and the fixed mapping of its errors to HTTP statuses, the
+// error body and the response writers of std/rest.cm (C2). Every expected value is written by hand; the offsets are counted
+// from the body texts below.
+import std.rest;
+import std.http;
+import std.jsondecode;
+import std.json;
+import std.data;
+import std.io;
+import std.text;
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn bump(c: var Bytes, k: Int) {
+    bytes_put_be(c, k * 8, 8, bytes_get_be(c, k * 8, 8) + 1);
+}
+
+fn ok_row(c: var Bytes, good: Bool) {
+    bump(c, 0);
+    if !good {
+        bump(c, 1);
+    }
+}
+
+// A request parsed up to the end of its head and body: the parser state of std/http.cm.
+fn parsed(ct: Str, body: Str): Bytes {
+    var raw = bytes_with_cap(256);
+    io_w_text(raw, "POST /x HTTP/1.1\r\nHost: h\r\n");
+    if ct != "-" {
+        io_w_text(raw, "Content-Type: ");
+        io_w_text(raw, ct);
+        io_w_text(raw, "\r\n");
+    }
+    io_w_text(raw, "Content-Length: ");
+    io_w_int(raw, bytes_len(bytes_from_str(body)));
+    io_w_text(raw, "\r\n\r\n");
+    io_w_text(raw, body);
+    var st = http_new(0, 4096, 8192, 32, 65536, 0);
+    discard http_feed(st, raw, 0, bytes_len(raw));
+    var scratch = bytes_with_cap(64);
+    var done = false;
+    while !done {
+        let ev = http_next(st);
+        if ev == 4 {
+            discard http_body_into(st, scratch);
+        } else if ev == 5 || ev < 0 || ev == 0 {
+            done = true;
+        }
+    }
+    st
+}
+
+fn ct_row(c: var Bytes, ct: Str, has_body: Bool, exp: Int) {
+    let st = parsed(ct, if has_body { "{}" } else { "" });
+    ok_row(c, http_err(st) == 0 && rest_body_status(st, has_body) == exp);
+}
+
+test "the content-type rule" {
+    var c = bytes_new(16);
+    ct_row(c, "application/json", true, 0);
+    ct_row(c, "Application/JSON", true, 0);
+    ct_row(c, "APPLICATION/JSON", true, 0);
+    ct_row(c, "application/json; charset=utf-8", true, 0);
+    ct_row(c, "application/json;charset=utf-8", true, 0);
+    ct_row(c, "application/json; charset=UTF-8", true, 0);
+    ct_row(c, "application/json; CHARSET=Utf-8", true, 0);
+    ct_row(c, "application/json; charset=\"utf-8\"", true, 0);
+    ct_row(c, "application/json ; charset=utf-8", true, 0);
+    ct_row(c, "application/json;", true, 0);
+    ct_row(c, "application/json;charset=utf-8;", true, 0);
+    ct_row(c, "  application/json  ", true, 0);
+    ct_row(c, "application/json; boundary=x", true, 0);
+    ct_row(c, "application/json; a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; i=9; j=10; k=11; charset=utf-8", true, 0);
+    ct_row(c, "application/json; charset=latin1", true, 415);
+    ct_row(c, "application/json; charset=utf-16", true, 415);
+    ct_row(c, "application/json; charset=us-ascii", true, 415);
+    ct_row(c, "application/json; charset=", true, 415);
+    ct_row(c, "application/json; charset=utf-8; charset=latin1", true, 415);
+    ct_row(c, "application/json; a=1; b=2; c=3; d=4; e=5; f=6; g=7; h=8; i=9; j=10; k=11; charset=latin1", true, 415);
+    ct_row(c, "text/plain", true, 415);
+    ct_row(c, "text/json", true, 415);
+    ct_row(c, "application/jsonx", true, 415);
+    ct_row(c, "application/json-patch+json", true, 415);
+    ct_row(c, "application/vnd.api+json", true, 415);
+    ct_row(c, "application/x-www-form-urlencoded", true, 415);
+    ct_row(c, "multipart/form-data; boundary=x", true, 415);
+    ct_row(c, "application/", true, 415);
+    ct_row(c, "json", true, 415);
+    ct_row(c, "", true, 415);
+    ct_row(c, "-", true, 415);
+    ct_row(c, "-", false, 0);
+    ct_row(c, "text/plain", false, 0);
+    ct_row(c, "application/json", false, 0);
+    let rows = bytes_get_be(c, 0, 8);
+    let bad = bytes_get_be(c, 8, 8);
+    print("content-type rows", rows, "mismatches", bad);
+    check rows >= 20 && bad == 0;
+}
+
+// ---------- the decode and the mapping ----------
+
+// name: Str of at most 8 bytes, age: Int 0 to 150, email: optional Str of at most 20 bytes. Ids 0, 1, 2.
+fn schema(): Bytes {
+    var sc = jd_schema(4);
+    discard jd_add_str(sc, -1, "name", 0, 8);
+    discard jd_add_int_range(sc, -1, "age", 0, 0, 150);
+    discard jd_add_str(sc, -1, "email", 1, 20);
+    sc
+}
+
+// Row: the body, the flags, the HTTP status, the decode code and the field name and the offset of the error body.
+fn drow(c: var Bytes, body: borrow Bytes, flags: Int, status: Int, code: Int, exp_body: Str) {
+    let sc = schema();
+    let o = rest_decode(body, sc, flags);
+    var w = bytes_with_cap(160);
+    var good = rest_status_of(o) == status && jd_err(o) == code;
+    if status != 0 {
+        rest_error_json(w, status, rest_code_of(code), o, sc);
+        good = good && same(w, bytes_from_str(exp_body)) && js_valid(w);
+    } else {
+        good = good && jd_ok(o);
+    }
+    ok_row(c, good);
+}
+
+fn text(s: Str): Bytes {
+    bytes_from_str(s)
+}
+
+test "one body per decode code: the status mapping and the exact error body" {
+    var c = bytes_new(16);
+    drow(c, text("{\"name\":\"ann\",\"age\":30}"), 0, 0, 0, "");
+    drow(c, text("{\"name\":\"ann\",\"age\":30,\"email\":null}"), 0, 0, 0, "");
+    // 1 Syntax: 400
+    drow(c, text("{\"name\":\"ann\","), 0, 400, 1, "{\"error\":{\"status\":400,\"code\":\"syntax\",\"field\":\"\",\"offset\":14}}");
+    // "n" starts the literal null and the byte at 1 is "o", not "u": the stream is invalid there
+    drow(c, text("not json"), 0, 400, 1, "{\"error\":{\"status\":400,\"code\":\"syntax\",\"field\":\"\",\"offset\":1}}");
+    drow(c, text("}"), 0, 400, 1, "{\"error\":{\"status\":400,\"code\":\"syntax\",\"field\":\"\",\"offset\":0}}");
+    drow(c, text("{\"name\":\"ann\",\"age\":30} x"), 0, 400, 1, "{\"error\":{\"status\":400,\"code\":\"syntax\",\"field\":\"\",\"offset\":24}}");
+    drow(c, text(""), 0, 400, 1, "{\"error\":{\"status\":400,\"code\":\"syntax\",\"field\":\"\",\"offset\":0}}");
+    // 2 Type: 422
+    drow(c, text("{\"name\":1,\"age\":30}"), 0, 422, 2, "{\"error\":{\"status\":422,\"code\":\"type\",\"field\":\"name\",\"offset\":8}}");
+    drow(c, text("{\"name\":\"ann\",\"age\":\"30\"}"), 0, 422, 2, "{\"error\":{\"status\":422,\"code\":\"type\",\"field\":\"age\",\"offset\":20}}");
+    drow(c, text("[1]"), 0, 422, 2, "{\"error\":{\"status\":422,\"code\":\"type\",\"field\":\"\",\"offset\":0}}");
+    drow(c, text("{\"name\":\"ann\",\"age\":30.5}"), 0, 422, 2, "{\"error\":{\"status\":422,\"code\":\"type\",\"field\":\"age\",\"offset\":20}}");
+    // 3 Missing: 422, the first missing field, at the closing brace
+    drow(c, text("{\"name\":\"ann\"}"), 0, 422, 3, "{\"error\":{\"status\":422,\"code\":\"missing\",\"field\":\"age\",\"offset\":13}}");
+    drow(c, text("{}"), 0, 422, 3, "{\"error\":{\"status\":422,\"code\":\"missing\",\"field\":\"name\",\"offset\":1}}");
+    // 4 Duplicate: 422, at the second key
+    drow(c, text("{\"name\":\"a\",\"name\":\"b\",\"age\":1}"), 0, 422, 4, "{\"error\":{\"status\":422,\"code\":\"duplicate\",\"field\":\"name\",\"offset\":12}}");
+    // 5 Range: 422
+    drow(c, text("{\"name\":\"ann\",\"age\":200}"), 0, 422, 5, "{\"error\":{\"status\":422,\"code\":\"range\",\"field\":\"age\",\"offset\":20}}");
+    drow(c, text("{\"name\":\"ann\",\"age\":-1}"), 0, 422, 5, "{\"error\":{\"status\":422,\"code\":\"range\",\"field\":\"age\",\"offset\":20}}");
+    drow(c, text("{\"name\":\"ann\",\"age\":99999999999999999999}"), 0, 422, 5, "{\"error\":{\"status\":422,\"code\":\"range\",\"field\":\"age\",\"offset\":20}}");
+    // 6 Unknown key: 422 only with flag 1; the key text is not echoed
+    drow(c, text("{\"name\":\"ann\",\"age\":3,\"x\":1}"), 1, 422, 6, "{\"error\":{\"status\":422,\"code\":\"unknown_key\",\"field\":\"\",\"offset\":22}}");
+    drow(c, text("{\"name\":\"ann\",\"age\":3,\"x\":1}"), 0, 0, 0, "");
+    // 7 Limit: 413
+    drow(c, text("{\"name\":\"abcdefghi\",\"age\":1}"), 0, 413, 7, "{\"error\":{\"status\":413,\"code\":\"limit\",\"field\":\"name\",\"offset\":8}}");
+    drow(c, bytes_new(1048577), 0, 413, 7, "{\"error\":{\"status\":413,\"code\":\"limit\",\"field\":\"\",\"offset\":1048576}}");
+    // 8 bad argument: 500
+    drow(c, text("{\"name\":\"ann\",\"age\":3}"), 2, 500, 8, "{\"error\":{\"status\":500,\"code\":\"bad_argument\",\"field\":\"\",\"offset\":0}}");
+    // a decode status that is not a code of the table is 500 too
+    ok_row(c, rest_status_of(bytes_new(0)) == 500);
+    ok_row(c, rest_code_of(0) == "none" && rest_code_of(9) == "internal" && rest_code_of(-1) == "internal");
+    let rows = bytes_get_be(c, 0, 8);
+    let bad = bytes_get_be(c, 8, 8);
+    print("status rows", rows, "mismatches", bad);
+    check rows >= 20 && bad == 0;
+}
+
+fn contains(hay: borrow Bytes, needle: Str): Bool {
+    text_contains(hay, bytes_from_str(needle))
+}
+
+fn secret_body(i: Int): Bytes {
+    if i == 0 {
+        text("{\"name\":\"secret-value-1234\",\"age\":1}")
+    } else if i == 1 {
+        text("{\"name\":\"ann\",\"age\":\"secret-value-1234\"}")
+    } else if i == 2 {
+        text("{\"name\":\"ann\",\"age\":1,\"secret-value-1234\":1}")
+    } else if i == 3 {
+        text("{\"secret-value-1234\":1,\"name\":\"ann\",\"age\":1}")
+    } else if i == 4 {
+        text("{\"name\":\"ann\",\"age\":1,\"email\":\"secret-value-1234xxxxxxxx\"}")
+    } else {
+        text("{\"name\":\"ann\",\"age\":1,\"secret-value-1234\"")
+    }
+}
+
+// a string field that is too long, a string where an Int is expected, and a key the schema does not name
+test "an error body and a response head never echo a value of the input" {
+    var c = bytes_new(16);
+    let sc = schema();
+    var i = 0;
+    while i < 6 {
+        let body = secret_body(i);
+        let o = rest_decode(body, sc, 1);
+        let status = rest_status_of(o);
+        var w = bytes_with_cap(256);
+        var good = true;
+        if status != 0 {
+            rest_error_json(w, status, rest_code_of(jd_err(o)), o, sc);
+            good = js_valid(w) && !contains(w, "secret-value-1234") && !contains(w, "secret");
+            var head = bytes_with_cap(256);
+            good = good && rest_json_head(head, status, bytes_len(w), 784111777000);
+            good = good && !contains(head, "secret-value-1234");
+        } else {
+            good = false;
+        }
+        ok_row(c, good);
+        i = i + 1;
+    }
+    // the same text with a short email decodes
+    let o5 = rest_decode(text("{\"name\":\"ann\",\"age\":1,\"email\":\"secret-value-1234\"}"), sc, 0);
+    ok_row(c, jd_ok(o5));
+    print("echo rows", bytes_get_be(c, 0, 8), "mismatches", bytes_get_be(c, 8, 8));
+    check bytes_get_be(c, 8, 8) == 0;
+}
+
+test "the error body for a failure that is not a decode (415, 404, 405) has the same four members" {
+    var c = bytes_new(16);
+    var w = bytes_with_cap(128);
+    rest_error_plain(w, 415, "media_type");
+    ok_row(c, same(w, text("{\"error\":{\"status\":415,\"code\":\"media_type\",\"field\":\"\",\"offset\":-1}}")) && js_valid(w));
+    var w2 = bytes_with_cap(128);
+    rest_error_plain(w2, 404, "not_found");
+    ok_row(c, same(w2, text("{\"error\":{\"status\":404,\"code\":\"not_found\",\"field\":\"\",\"offset\":-1}}")) && js_valid(w2));
+    var w3 = bytes_with_cap(128);
+    rest_error_plain(w3, 405, "method_not_allowed");
+    ok_row(c, same(w3, text("{\"error\":{\"status\":405,\"code\":\"method_not_allowed\",\"field\":\"\",\"offset\":-1}}")) && js_valid(w3));
+    ok_row(c, rest_code_of_status(400) == "bad_request" && rest_code_of_status(404) == "not_found" && rest_code_of_status(405) == "method_not_allowed");
+    ok_row(c, rest_code_of_status(408) == "request_timeout" && rest_code_of_status(413) == "body_too_large" && rest_code_of_status(414) == "uri_too_long");
+    ok_row(c, rest_code_of_status(415) == "unsupported_media_type" && rest_code_of_status(422) == "unprocessable" && rest_code_of_status(431) == "header_too_large");
+    ok_row(c, rest_code_of_status(500) == "internal" && rest_code_of_status(501) == "not_implemented" && rest_code_of_status(505) == "version_not_supported");
+    ok_row(c, rest_code_of_status(418) == "error" && rest_code_of_status(0) == "error");
+    // a code with a quote or a control byte is escaped by the JSON writer, so the body stays valid
+    var w4 = bytes_with_cap(128);
+    rest_error_plain(w4, 400, "a\"b\n");
+    ok_row(c, js_valid(w4));
+    // a row error carries the row number
+    let sc = schema();
+    let o = rest_decode(text("{\"name\":1,\"age\":30}"), sc, 0);
+    var w5 = bytes_with_cap(160);
+    rest_error_row_json(w5, 422, rest_code_of(jd_err(o)), 57, o, sc);
+    ok_row(c, same(w5, text("{\"error\":{\"status\":422,\"code\":\"type\",\"row\":57,\"field\":\"name\",\"offset\":8}}")) && js_valid(w5));
+    check bytes_get_be(c, 8, 8) == 0;
+}
+
+// ---------- the response writers ----------
+
+fn hrow(c: var Bytes, status: Int, n: Int, ms: Int, exp: Str) {
+    var w = bytes_with_cap(256);
+    let r = rest_json_head(w, status, n, ms);
+    ok_row(c, r && same(w, text(exp)));
+}
+
+test "rest_json_head and rest_json equal hand-written bytes" {
+    var c = bytes_new(16);
+    hrow(c, 200, 2, 784111777000, "HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+    hrow(c, 201, 17, 784111777000, "HTTP/1.1 201 Created\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n");
+    hrow(c, 400, 80, 784111777000, "HTTP/1.1 400 Bad Request\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 80\r\n\r\n");
+    hrow(c, 404, 0, 784111777000, "HTTP/1.1 404 Not Found\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n");
+    hrow(c, 405, 5, 784111777000, "HTTP/1.1 405 Method Not Allowed\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n");
+    hrow(c, 413, 1, 784111777000, "HTTP/1.1 413 Content Too Large\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n");
+    hrow(c, 415, 123456, 784111777000, "HTTP/1.1 415 Unsupported Media Type\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 123456\r\n\r\n");
+    hrow(c, 422, 99, 784111777000, "HTTP/1.1 422 Unprocessable Content\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n");
+    hrow(c, 500, 3, 784111777000, "HTTP/1.1 500 Internal Server Error\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n");
+    hrow(c, 200, 2, 0, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+    hrow(c, 200, 2, -5, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+    hrow(c, 200, 2, 1000, "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:01 GMT\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
+    // a status the writer refuses writes nothing and answers false
+    var bad = bytes_with_cap(64);
+    ok_row(c, !rest_json_head(bad, 99, 2, 0) && bytes_len(bad) == 0);
+    ok_row(c, !rest_json_head(bad, 600, 2, 0) && bytes_len(bad) == 0);
+    ok_row(c, !rest_json_head(bad, 200, -1, 0) && bytes_len(bad) == 0);
+    // head and body together
+    var w = bytes_with_cap(256);
+    ok_row(c, rest_json(w, 200, text("{\"ok\":true}"), 784111777000));
+    ok_row(c, same(w, text("HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")));
+    var w2 = bytes_with_cap(256);
+    ok_row(c, rest_json(w2, 422, text("{}"), 0));
+    ok_row(c, same(w2, text("HTTP/1.1 422 Unprocessable Content\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")));
+    // the open and the close, with a header of the caller between them (405 and Allow)
+    var w3 = bytes_with_cap(256);
+    ok_row(c, rest_open(w3, 405, 784111777000));
+    var al = bytes_with_cap(32);
+    rest_allow_into(al, rest_allow_full(rest_bit(1)));
+    ok_row(c, http_w_header(w3, text("Allow"), al));
+    ok_row(c, rest_json_close(w3, 2));
+    ok_row(c, same(w3, text("HTTP/1.1 405 Method Not Allowed\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nAllow: GET, HEAD, OPTIONS\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n")));
+    var bad_cl = bytes_with_cap(32);
+    ok_row(c, !rest_json_close(bad_cl, -1) && bytes_len(bad_cl) == 0);
+    // the header lines for hn_respond
+    var h = bytes_with_cap(64);
+    rest_json_headers(h);
+    ok_row(c, same(h, text("Content-Type: application/json\r\n")));
+    let rows = bytes_get_be(c, 0, 8);
+    let badn = bytes_get_be(c, 8, 8);
+    print("writer rows", rows, "mismatches", badn);
+    check rows >= 12 && badn == 0;
+}
+
+// ---------- rows over HTTP ----------
+
+fn rows_body(n: Int, bad_at: Int): Bytes {
+    var b = bytes_with_cap(n * 40 + 8);
+    io_w_text(b, "[");
+    var i = 0;
+    while i < n {
+        if i > 0 {
+            io_w_text(b, ",");
+        }
+        if i == bad_at {
+            io_w_text(b, "{\"name\":\"u");
+            io_w_int(b, i);
+            io_w_text(b, "\",\"age\":500}");
+        } else {
+            io_w_text(b, "{\"name\":\"u");
+            io_w_int(b, i);
+            io_w_text(b, "\",\"age\":");
+            io_w_int(b, i % 100);
+            io_w_text(b, "}");
+        }
+        i = i + 1;
+    }
+    io_w_text(b, "]");
+    b
+}
+
+test "rows over HTTP: a rejected row makes the whole request 422 with its number, and the scan applies nothing" {
+    var c = bytes_new(16);
+    let sc = schema();
+    var o = bytes_with_cap(64);
+    // 100 good rows
+    let n = rest_rows_scan(rows_body(100, -1), sc, 0, o);
+    ok_row(c, n == 100);
+    // one bad row at index 57
+    let body = rows_body(100, 57);
+    let r = rest_rows_scan(body, sc, 0, o);
+    ok_row(c, r == -58);
+    ok_row(c, rest_status_of(o) == 422 && jd_err(o) == 5 && jd_err_field(o) == 1);
+    var w = bytes_with_cap(200);
+    rest_error_row_json(w, 422, rest_code_of(jd_err(o)), -r - 1, o, sc);
+    // the offset is absolute in the body: the rows before the bad one are 57 objects; compute it from the text
+    let at = bd_find(body, bytes_from_str("\"age\":500"), 0) + 6;
+    var exp = bytes_with_cap(160);
+    io_w_text(exp, "{\"error\":{\"status\":422,\"code\":\"range\",\"row\":57,\"field\":\"age\",\"offset\":");
+    io_w_int(exp, at);
+    io_w_text(exp, "}}");
+    ok_row(c, same(w, exp) && js_valid(w));
+    // a bad first row, a bad last row, an empty array, an object that is not in an array, a syntax error
+    ok_row(c, rest_rows_scan(rows_body(3, 0), sc, 0, o) == -1);
+    ok_row(c, rest_rows_scan(rows_body(3, 2), sc, 0, o) == -3);
+    ok_row(c, rest_rows_scan(text("[]"), sc, 0, o) == 0);
+    ok_row(c, rest_rows_scan(text("{\"name\":\"a\",\"age\":1}"), sc, 0, o) < 0 && rest_status_of(o) >= 400);
+    ok_row(c, rest_rows_scan(text("[{\"name\":\"a\",\"age\":1},"), sc, 0, o) == -2 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("[{\"name\":\"a\",\"age\":1}]x"), sc, 0, o) == -2 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("[{\"name\":\"a\",\"age\":1}"), sc, 0, o) == -2 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("["), sc, 0, o) == -1 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("[]x"), sc, 0, o) == -1 && rest_status_of(o) == 400);
+    var nsc = jd_schema(1);
+    discard jd_add_str(nsc, -1, "name", 0, 8);
+    ok_row(c, rest_rows_scan(text("[{\"name\":\"a\"}]x"), nsc, 0, o) == -2 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("[{\"name\":\"a\"}"), nsc, 0, o) == -2 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("["), nsc, 0, o) == -1 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("[]x"), nsc, 0, o) == -1 && rest_status_of(o) == 400);
+    ok_row(c, rest_rows_scan(text("[1]"), sc, 0, o) == -1 && rest_status_of(o) == 422);
+    let rows = bytes_get_be(c, 0, 8);
+    let bad = bytes_get_be(c, 8, 8);
+    print("rows-mode rows", rows, "mismatches", bad);
+    check bad == 0;
+}
+
+// The matrix counts a call written in the body of a test, so the two request-side functions are called here directly.
+test "direct calls: the body is present and its content type is acceptable" {
+    let st = parsed("application/json", "{}");
+    check rest_body_present(st);
+    check rest_body_status(st, rest_body_present(st)) == 0;
+    let bad = parsed("text/plain", "{}");
+    check rest_body_status(bad, rest_body_present(bad)) == 415;
+    let none = parsed("-", "");
+    check !rest_body_present(none);
+    check rest_body_status(none, rest_body_present(none)) == 0;
+}
+
+fn non_state_ok(st: borrow Bytes): Bool {
+    var v = bytes_with_cap(16);
+    !rest_body_present(st)
+        && rest_body_status(st, true) == 500
+        && rest_body_status(st, false) == 500
+        && rest_body_status(st, rest_body_present(st)) == 500
+        && http_content_length(st) == -1
+        && !http_header_get(st, bytes_from_str("Content-Type"), v)
+        && bytes_len(v) == 0
+        && http_err(st) == 15
+        && http_err_status(st) == 500
+}
+
+test "non-state buffers return error status and false without stopping (B-1286)" {
+    check non_state_ok(bytes_new(0));
+    check non_state_ok(bytes_new(8));
+    check non_state_ok(bytes_new(512));
+    check non_state_ok(bytes_new(2048));
+    check non_state_ok(http_new(2, 4096, 8192, 32, 65536, 0));
+}

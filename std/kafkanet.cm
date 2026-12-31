@@ -1,0 +1,315 @@
+// std/kafkanet.cm: a Kafka-subset client transport over the socket builtins, C backend only (lane 345; B-989; docs/spec/STD_KAFKA.md).
+// It connects to a dotted-quad host and port (loopback or a configured peer, no TLS, no consumer groups, no multi-partition routing, no
+// compression), makes one request-response call at a time with a correlation id check, a response size limit and a deadline, and has
+// the two calls that matter: kn_produce and kn_fetch. The codecs are std/kafka.cm. The interpreter has no sockets: kn_connect answers
+// Err(IoError) there. A deadline is net_deadline(ms) set just before each socket call and net_deadline(0) just after it on every path
+// (a deadline set before a call that does not wait stays armed for the next wait, runtime/rt_net.h), and the total time of a call is
+// bounded with monotonic_ms.
+import std.data;
+import std.io;
+import std.kafka;
+
+// The state of a connection is ONE Bytes made by kn_state_new: slot 0 the next correlation id, 1 the high watermark of the last fetch
+// (-1 before any), 2 the broker's error code of the last produce or fetch, 3 unused, 4 closed flag (1 after a transport/framing error), 7 type tag.
+
+fn _kn_get(s: borrow Bytes, k: Int): Int {
+    bytes_get_be(s, k * 8, 8)
+}
+
+fn _kn_set(s: var Bytes, k: Int, v: Int) {
+    bytes_put_be(s, k * 8, 8, v);
+}
+
+fn _kn_state_ok(s: borrow Bytes): Bool {
+    bytes_len(s) >= 64 && _kn_get(s, 7) == 5423976359985374037
+}
+
+// A new connection state: correlation ids start at 1.
+// core: id=std.kafkanet.kn_state_new cost=alloc alloc=yes syscalls=0 hot=none tune=one 64-byte allocation
+fn kn_state_new(): Bytes {
+    var s = bytes_new(64);
+    _kn_set(s, 0, 1);
+    _kn_set(s, 1, -1);
+    _kn_set(s, 7, 5423976359985374037);
+    s
+}
+
+// The next correlation id (1, 2, ... wrapping to 1 before 2^31), or -1 if s is not from kn_state_new.
+// core: id=std.kafkanet.kn_next_corr cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kn_next_corr(s: var Bytes): Int {
+    if !_kn_state_ok(s) {
+        return -1;
+    }
+    let c = _kn_get(s, 0);
+    if c >= 2147483647 {
+        _kn_set(s, 0, 1);
+    } else {
+        _kn_set(s, 0, c + 1);
+    }
+    c
+}
+
+// The high watermark the last kn_fetch saw (-1 before any fetch or if s is not from kn_state_new).
+// core: id=std.kafkanet.kn_last_hw cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kn_last_hw(s: borrow Bytes): Int {
+    if !_kn_state_ok(s) {
+        return -1;
+    }
+    _kn_get(s, 1)
+}
+
+// The broker's error code of the last kn_produce or kn_fetch (0 when it was none, -1 if s is not from kn_state_new).
+// core: id=std.kafkanet.kn_last_error cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn kn_last_error(s: borrow Bytes): Int {
+    if !_kn_state_ok(s) {
+        return -1;
+    }
+    _kn_get(s, 2)
+}
+
+// Connects to a dotted-quad IPv4 host and a port, with a 30,000 ms deadline (cleared afterwards on every path). A thin wrapper over
+// tcp_connect_to, so that the tests and the audit have one connect site. The caller closes the connection.
+// core: id=std.kafkanet.kn_connect cost=syscall alloc=no syscalls=7 hot=none tune=tcp_connect_to: socket, connect, fcntl; once per connection
+fn kn_connect(host: Str, port: Int): Result[IoError, Conn] with Net, Suspend {
+    net_deadline(30000);
+    let r = tcp_connect_to(host, port);
+    net_deadline(0);
+    r
+}
+
+// Arms the deadline for the next socket wait with what is left of ms since start; false (nothing armed) when it has passed. ms of 0 or
+// less means no deadline.
+fn _kn_arm(start: Int, ms: Int): Bool with Net, Clock {
+    if ms <= 0 {
+        return true;
+    }
+    let left = ms - (monotonic_ms() - start);
+    if left <= 0 {
+        return false;
+    }
+    net_deadline(left);
+    true
+}
+
+// What a failed socket call means: -2 when the call's time is up, else -1.
+fn _kn_why(start: Int, ms: Int): Int with Clock {
+    if ms > 0 && monotonic_ms() - start >= ms - 1 {
+        -2
+    } else {
+        -1
+    }
+}
+
+// Writes all of b. Answers the count, -1 (transport error), or -2 (deadline).
+fn _kn_write(c: borrow Conn, b: borrow Bytes, ms: Int, start: Int): Int with Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        if !_kn_arm(start, ms) {
+            net_deadline(0);
+            return -2;
+        }
+        let r = tcp_write(c, b, sent, n - sent);
+        net_deadline(0);
+        match r {
+            Ok(w) => {
+                if w == 0 {
+                    return -1;
+                }
+                sent = sent + w;
+            },
+            Err(_) => {
+                return _kn_why(start, ms);
+            },
+        }
+    }
+    sent
+}
+
+// Reads exactly want bytes into buf at position at. Answers 0, -1 (transport error), -2 (deadline) or -5 (the peer closed first).
+fn _kn_read(c: borrow Conn, buf: var Bytes, at: Int, want: Int, ms: Int, start: Int): Int with Net, Suspend, Clock {
+    var got = 0;
+    while got < want {
+        if !_kn_arm(start, ms) {
+            net_deadline(0);
+            return -2;
+        }
+        let r = tcp_read(c, buf, at + got, want - got);
+        net_deadline(0);
+        match r {
+            Ok(k) => {
+                if k == 0 {
+                    return -5;
+                }
+                got = got + k;
+            },
+            Err(_) => {
+                return _kn_why(start, ms);
+            },
+        }
+    }
+    0
+}
+
+// Reads one response frame whose correlation id must be corr. Answers the body length, or the codes of kn_call.
+fn _kn_recv(c: borrow Conn, corr: Int, resp: var Bytes, max_resp: Int, ms: Int, start: Int): Int with Net, Suspend, Clock {
+    var hdr = bytes_new(4);
+    let h = _kn_read(c, hdr, 0, 4, ms, start);
+    if h < 0 {
+        return h;
+    }
+    let size = widen(bytes_get_i32(hdr, 0));
+    if size < 4 || size > max_resp || size > 268435456 {
+        return -3;
+    }
+    if bytes_cap(resp) >= size {
+        bytes_clear(resp);
+        let b = _kn_read(c, resp, 0, size, ms, start);
+        if b < 0 {
+            return b;
+        }
+    } else {
+        var body = bytes_with_cap(size);
+        let b = _kn_read(c, body, 0, size, ms, start);
+        if b < 0 {
+            return b;
+        }
+        bytes_clear(resp);
+        bytes_push_copy(resp, body, 0, size);
+    }
+    if bytes_get_be(resp, 0, 4) != corr {
+        return -4;
+    }
+    size
+}
+
+// One request-response call. req is a complete request frame made by a kf_req_ function (its correlation id is read from it). Writes the
+// request, reads the 4-byte size, refuses a size below 4 or above max_resp BEFORE reading the body, reads the body into resp (which
+// then holds exactly the body, starting at the correlation id) and checks the correlation id. ms is the bound on the whole call (0 or
+// less: none). Answers the body length, or: -1 transport error, -2 deadline, -3 size refused, -4 correlation mismatch, -5 closed by the
+// peer before a full frame, -6 req is not a request frame.
+// core: id=std.kafkanet.kn_call cost=syscall alloc=bounded syscalls=4 hot=none tune=socket writes and reads, each armed with a deadline; one allocation of the body size at most
+fn kn_call(c: borrow Conn, req: borrow Bytes, resp: var Bytes, max_resp: Int, ms: Int): Int with Net, Suspend, Clock {
+    if bytes_len(req) < 12 {
+        return -6;
+    }
+    let start = monotonic_ms();
+    let w = _kn_write(c, req, ms, start);
+    if w < 0 {
+        return w;
+    }
+    _kn_recv(c, bytes_get_be(req, 8, 4), resp, max_resp, ms, start)
+}
+
+fn _kn_client(): Bytes {
+    bytes_from_str("caiman-kn")
+}
+
+fn _kn_broker_err(st: var Bytes, err: Int): Int {
+    _kn_set(st, 2, err);
+    if err < -900 {
+        return -1999;
+    }
+    -1000 - err
+}
+
+// allow: too_many_params reason="a connection, its state, the routing fields, the record set, acks and the deadline: one call, no record type"
+// Produces the batch (made by kf_batch_finish) to topic and partition. acks 0 writes and returns 0 without reading (the broker sends no
+// response). Otherwise answers the base offset the broker gave, or: -1000 minus the broker's error code (-999 for broker error -1),
+// -2000 minus a response parse code (std/kafka.cm kf_err; 6 when the response has no partition), -6 for an argument the request builder
+// or state validation refuses, -7 when the connection state was marked closed after a transport or framing error, or a kn_call code.
+// core: id=std.kafkanet.kn_produce cost=syscall alloc=bounded syscalls=4 hot=none tune=one request frame copy of the batch, one call
+fn kn_produce(c: borrow Conn, st: var Bytes, topic: borrow Bytes, partition: Int, batch: borrow Bytes, acks: Int, ms: Int): Int with Net, Suspend, Clock {
+    if !_kn_state_ok(st) {
+        return -6;
+    }
+    if _kn_get(st, 4) != 0 {
+        return -7;
+    }
+    if bytes_len(batch) > 268435456 - 128 {
+        return -6;
+    }
+    let corr = kn_next_corr(st);
+    var req = bytes_with_cap(bytes_len(batch) + 128);
+    var t = ms;
+    if t <= 0 {
+        t = 30000;
+    }
+    if kf_req_produce(req, corr, _kn_client(), acks, t, topic, partition, batch, 0, bytes_len(batch)) < 0 {
+        return -6;
+    }
+    if acks == 0 {
+        let w = _kn_write(c, req, ms, monotonic_ms());
+        if w < 0 {
+            _kn_set(st, 4, 1);
+            return w;
+        }
+        return 0;
+    }
+    var resp = bytes_with_cap(256);
+    let n = kn_call(c, req, resp, 1048576, ms);
+    if n < 0 {
+        _kn_set(st, 4, 1);
+        return n;
+    }
+    var r = kf_res_new();
+    if kf_produce_parse(r, resp, 0, n) != 0 {
+        return -2000 - kf_err(r);
+    }
+    if _kn_get(r, 18) != 1 {
+        return -2006;
+    }
+    let err = kf_pr_error(r);
+    if err != 0 {
+        return _kn_broker_err(st, err);
+    }
+    _kn_set(st, 2, 0);
+    kf_pr_base(r)
+}
+
+// allow: too_many_params reason="a connection, its state, the routing fields, the limits, the deadline and the output buffer: one call, no record type"
+// Fetches from offset (at most max_bytes of record bytes, no long poll). Leaves the record bytes in out (replacing its contents) and
+// answers their count (0 at the high watermark); the high watermark is kn_last_hw. Hand out to kf_rec_new(out, 0, count, true). The
+// broker may end the bytes inside a batch (kf_rec_partial); fetch again from the offset after the last record. Errors as kn_produce:
+// -1000 minus the broker's error code (-999 for -1, 3 for an unknown topic or partition, 1 for an offset out of range), -2000 minus a
+// parse code, -6 for an invalid state or argument, -7 when marked closed after a transport or framing error, or a kn_call code.
+// core: id=std.kafkanet.kn_fetch cost=syscall alloc=bounded syscalls=4 hot=none tune=one call; copies the record bytes once into out
+fn kn_fetch(c: borrow Conn, st: var Bytes, topic: borrow Bytes, partition: Int, offset: Int, max_bytes: Int, ms: Int, out: var Bytes): Int with Net, Suspend, Clock {
+    if !_kn_state_ok(st) {
+        return -6;
+    }
+    if _kn_get(st, 4) != 0 {
+        return -7;
+    }
+    if bytes_len(topic) > 268435456 - 160 {
+        return -6;
+    }
+    let corr = kn_next_corr(st);
+    var req = bytes_with_cap(160 + bytes_len(topic));
+    if kf_req_fetch(req, corr, _kn_client(), topic, partition, offset, max_bytes, 0) < 0 {
+        return -6;
+    }
+    var limit = if max_bytes >= 268435456 - 1048576 { 268435456 } else { max_bytes + 1048576 };
+    var resp = bytes_with_cap(256);
+    let n = kn_call(c, req, resp, limit, ms);
+    if n < 0 {
+        _kn_set(st, 4, 1);
+        return n;
+    }
+    var r = kf_res_new();
+    if kf_fetch_parse(r, resp, 0, n) != 0 {
+        return -2000 - kf_err(r);
+    }
+    if _kn_get(r, 18) != 1 {
+        return -2006;
+    }
+    let err = kf_ft_error(r);
+    if err != 0 {
+        return _kn_broker_err(st, err);
+    }
+    _kn_set(st, 2, 0);
+    _kn_set(st, 1, kf_ft_hw(r));
+    bytes_clear(out);
+    bytes_push_copy(out, resp, kf_ft_data_at(r), kf_ft_data_len(r));
+    kf_ft_data_len(r)
+}

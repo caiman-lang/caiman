@@ -1,0 +1,326 @@
+// std/syncx/pool.cm: Deterministic LIFO Pool[T] and 512B/4KiB/32KiB BufferPool with scrubbing & tainted eviction (B-2497).
+import std.ctx.ctx;
+import types;
+
+// ---------- Generic LIFO Pool[T] ----------
+
+/// Creates a bounded LIFO `Pool[T]` (`max_size` in `[1, 65536]`). When `clean_on_unwind` is `false`, cancelled leases evict and drop `T`.
+pub fn pool_new[T](max_size: Int, idle_ttl_ms: Int, clean_on_unwind: Bool): Result[SyncxErr, Pool[T]] {
+    if max_size < 1 || max_size > 65536 || idle_ttl_ms < 0 {
+        return Err(SyncxErr::InvalidConfig);
+    }
+    Ok(__syncx_pool_new(max_size, idle_ttl_ms, clean_on_unwind))
+}
+
+/// Non-blocking acquire returning `Some(Hit(lease))`, `Some(Init(ticket))`, or `None` if exhausted.
+pub fn pool_try_acquire[T](p: borrow Pool[T]): Option[PoolAcquire[T]] {
+    match __syncx_pool_acquire(p) {
+        Ok(acq) => Some(acq),
+        Err(_) => None,
+    }
+}
+
+/// Acquires an idle `Lease[T]` (`Hit`) or cold-init `PoolInitTicket[T]` (`Init`), waiting cooperatively against `ctx`.
+pub fn pool_acquire[T](ctx: borrow Context, p: borrow Pool[T]): Result[SyncxErr, PoolAcquire[T]] with Suspend, Clock {
+    ctx_check(ctx)?;
+    while true {
+        match __syncx_pool_acquire(p) {
+            Ok(acq) => { return Ok(acq); },
+            Err(SyncxErr::PoolExhausted) => {
+                let wch = __syncx_pool_wait_chan(p);
+                select {
+                    _ <- recv(wch) => {},
+                    ce <- ctx_done(ctx) => {
+                        let se: SyncxErr = convert(ce);
+                        return Err(se);
+                    },
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+    }
+    Err(SyncxErr::PoolExhausted)
+}
+
+/// Commits a newly constructed `item` for `ticket` and returns its linear `Lease[T]`.
+pub fn pool_init_commit[T](own ticket: PoolInitTicket[T], own item: T): Result[SyncxErr, Lease[T]] {
+    __syncx_pool_commit(ticket, item)
+}
+
+/// Explicitly aborts a `PoolInitTicket[T]` without poisoning capacity, releasing the slot and waking waiters.
+pub fn pool_init_abort[T](own ticket: PoolInitTicket[T]) {
+    __syncx_pool_abort(ticket);
+}
+
+/// Borrows the underlying pooled handle `T` from `l`.
+pub fn lease_get[T](l: borrow Lease[T]): borrow[l] T {
+    __syncx_lease_get(l)
+}
+
+/// Returns `l` to the pool's LIFO stack in `O(1)` (`0` steady-state allocations).
+pub fn lease_return[T](own l: Lease[T]) {
+    discard __syncx_lease_return(l);
+}
+
+/// Evicts a broken/tainted handle out of the pool and frees its capacity slot.
+pub fn lease_evict_broken[T](own l: Lease[T]) {
+    discard __syncx_lease_evict(l);
+}
+
+// ---------- BufferPool (512 B / 4 KiB / 32 KiB buckets) ----------
+
+static _BP_BUCKET_SM: Int = 512;
+static _BP_BUCKET_MD: Int = 4096;
+static _BP_BUCKET_LG: Int = 32768;
+
+struct BufferPool {
+    max_buffers: Int,
+    default_cap: Int,
+    max_keep_cap: Int,
+    live_ch: Channel[Int],
+    wake_ch: Channel[Int],
+    b512: Channel[Bytes],
+    b4k: Channel[Bytes],
+    b32k: Channel[Bytes],
+}
+
+resource type BufLease closes SyncxErr {
+    pool: BufferPool,
+    buf: Bytes,
+    cap_bytes: Int,
+    max_keep_cap: Int,
+    on_unwind(self) deadline 16 {
+        let BufLease { pool, buf, cap_bytes, max_keep_cap } = self;
+        let _ = cap_bytes;
+        _bp_recycle(pool, buf, max_keep_cap);
+    }
+}
+
+fn _bp_bucket_cap(req: Int): Int {
+    if req <= _BP_BUCKET_SM {
+        _BP_BUCKET_SM
+    } else if req <= _BP_BUCKET_MD {
+        _BP_BUCKET_MD
+    } else {
+        _BP_BUCKET_LG
+    }
+}
+
+fn _bp_scrub_clear(b: var Bytes) {
+    let n = bytes_len(b);
+    var i = 0;
+    while i + 8 <= n {
+        bytes_put_be(b, i, 8, 0);
+        i = i + 8;
+    }
+    while i < n {
+        bytes_put_be(b, i, 1, 0);
+        i = i + 1;
+    }
+    bytes_clear(b);
+}
+
+fn _bp_take_int(ch: Channel[Int]): Int {
+    match try_recv(ch) { Some(v) => v, None => 0 }
+}
+
+fn _bp_put_int(ch: Channel[Int], v: Int) {
+    select { send(ch, v) => {}, default => {} }
+}
+
+fn _bp_pulse(ch: Channel[Int]) {
+    select { send(ch, 1) => {}, default => {} }
+}
+
+fn _bp_recycle(bp: BufferPool, own raw: Bytes, max_keep: Int) {
+    var b = raw;
+    _bp_scrub_clear(b);
+    let c = bytes_cap(b);
+    if c > max_keep || c > _BP_BUCKET_LG {
+        let live = _bp_take_int(bp.live_ch);
+        _bp_put_int(bp.live_ch, if live > 0 { live - 1 } else { 0 });
+        _bp_pulse(bp.wake_ch);
+        return {};
+    }
+    if c <= _BP_BUCKET_SM {
+        select { send(bp.b512, b) => {}, default => {} }
+    } else if c <= _BP_BUCKET_MD {
+        select { send(bp.b4k, b) => {}, default => {} }
+    } else {
+        select { send(bp.b32k, b) => {}, default => {} }
+    }
+    _bp_pulse(bp.wake_ch);
+}
+
+fn _bp_pop_bucket(bp: borrow BufferPool, bcap: Int): Option[Bytes] {
+    if bcap <= _BP_BUCKET_SM {
+        try_recv(bp.b512)
+    } else if bcap <= _BP_BUCKET_MD {
+        try_recv(bp.b4k)
+    } else {
+        try_recv(bp.b32k)
+    }
+}
+
+fn _bp_clone(bp: borrow BufferPool): BufferPool {
+    BufferPool {
+        max_buffers: bp.max_buffers,
+        default_cap: bp.default_cap,
+        max_keep_cap: bp.max_keep_cap,
+        live_ch: bp.live_ch.clone(),
+        wake_ch: bp.wake_ch.clone(),
+        b512: bp.b512.clone(),
+        b4k: bp.b4k.clone(),
+        b32k: bp.b32k.clone(),
+    }
+}
+
+fn _bp_evict_other(bp: borrow BufferPool, skip_cap: Int): Bool {
+    if skip_cap != _BP_BUCKET_SM {
+        match try_recv(bp.b512) { Some(_old) => { return true; }, None => {} }
+    }
+    if skip_cap != _BP_BUCKET_MD {
+        match try_recv(bp.b4k) { Some(_old) => { return true; }, None => {} }
+    }
+    if skip_cap != _BP_BUCKET_LG {
+        match try_recv(bp.b32k) { Some(_old) => { return true; }, None => {} }
+    }
+    false
+}
+
+fn _bp_try_class(bp: borrow BufferPool, min_cap: Int): Result[SyncxErr, BufLease] {
+    let bcap = _bp_bucket_cap(min_cap);
+    match _bp_pop_bucket(bp, bcap) {
+        Some(b) => {
+            var vb = b;
+            let cap = bytes_cap(vb);
+            return Ok(BufLease { pool: _bp_clone(bp), buf: vb, cap_bytes: cap, max_keep_cap: bp.max_keep_cap });
+        },
+        None => {},
+    }
+    let live = _bp_take_int(bp.live_ch);
+    if live < bp.max_buffers {
+        _bp_put_int(bp.live_ch, live + 1);
+        var nb = bytes_with_cap(bcap);
+        let cap = bytes_cap(nb);
+        return Ok(BufLease { pool: _bp_clone(bp), buf: nb, cap_bytes: cap, max_keep_cap: bp.max_keep_cap });
+    }
+    if _bp_evict_other(bp, bcap) {
+        _bp_put_int(bp.live_ch, live);
+        var nb = bytes_with_cap(bcap);
+        let cap = bytes_cap(nb);
+        return Ok(BufLease { pool: _bp_clone(bp), buf: nb, cap_bytes: cap, max_keep_cap: bp.max_keep_cap });
+    }
+    _bp_put_int(bp.live_ch, live);
+    Err(SyncxErr::PoolExhausted)
+}
+
+/// Creates a deterministic `BufferPool` with `512 B`, `4 KiB`, and `32 KiB` size-class buckets.
+pub fn bufpool_new(max_buffers: Int, default_cap: Int, max_keep_cap: Int): Result[SyncxErr, BufferPool] {
+    if max_buffers < 1 || max_buffers > 65536 || default_cap < 1 || default_cap > _BP_BUCKET_LG || max_keep_cap < default_cap {
+        return Err(SyncxErr::InvalidConfig);
+    }
+    let live_ch: Channel[Int] = channel(1, Block);
+    _bp_put_int(live_ch, 0);
+    let wake_ch: Channel[Int] = channel(1, DropNewest);
+    Ok(BufferPool {
+        max_buffers: max_buffers,
+        default_cap: default_cap,
+        max_keep_cap: max_keep_cap,
+        live_ch: live_ch,
+        wake_ch: wake_ch,
+        b512: channel(max_buffers, DropNewest),
+        b4k: channel(max_buffers, DropNewest),
+        b32k: channel(max_buffers, DropNewest),
+    })
+}
+
+/// Non-blocking acquire from the default size-class bucket.
+pub fn bufpool_try_acquire(bp: borrow BufferPool): Result[SyncxErr, BufLease] {
+    _bp_try_class(bp, bp.default_cap)
+}
+
+/// Acquires a buffer from the `512 B` / `4 KiB` / `32 KiB` size-class bucket matching `min_cap`.
+pub fn bufpool_acquire_class(ctx: borrow Context, bp: borrow BufferPool, min_cap: Int): Result[SyncxErr, BufLease] with Suspend, Clock {
+    if min_cap < 1 || min_cap > _BP_BUCKET_LG {
+        return Err(SyncxErr::InvalidConfig);
+    }
+    ctx_check(ctx)?;
+    while true {
+        match _bp_try_class(bp, min_cap) {
+            Ok(bl) => { return Ok(bl); },
+            Err(SyncxErr::PoolExhausted) => {
+                select {
+                    _ <- recv(bp.wake_ch) => {},
+                    ce <- ctx_done(ctx) => {
+                        let se: SyncxErr = convert(ce);
+                        return Err(se);
+                    },
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+    }
+    Err(SyncxErr::PoolExhausted)
+}
+
+/// Acquires a buffer from the default bucket, suspending until available or `ctx` completes.
+pub fn bufpool_acquire(ctx: borrow Context, bp: borrow BufferPool): Result[SyncxErr, BufLease] with Suspend, Clock {
+    bufpool_acquire_class(ctx, bp, bp.default_cap)
+}
+
+/// Borrows the underlying `Bytes` buffer from `bl`.
+pub fn buflease_get(bl: borrow BufLease): borrow[bl] Bytes {
+    bl.buf
+}
+
+/// Returns the capacity of `bl`'s underlying `Bytes` slab.
+pub fn buflease_cap(bl: borrow BufLease): Int {
+    bl.cap_bytes
+}
+
+/// Scrubs and returns `bl` to its size-class bucket (or drops slabs exceeding `max_keep_cap`).
+pub fn buflease_return(own bl: BufLease) {
+    let BufLease { pool, buf, cap_bytes, max_keep_cap } = bl;
+    let _ = cap_bytes;
+    _bp_recycle(pool, buf, max_keep_cap);
+}
+
+/// Detaches the underlying `Bytes` from `bl` for mutable caller reuse and releases the pool slot.
+pub fn buflease_detach(own bl: BufLease): Bytes {
+    let BufLease { pool, buf, cap_bytes, max_keep_cap } = bl;
+    let _ = cap_bytes;
+    let _ = max_keep_cap;
+    let live = _bp_take_int(pool.live_ch);
+    _bp_put_int(pool.live_ch, if live > 0 { live - 1 } else { 0 });
+    _bp_pulse(pool.wake_ch);
+    buf
+}
+
+/// Returns the number of live buffers currently tracked by `bp`.
+pub fn bufpool_live_count(bp: borrow BufferPool): Int {
+    let live = _bp_take_int(bp.live_ch);
+    _bp_put_int(bp.live_ch, live);
+    live
+}
+
+/// Scrubs and recycles a detached `Bytes` buffer back into `bp` if within `max_keep_cap` and capacity.
+pub fn bufpool_recycle_bytes(bp: borrow BufferPool, own raw: Bytes) {
+    var b = raw;
+    _bp_scrub_clear(b);
+    let c = bytes_cap(b);
+    let live = _bp_take_int(bp.live_ch);
+    if c > bp.max_keep_cap || c > _BP_BUCKET_LG || live >= bp.max_buffers {
+        _bp_put_int(bp.live_ch, live);
+        return {};
+    }
+    _bp_put_int(bp.live_ch, live + 1);
+    if c <= _BP_BUCKET_SM {
+        select { send(bp.b512, b) => {}, default => {} }
+    } else if c <= _BP_BUCKET_MD {
+        select { send(bp.b4k, b) => {}, default => {} }
+    } else {
+        select { send(bp.b32k, b) => {}, default => {} }
+    }
+    _bp_pulse(bp.wake_ch);
+}

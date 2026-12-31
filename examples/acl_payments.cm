@@ -1,0 +1,152 @@
+// Example (lane 341): who may do what in a small bank, with std/acl.cm. Roles Teller, Approver and Auditor and the actions
+// ViewAccount, MoveMoney and ApproveRule are this program's own enums; each maps to a bit by an exhaustive `match`, so a new
+// variant without a bit is a compile error. The program grants a teller MoveMoney, denies an auditor, refuses a teller's
+// Granted when presented by an auditor, has two different people approve a rule change, refuses the same person as author
+// and approver, checks separation of duties over the resulting log, revokes the teller's permission and looks a subject up
+// in a table. Principal and Granted are opaque witnesses (docs/spec/STD_ACL.md section 1): built only via acl_tab_find
+// and acl_authorize, with field access via acl_principal_id, acl_principal_roles and acl_granted_perm.
+// Runs in the interpreter and in C.
+import std.data;
+import std.acl;
+
+enum Staff { Teller, Approver, Auditor }
+enum Action { ViewAccount, MoveMoney, ApproveRule }
+
+impl Role for Staff {
+    fn bit(self): Int {
+        match self {
+            Staff::Teller => 0,
+            Staff::Approver => 1,
+            Staff::Auditor => 2,
+        }
+    }
+}
+
+impl Permission for Action {
+    fn bit(self): Int {
+        match self {
+            Action::ViewAccount => 0,
+            Action::MoveMoney => 1,
+            Action::ApproveRule => 2,
+        }
+    }
+}
+
+// The sensitive function: it takes a Granted and checks it again against the policy, for its own permission.
+// It answers the amount moved, or -1 when the Granted does not hold.
+fn move_money(g: borrow Granted, who: borrow Principal, policy: borrow Bytes, amount: Int): Int {
+    if !acl_check(policy, who, g, Action::MoveMoney.bit()) {
+        return -1;
+    }
+    amount
+}
+
+fn person(id: Int, r: Staff): Principal {
+    var t = acl_tab_new();
+    let s = bytes_from_str("p");
+    match acl_role_add(0, r) {
+        Ok(mask) => { discard acl_tab_add(t, s, id, mask); },
+        Err(_) => { discard acl_tab_add(t, s, id, 0); },
+    }
+    match acl_tab_find(t, s) {
+        Some(p) => p,
+        None => person(id, r),
+    }
+}
+
+fn why(e: Denied): Str {
+    match e {
+        Denied::NoSuchRole => "NoSuchRole",
+        Denied::NoPermission => "NoPermission",
+        Denied::BadPolicy => "BadPolicy",
+        Denied::SameDuty => "SameDuty",
+        Denied::BadPrincipal => "BadPrincipal",
+    }
+}
+
+fn show_amount(n: Int): Str {
+    if n < 0 { "refused" } else { "moved" }
+}
+
+pub fn main() {
+    var policy = acl_policy_new();
+    discard acl_allow(policy, Staff::Teller, Action::ViewAccount);
+    discard acl_allow(policy, Staff::Teller, Action::MoveMoney);
+    discard acl_allow(policy, Staff::Approver, Action::ViewAccount);
+    discard acl_allow(policy, Staff::Approver, Action::ApproveRule);
+    discard acl_allow(policy, Staff::Auditor, Action::ViewAccount);
+
+    let ana = person(1, Staff::Teller);
+    let bo = person(2, Staff::Approver);
+    let cy = person(3, Staff::Approver);
+    let dee = person(4, Staff::Auditor);
+
+    // 1. a teller is granted MoveMoney and the sensitive function re-checks it
+    var ana_grant: Option[Granted] = None;
+    match acl_authorize(policy, ana, Action::MoveMoney) {
+        Ok(g) => {
+            print("granted", acl_principal_id(ana), "MoveMoney");
+            print("move", move_money(g, ana, policy, 250));
+            ana_grant = Some(g);
+        },
+        Err(e) => { print("unexpected", why(e)); },
+    }
+
+    // 2. an auditor is denied MoveMoney
+    match acl_authorize(policy, dee, Action::MoveMoney) {
+        Ok(_) => { print("unexpected grant"); },
+        Err(e) => { print("denied", acl_principal_id(dee), why(e)); },
+    }
+
+    // 3. a Granted issued for ana (teller) is refused by the re-check when used by dee (auditor)
+    match ana_grant {
+        Some(g) => { print("mismatched grant", show_amount(move_money(g, dee, policy, 999))); },
+        None => { print("mismatched grant refused"); },
+    }
+
+    // 4. two different people approve a rule change; the same person cannot approve their own
+    var log = bytes_new(0);
+    acl_rec_push(log, 1, 1, acl_principal_id(ana), 7001, 2);
+    match acl_approve(policy, 7001, ana, bo, Action::ApproveRule) {
+        Ok(a) => {
+            print("approved rule", a.subject, "author", a.author, "approver", a.approver);
+            acl_rec_push(log, 2, 2, a.approver, a.subject, a.perm);
+        },
+        Err(e) => { print("unexpected", why(e)); },
+    }
+    match acl_approve(policy, 7002, cy, cy, Action::ApproveRule) {
+        Ok(_) => { print("unexpected approval"); },
+        Err(e) => { print("refused rule 7002", why(e)); },
+    }
+
+    // 5. separation of duties over the log: a valid log, then an act without an approval
+    acl_rec_push(log, 3, 3, acl_principal_id(bo), 7001, 2);
+    print("sod ok", acl_sod_check(log));
+    acl_rec_push(log, 4, 3, acl_principal_id(cy), 7002, 2);
+    print("sod violation at seq", acl_sod_check(log));
+
+    // 6. the policy changes: the teller loses MoveMoney, a new authorize is denied and the old Granted fails the re-check
+    discard acl_deny(policy, Staff::Teller, Action::MoveMoney);
+    match acl_authorize(policy, ana, Action::MoveMoney) {
+        Ok(_) => { print("unexpected grant"); },
+        Err(e) => { print("denied", acl_principal_id(ana), why(e)); },
+    }
+    match ana_grant {
+        Some(g) => { print("old grant", show_amount(move_money(g, ana, policy, 250))); },
+        None => { print("old grant refused"); },
+    }
+
+    // 7. a certificate subject maps to a principal
+    var tab = acl_tab_new();
+    discard acl_tab_add(tab, bytes_from_str("CN=ana,O=bank"), 1, acl_principal_roles(ana));
+    discard acl_tab_add(tab, bytes_from_str("CN=bo,O=bank"), 2, acl_principal_roles(bo));
+    match acl_tab_find(tab, bytes_from_str("CN=bo,O=bank")) {
+        Some(p) => { print("subject CN=bo ->", acl_principal_id(p), "roles", acl_principal_roles(p)); },
+        None => { print("subject not found"); },
+    }
+    match acl_tab_find(tab, bytes_from_str("CN=eve,O=bank")) {
+        Some(p) => { print("unexpected", acl_principal_id(p)); },
+        None => { print("subject CN=eve unknown"); },
+    }
+    print("done");
+}

@@ -1,0 +1,407 @@
+// std/httpsclient/h2_wire.cm: HTTP/2 client request/response framing over std/tls and std/h2 (B-2419).
+import std.data;
+import std.tls.tls;
+import std.h2.frame;
+import std.h2.fsm;
+import std.h2.hpack;
+import hc_types;
+import h1;
+
+struct _HcH2Meta {
+    sid: Int,
+    max_body_bytes: Int,
+    t0: Int,
+    response_ms: Int,
+}
+
+fn _hc_h2_left(t0: Int, total_ms: Int): Int with Clock {
+    let left = total_ms - (monotonic_ms() - t0);
+    if left > 86400000 { 86400000 } else { left }
+}
+
+/// Sends the 24-byte HTTP/2 client connection preface and initial empty SETTINGS frame.
+pub fn hc_h2_send_preface(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    handshake_ms: Int
+): Result[HttpsError, Unit] with Foreign[Tls], Net, Suspend, Clock {
+    if handshake_ms <= 0 { return Err(HttpsError::HandshakeTimeout); }
+    let t0 = monotonic_ms();
+    var out = bytes_with_cap(48);
+    discard h2_encode_preface(out);
+    discard h2_encode_frame(out, H2_SETTINGS, 0, 0, bytes_new(0));
+    match hc_tls_write_all(c, s, out, t0, handshake_ms) {
+        Ok(_) => Ok({}),
+        Err(HttpsError::ResponseTimeout) => Err(HttpsError::HandshakeTimeout),
+        Err(_) => Err(HttpsError::HandshakeFailed),
+    }
+}
+
+fn _hc_h2_push_hblk(
+    wire: var Bytes,
+    sid: Int,
+    hblk: borrow Bytes,
+    mfs: Int,
+    end_stream: Bool
+): Result[HttpsError, Unit] {
+    let hlen = bytes_len(hblk);
+    if hlen > 65536 { return Err(HttpsError::ProtocolError); }
+    var off = 0;
+    var first = true;
+    while first || off < hlen {
+        var chunk = hlen - off;
+        if chunk > mfs { chunk = mfs; }
+        let last = off + chunk >= hlen;
+        let ftype = if first { H2_HEADERS } else { H2_CONTINUATION };
+        let f1 = if last { H2_FLAG_END_HEADERS } else { 0 };
+        let flags = f1 | (if first && end_stream { H2_FLAG_END_STREAM } else { 0 });
+        if !h2_frame_encode_header(wire, chunk, ftype, flags, sid) { return Err(HttpsError::ProtocolError); }
+        if chunk > 0 { bytes_push_copy(wire, hblk, off, chunk); }
+        off = off + chunk;
+        first = false;
+    }
+    Ok({})
+}
+
+fn _hc_h2_push_pair(names: var Bytes, vals: var Bytes, k: borrow Bytes, v: borrow Bytes): Bool {
+    vb_push(names, k) && vb_push(vals, v)
+}
+
+fn _hc_h2_fill_req_hdrs(
+    method: borrow Str,
+    authority: borrow Str,
+    path: borrow Str,
+    extra_headers: borrow Bytes,
+    names: var Bytes,
+    vals: var Bytes
+): Bool {
+    if !_hc_h2_push_pair(names, vals, bytes_from_str(":method"), bytes_from_str(method)) { return false; }
+    if !_hc_h2_push_pair(names, vals, bytes_from_str(":scheme"), bytes_from_str("https")) { return false; }
+    if !_hc_h2_push_pair(names, vals, bytes_from_str(":authority"), bytes_from_str(authority)) { return false; }
+    if !_hc_h2_push_pair(names, vals, bytes_from_str(":path"), bytes_from_str(path)) { return false; }
+    let np = vb_len(extra_headers);
+    var i = 0;
+    while i + 1 < np {
+        let k = vb_get(extra_headers, i);
+        let v = vb_get(extra_headers, i + 1);
+        if hc_forbidden_req_hdr(k) || !hc_valid_hdr_val(v) { return false; }
+        if !_hc_h2_push_pair(names, vals, tx_to_lower(k), v) { return false; }
+        i = i + 2;
+    }
+    true
+}
+
+/// Validates and HPACK-encodes HTTP/2 pseudo-headers and `extra_headers` (`vb_` `[name, value, ...]` pairs) into `out_hblk`.
+pub fn hc_h2_encode_req_headers(
+    enc: var Bytes,
+    method: borrow Str,
+    authority: borrow Str,
+    path: borrow Str,
+    extra_headers: borrow Bytes,
+    out_hblk: var Bytes
+): Result[HttpsError, Unit] {
+    if !hc_valid_method(method) { return Err(HttpsError::ProtocolError); }
+    let np = vb_len(extra_headers);
+    if np < 0 || np % 2 != 0 { return Err(HttpsError::ProtocolError); }
+    let eh_bytes = bytes_len(extra_headers);
+    let pv_bytes = len(method) + len(authority) + len(path);
+    if eh_bytes > 65536 || pv_bytes > 65536 { return Err(HttpsError::ProtocolError); }
+    var names = vb_new(64 + eh_bytes);
+    var vals = vb_new(64 + pv_bytes + eh_bytes);
+    if !_hc_h2_fill_req_hdrs(method, authority, path, extra_headers, names, vals) {
+        return Err(HttpsError::ProtocolError);
+    }
+    if !hpack_encode_headers(enc, names, vals, out_hblk) { return Err(HttpsError::ProtocolError); }
+    Ok({})
+}
+
+/// Encodes an HTTP/2 request (HEADERS + optional CONTINUATION/DATA frames) for stream `sid`.
+pub fn hc_h2_build_req(
+    fsm: var Bytes,
+    enc: var Bytes,
+    sid: Int,
+    cmd: borrow _HcWorkerCmd
+): Result[HttpsError, Bytes] {
+    var hblk = bytes_with_cap(128 + bytes_len(cmd.extra_headers));
+    discard hc_h2_encode_req_headers(enc, cmd.method, cmd.authority, cmd.path, cmd.extra_headers, hblk)?;
+    let blen = bytes_len(cmd.body);
+    match h2_stream_open_local(fsm, sid, blen == 0) {
+        Ok(_) => {},
+        Err(_) => { return Err(HttpsError::ProtocolError); },
+    }
+    let mfs = h2_conn_info(fsm).peer_max_frame_size;
+    var wire = bytes_with_cap(64 + bytes_len(hblk) + blen);
+    discard _hc_h2_push_hblk(wire, sid, hblk, mfs, blen == 0)?;
+    var off = 0;
+    while off < blen {
+        var chunk = blen - off;
+        if chunk > mfs { chunk = mfs; }
+        match h2_window_consume(fsm, sid, chunk) {
+            Ok(_) => {},
+            Err(_) => { return Err(HttpsError::ProtocolError); },
+        }
+        let dflags = if off + chunk >= blen { H2_FLAG_END_STREAM } else { 0 };
+        discard h2_frame_encode_header(wire, chunk, H2_DATA, dflags, sid);
+        bytes_push_copy(wire, cmd.body, off, chunk);
+        off = off + chunk;
+    }
+    Ok(wire)
+}
+
+fn _hc_h2_read_more(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    rx: var Bytes,
+    t0: Int,
+    total_ms: Int
+): Result[HttpsError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let left = _hc_h2_left(t0, total_ms);
+    if left <= 0 { return Err(HttpsError::ResponseTimeout); }
+    var tmp = bytes_new(16384);
+    match tls_recv(c, s, tmp, left) {
+        Ok(n) => {
+            bytes_push_copy(rx, tmp, 0, n);
+            Ok(n)
+        },
+        Err(TlsError::Timeout) => Err(HttpsError::ResponseTimeout),
+        Err(TlsError::Closed) => Err(HttpsError::Closed),
+        Err(_) => Err(HttpsError::ProtocolError),
+    }
+}
+
+fn _hc_h2_consume_rx(rx: var Bytes, n: Int) {
+    let rem = bytes_len(rx) - n;
+    if rem <= 0 {
+        bytes_clear(rx);
+    } else {
+        var tail = bytes_with_cap(rem);
+        bytes_push_copy(tail, rx, n, rem);
+        bytes_clear(rx);
+        bytes_push_copy(rx, tail, 0, rem);
+    }
+}
+
+fn _hc_h2_list_cap(dec: borrow Bytes): Int {
+    let ml = hpack_table_info(dec).max_list_bytes;
+    if ml < 1024 { 1024 } else if ml > 65536 { 65536 } else { ml }
+}
+
+/// Decodes an HTTP/2 response HPACK block into `out_hdrs` (`vb_` `[name, value, ...]`) and returns `:status`.
+pub fn hc_h2_decode_resp_headers(dec: var Bytes, hblk: borrow Bytes, out_hdrs: var Bytes): Result[HttpsError, Int] {
+    var pairs = vb_new(_hc_h2_list_cap(dec));
+    match hpack_decode_block(dec, hblk, pairs) {
+        Ok(_) => {},
+        Err(_) => { return Err(HttpsError::ProtocolError); },
+    }
+    var status = -1;
+    let total = vb_len(pairs);
+    var i = 0;
+    while i + 1 < total {
+        let k = vb_get(pairs, i);
+        let v = vb_get(pairs, i + 1);
+        if bytes_eq_str(k, ":status") {
+            match tx_parse_int(v, 0, bytes_len(v)) {
+                Some(st) => { status = st; },
+                None => { return Err(HttpsError::ProtocolError); },
+            }
+        } else if !vb_push(out_hdrs, k) || !vb_push(out_hdrs, v) {
+            return Err(HttpsError::ProtocolError);
+        }
+        i = i + 2;
+    }
+    if status < 100 || status > 599 { return Err(HttpsError::ProtocolError); }
+    Ok(status)
+}
+
+fn _hc_h2_extract_trailers(dec: var Bytes, hblk: borrow Bytes, out_hdrs: var Bytes): Result[HttpsError, Unit] {
+    var pairs = vb_new(_hc_h2_list_cap(dec));
+    match hpack_decode_block(dec, hblk, pairs) {
+        Ok(_) => {},
+        Err(_) => { return Err(HttpsError::ProtocolError); },
+    }
+    let total = vb_len(pairs);
+    var i = 0;
+    while i + 1 < total {
+        let k = vb_get(pairs, i);
+        let v = vb_get(pairs, i + 1);
+        if bytes_len(k) == 0 || widen(bytes_get(k, 0)) == 58 { return Err(HttpsError::ProtocolError); }
+        if !vb_push(out_hdrs, k) || !vb_push(out_hdrs, v) { return Err(HttpsError::ProtocolError); }
+        i = i + 2;
+    }
+    Ok({})
+}
+
+fn _hc_h2_header_slice(hdr: borrow H2FrameHeader, pay: borrow Bytes, out: var Bytes): Result[HttpsError, Unit] {
+    let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+    let has_prio = (hdr.flags & H2_FLAG_PRIORITY) != 0;
+    if has_pad && hdr.length < 1 { return Err(HttpsError::ProtocolError); }
+    let pad_len = if has_pad { widen(bytes_get(pay, 0)) } else { 0 };
+    let start = (if has_pad { 1 } else { 0 }) + (if has_prio { 5 } else { 0 });
+    let dlen = hdr.length - start - pad_len;
+    if dlen < 0 || start + dlen > bytes_len(pay) { return Err(HttpsError::ProtocolError); }
+    if bytes_len(out) + dlen > 16384 { return Err(HttpsError::ProtocolError); }
+    if dlen > 0 { bytes_push_copy(out, pay, start, dlen); }
+    Ok({})
+}
+
+fn _hc_h2_data_slice(hdr: borrow H2FrameHeader, pay: borrow Bytes, max_body: Int, body: var Bytes): Result[HttpsError, Int] {
+    let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+    let pad_len = if has_pad { widen(bytes_get(pay, 0)) } else { 0 };
+    let start = if has_pad { 1 } else { 0 };
+    let dlen = hdr.length - start - pad_len;
+    if dlen < 0 || start + dlen > bytes_len(pay) { return Err(HttpsError::ProtocolError); }
+    if bytes_len(body) + dlen > max_body { return Err(HttpsError::TooManyBytes); }
+    if dlen > 0 { bytes_push_copy(body, pay, start, dlen); }
+    Ok(dlen)
+}
+
+fn _hc_h2_send_ctrl(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    fsm: var Bytes,
+    act: Int,
+    t0: Int,
+    total_ms: Int
+): Result[HttpsError, Unit] with Foreign[Tls], Net, Suspend, Clock {
+    if act == 1 {
+        discard h2_conn_clear_settings_ack(fsm);
+        var ack = bytes_with_cap(16);
+        discard h2_encode_settings_ack(ack);
+        discard hc_tls_write_all(c, s, ack, t0, total_ms)?;
+    } else if act == 2 {
+        var op = bytes_with_cap(8);
+        if h2_conn_take_ping_ack(fsm, op) {
+            var pack = bytes_with_cap(24);
+            discard h2_encode_ping(pack, true, op);
+            discard hc_tls_write_all(c, s, pack, t0, total_ms)?;
+        }
+    }
+    Ok({})
+}
+
+fn _hc_h2_next_frame(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    rx: var Bytes,
+    pay: var Bytes,
+    meta: _HcH2Meta
+): Result[HttpsError, H2FrameHeader] with Foreign[Tls], Net, Suspend, Clock {
+    while true {
+        if bytes_len(rx) >= 9 {
+            let hdr = match h2_frame_decode_header(rx, 0, H2_DEFAULT_MAX_FRAME_SIZE) {
+                Ok(h) => h,
+                Err(_) => { return Err(HttpsError::ProtocolError); },
+            };
+            if bytes_len(rx) >= 9 + hdr.length {
+                bytes_clear(pay);
+                if hdr.length > 0 { bytes_push_copy(pay, rx, 9, hdr.length); }
+                _hc_h2_consume_rx(rx, 9 + hdr.length);
+                return Ok(hdr);
+            }
+        }
+        discard _hc_h2_read_more(c, s, rx, meta.t0, meta.response_ms)?;
+    }
+    Err(HttpsError::ProtocolError)
+}
+
+fn _hc_h2_apply_hblk(
+    dec: var Bytes,
+    hblk: var Bytes,
+    hdrs: var Bytes,
+    cur_status: Int,
+    end_stream_seen: Bool
+): Result[HttpsError, Int] {
+    if cur_status >= 200 {
+        if !end_stream_seen { return Err(HttpsError::ProtocolError); }
+        discard _hc_h2_extract_trailers(dec, hblk, hdrs)?;
+        bytes_clear(hblk);
+        return Ok(cur_status);
+    }
+    let st = hc_h2_decode_resp_headers(dec, hblk, hdrs)?;
+    bytes_clear(hblk);
+    if st == 101 { return Err(HttpsError::ProtocolError); }
+    if st < 200 {
+        if end_stream_seen { return Err(HttpsError::ProtocolError); }
+        bytes_clear(hdrs);
+        return Ok(st);
+    }
+    Ok(st)
+}
+
+fn _hc_h2_replenish(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    fsm: var Bytes,
+    n: Int,
+    meta: _HcH2Meta,
+    end_stream: Bool
+): Result[HttpsError, Unit] with Foreign[Tls], Net, Suspend, Clock {
+    match h2_recv_window_replenish(fsm, 0, n) { Ok(_) => {}, Err(_) => { return Err(HttpsError::ProtocolError); } }
+    var wu = bytes_with_cap(32);
+    discard h2_encode_window_update(wu, 0, n);
+    if !end_stream {
+        match h2_recv_window_replenish(fsm, meta.sid, n) { Ok(_) => {}, Err(_) => { return Err(HttpsError::ProtocolError); } }
+        discard h2_encode_window_update(wu, meta.sid, n);
+    }
+    discard hc_tls_write_all(c, s, wu, meta.t0, meta.response_ms)?;
+    Ok({})
+}
+
+/// Reads and validates HTTP/2 response frames for stream `meta.sid` over verified `(c, s)`.
+pub fn hc_h2_recv_loop(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    fsm: var Bytes,
+    dec: var Bytes,
+    rx: var Bytes,
+    meta: _HcH2Meta
+): Result[HttpsError, _HcRawResp] with Foreign[Tls], Net, Suspend, Clock {
+    var pay = bytes_with_cap(256);
+    var hblk = bytes_with_cap(256);
+    var hdrs = vb_new(_hc_h2_list_cap(dec) * 2);
+    var body = bytes_with_cap(256);
+    var status = -1;
+    var goaway = false;
+    var end_stream_seen = false;
+    var in_cont = false;
+    var done = false;
+    while !done {
+        let hdr = _hc_h2_next_frame(c, s, rx, pay, meta)?;
+        let act = match h2_fsm_on_frame(fsm, hdr, pay) { Ok(a) => a, Err(_) => { return Err(HttpsError::ProtocolError); } };
+        discard _hc_h2_send_ctrl(c, s, fsm, act, meta.t0, meta.response_ms)?;
+        if hdr.frame_type == H2_GOAWAY {
+            goaway = true;
+            if (bytes_get_be(pay, 0, 4) & H2_MAX_WINDOW) < meta.sid { return Err(HttpsError::Closed); }
+        } else if hdr.frame_type == H2_RST_STREAM && hdr.stream_id == meta.sid {
+            return Err(HttpsError::ProtocolError);
+        } else if hdr.stream_id == meta.sid && (hdr.frame_type == H2_HEADERS || hdr.frame_type == H2_CONTINUATION) {
+            if hdr.frame_type == H2_HEADERS {
+                if in_cont { return Err(HttpsError::ProtocolError); }
+                discard _hc_h2_header_slice(hdr, pay, hblk)?;
+                if (hdr.flags & H2_FLAG_END_STREAM) != 0 { end_stream_seen = true; }
+                in_cont = (hdr.flags & H2_FLAG_END_HEADERS) == 0;
+            } else {
+                if !in_cont || bytes_len(hblk) + hdr.length > 16384 { return Err(HttpsError::ProtocolError); }
+                if hdr.length > 0 { bytes_push_copy(hblk, pay, 0, hdr.length); }
+                if (hdr.flags & H2_FLAG_END_HEADERS) != 0 { in_cont = false; }
+            }
+            if !in_cont {
+                status = _hc_h2_apply_hblk(dec, hblk, hdrs, status, end_stream_seen)?;
+                if status < 200 { hdrs = vb_new(_hc_h2_list_cap(dec) * 2); }
+                if end_stream_seen { done = true; }
+            }
+        } else if hdr.stream_id == meta.sid && hdr.frame_type == H2_DATA {
+            if status < 200 || in_cont { return Err(HttpsError::ProtocolError); }
+            discard _hc_h2_data_slice(hdr, pay, meta.max_body_bytes, body)?;
+            let es = (hdr.flags & H2_FLAG_END_STREAM) != 0;
+            if hdr.length > 0 { discard _hc_h2_replenish(c, s, fsm, hdr.length, meta, es)?; }
+            if es { end_stream_seen = true; done = true; }
+        }
+    }
+    if status < 200 { return Err(HttpsError::ProtocolError); }
+    if !(h2_stream_state(fsm, meta.sid) is Closed) {
+        let rh = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: meta.sid };
+        discard h2_fsm_on_frame(fsm, rh, bytes_new(4));
+    }
+    Ok(_HcRawResp { status: status, headers: hdrs, body: body, keep_alive: !goaway, proto: HttpsProto::H2 })
+}

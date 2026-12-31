@@ -1,0 +1,551 @@
+// broker/s1/wal.cm: Shared WAL segment naming, 36-byte frc2_ WAL record codec, Kafka v2 batch
+// validation/stamping, and partitions.meta topic/partition registry.
+import std.data;
+import std.io;
+import std.lease.lease;
+
+static WAL_ROLL_DEFAULT: Int = 67108864;
+static WAL_HDR_PREFIX: Int = 12;
+static WAL_REC_HDR: Int = 36;
+static PMET_MAGIC: Int = 1347241300;
+static MAX_PRODUCE_BATCH_BYTES: Int = 4194304;
+static MAX_WAL_REC_LEN: Int = 4194328;
+static MAX_BATCH_BYTES: Int = 4194304;
+
+struct WalRecHdr { part_id: Int, epoch: Int, seq: Int, base: Int }
+
+unique type PartRegistry {
+    meta_buf: Bytes,
+    slot_buf: Bytes,
+    tp_map: Bytes,
+    topics_buf: Bytes,
+    topic_map: Bytes,
+    count: Int,
+    topic_count: Int,
+    cap: Int,
+    topic_cap: Int,
+}
+
+// ---------- Kafka v2 batch validation and in-place stamping ----------
+
+pub fn wal_batch_at(b: borrow Bytes, p: Int, n: Int): Int {
+    if p < 0 || p + 61 > n { return -1; }
+    let blen = bytes_get_be(b, p + 8, 4);
+    if blen < 49 || blen > n - p - 12 { return -1; }
+    let total = 12 + blen;
+    if widen(bytes_get(b, p + 16)) != 2 { return -1; }
+    let crc = bytes_get_be(b, p + 17, 4);
+    if widen(crc32c(b, p + 21, total - 21)) != crc { return -1; }
+    if bytes_get_be(b, p + 21, 2) % 8 != 0 { return -1; }
+    if widen(bytes_get_i32(b, p + 23)) < 0 || widen(bytes_get_i32(b, p + 57)) < 0 { return -1; }
+    total
+}
+
+pub fn wal_batches_ok(data: borrow Bytes): Bool {
+    let n = bytes_len(data);
+    if n == 0 { return false; }
+    var p = 0;
+    while p < n {
+        let t = wal_batch_at(data, p, n);
+        if t < 0 { return false; }
+        p = p + t;
+    }
+    true
+}
+
+pub fn wal_batch_last_delta(b: borrow Bytes, p: Int): Int { widen(bytes_get_i32(b, p + 23)) }
+
+pub fn wal_batch_stamp(b: var Bytes, p: Int, base_offset: Int, leader_epoch: Int) {
+    bytes_put_be(b, p, 8, base_offset);
+    bytes_put_be(b, p + 12, 4, leader_epoch);
+}
+
+// ---------- 36-byte frc2_ WAL record codec (plen | hdr_crc32c | body_crc32c | meta | batch) ----------
+
+pub fn wal_rec_write(out: var Bytes, hdr: WalRecHdr, batch: borrow Bytes, boff: Int, blen: Int) {
+    let at = bytes_len(out);
+    let plen = 24 + blen;
+    bytes_push_be(out, 4, plen);
+    let hcrc = widen(crc32c(out, at, 4));
+    bytes_push_be(out, 4, hcrc);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, hdr.part_id);
+    bytes_push_be(out, 4, hdr.epoch);
+    bytes_push_be(out, 8, hdr.seq);
+    bytes_push_be(out, 8, hdr.base);
+    bytes_push_copy(out, batch, boff, blen);
+    let bcrc = widen(crc32c(out, at + WAL_HDR_PREFIX, plen));
+    bytes_put_be(out, at + 8, 4, bcrc);
+}
+
+pub fn wal_rec_hdr_ok(b: borrow Bytes, pos: Int, limit: Int): Int {
+    if pos < 0 || pos + 8 > limit { return -1; }
+    if widen(crc32c(b, pos, 4)) != bytes_get_be(b, pos + 4, 4) { return -2; }
+    let plen = bytes_get_be(b, pos, 4);
+    if plen < 85 || plen > MAX_WAL_REC_LEN { return -2; }
+    plen
+}
+
+pub fn wal_rec_check(b: borrow Bytes, pos: Int, limit: Int): Int {
+    let plen = wal_rec_hdr_ok(b, pos, limit);
+    if plen < 0 { return plen; }
+    if pos + WAL_HDR_PREFIX + plen > limit { return -1; }
+    let crc = bytes_get_be(b, pos + 8, 4);
+    if widen(crc32c(b, pos + WAL_HDR_PREFIX, plen)) != crc { return -2; }
+    if wal_batch_at(b, pos + WAL_REC_HDR, pos + WAL_HDR_PREFIX + plen) != plen - 24 { return -2; }
+    if widen(bytes_get_i64(b, pos + 28)) != widen(bytes_get_i64(b, pos + WAL_REC_HDR)) { return -2; }
+    WAL_HDR_PREFIX + plen
+}
+
+pub fn wal_rec_part(b: borrow Bytes, pos: Int): Int { bytes_get_be(b, pos + 12, 4) }
+pub fn wal_rec_epoch(b: borrow Bytes, pos: Int): Int { bytes_get_be(b, pos + 16, 4) }
+pub fn wal_rec_seq(b: borrow Bytes, pos: Int): Int { widen(bytes_get_i64(b, pos + 20)) }
+pub fn wal_rec_base(b: borrow Bytes, pos: Int): Int { widen(bytes_get_i64(b, pos + 28)) }
+
+// ---------- WAL segment naming and directory listing ----------
+
+pub fn wal_seg_name(first_seq: Int): Str {
+    var w = io_w_new(28);
+    io_w_text(w, "wal-");
+    io_w_int_zpad(w, first_seq, 20);
+    io_w_text(w, ".log");
+    match str_from_bytes(w) { Ok(s) => s, Err(_) => "wal-00000000000000000000.log" }
+}
+
+pub fn wal_seg_path(data_dir: Str, first_seq: Int): Str { data_dir + "/" + wal_seg_name(first_seq) }
+
+pub fn wal_parse_seg_name(b: borrow Bytes, off: Int, len: Int): Int {
+    if len != 28 { return -1; }
+    if !bytes_eq(b, off, bytes_from_str("wal-"), 0, 4) { return -1; }
+    if !bytes_eq(b, off + 24, bytes_from_str(".log"), 0, 4) { return -1; }
+    var acc = 0;
+    var i = 0;
+    while i < 20 {
+        let ch = widen(bytes_get(b, off + 4 + i));
+        if ch < 48 || ch > 57 || acc > 922337203685477580 { return -1; }
+        let d = ch - 48;
+        if acc == 922337203685477580 && d > 7 { return -1; }
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    acc
+}
+
+fn _wal_sort_segs(segs: var Bytes) {
+    let n = bytes_len(segs) / 8;
+    var i = 1;
+    while i < n {
+        let key = widen(bytes_get_i64(segs, i * 8));
+        var j = i - 1;
+        while j >= 0 && widen(bytes_get_i64(segs, j * 8)) > key {
+            bytes_put_be(segs, (j + 1) * 8, 8, widen(bytes_get_i64(segs, j * 8)));
+            j = j - 1;
+        }
+        bytes_put_be(segs, (j + 1) * 8, 8, key);
+        i = i + 1;
+    }
+}
+
+pub fn wal_list_segments(data_dir: Str): Result[IoErr, Bytes] with Disk {
+    let raw = dir_list(data_dir)?;
+    let n = bytes_len(raw);
+    var out = bytes_with_cap(64);
+    var p = 0;
+    while p + 2 <= n {
+        let elen = bytes_get_be(raw, p, 2);
+        if p + 2 + elen > n { return Err(IoErr::Failed); }
+        let seq = wal_parse_seg_name(raw, p + 2, elen);
+        if seq >= 0 { bytes_push_be(out, 8, seq); }
+        p = p + 2 + elen;
+    }
+    _wal_sort_segs(out);
+    Ok(out)
+}
+
+pub fn wal_create_segment(data_dir: Str, first_seq: Int): Result[IoErr, File] with Disk {
+    let path = wal_seg_path(data_dir, first_seq);
+    let f = file_open_append(path)?;
+    match dir_sync(data_dir) {
+        Ok(_) => Ok(f),
+        Err(_) => {
+            discard f.close();
+            Err(IoErr::Failed)
+        },
+    }
+}
+
+// ---------- partitions.meta & PartRegistry ----------
+
+fn _tp_key(topic: borrow Bytes, toff: Int, tlen: Int, part: Int): Bytes {
+    var k = bytes_with_cap(tlen + 4);
+    bytes_push_copy(k, topic, toff, tlen);
+    bytes_push_be(k, 4, part);
+    k
+}
+
+pub fn part_reg_new(): PartRegistry {
+    var mb = bytes_with_cap(256);
+    bytes_push_be(mb, 4, PMET_MAGIC);
+    bytes_push_be(mb, 4, 0);
+    bytes_push_be(mb, 4, 0);
+    PartRegistry {
+        meta_buf: mb,
+        slot_buf: bytes_with_cap(1024),
+        tp_map: hk_new(64, 0),
+        topics_buf: bytes_with_cap(256),
+        topic_map: hk_new(16, 0),
+        count: 0,
+        topic_count: 0,
+        cap: 64,
+        topic_cap: 16,
+    }
+}
+
+pub fn part_reg_count(reg: borrow PartRegistry): Int { reg.count }
+pub fn part_reg_topics_count(reg: borrow PartRegistry): Int { reg.topic_count }
+
+pub fn part_reg_find(reg: borrow PartRegistry, topic: borrow Bytes, toff: Int, tlen: Int, part: Int): Int {
+    if tlen < 1 || part < 0 { return -1; }
+    let k = _tp_key(topic, toff, tlen, part);
+    match hk_get(reg.tp_map, k) { Some(pid) => pid, None => -1 }
+}
+
+pub fn part_reg_topic_count(reg: borrow PartRegistry, topic: borrow Bytes, toff: Int, tlen: Int): Int {
+    if tlen < 1 { return -1; }
+    var k = bytes_with_cap(tlen);
+    bytes_push_copy(k, topic, toff, tlen);
+    match hk_get(reg.topic_map, k) { Some(np) => np, None => -1 }
+}
+
+pub fn part_reg_repl_group(reg: borrow PartRegistry, part_id: Int): Int {
+    if part_id < 0 || part_id >= reg.count { return -1; }
+    bytes_get_be(reg.slot_buf, part_id * 16 + 6, 2)
+}
+
+fn _reg_add_part(reg: PartRegistry, tbytes: borrow Bytes, tpart: Int): PartRegistry {
+    let PartRegistry { meta_buf, slot_buf, tp_map, topics_buf, topic_map, count, topic_count, cap, topic_cap } = reg;
+    let pid = count;
+    let rgrp = pid % 32;
+    let entry_off = bytes_len(meta_buf);
+    let tlen = bytes_len(tbytes);
+    var mb = meta_buf;
+    bytes_push_be(mb, 4, pid);
+    bytes_push_be(mb, 2, tlen);
+    bytes_push_copy(mb, tbytes, 0, tlen);
+    bytes_push_be(mb, 4, tpart);
+    bytes_push_be(mb, 4, rgrp);
+    var sb = slot_buf;
+    bytes_push_be(sb, 4, entry_off);
+    bytes_push_be(sb, 2, tlen);
+    bytes_push_be(sb, 2, rgrp);
+    bytes_push_be(sb, 4, tpart);
+    bytes_push_be(sb, 4, 0);
+    var tm = tp_map;
+    var ncap = cap;
+    if count >= cap {
+        ncap = cap * 2 + 16;
+        tm = hk_grown(tm, ncap);
+    }
+    let k = _tp_key(tbytes, 0, tlen, tpart);
+    discard hk_put(tm, k, pid);
+    PartRegistry {
+        meta_buf: mb, slot_buf: sb, tp_map: tm, topics_buf: topics_buf,
+        topic_map: topic_map, count: pid + 1, topic_count: topic_count, cap: ncap, topic_cap: topic_cap,
+    }
+}
+
+fn _reg_put_topic(reg: PartRegistry, tbytes: borrow Bytes, num_parts: Int): PartRegistry {
+    let PartRegistry { meta_buf, slot_buf, tp_map, topics_buf, topic_map, count, topic_count, cap, topic_cap } = reg;
+    let tlen = bytes_len(tbytes);
+    var tmap = topic_map;
+    var ncap = topic_cap;
+    if topic_count >= topic_cap {
+        ncap = topic_cap * 2 + 8;
+        tmap = hk_grown(tmap, ncap);
+    }
+    discard hk_put(tmap, tbytes, num_parts);
+    var tb = topics_buf;
+    bytes_push_be(tb, 2, tlen);
+    bytes_push_copy(tb, tbytes, 0, tlen);
+    bytes_push_be(tb, 4, num_parts);
+    PartRegistry {
+        meta_buf: meta_buf, slot_buf: slot_buf, tp_map: tp_map, topics_buf: tb,
+        topic_map: tmap, count: count, topic_count: topic_count + 1, cap: cap, topic_cap: ncap,
+    }
+}
+
+pub fn part_reg_ensure_topic(reg: PartRegistry, topic: Str, num_parts: Int): Result[IoErr, PartRegistry] {
+    let tb = bytes_from_str(topic);
+    let tlen = bytes_len(tb);
+    if tlen < 1 || tlen > 249 || num_parts < 1 { return Err(IoErr::Failed); }
+    let cur = part_reg_topic_count(reg, tb, 0, tlen);
+    if cur >= num_parts { return Ok(reg); }
+    if cur > 0 { return Err(IoErr::Failed); }
+    var r = _reg_put_topic(reg, tb, num_parts);
+    var i = 0;
+    while i < num_parts {
+        r = _reg_add_part(r, tb, i);
+        i = i + 1;
+    }
+    Ok(r)
+}
+
+fn _parse_pos_int(b: borrow Bytes, off: Int, len: Int): Int {
+    if len < 1 { return -1; }
+    var acc = 0;
+    var i = 0;
+    while i < len {
+        let ch = widen(bytes_get(b, off + i));
+        if ch < 48 || ch > 57 || acc > 100000 { return -1; }
+        acc = acc * 10 + (ch - 48);
+        i = i + 1;
+    }
+    acc
+}
+
+fn _apply_spec_item(reg: PartRegistry, sb: borrow Bytes, s: Int, e: Int): Result[IoErr, PartRegistry] {
+    if e <= s { return Err(IoErr::Failed); }
+    var col = -1;
+    var i = s;
+    while i < e {
+        if widen(bytes_get(sb, i)) == 58 { col = i; }
+        i = i + 1;
+    }
+    if col <= s || col + 1 >= e { return Err(IoErr::Failed); }
+    let cnt = _parse_pos_int(sb, col + 1, e - col - 1);
+    if cnt < 1 { return Err(IoErr::Failed); }
+    var tb = bytes_new(col - s);
+    bytes_copy(tb, 0, sb, s, col - s);
+    match str_from_bytes(tb) {
+        Ok(name) => part_reg_ensure_topic(reg, name, cnt),
+        Err(_) => Err(IoErr::Failed),
+    }
+}
+
+pub fn part_reg_ensure_spec(reg: PartRegistry, spec: Str): Result[IoErr, PartRegistry] {
+    let eff = if spec == "" { "events:1" } else { spec };
+    let sb = bytes_from_str(eff);
+    let n = bytes_len(sb);
+    var r = reg;
+    var start = 0;
+    var i = 0;
+    while i <= n {
+        let at_comma = if i < n { widen(bytes_get(sb, i)) == 44 } else { true };
+        if at_comma {
+            r = _apply_spec_item(r, sb, start, i)?;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    Ok(r)
+}
+
+pub fn part_reg_encode_meta(reg: borrow PartRegistry): Bytes {
+    let n = bytes_len(reg.meta_buf);
+    var out = bytes_new(n);
+    bytes_copy(out, 0, reg.meta_buf, 0, n);
+    bytes_put_be(out, 0, 4, PMET_MAGIC);
+    bytes_put_be(out, 8, 4, reg.count);
+    let crc = widen(crc32c(out, 8, n - 8));
+    bytes_put_be(out, 4, 4, crc);
+    out
+}
+
+pub fn part_reg_save(reg: borrow PartRegistry, data_dir: Str): Result[IoErr, Int] with Disk {
+    let buf = part_reg_encode_meta(reg);
+    let path = data_dir + "/partitions.meta";
+    file_replace(path, buf, 0, bytes_len(buf))?;
+    Ok(bytes_len(buf))
+}
+
+fn _reg_bump_topic(reg: PartRegistry, tbytes: borrow Bytes, min_np: Int): PartRegistry {
+    let cur = part_reg_topic_count(reg, tbytes, 0, bytes_len(tbytes));
+    if min_np <= cur { return reg; }
+    let PartRegistry { meta_buf, slot_buf, tp_map, topics_buf, topic_map, count, topic_count, cap, topic_cap } = reg;
+    var tmap = topic_map;
+    discard hk_put(tmap, tbytes, min_np);
+    let n = bytes_len(topics_buf);
+    var nb = bytes_new(n);
+    bytes_copy(nb, 0, topics_buf, 0, n);
+    var p = 0;
+    var done = false;
+    while p + 6 <= n && !done {
+        let l = bytes_get_be(nb, p, 2);
+        if l == bytes_len(tbytes) && bytes_eq(nb, p + 2, tbytes, 0, l) {
+            bytes_put_be(nb, p + 2 + l, 4, min_np);
+            done = true;
+        }
+        p = p + 6 + l;
+    }
+    PartRegistry {
+        meta_buf: meta_buf, slot_buf: slot_buf, tp_map: tp_map, topics_buf: nb,
+        topic_map: tmap, count: count, topic_count: topic_count, cap: cap, topic_cap: topic_cap,
+    }
+}
+
+fn _decode_meta_entries(buf: borrow Bytes, sz: Int, cnt: Int): Result[IoErr, PartRegistry] {
+    var reg = part_reg_new();
+    var pos = 12;
+    var i = 0;
+    while i < cnt {
+        if pos + 6 > sz { return Err(IoErr::Failed); }
+        let pid = bytes_get_be(buf, pos, 4);
+        let tlen = bytes_get_be(buf, pos + 4, 2);
+        if pid != i || tlen < 1 || tlen > 249 || pos + 6 + tlen + 8 > sz { return Err(IoErr::Failed); }
+        let tpart = bytes_get_be(buf, pos + 6 + tlen, 4);
+        var tb = bytes_new(tlen);
+        bytes_copy(tb, 0, buf, pos + 6, tlen);
+        if part_reg_topic_count(reg, tb, 0, tlen) < 0 {
+            reg = _reg_put_topic(reg, tb, 1);
+        } else {
+            reg = _reg_bump_topic(reg, tb, tpart + 1);
+        }
+        reg = _reg_add_part(reg, tb, tpart);
+        pos = pos + 6 + tlen + 8;
+        i = i + 1;
+    }
+    if pos != sz { return Err(IoErr::Failed); }
+    Ok(reg)
+}
+
+pub fn part_reg_load(data_dir: Str): Result[IoErr, PartRegistry] with Disk {
+    let path = data_dir + "/partitions.meta";
+    let f = match file_open_read(path) {
+        Ok(fh) => fh,
+        Err(IoError::NotFound) => { return Ok(part_reg_new()); },
+        Err(_) => { return Err(IoErr::Failed); },
+    };
+    let sz = match file_size(f) {
+        Ok(s) => s,
+        Err(_) => { discard f.close(); return Err(IoErr::Failed); },
+    };
+    var buf = bytes_with_cap(sz);
+    let rd = io_file_read_all(f, buf);
+    discard f.close();
+    rd?;
+    if sz < 12 || bytes_get_be(buf, 0, 4) != PMET_MAGIC { return Err(IoErr::Failed); }
+    if widen(crc32c(buf, 8, sz - 8)) != bytes_get_be(buf, 4, 4) { return Err(IoErr::Failed); }
+    _decode_meta_entries(buf, sz, bytes_get_be(buf, 8, 4))
+}
+
+pub fn part_reg_topics_bytes(reg: borrow PartRegistry): Bytes {
+    let n = bytes_len(reg.topics_buf);
+    var out = bytes_new(n);
+    bytes_copy(out, 0, reg.topics_buf, 0, n);
+    out
+}
+
+// ---------- module unit tests (dual engine: interp + c) ----------
+
+fn _test_v2_batch(recs: Int, payload_byte: Int): Bytes {
+    var recs_b = bytes_with_cap(32);
+    var i = 0;
+    while i < recs {
+        var r = bytes_with_cap(16);
+        bytes_push_be(r, 1, 0);
+        bytes_push_be(r, 1, 0);
+        bytes_push_be(r, 1, i * 2);
+        bytes_push_be(r, 1, 1);
+        bytes_push_be(r, 1, 2);
+        bytes_push_be(r, 1, payload_byte);
+        bytes_push_be(r, 1, 0);
+        discard vr_put(recs_b, bytes_len(r));
+        bytes_push_copy(recs_b, r, 0, bytes_len(r));
+        i = i + 1;
+    }
+    let tail_len = 40 + bytes_len(recs_b);
+    var out = bytes_with_cap(21 + tail_len);
+    bytes_push_be(out, 8, 0);
+    bytes_push_be(out, 4, 9 + tail_len);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 1, 2);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, 0);
+    bytes_push_be(out, 4, recs - 1);
+    bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, -1);
+    bytes_push_be(out, 2, -1);
+    bytes_push_be(out, 4, -1);
+    bytes_push_be(out, 4, recs);
+    bytes_push_copy(out, recs_b, 0, bytes_len(recs_b));
+    bytes_put_be(out, 17, 4, widen(crc32c(out, 21, tail_len)));
+    out
+}
+
+test "wal segment naming and 36-byte frc2_ record CRC roundtrip" {
+    check wal_seg_name(0) == "wal-00000000000000000000.log";
+    check wal_seg_name(42) == "wal-00000000000000000042.log";
+    let nb = bytes_from_str("wal-00000000000000001234.log");
+    check wal_parse_seg_name(nb, 0, 28) == 1234;
+
+    var batch = _test_v2_batch(2, 65);
+    wal_batch_stamp(batch, 0, 100, 7);
+    check wal_batch_at(batch, 0, bytes_len(batch)) == bytes_len(batch);
+    var buf = bytes_with_cap(128);
+    wal_rec_write(buf, WalRecHdr { part_id: 3, epoch: 7, seq: 99, base: 100 }, batch, 0, bytes_len(batch));
+    let rlen = wal_rec_check(buf, 0, bytes_len(buf));
+    check rlen == 36 + bytes_len(batch);
+    check wal_rec_part(buf, 0) == 3;
+    check wal_rec_epoch(buf, 0) == 7;
+    check wal_rec_seq(buf, 0) == 99;
+    check wal_rec_base(buf, 0) == 100;
+
+    // Corrupt plen rejected immediately via hdr_crc32c even on 8-byte prefix (before payload read)
+    var bad_plen = bd_sub(buf, 0, 8);
+    bytes_put_be(bad_plen, 0, 4, 2147483647);
+    check wal_rec_hdr_ok(bad_plen, 0, 8) == -2;
+    check wal_rec_check(bad_plen, 0, 8) == -2;
+
+    // Oversized plen > 4 MiB with valid hdr_crc32c rejected immediately
+    var over_plen = bytes_new(8);
+    bytes_put_be(over_plen, 0, 4, MAX_WAL_REC_LEN + 1);
+    bytes_put_be(over_plen, 4, 4, widen(crc32c(over_plen, 0, 4)));
+    check wal_rec_hdr_ok(over_plen, 0, 8) == -2;
+
+    // Corrupt body byte rejected via body_crc32c
+    bytes_put_be(buf, 39, 1, 99);
+    check wal_rec_check(buf, 0, bytes_len(buf)) == -2;
+}
+
+test "partitions registry 500 partitions and partitions.meta persistence" {
+    var reg = part_reg_new();
+    match part_reg_ensure_spec(reg, "t0:250,t1:250") {
+        Ok(r2) => {
+            check part_reg_count(r2) == 500;
+            check part_reg_topics_count(r2) == 2;
+            let t0 = bytes_from_str("t0");
+            let t1 = bytes_from_str("t1");
+            check part_reg_find(r2, t0, 0, 2, 0) == 0;
+            check part_reg_find(r2, t0, 0, 2, 249) == 249;
+            check part_reg_find(r2, t1, 0, 2, 0) == 250;
+            check part_reg_find(r2, t1, 0, 2, 249) == 499;
+            check part_reg_find(r2, t0, 0, 2, 250) == -1;
+            check part_reg_repl_group(r2, 33) == 1;
+            let d = "s1_wal_test_dir";
+            check match dir_create(d) { Ok(_) => true, Err(_) => false };
+            check match part_reg_save(r2, d) { Ok(n) => n > 12, Err(_) => false };
+            match part_reg_load(d) {
+                Ok(reg2) => {
+                    check part_reg_count(reg2) == 500;
+                    check part_reg_find(reg2, t1, 0, 2, 249) == 499;
+                },
+                Err(_) => { check false; },
+            }
+            match wal_create_segment(d, 0) {
+                Ok(fh) => {
+                    discard fh.close();
+                    match wal_list_segments(d) {
+                        Ok(segs) => {
+                            check bytes_len(segs) == 8;
+                            check widen(bytes_get_i64(segs, 0)) == 0;
+                        },
+                        Err(_) => { check false; },
+                    }
+                },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+}

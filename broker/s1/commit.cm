@@ -1,0 +1,795 @@
+// allow: file_too_long reason="group commit engine, parallel replication quorum, and follower append handlers"
+// broker/s1/commit.cm: Event-driven smart-batching group commit over Channel[Req].
+// Two-state loop: block on recv(ch) when idle; drain try_recv(ch) up to 1,024 requests
+// or 512 KiB into one contiguous Bytes buffer, fencing & CMSNAP01 checks, one file_append,
+// replication push, one file_sync, quorum gate, and offset-ordered replies.
+import std.data;
+import std.io;
+import wal;
+import index;
+import fencing;
+import snapshots;
+import repl;
+import recovery;
+import election;
+
+static OST_OFF: Int = 768;
+static OST_GRP_HW_OFF: Int = 864;
+static OST_BYTES: Int = 1376;
+static GC_MAX_REQS: Int = 1024;
+static GC_MAX_BYTES: Int = 524288;
+static PLAN_STRIDE: Int = 64;
+
+unique type Req { kind: Int, a: Int, b: Int, c: Int, data: Bytes, aux: Bytes, reply: Channel[Reply] }
+unique type Reply { err: Int, base: Int, hw: Int, n: Int, data: Bytes }
+unique type OwnerState { ix: Bytes, groups: Bytes, ftab: Bytes, sk_map: Bytes, sk_vals: Bytes, rstate: Bytes, grants: Bytes, st: RecStartup }
+unique type GroupPayloads { grp: Bytes, plan: Bytes, fstaged: Bytes, push_wire: Bytes }
+
+struct S1Cfg { data_dir: Str, port: Int, sync: Bool, roll_bytes: Int, fault_mode: Int }
+struct ReqHead { kind: Int, a: Int, b: Int, c: Int }
+
+unique type CommitCtx {
+    cfg: S1Cfg,
+    reg: PartRegistry,
+    repl: ReplPeerCfg,
+    ecfg: ElecCfg,
+    ch: Channel[Req],
+    roll_ch: Channel[Req],
+    ctrl_ch: Channel[Req],
+    grp_ch: Channel[Req],
+    rep_ch: Channel[Req],
+    pend_ch: Channel[Req],
+    peer0_ch: Channel[Req],
+    peer1_ch: Channel[Req],
+    voter_ch: Channel[Req],
+    elec_ch: Channel[Req],
+    peer_rep_ch: Channel[Reply],
+}
+
+pub fn commit_ost_get(g: borrow Bytes, slot: Int): Int { widen(bytes_get_i64(g, OST_OFF + slot * 8)) }
+pub fn commit_ost_set(g: var Bytes, slot: Int, v: Int) { bytes_put_be(g, OST_OFF + slot * 8, 8, v); }
+pub fn commit_grp_hw_seg(g: borrow Bytes, gid: Int): Int { widen(bytes_get_i64(g, OST_GRP_HW_OFF + gid * 16)) }
+pub fn commit_grp_hw_pos(g: borrow Bytes, gid: Int): Int { widen(bytes_get_i64(g, OST_GRP_HW_OFF + gid * 16 + 8)) }
+pub fn commit_grp_hw_set(g: var Bytes, gid: Int, seg: Int, pos: Int) {
+    bytes_put_be(g, OST_GRP_HW_OFF + gid * 16, 8, seg);
+    bytes_put_be(g, OST_GRP_HW_OFF + gid * 16 + 8, 8, pos);
+}
+fn _ost_inc(g: var Bytes, slot: Int, d: Int) {
+    let v = commit_ost_get(g, slot) + d;
+    commit_ost_set(g, slot, v);
+}
+
+pub fn commit_reply_empty(rep: Channel[Reply], err: Int, base: Int, hw: Int) with Suspend {
+    discard send(rep, Reply { err: err, base: base, hw: hw, n: 0, data: bytes_new(0) });
+}
+
+pub fn commit_stats_bytes(g: borrow Bytes): Bytes {
+    var w = io_w_new(128);
+    io_w_text(w, "OK fdatasync_calls="); io_w_int(w, commit_ost_get(g, 5));
+    io_w_text(w, " groups_committed="); io_w_int(w, commit_ost_get(g, 6));
+    io_w_text(w, " batches_committed="); io_w_int(w, commit_ost_get(g, 7));
+    io_w_text(w, " max_group_size="); io_w_int(w, commit_ost_get(g, 8));
+    w
+}
+
+// Extension hooks for B-2422 (replication).
+fn _commit_repl_push(ctx: borrow CommitCtx, grp_buf: borrow Bytes) {}
+fn _commit_repl_quorum(ctx: borrow CommitCtx, top_gseq: Int): Bool { ctx.cfg.fault_mode != 2 }
+
+fn _commit_snap_check(reg: borrow PartRegistry, pid: Int, data: borrow Bytes): Int {
+    if !snap_is_snap_part(reg, pid) { return 0; }
+    let dlen = bytes_len(data);
+    var p = 0;
+    while p < dlen {
+        let blen = 12 + bytes_get_be(data, p + 8, 4);
+        if !snap_validate_batch(data, p, blen) { return SNAP_ERR_INVALID; }
+        p = p + blen;
+    }
+    0
+}
+
+fn _commit_take_next(ctx: borrow CommitCtx): Option[Req] with Suspend {
+    match try_recv(ctx.pend_ch) {
+        Some(r) => Some(r),
+        None => try_recv(ctx.ch),
+    }
+}
+
+fn _commit_drain_group(ctx: borrow CommitCtx, first: Req, wpos: Int): Int with Suspend {
+    if wpos > 0 && wpos + bytes_len(first.data) + 64 > ctx.cfg.roll_bytes {
+        discard send(ctx.roll_ch, first);
+        return -1;
+    }
+    var cnt = 1;
+    var tbytes = bytes_len(first.data);
+    discard send(ctx.grp_ch, first);
+    while cnt < GC_MAX_REQS && tbytes < GC_MAX_BYTES {
+        match _commit_take_next(ctx) {
+            None => { return cnt; },
+            Some(r) => {
+                if r.kind != 1 {
+                    discard send(ctx.ctrl_ch, r);
+                } else {
+                    let dl = bytes_len(r.data);
+                    let over_sz = tbytes + dl > GC_MAX_BYTES;
+                    let over_seg = wpos > 0 && wpos + tbytes + dl + (cnt + 1) * 64 > ctx.cfg.roll_bytes;
+                    if over_sz || over_seg {
+                        discard send(ctx.roll_ch, r);
+                        return cnt;
+                    }
+                    tbytes = tbytes + dl;
+                    cnt = cnt + 1;
+                    discard send(ctx.grp_ch, r);
+                }
+            },
+        }
+    }
+    cnt
+}
+
+// allow: too_many_params reason="passes request batch, per-group seqs, and staging buffers in one call"
+fn _stage_req_batches(hd: ReqHead, base0: Int, data: unique Bytes, part_next: var Bytes, gseq_map: var Bytes, grp_buf: var Bytes, plan_buf: var Bytes, fstaged: var Bytes, ftab: borrow Bytes): Int {
+    var mdata = data;
+    let pid = hd.kind;
+    let epoch = hd.a;
+    let cur_seg = hd.b;
+    let wpos = hd.c;
+    let gid = pid % REC_NUM_GROUPS;
+    var cur_off = base0;
+    var gseq = widen(bytes_get_i64(gseq_map, gid * 8));
+    var tseq = widen(bytes_get_i64(plan_buf, 0));
+    let dlen = bytes_len(mdata);
+    var p = 0;
+    while p < dlen {
+        let blen = 12 + bytes_get_be(mdata, p + 8, 4);
+        let rcnt = wal_batch_last_delta(mdata, p) + 1;
+        let fr = fence_check_staged(ftab, fstaged, pid, mdata, p);
+        wal_batch_stamp(mdata, p, cur_off, epoch);
+        let rstart = bytes_len(grp_buf);
+        wal_rec_write(grp_buf, WalRecHdr { part_id: pid, epoch: epoch, seq: gseq, base: cur_off }, mdata, p, blen);
+        let rlen = bytes_len(grp_buf) - rstart;
+        bytes_push_be(plan_buf, 8, pid); bytes_push_be(plan_buf, 8, cur_off);
+        bytes_push_be(plan_buf, 8, wpos + rstart); bytes_push_be(plan_buf, 4, epoch);
+        bytes_push_be(plan_buf, 4, blen); bytes_push_be(plan_buf, 4, rlen);
+        bytes_push_be(plan_buf, 4, rcnt); bytes_push_be(plan_buf, 8, gseq);
+        bytes_push_be(plan_buf, 8, cur_seg); bytes_push_be(plan_buf, 8, rstart);
+        if fr.status == 0 { fence_stage_push(fstaged, pid, fr, cur_off); }
+        cur_off = cur_off + rcnt;
+        gseq = gseq + 1;
+        tseq = tseq + 1;
+        p = p + blen;
+    }
+    bytes_put_be(gseq_map, gid * 8, 8, gseq);
+    bytes_put_be(plan_buf, 0, 8, tseq);
+    discard hk_put(part_next, pid, cur_off);
+    cur_off
+}
+
+// allow: too_many_params reason="commits staged plan across index, groups, and snapshot key index"
+fn _commit_apply_plan(reg: borrow PartRegistry, grp_buf: borrow Bytes, plan: borrow Bytes, ix: var Bytes, groups: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, set_hw: Bool) {
+    let n = bytes_len(plan);
+    var p = 8;
+    while p + PLAN_STRIDE <= n {
+        let pid = widen(bytes_get_i64(plan, p));
+        let base_off = widen(bytes_get_i64(plan, p + 8));
+        let wpos = widen(bytes_get_i64(plan, p + 16));
+        let epoch = widen(bytes_get_i32(plan, p + 24));
+        let blen = widen(bytes_get_i32(plan, p + 28));
+        let rlen = widen(bytes_get_i32(plan, p + 32));
+        let rcnt = widen(bytes_get_i32(plan, p + 36));
+        let gseq = widen(bytes_get_i64(plan, p + 40));
+        let seg = widen(bytes_get_i64(plan, p + 48));
+        let rstart = widen(bytes_get_i64(plan, p + 56));
+        ix_record_batch(ix, pid, IxEntry { base: base_off, seg: seg, pos: wpos, epoch: epoch, blen: blen }, rlen, rcnt);
+        let gid = pid % REC_NUM_GROUPS;
+        if set_hw {
+            ix_set_hw(ix, pid, base_off + rcnt);
+            rec_group_set(groups, gid, epoch, gseq, gseq + 1);
+        } else {
+            let old_hw = rec_group_hw(groups, gid);
+            rec_group_set(groups, gid, epoch, old_hw, gseq + 1);
+        }
+        if snap_is_snap_part(reg, pid) {
+            snap_record_batch(sk_map, sk_vals, pid, grp_buf, rstart + WAL_REC_HDR, SnapLoc { seg: seg, pos: wpos, base: base_off, blen: blen });
+        }
+        p = p + PLAN_STRIDE;
+    }
+}
+
+fn _commit_advance_hw(plan: borrow Bytes, ix: var Bytes, groups: var Bytes, rstate: borrow Bytes) {
+    let n = bytes_len(plan);
+    var p = 8;
+    while p + PLAN_STRIDE <= n {
+        let pid = widen(bytes_get_i64(plan, p));
+        let base_off = widen(bytes_get_i64(plan, p + 8));
+        let epoch = widen(bytes_get_i32(plan, p + 24));
+        let rcnt = widen(bytes_get_i32(plan, p + 36));
+        let gseq = widen(bytes_get_i64(plan, p + 40));
+        let gid = pid % REC_NUM_GROUPS;
+        let ghw = repl_group_hw(rstate, gid);
+        if gseq <= ghw { ix_set_hw(ix, pid, base_off + rcnt); }
+        let gnext = rec_group_next(groups, gid);
+        rec_group_set(groups, gid, epoch, ghw, gnext);
+        p = p + PLAN_STRIDE;
+    }
+}
+
+fn _build_push_wire(grp_buf: borrow Bytes, plan: borrow Bytes, rstate: var Bytes): Bytes {
+    var wire = bytes_with_cap(bytes_len(grp_buf) + 128);
+    let n = bytes_len(plan);
+    var g = 0;
+    while g < REC_NUM_GROUPS {
+        var recs = bytes_with_cap(0);
+        var cnt = 0;
+        var first_seq = -1;
+        var lep = 0;
+        let prev_ep = repl_group_last_epoch(rstate, g);
+        let lhw = repl_group_hw(rstate, g);
+        var p = 8;
+        while p + PLAN_STRIDE <= n {
+            let pid = widen(bytes_get_i64(plan, p));
+            if pid % REC_NUM_GROUPS == g {
+                lep = widen(bytes_get_i32(plan, p + 24));
+                let rlen = widen(bytes_get_i32(plan, p + 32));
+                let gseq = widen(bytes_get_i64(plan, p + 40));
+                let rstart = widen(bytes_get_i64(plan, p + 56));
+                if cnt == 0 { first_seq = gseq; }
+                bytes_push_be(recs, 4, rlen);
+                bytes_push_copy(recs, grp_buf, rstart, rlen);
+                repl_epoch_record(rstate, g, lep, gseq);
+                cnt = cnt + 1;
+            }
+            p = p + PLAN_STRIDE;
+        }
+        if cnt > 0 {
+            let pseq = first_seq - 1;
+            let pep = if pseq < 0 { -1 } else { prev_ep };
+            let m = ReplAppendMsg {
+                group_id: g, leader_epoch: lep, prev_group_seq: pseq,
+                prev_leader_epoch: pep, leader_hw: lhw, rec_count: cnt, records: recs,
+            };
+            discard repl_encode_append(m, wire);
+        }
+        g = g + 1;
+    }
+    wire
+}
+
+fn _plan_quorum_ok(rstate: borrow Bytes, plan: borrow Bytes): Bool {
+    let n = bytes_len(plan);
+    var p = 8;
+    while p + PLAN_STRIDE <= n {
+        let gid = widen(bytes_get_i64(plan, p)) % REC_NUM_GROUPS;
+        let gseq = widen(bytes_get_i64(plan, p + 40));
+        if repl_group_hw(rstate, gid) < gseq { return false; }
+        p = p + PLAN_STRIDE;
+    }
+    true
+}
+
+fn _push_to_peers(ctx: borrow CommitCtx, push_wire: borrow Bytes, gen: Int): Int with Suspend {
+    var sent = 0;
+    if ctx.repl.p0_port > 0 {
+        let w0 = bd_sub(push_wire, 0, bytes_len(push_wire));
+        let ok0 = match send(ctx.peer0_ch, Req { kind: 1, a: gen, b: 0, c: 0, data: w0, aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() }) {
+            Ok(_) => true, Err(_) => false,
+        };
+        if ok0 { sent = sent + 1; }
+    }
+    if ctx.repl.p1_port > 0 {
+        let w1 = bd_sub(push_wire, 0, bytes_len(push_wire));
+        let ok1 = match send(ctx.peer1_ch, Req { kind: 1, a: gen, b: 0, c: 0, data: w1, aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() }) {
+            Ok(_) => true, Err(_) => false,
+        };
+        if ok1 { sent = sent + 1; }
+    }
+    sent
+}
+
+// allow: too_many_params reason="builds REPL Append catchup frame from WAL for lagging follower"
+pub fn commit_build_catchup(f: borrow File, data_dir: Str, cur_seg: Int, groups: borrow Bytes, rstate: borrow Bytes, gid: Int, from_seq: Int): Bytes with Disk {
+    var recs = bytes_with_cap(4096);
+    var meta = bytes_new(16);
+    let cnt = snap_collect_group_recs(f, data_dir, cur_seg, gid, from_seq, recs, meta);
+    if cnt == 0 { return bytes_new(0); }
+    let prev_seq = from_seq - 1;
+    let prev_ep = if prev_seq < 0 { -1 } else { widen(bytes_get_i32(meta, 0)) };
+    var frame = bytes_with_cap(64 + bytes_len(recs));
+    discard repl_encode_append(ReplAppendMsg {
+        group_id: gid, leader_epoch: rec_group_epoch(groups, gid),
+        prev_group_seq: prev_seq, prev_leader_epoch: prev_ep,
+        leader_hw: repl_group_hw(rstate, gid), rec_count: cnt, records: recs,
+    }, frame);
+    frame
+}
+
+// allow: too_many_params reason="answers peer Truncate(34) with TruncateReply(35) or Catchup help request directly"
+pub fn commit_answer_repl_help(f: borrow File, ctx: borrow CommitCtx, groups: borrow Bytes, rstate: borrow Bytes, msg: Req) with Disk, Suspend {
+    let Req { kind, a, b, c, data, aux, reply } = msg;
+    if kind == 12 {
+        match repl_decode_trunc(data, 0) {
+            Some(tr) => {
+                let ans = repl_kip101_reply(rstate, tr.group_id, tr.leader_epoch, tr.epoch_val, tr.seq_val);
+                var w = bytes_with_cap(48);
+                discard repl_encode_trunc_reply(ans, w);
+                discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: w });
+            },
+            None => { commit_reply_empty(reply, 1, 0, 0); },
+        }
+    } else {
+        let fr = commit_build_catchup(f, ctx.cfg.data_dir, commit_ost_get(groups, 0), groups, rstate, a, b);
+        discard send(reply, Reply { err: 0, base: 0, hw: 0, n: 0, data: fr });
+    }
+}
+
+// allow: too_many_params reason="waits for 2-of-3 quorum while servicing peer catchup and deferring client reqs"
+fn _wait_repl_quorum(f: borrow File, ctx: borrow CommitCtx, groups: borrow Bytes, rstate: var Bytes, gen: Int, sent_peers: Int, plan: borrow Bytes): Bool with Disk, Suspend, Clock {
+    var done = 0;
+    while !_plan_quorum_ok(rstate, plan) && done < sent_peers {
+        let msg = recv(ctx.ch);
+        if msg.kind == 33 {
+            let Req { kind, a, b, c, data, aux, reply } = msg;
+            let dseq = widen(bytes_get_i64(data, 0));
+            discard repl_record_durable(rstate, b, c, dseq, monotonic_ms());
+        } else if msg.kind == 35 {
+            if msg.a == gen { done = done + 1; }
+        } else if msg.kind == 12 || msg.kind == 13 {
+            commit_answer_repl_help(f, ctx, groups, rstate, msg);
+        } else {
+            discard send(ctx.pend_ch, msg);
+        }
+    }
+    _plan_quorum_ok(rstate, plan)
+}
+
+fn _commit_send_replies(ctx: borrow CommitCtx, ix: borrow Bytes, ok: Bool): Int with Suspend {
+    var sent = 0;
+    var done = false;
+    while !done {
+        match try_recv(ctx.rep_ch) {
+            None => { done = true; },
+            Some(r) => {
+                let Req { kind, a, b, c, data, aux, reply } = r;
+                if ok { commit_reply_empty(reply, 0, b, c); }
+                else { commit_reply_empty(reply, 7, -1, ix_hw(ix, a)); }
+                if kind == 0 { sent = sent + 1; }
+            },
+        }
+    }
+    sent
+}
+
+// allow: too_many_params reason="writes periodic checkpoint.meta when interval elapses"
+fn _maybe_ckpt(cfg: S1Cfg, ix: borrow Bytes, groups: var Bytes, ftab: borrow Bytes, sk_map: borrow Bytes, sk_vals: borrow Bytes, rstate: borrow Bytes) with Disk, Clock {
+    let now_ms = monotonic_ms();
+    if now_ms - commit_ost_get(groups, 4) >= 5000 {
+        let gen = commit_ost_get(groups, 2);
+        let ck = RecCkpt { gen: gen, wal_seg: commit_ost_get(groups, 0), wal_pos: commit_ost_get(groups, 1) };
+        discard rec_write_checkpoint(cfg.data_dir, ix, groups, ftab, sk_map, sk_vals, rstate, ck);
+        commit_ost_set(groups, 2, gen + 1);
+        commit_ost_set(groups, 4, now_ms);
+    }
+}
+
+fn _record_self_durable(plan: borrow Bytes, rstate: var Bytes, nid: Int, ts: Int) {
+    let n = bytes_len(plan);
+    var p = 8;
+    while p + PLAN_STRIDE <= n {
+        let gid = widen(bytes_get_i64(plan, p)) % REC_NUM_GROUPS;
+        let gseq = widen(bytes_get_i64(plan, p + 40));
+        discard repl_record_durable(rstate, gid, nid, gseq, ts);
+        p = p + PLAN_STRIDE;
+    }
+}
+
+fn _notify_voter_wm(ctx: borrow CommitCtx, gid: Int, ep: Int, next_seq: Int) with Suspend {
+    if ctx.ecfg.lease_mode {
+        let lep = if ep < 0 { 0 } else { ep };
+        discard send(ctx.voter_ch, Req { kind: 2, a: gid, b: lep, c: next_seq, data: bytes_new(0), aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() });
+    }
+}
+
+// allow: too_many_params reason="commits replies, group/batch stats, and periodic checkpoint"
+fn _finish_commit(ctx: borrow CommitCtx, ix: borrow Bytes, groups: var Bytes, ftab: borrow Bytes, sk_map: borrow Bytes, sk_vals: borrow Bytes, rstate: borrow Bytes) with Disk, Suspend, Clock {
+    let ok_reqs = _commit_send_replies(ctx, ix, true);
+    _ost_inc(groups, 6, 1);
+    _ost_inc(groups, 7, ok_reqs);
+    if ok_reqs > commit_ost_get(groups, 8) { commit_ost_set(groups, 8, ok_reqs); }
+    _maybe_ckpt(ctx.cfg, ix, groups, ftab, sk_map, sk_vals, rstate);
+}
+
+fn _sync_wal_file(ctx: borrow CommitCtx, f: borrow File, groups: var Bytes, app_ok: Bool): Bool with Disk {
+    if !app_ok || ctx.cfg.fault_mode == 1 { return false; }
+    if !ctx.cfg.sync { return true; }
+    _ost_inc(groups, 5, 1);
+    match file_sync(f) { Ok(_) => true, Err(_) => false }
+}
+
+// allow: too_many_params reason="notifies voter watermarks for groups touched by staged plan"
+fn _notify_plan_wm(ctx: borrow CommitCtx, groups: borrow Bytes, rstate: borrow Bytes, plan: borrow Bytes) with Suspend {
+    if ctx.ecfg.lease_mode {
+        let n = bytes_len(plan);
+        var seen = 0;
+        var p = 8;
+        while p + PLAN_STRIDE <= n {
+            let gid = widen(bytes_get_i64(plan, p)) % REC_NUM_GROUPS;
+            let bit = 1 << gid;
+            if (seen & bit) == 0 {
+                seen = seen | bit;
+                _notify_voter_wm(ctx, gid, repl_group_last_epoch(rstate, gid), rec_group_next(groups, gid));
+            }
+            p = p + PLAN_STRIDE;
+        }
+    }
+}
+
+// allow: too_many_params reason="performs durable WAL flush, parallel repl push, and 2-of-3 quorum gate"
+fn _flush_group(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, gp: GroupPayloads): Bool with Disk, Suspend, Clock {
+    let GroupPayloads { grp, plan, fstaged, push_wire } = gp;
+    let wpos = commit_ost_get(groups, 1);
+    let glen = bytes_len(grp);
+    let tseq_end = widen(bytes_get_i64(plan, 0));
+    let nid = repl_node_id(rstate);
+    let app_ok = match file_append(f, grp, 0, glen) { Ok(w) => w == glen, Err(_) => false };
+    var sent_peers = 0;
+    var gen = 0;
+    if app_ok && nid >= 0 {
+        gen = commit_ost_get(groups, 9) + 1;
+        commit_ost_set(groups, 9, gen);
+        sent_peers = _push_to_peers(ctx, push_wire, gen);
+        if sent_peers > 0 { yield(); }
+    }
+    let sync_ok = _sync_wal_file(ctx, f, groups, app_ok);
+    if !sync_ok || (nid < 0 && ctx.cfg.fault_mode == 2) {
+        discard file_truncate(f, wpos);
+        if ctx.cfg.sync { discard file_sync(f); }
+        discard _commit_send_replies(ctx, ix, false);
+        return false;
+    }
+    _commit_apply_plan(ctx.reg, grp, plan, ix, groups, sk_map, sk_vals, nid < 0);
+    commit_ost_set(groups, 1, wpos + glen);
+    commit_ost_set(groups, 3, tseq_end);
+    if nid >= 0 {
+        _record_self_durable(plan, rstate, nid, monotonic_ms());
+        _notify_plan_wm(ctx, groups, rstate, plan);
+        if !_wait_repl_quorum(f, ctx, groups, rstate, gen, sent_peers, plan) {
+            discard _commit_send_replies(ctx, ix, false);
+            return false;
+        }
+        _commit_advance_hw(plan, ix, groups, rstate);
+    }
+    fence_commit_staged(ftab, fstaged);
+    _finish_commit(ctx, ix, groups, ftab, sk_map, sk_vals, rstate);
+    true
+}
+
+fn _validate_req_err(ctx: borrow CommitCtx, groups: borrow Bytes, rstate: borrow Bytes, grants: borrow Bytes, pid: Int, data: borrow Bytes): Int with Clock {
+    if commit_ost_get(groups, 11) != 0 { return 6; }
+    if bytes_len(data) > MAX_PRODUCE_BATCH_BYTES { return 10; }
+    if pid < 0 { return 3; }
+    if !elec_is_leader_valid(ctx.ecfg, rstate, grants, pid % REC_NUM_GROUPS) { return 6; }
+    if !wal_batches_ok(data) { return 87; }
+    _commit_snap_check(ctx.reg, pid, data)
+}
+
+fn _init_gseq_map(groups: borrow Bytes): Bytes {
+    var m = bytes_new(REC_NUM_GROUPS * 8);
+    var g = 0;
+    while g < REC_NUM_GROUPS {
+        bytes_put_be(m, g * 8, 8, rec_group_next(groups, g));
+        g = g + 1;
+    }
+    m
+}
+
+// allow: too_many_params reason="commits one drained group across state buffers"
+pub fn commit_run_group(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, grants: var Bytes, first: Req): Int with Disk, Suspend, Clock {
+    let wpos = commit_ost_get(groups, 1);
+    let cur_seg = commit_ost_get(groups, 0);
+    let cnt = _commit_drain_group(ctx, first, wpos);
+    if cnt < 0 { return 1; }
+    var part_next = hk_new(if cnt < 16 { 16 } else { cnt + 4 }, 8);
+    var gseq_map = _init_gseq_map(groups);
+    var grp_buf = bytes_with_cap(4096);
+    var plan_buf = bytes_with_cap(8 + cnt * PLAN_STRIDE);
+    var fstaged = bytes_with_cap(256);
+    bytes_push_be(plan_buf, 8, commit_ost_get(groups, 3));
+    var ok_reqs = 0;
+    var i = 0;
+    while i < cnt {
+        let Req { kind, a, b, c, data, aux, reply } = recv(ctx.grp_ch);
+        let pid = part_reg_find(ctx.reg, aux, 0, bytes_len(aux), c);
+        let verr = _validate_req_err(ctx, groups, rstate, grants, pid, data);
+        if verr != 0 {
+            commit_reply_empty(reply, verr, -1, if pid < 0 { -1 } else { ix_hw(ix, pid) });
+        } else {
+            let gid = pid % REC_NUM_GROUPS;
+            let now_ms = monotonic_ms();
+            if ctx.ecfg.lease_mode && elec_needs_renew(grants, gid, now_ms) {
+                elec_mark_renew_sent(grants, gid, now_ms);
+                let g = elec_grant_get(grants, gid);
+                discard send(ctx.elec_ch, Req { kind: 2, a: gid, b: g.epoch, c: g.valid_until_ms, data: bytes_new(0), aux: bytes_new(0), reply: ctx.peer_rep_ch.clone() });
+            }
+            let fr = fence_check_staged(ftab, fstaged, pid, data, 0);
+            if fr.status == 45 || fr.status == 47 {
+                commit_reply_empty(reply, fr.status, -1, ix_hw(ix, pid));
+            } else if fr.status == 1 {
+                discard send(ctx.rep_ch, Req { kind: 1, a: pid, b: fr.assigned_off, c: ix_hw(ix, pid), data: bytes_new(0), aux: bytes_new(0), reply: reply });
+            } else {
+                let base0 = match hk_get(part_next, pid) { Some(v) => v, None => ix_next(ix, pid) };
+                let lep = if repl_node_id(rstate) >= 0 { repl_group_promised(rstate, gid) } else { rec_group_epoch(groups, gid) };
+                let end_off = _stage_req_batches(ReqHead { kind: pid, a: lep, b: cur_seg, c: wpos }, base0, data, part_next, gseq_map, grp_buf, plan_buf, fstaged, ftab);
+                discard send(ctx.rep_ch, Req { kind: 0, a: pid, b: base0, c: end_off, data: bytes_new(0), aux: bytes_new(0), reply: reply });
+                ok_reqs = ok_reqs + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if ok_reqs > 0 {
+        let push_wire = if repl_node_id(rstate) >= 0 { _build_push_wire(grp_buf, plan_buf, rstate) } else { bytes_new(0) };
+        discard _flush_group(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, GroupPayloads { grp: grp_buf, plan: plan_buf, fstaged: fstaged, push_wire: push_wire });
+    } else {
+        discard _commit_send_replies(ctx, ix, true);
+    }
+    0
+}
+
+// allow: too_many_params reason="commits one copy-forward snapshot batch through durable group commit path"
+pub fn commit_copy_forward_one(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, pid: Int, cb: borrow Bytes): Int with Disk, Suspend, Clock {
+    let wpos = commit_ost_get(groups, 1);
+    let cur_seg = commit_ost_get(groups, 0);
+    if wpos > 0 && wpos + bytes_len(cb) + 64 > ctx.cfg.roll_bytes { return 1; }
+    var part_next = hk_new(8, 8);
+    var gseq_map = _init_gseq_map(groups);
+    var grp_buf = bytes_with_cap(bytes_len(cb) + 64);
+    var plan_buf = bytes_with_cap(8 + PLAN_STRIDE);
+    var fstaged = bytes_with_cap(8);
+    bytes_push_be(plan_buf, 8, commit_ost_get(groups, 3));
+    let base0 = ix_next(ix, pid);
+    let gid = pid % REC_NUM_GROUPS;
+    let lep = if repl_node_id(rstate) >= 0 { repl_group_promised(rstate, gid) } else { rec_group_epoch(groups, gid) };
+    let cb_copy = bd_sub(cb, 0, bytes_len(cb));
+    discard _stage_req_batches(ReqHead { kind: pid, a: lep, b: cur_seg, c: wpos }, base0, cb_copy, part_next, gseq_map, grp_buf, plan_buf, fstaged, ftab);
+    let push_wire = if repl_node_id(rstate) >= 0 { _build_push_wire(grp_buf, plan_buf, rstate) } else { bytes_new(0) };
+    if _flush_group(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, GroupPayloads { grp: grp_buf, plan: plan_buf, fstaged: fstaged, push_wire: push_wire }) { 0 } else { -1 }
+}
+
+// allow: too_many_params reason="copies forward live snapshots for one closed segment with roll support"
+fn _clean_copy_live(ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, live: borrow Bytes): Result[IoErr, Bool] with Disk, Suspend, Clock {
+    let n = bytes_len(live);
+    var p = 0;
+    while p + 8 <= n {
+        let pid = widen(bytes_get_i32(live, p));
+        let blen = bytes_get_be(live, p + 4, 4);
+        let cb = bd_sub(live, p + 8, blen);
+        let f = wal_create_segment(ctx.cfg.data_dir, commit_ost_get(groups, 0))?;
+        let rc = commit_copy_forward_one(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, pid, cb);
+        discard file_sync(f);
+        discard f.close();
+        if rc == 1 {
+            let nseg = commit_ost_get(groups, 3);
+            let cseg = commit_ost_get(groups, 0);
+            let safe_nseg = if nseg <= cseg { cseg + 1 } else { nseg };
+            commit_ost_set(groups, 0, safe_nseg);
+            commit_ost_set(groups, 1, 0);
+            commit_ost_set(groups, 3, safe_nseg + 1);
+        } else if rc < 0 { return Ok(false); }
+        else { p = p + 8 + blen; }
+    }
+    Ok(true)
+}
+
+// allow: too_many_params reason="copy-forward WAL cleaner across closed segments"
+pub fn commit_clean_closed(ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, retain_off: Int): Result[IoErr, Int] with Disk, Suspend, Clock {
+    let active_seg = commit_ost_get(groups, 0);
+    let segs = wal_list_segments(ctx.cfg.data_dir)?;
+    let n = bytes_len(segs) / 8;
+    var cleaned = 0;
+    var i = 0;
+    while i < n {
+        let s = widen(bytes_get_i64(segs, i * 8));
+        if s < active_seg && snap_seg_can_unlink(ctx.reg, ctx.cfg.data_dir, s, retain_off)? {
+            var live = bytes_with_cap(1024);
+            discard snap_collect_live_from_seg(ctx.reg, sk_map, sk_vals, ctx.cfg.data_dir, s, live)?;
+            if _clean_copy_live(ctx, ix, groups, ftab, sk_map, sk_vals, rstate, live)? {
+                if ctx.cfg.fault_mode == 3 { exit(99); }
+                discard file_unlink(wal_seg_path(ctx.cfg.data_dir, s));
+                discard dir_sync(ctx.cfg.data_dir);
+                cleaned = cleaned + 1;
+            }
+        }
+        i = i + 1;
+    }
+    Ok(cleaned)
+}
+
+fn _follower_push_ack(rep_out: var Bytes, gid: Int, lep: Int, nid: Int, dseq: Int, ts: Int) {
+    var w = bytes_with_cap(48);
+    discard repl_encode_ack(ReplAckMsg { group_id: gid, leader_epoch: lep, follower_id: nid, durable_seq: dseq, ts_ms: ts }, w);
+    bytes_push_copy(rep_out, w, 0, bytes_len(w));
+}
+
+// allow: too_many_params reason="updates partition HW, committed ftab, and group seq state from leader_hw"
+fn _follower_adv_hw(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, rstate: var Bytes, gid: Int, lhw: Int, lend: Int) with Disk {
+    let old_hw = rec_group_hw(groups, gid);
+    let eff_hw = if lhw > lend { lend } else { lhw };
+    if eff_hw > old_hw {
+        let cur_seg = commit_ost_get(groups, 0);
+        let span = RecHwSpan {
+            gid: gid, old_hw: old_hw, new_hw: eff_hw,
+            start_seg: commit_grp_hw_seg(groups, gid), start_pos: commit_grp_hw_pos(groups, gid),
+        };
+        let np = rec_replay_group_hw(f, ctx.cfg.data_dir, cur_seg, ix, ftab, span);
+        commit_grp_hw_set(groups, gid, np.seg, np.pos);
+        repl_set_group_hw_floor(rstate, gid, eff_hw);
+    }
+    let nhw = if eff_hw > old_hw { eff_hw } else { old_hw };
+    let lep = repl_group_last_epoch(rstate, gid);
+    rec_group_set(groups, gid, lep, nhw, lend + 1);
+    if commit_ost_get(groups, 10) == 0 && commit_ost_get(groups, 11) == 0 && lend >= lhw {
+        commit_ost_set(groups, 10, 1);
+    }
+}
+
+// allow: too_many_params reason="applies validated follower WAL records across index, fencing, and snapshots"
+fn _follower_stage_recs(recs: borrow Bytes, rcnt: Int, cur_seg: Int, wpos: Int, grp: var Bytes, plan: var Bytes): Int {
+    let n = bytes_len(recs);
+    var p = 0;
+    var i = 0;
+    var last_seq = -1;
+    while i < rcnt {
+        if p + 4 > n { return -2; }
+        let rlen = bytes_get_be(recs, p, 4);
+        p = p + 4;
+        if p + rlen > n || rlen < WAL_REC_HDR { return -2; }
+        let pid = wal_rec_part(recs, p);
+        let ep = wal_rec_epoch(recs, p);
+        let gseq = wal_rec_seq(recs, p);
+        let boff = wal_rec_base(recs, p);
+        let blen = rlen - WAL_REC_HDR;
+        let bcnt = wal_batch_last_delta(recs, p + WAL_REC_HDR) + 1;
+        let rstart = bytes_len(grp);
+        bytes_push_copy(grp, recs, p, rlen);
+        bytes_push_be(plan, 8, pid); bytes_push_be(plan, 8, boff);
+        bytes_push_be(plan, 8, wpos + rstart); bytes_push_be(plan, 4, ep);
+        bytes_push_be(plan, 4, blen); bytes_push_be(plan, 4, rlen);
+        bytes_push_be(plan, 4, bcnt); bytes_push_be(plan, 8, gseq);
+        bytes_push_be(plan, 8, cur_seg); bytes_push_be(plan, 8, rstart);
+        last_seq = gseq;
+        p = p + rlen;
+        i = i + 1;
+    }
+    last_seq
+}
+
+// allow: too_many_params reason="commits follower REPL Append records after durable file_sync"
+fn _follower_commit_plan(reg: borrow PartRegistry, grp: borrow Bytes, plan: borrow Bytes, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, lhw: Int) {
+    let n = bytes_len(plan);
+    var p = 8;
+    while p + PLAN_STRIDE <= n {
+        let pid = widen(bytes_get_i64(plan, p));
+        let boff = widen(bytes_get_i64(plan, p + 8));
+        let wpos = widen(bytes_get_i64(plan, p + 16));
+        let ep = widen(bytes_get_i32(plan, p + 24));
+        let blen = widen(bytes_get_i32(plan, p + 28));
+        let rlen = widen(bytes_get_i32(plan, p + 32));
+        let bcnt = widen(bytes_get_i32(plan, p + 36));
+        let gseq = widen(bytes_get_i64(plan, p + 40));
+        let seg = widen(bytes_get_i64(plan, p + 48));
+        let rstart = widen(bytes_get_i64(plan, p + 56));
+        let gid = pid % REC_NUM_GROUPS;
+        ix_record_batch(ix, pid, IxEntry { base: boff, seg: seg, pos: wpos, epoch: ep, blen: blen }, rlen, bcnt);
+        if gseq <= lhw {
+            ix_set_hw(ix, pid, boff + bcnt);
+            fence_replay_batch(ftab, pid, grp, rstart + WAL_REC_HDR, boff);
+        }
+        let old_hw = rec_group_hw(groups, gid);
+        let eff_hw = if lhw > gseq { gseq } else { lhw };
+        let nhw = if eff_hw > old_hw { eff_hw } else { old_hw };
+        rec_group_set(groups, gid, ep, nhw, gseq + 1);
+        repl_epoch_record(rstate, gid, ep, gseq);
+        if nhw >= 0 { repl_set_group_hw_floor(rstate, gid, nhw); }
+        if snap_is_snap_part(reg, pid) {
+            snap_record_batch(sk_map, sk_vals, pid, grp, rstart + WAL_REC_HDR, SnapLoc { seg: seg, pos: wpos, base: boff, blen: blen });
+        }
+        p = p + PLAN_STRIDE;
+    }
+}
+
+// allow: too_many_params reason="commits follower Append batch payload, advances HW, and writes ACK"
+fn _follower_apply_append_recs(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, msg: borrow ReplAppendMsg, lend: Int, rep_out: var Bytes): Int with Disk, Clock, Suspend {
+    let gid = msg.group_id;
+    let nid = repl_node_id(rstate);
+    let wpos = commit_ost_get(groups, 1);
+    let cur_seg = commit_ost_get(groups, 0);
+    if wpos > 0 && wpos + bytes_len(msg.records) > ctx.cfg.roll_bytes { return 1; }
+    var grp = bytes_with_cap(bytes_len(msg.records));
+    var plan = bytes_with_cap(8 + msg.rec_count * PLAN_STRIDE);
+    bytes_push_be(plan, 8, commit_ost_get(groups, 3));
+    let last_seq = _follower_stage_recs(msg.records, msg.rec_count, cur_seg, wpos, grp, plan);
+    if last_seq < 0 { return -1; }
+    let glen = bytes_len(grp);
+    let app_ok = match file_append(f, grp, 0, glen) { Ok(w) => w == glen, Err(_) => false };
+    let sy_ok = app_ok && ctx.cfg.fault_mode != 2 && (!ctx.cfg.sync || match file_sync(f) { Ok(_) => { _ost_inc(groups, 5, 1); true }, Err(_) => false });
+    if !sy_ok {
+        discard file_truncate(f, wpos);
+        if ctx.cfg.sync { discard file_sync(f); }
+        return -1;
+    }
+    let prev_hw = rec_group_hw(groups, gid);
+    let prev_eff_hw = if msg.leader_hw > lend { lend } else { msg.leader_hw };
+    if prev_eff_hw > prev_hw {
+        let span = RecHwSpan {
+            gid: gid, old_hw: prev_hw, new_hw: prev_eff_hw,
+            start_seg: commit_grp_hw_seg(groups, gid), start_pos: commit_grp_hw_pos(groups, gid),
+        };
+        let np = rec_replay_group_hw(f, ctx.cfg.data_dir, cur_seg, ix, ftab, span);
+        commit_grp_hw_set(groups, gid, np.seg, np.pos);
+        repl_set_group_hw_floor(rstate, gid, prev_eff_hw);
+    } else if prev_hw >= lend {
+        commit_grp_hw_set(groups, gid, cur_seg, wpos);
+    }
+    _follower_commit_plan(ctx.reg, grp, plan, ix, groups, ftab, sk_map, sk_vals, rstate, msg.leader_hw);
+    if last_seq <= msg.leader_hw {
+        commit_grp_hw_set(groups, gid, cur_seg, wpos + glen);
+    }
+    discard repl_record_durable(rstate, gid, nid, last_seq, monotonic_ms());
+    _notify_voter_wm(ctx, gid, repl_group_last_epoch(rstate, gid), last_seq + 1);
+    commit_ost_set(groups, 1, wpos + glen);
+    let old_t = commit_ost_get(groups, 3);
+    commit_ost_set(groups, 3, old_t + msg.rec_count);
+    if commit_ost_get(groups, 10) == 0 && commit_ost_get(groups, 11) == 0 && last_seq >= msg.leader_hw {
+        commit_ost_set(groups, 10, 1);
+    }
+    _follower_push_ack(rep_out, gid, msg.leader_epoch, nid, last_seq, monotonic_ms());
+    0
+}
+
+// allow: too_many_params reason="handles follower REPL Append(32) with fsync-before-ack and KIP-101 check"
+pub fn commit_handle_repl_append(f: borrow File, ctx: borrow CommitCtx, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, wire: borrow Bytes, rep_out: var Bytes): Int with Disk, Clock, Suspend {
+    let msg = match repl_decode_append(wire, 0) { Some(m) => m, None => { return -1; } };
+    let gid = msg.group_id;
+    let nid = repl_node_id(rstate);
+    let prom = repl_group_promised(rstate, gid);
+    if msg.leader_epoch < prom {
+        _follower_push_ack(rep_out, gid, prom, nid, -1, monotonic_ms());
+        return 0;
+    }
+    repl_group_set_promised(rstate, gid, msg.leader_epoch);
+    let lend = rec_group_next(groups, gid) - 1;
+    let lep = repl_group_last_epoch(rstate, gid);
+    if msg.prev_group_seq == lend && (msg.prev_group_seq < 0 || msg.prev_leader_epoch == lep) {
+        if msg.rec_count == 0 {
+            _follower_adv_hw(f, ctx, ix, groups, ftab, rstate, gid, msg.leader_hw, lend);
+            discard repl_record_durable(rstate, gid, nid, lend, monotonic_ms());
+            _follower_push_ack(rep_out, gid, msg.leader_epoch, nid, lend, monotonic_ms());
+            return 0;
+        }
+        return _follower_apply_append_recs(f, ctx, ix, groups, ftab, sk_map, sk_vals, rstate, msg, lend, rep_out);
+    }
+    if msg.rec_count > 0 && msg.prev_group_seq + msg.rec_count <= lend && lep >= msg.leader_epoch {
+        _follower_adv_hw(f, ctx, ix, groups, ftab, rstate, gid, msg.leader_hw, lend);
+        _follower_push_ack(rep_out, gid, msg.leader_epoch, nid, lend, monotonic_ms());
+        return 0;
+    }
+    var tw = bytes_with_cap(48);
+    discard repl_encode_trunc(ReplTruncMsg { is_reply: 0, group_id: gid, leader_epoch: msg.leader_epoch, epoch_val: lep, seq_val: lend }, tw);
+    bytes_push_copy(rep_out, tw, 0, bytes_len(tw));
+    0
+}
+
+test "group commit constants and stats layout" {
+    var g = rec_groups_new();
+    var vgrp = bytes_with_cap(OST_BYTES);
+    bytes_push_copy(vgrp, g, 0, OST_OFF);
+    var k = 0;
+    while k < 76 { bytes_push_be(vgrp, 8, 0); k = k + 1; }
+    commit_ost_set(vgrp, 5, 12);
+    commit_ost_set(vgrp, 6, 4);
+    commit_ost_set(vgrp, 7, 25);
+    commit_ost_set(vgrp, 8, 10);
+    commit_ost_set(vgrp, 10, 1);
+    let sb = commit_stats_bytes(vgrp);
+    check bytes_eq(sb, 0, bytes_from_str("OK fdatasync_calls=12"), 0, 21);
+    check commit_ost_get(vgrp, 10) == 1 && commit_ost_get(vgrp, 11) == 0;
+}

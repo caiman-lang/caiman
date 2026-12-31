@@ -1,0 +1,358 @@
+// std/frame.cm: framing over Bytes, written in Caiman (lane 016; STDLIB_LAYERS Layer 2, DECISIONS 76, 77).
+// Four wire shapes, each with a writer that appends to a `var` Bytes and pure readers over `borrow Bytes` and a
+// position (no reader state is stored, R-VAR-1):
+//   fr32_  u32 big-endian body size, then the body (the shape the broker uses; same bytes as io_w_frame_*)
+//   frv_   unsigned varint body size (std/data.cm vr_), then the body
+//   frs_   u16 big-endian body size (bodies up to 65535), then the body
+//   frc_   u32 body size, u32 CRC-32C of the body, then the body (detects a damaged body, not a damaged size; kept for fixed-size logs)
+//   frc2_  u32 body size, u32 CRC-32C of the size, u32 CRC-32C of the body, then the body (detects a damaged size past EOF as -2)
+// Readers answer -1 for "not enough bytes yet" and -2 for "can never become valid" where the shape can tell them
+// apart; a stream reader waits on -1 and closes on -2. A record (frr_) is a frv_ frame whose body is a varint key
+// size, the key, then the value.
+import std.data;
+import std.io;
+
+// ---------- fr32_ ----------
+
+// Appends the frame of payload; false (and no change) when the payload is 2^32 bytes or more.
+// core: id=std.frame.fr32_put cost=On alloc=bounded syscalls=0 hot=none
+fn fr32_put(w: var Bytes, payload: borrow Bytes): Bool {
+    if bytes_len(payload) > 4294967295 {
+        return false;
+    }
+    bytes_push_be(w, 4, bytes_len(payload));
+    bytes_push_copy(w, payload, 0, bytes_len(payload));
+    true
+}
+
+// Body size of the frame at pos; -1 when the prefix or body is not all there.
+// core: id=std.frame.fr32_size cost=O1 alloc=no syscalls=0 hot=none
+fn fr32_size(b: borrow Bytes, pos: Int): Int {
+    io_frame_size(b, pos)
+}
+
+// Start of the next frame; -1 when this one is incomplete.
+// core: id=std.frame.fr32_next cost=O1 alloc=no syscalls=0 hot=none
+fn fr32_next(b: borrow Bytes, pos: Int): Int {
+    io_frame_next(b, pos)
+}
+
+// A copy of the body of the frame at pos; empty when it is incomplete (check fr32_size to tell it from an empty body).
+// core: id=std.frame.fr32_get cost=On alloc=yes syscalls=0 hot=none
+fn fr32_get(b: borrow Bytes, pos: Int): Bytes {
+    let n = fr32_size(b, pos);
+    if n <= 0 {
+        return bytes_new(0);
+    }
+    bd_sub(b, pos + 4, n)
+}
+
+// Number of complete frames from the start of b.
+// core: id=std.frame.fr32_count cost=On alloc=no syscalls=0 hot=none
+fn fr32_count(b: borrow Bytes): Int {
+    var p = 0;
+    var c = 0;
+    while fr32_next(b, p) >= 0 {
+        p = fr32_next(b, p);
+        c = c + 1;
+    }
+    c
+}
+
+// True when b is made of complete frames and nothing else.
+// core: id=std.frame.fr32_valid cost=On alloc=no syscalls=0 hot=none
+fn fr32_valid(b: borrow Bytes): Bool {
+    var p = 0;
+    while fr32_next(b, p) >= 0 {
+        p = fr32_next(b, p);
+    }
+    p == bytes_len(b)
+}
+
+// ---------- frv_ ----------
+
+// Appends the frame of payload.
+// core: id=std.frame.frv_put cost=On alloc=bounded syscalls=0 hot=none
+fn frv_put(w: var Bytes, payload: borrow Bytes) {
+    discard vr_put(w, bytes_len(payload));
+    bytes_push_copy(w, payload, 0, bytes_len(payload));
+}
+
+// 0 complete, 1 incomplete (more bytes may complete it), 2 malformed (a size varint of 9 bytes that does not end).
+// core: id=std.frame.frv_state cost=O1 alloc=no syscalls=0 hot=none
+fn frv_state(b: borrow Bytes, pos: Int): Int {
+    let k = vr_len(b, pos);
+    if k < 0 {
+        // truncated (all bytes to the end continue) or too long
+        var i = 0;
+        while i < 9 && pos + i < bytes_len(b) && pos >= 0 {
+            if widen(bytes_get(b, pos + i)) < 128 {
+                return 2;
+            }
+            i = i + 1;
+        }
+        if i >= 9 {
+            return 2;
+        }
+        return 1;
+    }
+    let n = vr_get(b, pos);
+    if n > bytes_len(b) - pos - k {
+        return 1;
+    }
+    0
+}
+
+// Body size of the frame at pos; -1 when incomplete, -2 when malformed.
+// core: id=std.frame.frv_size cost=O1 alloc=no syscalls=0 hot=none
+fn frv_size(b: borrow Bytes, pos: Int): Int {
+    let s = frv_state(b, pos);
+    if s == 1 {
+        return -1;
+    }
+    if s == 2 {
+        return -2;
+    }
+    vr_get(b, pos)
+}
+
+// Position of the body of the frame at pos (valid when frv_size is not negative).
+// core: id=std.frame.frv_body_pos cost=O1 alloc=no syscalls=0 hot=none
+fn frv_body_pos(b: borrow Bytes, pos: Int): Int {
+    pos + vr_len(b, pos)
+}
+
+// Start of the next frame; -1 when incomplete, -2 when malformed.
+// core: id=std.frame.frv_next cost=O1 alloc=no syscalls=0 hot=none
+fn frv_next(b: borrow Bytes, pos: Int): Int {
+    let n = frv_size(b, pos);
+    if n < 0 {
+        return n;
+    }
+    frv_body_pos(b, pos) + n
+}
+
+// A copy of the body; empty when the frame is not complete.
+// core: id=std.frame.frv_get cost=On alloc=yes syscalls=0 hot=none
+fn frv_get(b: borrow Bytes, pos: Int): Bytes {
+    let n = frv_size(b, pos);
+    if n <= 0 {
+        return bytes_new(0);
+    }
+    bd_sub(b, frv_body_pos(b, pos), n)
+}
+
+// Number of complete frames from the start of b.
+// core: id=std.frame.frv_count cost=On alloc=no syscalls=0 hot=none
+fn frv_count(b: borrow Bytes): Int {
+    var p = 0;
+    var c = 0;
+    while frv_next(b, p) >= 0 {
+        p = frv_next(b, p);
+        c = c + 1;
+    }
+    c
+}
+
+// True when b is made of complete frames and nothing else.
+// core: id=std.frame.frv_valid cost=On alloc=no syscalls=0 hot=none
+fn frv_valid(b: borrow Bytes): Bool {
+    var p = 0;
+    while frv_next(b, p) >= 0 {
+        p = frv_next(b, p);
+    }
+    p == bytes_len(b)
+}
+
+// ---------- frs_ (u16 size) ----------
+
+// Appends the frame; false (and no change) when the payload is longer than 65535 bytes.
+// core: id=std.frame.frs_put cost=On alloc=bounded syscalls=0 hot=none
+fn frs_put(w: var Bytes, payload: borrow Bytes): Bool {
+    if bytes_len(payload) > 65535 {
+        return false;
+    }
+    bytes_push_be(w, 2, bytes_len(payload));
+    bytes_push_copy(w, payload, 0, bytes_len(payload));
+    true
+}
+
+// Body size of the frame at pos; -1 when incomplete.
+// core: id=std.frame.frs_size cost=O1 alloc=no syscalls=0 hot=none
+fn frs_size(b: borrow Bytes, pos: Int): Int {
+    if pos < 0 || pos + 2 > bytes_len(b) {
+        return -1;
+    }
+    let n = bytes_get_be(b, pos, 2);
+    if pos + 2 + n > bytes_len(b) {
+        return -1;
+    }
+    n
+}
+
+// Start of the next frame; -1 when incomplete.
+// core: id=std.frame.frs_next cost=O1 alloc=no syscalls=0 hot=none
+fn frs_next(b: borrow Bytes, pos: Int): Int {
+    let n = frs_size(b, pos);
+    if n < 0 {
+        return -1;
+    }
+    pos + 2 + n
+}
+
+// ---------- frc_ (u32 size, u32 CRC-32C, body) ----------
+
+// Appends the frame.
+// core: id=std.frame.frc_put cost=On alloc=bounded syscalls=0 hot=none
+fn frc_put(w: var Bytes, payload: borrow Bytes) {
+    bytes_push_be(w, 4, bytes_len(payload));
+    bytes_push_be(w, 4, widen(crc32c(payload, 0, bytes_len(payload))));
+    bytes_push_copy(w, payload, 0, bytes_len(payload));
+}
+
+// Body size at pos; -1 when incomplete, -2 when the CRC does not match the body.
+// core: id=std.frame.frc_size cost=On alloc=no syscalls=0 hot=none
+fn frc_size(b: borrow Bytes, pos: Int): Int {
+    if pos < 0 || pos + 8 > bytes_len(b) {
+        return -1;
+    }
+    let n = bytes_get_be(b, pos, 4);
+    if pos + 8 + n > bytes_len(b) {
+        return -1;
+    }
+    if widen(crc32c(b, pos + 8, n)) != bytes_get_be(b, pos + 4, 4) {
+        return -2;
+    }
+    n
+}
+
+// Start of the next frame; -1 incomplete, -2 damaged.
+// core: id=std.frame.frc_next cost=On alloc=no syscalls=0 hot=none
+fn frc_next(b: borrow Bytes, pos: Int): Int {
+    let n = frc_size(b, pos);
+    if n < 0 {
+        return n;
+    }
+    pos + 8 + n
+}
+
+// A copy of the body; empty when incomplete or damaged.
+// core: id=std.frame.frc_get cost=On alloc=yes syscalls=0 hot=none
+fn frc_get(b: borrow Bytes, pos: Int): Bytes {
+    let n = frc_size(b, pos);
+    if n <= 0 {
+        return bytes_new(0);
+    }
+    bd_sub(b, pos + 8, n)
+}
+
+// ---------- frc2_ (u32 size, u32 size CRC-32C, u32 body CRC-32C, body) ----------
+
+// Appends the versioned frame covering the size field and body with separate CRC-32C checksums.
+// core: id=std.frame.frc2_put cost=On alloc=bounded syscalls=0 hot=none
+fn frc2_put(w: var Bytes, payload: borrow Bytes) {
+    let at = bytes_len(w);
+    bytes_push_be(w, 4, bytes_len(payload));
+    bytes_push_be(w, 4, widen(crc32c(w, at, 4)));
+    bytes_push_be(w, 4, widen(crc32c(payload, 0, bytes_len(payload))));
+    bytes_push_copy(w, payload, 0, bytes_len(payload));
+}
+
+// Body size at pos; -1 when incomplete, -2 when the header size CRC or body CRC does not match.
+// core: id=std.frame.frc2_size cost=On alloc=no syscalls=0 hot=none
+fn frc2_size(b: borrow Bytes, pos: Int): Int {
+    if pos < 0 || pos + 8 > bytes_len(b) {
+        return -1;
+    }
+    if widen(crc32c(b, pos, 4)) != bytes_get_be(b, pos + 4, 4) {
+        return -2;
+    }
+    let n = bytes_get_be(b, pos, 4);
+    if pos + 12 + n > bytes_len(b) {
+        return -1;
+    }
+    if widen(crc32c(b, pos + 12, n)) != bytes_get_be(b, pos + 8, 4) {
+        return -2;
+    }
+    n
+}
+
+// Start of the next frame; -1 incomplete, -2 damaged.
+// core: id=std.frame.frc2_next cost=On alloc=no syscalls=0 hot=none
+fn frc2_next(b: borrow Bytes, pos: Int): Int {
+    let n = frc2_size(b, pos);
+    if n < 0 {
+        return n;
+    }
+    pos + 12 + n
+}
+
+// A copy of the body; empty when incomplete or damaged.
+// core: id=std.frame.frc2_get cost=On alloc=yes syscalls=0 hot=none
+fn frc2_get(b: borrow Bytes, pos: Int): Bytes {
+    let n = frc2_size(b, pos);
+    if n <= 0 {
+        return bytes_new(0);
+    }
+    bd_sub(b, pos + 12, n)
+}
+
+// ---------- frr_ (key and value records on frv_ frames) ----------
+
+// Appends a record: frame body is varint key size, key, value.
+// core: id=std.frame.frr_put cost=On alloc=bounded syscalls=0 hot=none
+fn frr_put(w: var Bytes, key: borrow Bytes, val: borrow Bytes) {
+    discard vr_put(w, vr_size(bytes_len(key)) + bytes_len(key) + bytes_len(val));
+    discard vr_put(w, bytes_len(key));
+    bytes_push_copy(w, key, 0, bytes_len(key));
+    bytes_push_copy(w, val, 0, bytes_len(val));
+}
+
+// Key size of the record at pos; -1 when the frame is incomplete or malformed, -2 when the key size does not fit
+// inside the body.
+// core: id=std.frame.frr_key_len cost=O1 alloc=no syscalls=0 hot=none
+fn frr_key_len(b: borrow Bytes, pos: Int): Int {
+    let n = frv_size(b, pos);
+    if n < 0 {
+        return -1;
+    }
+    let bp = frv_body_pos(b, pos);
+    let k = vr_len(b, bp);
+    if k < 0 || k > n {
+        return -2;
+    }
+    let ks = vr_get(b, bp);
+    if ks > n - k {
+        return -2;
+    }
+    ks
+}
+
+// Position of the key bytes (valid when frr_key_len is not negative).
+// core: id=std.frame.frr_key_pos cost=O1 alloc=no syscalls=0 hot=none
+fn frr_key_pos(b: borrow Bytes, pos: Int): Int {
+    let bp = frv_body_pos(b, pos);
+    bp + vr_len(b, bp)
+}
+
+// Position of the value bytes (valid when frr_key_len is not negative).
+// core: id=std.frame.frr_val_pos cost=O1 alloc=no syscalls=0 hot=none
+fn frr_val_pos(b: borrow Bytes, pos: Int): Int {
+    frr_key_pos(b, pos) + frr_key_len(b, pos)
+}
+
+// Value size of the record at pos; negative as frr_key_len.
+// core: id=std.frame.frr_val_len cost=O1 alloc=no syscalls=0 hot=none
+fn frr_val_len(b: borrow Bytes, pos: Int): Int {
+    let k = frr_key_len(b, pos);
+    if k < 0 {
+        return k;
+    }
+    frv_size(b, pos) - vr_len(b, frv_body_pos(b, pos)) - k
+}
+
+// Start of the next record (same as frv_next).
+// core: id=std.frame.frr_next cost=O1 alloc=no syscalls=0 hot=none
+fn frr_next(b: borrow Bytes, pos: Int): Int {
+    frv_next(b, pos)
+}

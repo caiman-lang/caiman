@@ -1,0 +1,862 @@
+// std/authz/authz.cm: opaque capability witnesses, RBAC+ABAC policy engine, SoD, and fail-closed CAIMAUD1 AuditSink.
+import std.data;
+import std.acl;
+import std.classified;
+import std.audit;
+import std.crypto.crypto;
+import std.auth.auth;
+import codec;
+import crypto_ops;
+
+static AUTHZ_RESOURCE_ANY: Int = -1;
+
+enum AuthzError {
+    Unauthenticated, PolicyDenied, TenantMismatch, WorkloadMismatch, EnvMismatch,
+    ClearanceTooLow, SameDuty, PolicyStale, SubjectStale, Expired,
+    BadPolicy, InvalidBundleMac, AuditUnavailable, CryptoFailed,
+}
+impl Error for AuthzError { code: "E_AUTHZ", retryable: false, personal: false }
+
+enum EnvStage { Prod, Staging, Dev, Test }
+
+struct AuthzRequest {
+    target_tenant: Str, target_resource_id: Int, env: EnvStage,
+    required_clearance: Int, expected_spiffe_uri: Str, ticket_id: Int,
+}
+
+struct AbacRule {
+    perm_bit: Int, require_same_tenant: Bool, allow_cross_tenant: Bool, min_clearance: Int,
+    prod_only: Bool, require_spiffe_match: Bool, expected_spiffe_uri: Str,
+    require_sod_approval: Bool, ttl_ms: Int,
+}
+
+unique type AuthProof {
+    sub: Classified[Str], sub_masked: Str, tenant_id: Str, workload_uri: Classified[Str],
+    sub_digest: Bytes, tenant_digest: Bytes, workload_digest: Bytes,
+    roles_mask: Int, clearance: Int, registry_id: Int, subject_epoch: Int,
+    token_exp_wall_ms: Int, token_exp_mono_ms: Int, auth_mono_ms: Int, magic: Int,
+}
+
+unique type Capability {
+    sub: Classified[Str], sub_masked: Str, tenant_id: Str,
+    sub_digest: Bytes, tenant_digest: Bytes, target_digest: Bytes, policy_digest: Bytes,
+    perm_bit: Int, target_resource_id: Int, env: EnvStage,
+    policy_id: Int, policy_epoch: Int, registry_id: Int, subject_epoch: Int,
+    expires_wall_ms: Int, expires_mono_ms: Int, audit_seq: Int,
+    cross_tenant_approved: Bool, sod_verified: Bool, magic: Int,
+}
+
+unique type PolicyStore {
+    rbac_matrix: Bytes, hier_buf: Bytes, abac_rules: Bytes, digest: Bytes,
+    policy_id: Int, epoch: Int, magic: Int,
+}
+
+unique type SubjectRegistry {
+    records: Bytes, digest: Bytes, registry_id: Int, epoch: Int, count: Int, magic: Int,
+}
+
+unique type AuditCmd { draft: Bytes, reply: Channel[Int] }
+
+resource type AuditSink closes AuthzError {
+    cmd: Channel[AuditCmd], admit: Channel[Int], done: Channel[Int], algo: Int, magic: Int,
+    on_unwind(self) deadline 1000 { discard _az_sink_shutdown(self); }
+}
+
+// ---------- Internal validators & shared evaluation ----------
+
+fn _az_pol_ok(p: borrow PolicyStore): Bool {
+    p.magic == _AUTHZ_POLICY_MAGIC && p.policy_id >= 0 && p.epoch >= 1
+        && bytes_len(p.rbac_matrix) == 4096 && bytes_len(p.hier_buf) == 64
+        && bytes_len(p.abac_rules) == _AUTHZ_ABAC_TOTAL_LEN && bytes_len(p.digest) == 32
+}
+
+fn _az_reg_ok(r: borrow SubjectRegistry): Bool {
+    r.magic == _AUTHZ_REG_MAGIC && r.registry_id >= 0 && r.epoch >= 1
+        && r.count >= 0 && r.count <= _AUTHZ_MAX_SUBJECTS
+        && bytes_len(r.records) == r.count * _AUTHZ_REG_REC_LEN && bytes_len(r.digest) == 32
+}
+
+fn _az_proof_ok(pr: borrow AuthProof): Bool {
+    pr.magic == _AUTHZ_PROOF_MAGIC && pr.registry_id >= 0 && pr.subject_epoch >= 1
+        && _az_roles_ok(pr.roles_mask) && pr.clearance >= 0 && bytes_len(pr.sub_digest) == 32
+        && bytes_len(pr.tenant_digest) == 32 && bytes_len(pr.workload_digest) == 32
+}
+
+fn _az_cap_ok(c: borrow Capability): Bool {
+    c.magic == _AUTHZ_CAP_MAGIC && bytes_len(c.sub_digest) == 32 && bytes_len(c.tenant_digest) == 32
+        && bytes_len(c.target_digest) == 32 && bytes_len(c.policy_digest) == 32
+}
+
+fn _az_err_code(e: AuthzError): Int {
+    match e {
+        AuthzError::Unauthenticated => 1, AuthzError::PolicyDenied => 2, AuthzError::TenantMismatch => 3,
+        AuthzError::WorkloadMismatch => 4, AuthzError::EnvMismatch => 5, AuthzError::ClearanceTooLow => 6,
+        AuthzError::SameDuty => 7, AuthzError::PolicyStale => 8, AuthzError::SubjectStale => 9,
+        AuthzError::Expired => 10, AuthzError::BadPolicy => 11, AuthzError::InvalidBundleMac => 12,
+        AuthzError::AuditUnavailable => 13, AuthzError::CryptoFailed => 14,
+    }
+}
+
+fn _az_rule_flags(r: borrow AbacRule): Int {
+    _az_bflag(r.require_same_tenant, 0, 1)
+        | (_az_bflag(r.allow_cross_tenant, 1, 0) << 1)
+        | (_az_bflag(r.prod_only, 0, 1) << 2)
+        | (_az_bflag(r.require_spiffe_match, 1, 0) << 3)
+        | (_az_bflag(r.require_sod_approval, 1, 0) << 4)
+}
+
+fn _az_check_fresh(pr: borrow AuthProof, now_w: Int, now_m: Int): Result[AuthzError, Unit] {
+    if now_w > pr.token_exp_wall_ms || now_m > pr.token_exp_mono_ms { Err(AuthzError::Expired) } else { Ok({}) }
+}
+
+fn _az_check_base(pol: borrow PolicyStore, pr: borrow AuthProof, bit: Int, req: borrow AuthzRequest): Result[AuthzError, Unit] {
+    if !_az_rbac_holds(pol.rbac_matrix, pr.roles_mask, bit) { return Err(AuthzError::PolicyDenied); }
+    if !_az_abac_cfg(pol.abac_rules, bit) { return Err(AuthzError::PolicyDenied); }
+    if _az_abac_prod_only(pol.abac_rules, bit) && req.env != EnvStage::Prod { return Err(AuthzError::EnvMismatch); }
+    if pr.clearance < _az_abac_min_clr(pol.abac_rules, bit) || pr.clearance < req.required_clearance {
+        return Err(AuthzError::ClearanceTooLow);
+    }
+    Ok({})
+}
+
+fn _az_check_tmode(abac: borrow Bytes, bit: Int, req: borrow AuthzRequest, same_t: Bool, xten: Bool): Result[AuthzError, Unit] {
+    if xten {
+        if !_az_abac_xten(abac, bit) { return Err(AuthzError::TenantMismatch); }
+        if req.ticket_id <= 0 { return Err(AuthzError::PolicyDenied); }
+    } else if _az_abac_same_ten(abac, bit) && !same_t {
+        return Err(AuthzError::TenantMismatch);
+    }
+    Ok({})
+}
+
+fn _az_check_req_attrs(cap: borrow Capability, bit: Int, res_id: Int, env: EnvStage, pol: borrow PolicyStore): Result[AuthzError, Unit] with Clock {
+    if cap.perm_bit != bit || bit < 0 || bit > 63 { return Err(AuthzError::PolicyDenied); }
+    if cap.env != env { return Err(AuthzError::EnvMismatch); }
+    if cap.target_resource_id != AUTHZ_RESOURCE_ANY && cap.target_resource_id != res_id { return Err(AuthzError::PolicyDenied); }
+    if wall_clock_ms() > cap.expires_wall_ms || monotonic_ms() > cap.expires_mono_ms { return Err(AuthzError::Expired); }
+    if cap.audit_seq < 1 { return Err(AuthzError::AuditUnavailable); }
+    if _az_abac_req_sod(pol.abac_rules, bit) && !cap.sod_verified { return Err(AuthzError::SameDuty); }
+    Ok({})
+}
+
+fn _az_mint_cap(pol: borrow PolicyStore, reg: borrow SubjectRegistry, pr: borrow AuthProof, bit: Int, req: borrow AuthzRequest, tdig: borrow Bytes, exp_w: Int, exp_m: Int, seq: Int): Capability {
+    Capability {
+        sub: pr.sub, sub_masked: pr.sub_masked, tenant_id: req.target_tenant,
+        sub_digest: _az_copy_bytes(pr.sub_digest), tenant_digest: _az_copy_bytes(pr.tenant_digest),
+        target_digest: _az_copy_bytes(tdig), policy_digest: _az_copy_bytes(pol.digest),
+        perm_bit: bit, target_resource_id: req.target_resource_id, env: req.env,
+        policy_id: pol.policy_id, policy_epoch: pol.epoch,
+        registry_id: reg.registry_id, subject_epoch: reg.epoch,
+        expires_wall_ms: exp_w, expires_mono_ms: exp_m, audit_seq: seq,
+        cross_tenant_approved: false, sod_verified: false, magic: _AUTHZ_CAP_MAGIC,
+    }
+}
+
+// ---------- AuditSink implementation ----------
+
+fn _az_sink_shutdown(sink: AuditSink): Result[AuthzError, Unit] with Suspend {
+    let AuditSink { cmd, admit, done, algo, magic } = sink;
+    if magic != _AUTHZ_SINK_MAGIC || algo != AU_ALGO_SHA256 {
+        while try_recv(admit) is Some(_) {}
+        return Err(AuthzError::AuditUnavailable);
+    }
+    let rep: Channel[Int] = channel(1, Block);
+    discard send(cmd, AuditCmd { draft: bytes_new(0), reply: rep });
+    discard recv(done);
+    while try_recv(admit) is Some(_) {}
+    Ok({})
+}
+
+// Returns 2 to continue serving, 1 to roll segment, 0 on clean stop, -1 on I/O or crypto failure.
+fn _az_serve_one(f: borrow File, c: AuditCmd, admit: Channel[Int], roll: Int, state: var Bytes, head: var Bytes): Int with Disk, Suspend, Foreign[Crypto] {
+    if bytes_len(c.draft) == 0 {
+        discard send(c.reply, 0);
+        return 0;
+    }
+    let seq = _az_write_entry_raw(f, c.draft, state, head);
+    if seq >= 1 {
+        discard send(c.reply, seq);
+        discard send(admit, 1);
+        return if bytes_get_be(state, 8, 8) >= roll { 1 } else { 2 };
+    }
+    discard send(c.reply, -1);
+    discard send(admit, 1);
+    if seq == -1 { -1 } else { 2 }
+}
+
+fn _az_serve_seg(f: File, cmd: Channel[AuditCmd], admit: Channel[Int], roll: Int, state: var Bytes, head: var Bytes): Int with Disk, Suspend, Foreign[Crypto] {
+    var status = 2;
+    while status == 2 {
+        status = _az_serve_one(f, recv(cmd), admit.clone(), roll, state, head);
+    }
+    discard file_sync(f);
+    discard f.close();
+    status
+}
+
+fn _az_drain_failed(cmd: Channel[AuditCmd], admit: Channel[Int]) with Suspend {
+    var running = true;
+    while running {
+        let c = recv(cmd);
+        if bytes_len(c.draft) == 0 { discard send(c.reply, 0); running = false; }
+        else { discard send(c.reply, -1); discard send(admit, 1); }
+    }
+}
+
+fn _az_audit_writer(cmd: Channel[AuditCmd], admit: Channel[Int], done: Channel[Int], ready: Channel[Int], dir: Str, roll: Int) with Disk, Suspend, Foreign[Crypto] {
+    var seg = 1;
+    var state = bytes_new(16);
+    bytes_put_be(state, 0, 8, 1);
+    let hdr_len = AU_FRAME_HDR + au_header_len_w(32);
+    bytes_put_be(state, 8, 8, hdr_len);
+    var head = au_hash32(0);
+    match _az_open_seg_file(dir, seg, head, 1) {
+        None => { discard send(ready, 0); discard send(done, 0); },
+        Some(f0) => {
+            discard send(ready, 1);
+            var status = _az_serve_seg(f0, cmd.clone(), admit.clone(), roll, state, head);
+            while status == 1 {
+                seg = seg + 1;
+                bytes_put_be(state, 8, 8, hdr_len);
+                match _az_open_seg_file(dir, seg, head, bytes_get_be(state, 0, 8)) {
+                    Some(f2) => { status = _az_serve_seg(f2, cmd.clone(), admit.clone(), roll, state, head); },
+                    None => { status = -1; },
+                }
+            }
+            if status < 0 { _az_drain_failed(cmd.clone(), admit.clone()); }
+            discard send(done, 0);
+        },
+    }
+}
+
+pub fn authz_audit_spawn(dir: Str, roll_bytes: Int): Result[AuthzError, AuditSink] with Disk, Clock, Suspend, Spawn, Foreign[Crypto] {
+    if len(dir) == 0 { return Err(AuthzError::AuditUnavailable); }
+    if roll_bytes < 256 { return Err(AuthzError::BadPolicy); }
+    let cmd: Channel[AuditCmd] = channel(_AUTHZ_AUDIT_CAP + 1, Block);
+    let admit: Channel[Int] = channel(_AUTHZ_AUDIT_CAP, Fail);
+    var i = 0;
+    while i < _AUTHZ_AUDIT_CAP { discard send(admit, 1); i = i + 1; }
+    let done: Channel[Int] = channel(1, Block);
+    let ready: Channel[Int] = channel(1, Block);
+    spawn _az_audit_writer(cmd.clone(), admit.clone(), done.clone(), ready.clone(), dir, roll_bytes);
+    if recv(ready) != 1 {
+        discard recv(done);
+        while try_recv(admit) is Some(_) {}
+        return Err(AuthzError::AuditUnavailable);
+    }
+    Ok(AuditSink { cmd: cmd, admit: admit, done: done, algo: AU_ALGO_SHA256, magic: _AUTHZ_SINK_MAGIC })
+}
+
+pub fn authz_audit_close(sink: AuditSink): Result[AuthzError, Unit] with Suspend {
+    _az_sink_shutdown(sink)
+}
+
+fn _az_emit(sink: borrow AuditSink, act: AuAction, pr: borrow AuthProof, obj: Int, bit: Int, outc: Int, rsn: Int, lbl: Str): Result[AuthzError, Int] with Clock, Suspend {
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 { return Err(AuthzError::AuditUnavailable); }
+    let draft = _az_make_au_draft(act, pr.sub_digest, obj, bit, outc, rsn, lbl);
+    let rep: Channel[Int] = channel(1, Block);
+    discard recv(sink.admit);
+    if send(sink.cmd, AuditCmd { draft: draft, reply: rep.clone() }) is Err(_) {
+        discard send(sink.admit, 1);
+        return Err(AuthzError::AuditUnavailable);
+    }
+    let seq = recv(rep);
+    if seq < 1 { Err(AuthzError::AuditUnavailable) } else { Ok(seq) }
+}
+
+fn _az_emit_dl(sink: borrow AuditSink, act: AuAction, pr: borrow AuthProof, obj: Int, bit: Int, outc: Int, rsn: Int, lbl: Str, dl_ms: Int): Result[AuthzError, Int] with Clock, Suspend {
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 || dl_ms <= 0 { return Err(AuthzError::AuditUnavailable); }
+    if try_recv(sink.admit) is None { return Err(AuthzError::AuditUnavailable); }
+    let draft = _az_make_au_draft(act, pr.sub_digest, obj, bit, outc, rsn, lbl);
+    let rep: Channel[Int] = channel(1, Block);
+    if send(sink.cmd, AuditCmd { draft: draft, reply: rep.clone() }) is Err(_) {
+        discard send(sink.admit, 1);
+        return Err(AuthzError::AuditUnavailable);
+    }
+    let t0 = monotonic_ms();
+    while true {
+        match try_recv(rep) {
+            Some(seq) => { if seq < 1 { return Err(AuthzError::AuditUnavailable); } else { return Ok(seq); } },
+            None => {},
+        }
+        if monotonic_ms() - t0 >= dl_ms { return Err(AuthzError::AuditUnavailable); }
+        yield();
+    }
+    Err(AuthzError::AuditUnavailable)
+}
+
+// ---------- Exposed getters & bundle encoders ----------
+
+pub fn authz_policy_epoch(policy: borrow PolicyStore): Int { if _az_pol_ok(policy) { policy.epoch } else { 0 } }
+pub fn authz_policy_digest(policy: borrow PolicyStore): Bytes { if _az_pol_ok(policy) { _az_copy_bytes(policy.digest) } else { bytes_new(0) } }
+pub fn authz_registry_epoch(reg: borrow SubjectRegistry): Int { if _az_reg_ok(reg) { reg.epoch } else { 0 } }
+pub fn authz_cap_perm(cap: borrow Capability): Int { if _az_cap_ok(cap) { cap.perm_bit } else { -1 } }
+pub fn authz_cap_audit_seq(cap: borrow Capability): Int { if _az_cap_ok(cap) { cap.audit_seq } else { 0 } }
+pub fn authz_cap_tenant(cap: borrow Capability): Str { if _az_cap_ok(cap) { cap.tenant_id } else { "" } }
+
+pub fn authz_policy_encode_bundle(policy: borrow PolicyStore, hier: borrow Bytes): Result[AuthzError, Bytes] {
+    if !_az_pol_ok(policy) { return Err(AuthzError::BadPolicy); }
+    let hl = bytes_len(hier);
+    if hl == 64 { Ok(_az_encode_pol_buf(policy.policy_id, policy.epoch, policy.rbac_matrix, hier, policy.abac_rules)) }
+    else if hl == 0 { Ok(_az_encode_pol_buf(policy.policy_id, policy.epoch, policy.rbac_matrix, policy.hier_buf, policy.abac_rules)) }
+    else { Err(AuthzError::BadPolicy) }
+}
+
+pub fn authz_registry_encode_bundle(reg: borrow SubjectRegistry): Result[AuthzError, Bytes] {
+    if !_az_reg_ok(reg) { return Err(AuthzError::BadPolicy); }
+    Ok(_az_encode_reg_buf(reg.registry_id, reg.epoch, reg.count, reg.records))
+}
+
+// ---------- Crypto PolicyStore & SubjectRegistry API ----------
+
+fn _az_mac_err(rc: Int): Result[AuthzError, Unit] {
+    if rc == 0 { Ok({}) }
+    else if rc == 1 { Err(AuthzError::BadPolicy) }
+    else if rc == 2 { Err(AuthzError::InvalidBundleMac) }
+    else { Err(AuthzError::CryptoFailed) }
+}
+
+pub fn authz_policy_new(policy_id: Int): Result[AuthzError, PolicyStore] with Foreign[Crypto] {
+    if policy_id < 0 { return Err(AuthzError::BadPolicy); }
+    let rbac = acl_policy_new();
+    let abac = bytes_new(_AUTHZ_ABAC_TOTAL_LEN);
+    let dig = match _az_pol_hash(policy_id, 1, rbac, abac) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    Ok(PolicyStore { rbac_matrix: rbac, hier_buf: acl_hier_new(), abac_rules: abac, digest: dig, policy_id: policy_id, epoch: 1, magic: _AUTHZ_POLICY_MAGIC })
+}
+
+pub fn authz_policy_load_signed(bundle: borrow Bytes, bundle_mac: borrow Bytes, signing_key: borrow Bytes, policy_id: Int, min_epoch: Int): Result[AuthzError, PolicyStore] with Foreign[Crypto] {
+    if policy_id < 0 || min_epoch < 1 { return Err(AuthzError::BadPolicy); }
+    _az_mac_err(_az_verify_mac("caiman:policy:v1:", bundle, bundle_mac, signing_key))?;
+    if bytes_len(bundle) != _AUTHZ_POLICY_BUNDLE_LEN || !bytes_eq(bundle, 0, bytes_from_str("CMPOL1"), 0, 6)
+        || bytes_get_be(bundle, 6, 2) != 1 || bytes_get_be(bundle, 8, 8) != policy_id { return Err(AuthzError::BadPolicy); }
+    let ep = bytes_get_be(bundle, 16, 8);
+    if ep < 1 || ep < min_epoch { return Err(AuthzError::PolicyStale); }
+    let raw_rbac = bd_sub(bundle, 24, 4096);
+    let hier = bd_sub(bundle, 4120, 64);
+    let abac = bd_sub(bundle, 4184, _AUTHZ_ABAC_TOTAL_LEN);
+    if !_az_abac_validate_all(abac) { return Err(AuthzError::BadPolicy); }
+    let eff = match acl_policy_flatten(raw_rbac, hier) { Ok(m) => m, Err(_) => { return Err(AuthzError::BadPolicy); } };
+    let dig = match _az_pol_hash(policy_id, ep, eff, abac) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    Ok(PolicyStore { rbac_matrix: eff, hier_buf: hier, abac_rules: abac, digest: dig, policy_id: policy_id, epoch: ep, magic: _AUTHZ_POLICY_MAGIC })
+}
+
+pub fn authz_policy_allow_bit(policy: var PolicyStore, role_bit: Int, perm_bit: Int): Result[AuthzError, Unit] with Foreign[Crypto] {
+    if !_az_pol_ok(policy) { return Err(AuthzError::BadPolicy); }
+    var nb = _az_copy_bytes(policy.rbac_matrix);
+    if !acl_policy_allow(nb, role_bit, perm_bit) { return Err(AuthzError::BadPolicy); }
+    let nep = policy.epoch + 1;
+    let dig = match _az_pol_hash(policy.policy_id, nep, nb, policy.abac_rules) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    policy.rbac_matrix = nb;
+    policy.epoch = nep;
+    policy.digest = dig;
+    Ok({})
+}
+
+pub fn authz_policy_allow[R: Role, P: Permission](policy: var PolicyStore, r: R, p: P): Result[AuthzError, Unit] with Foreign[Crypto] {
+    authz_policy_allow_bit(policy, r.bit(), p.bit())
+}
+
+pub fn authz_policy_set_rule(policy: var PolicyStore, rule: borrow AbacRule): Result[AuthzError, Unit] with Foreign[Crypto] {
+    if !_az_pol_ok(policy) { return Err(AuthzError::BadPolicy); }
+    let sp = match _az_spiffe_dig(rule.expected_spiffe_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    var na = _az_copy_bytes(policy.abac_rules);
+    if !_az_abac_write_slot(na, rule.perm_bit, _az_rule_flags(rule), rule.min_clearance, rule.ttl_ms, sp) { return Err(AuthzError::BadPolicy); }
+    let nep = policy.epoch + 1;
+    let dig = match _az_pol_hash(policy.policy_id, nep, policy.rbac_matrix, na) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    policy.abac_rules = na;
+    policy.epoch = nep;
+    policy.digest = dig;
+    Ok({})
+}
+
+pub fn authz_registry_new(registry_id: Int): Result[AuthzError, SubjectRegistry] with Foreign[Crypto] {
+    if registry_id < 0 { return Err(AuthzError::BadPolicy); }
+    let recs = bytes_new(0);
+    let dig = match _az_reg_hash(registry_id, 1, recs) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    Ok(SubjectRegistry { records: recs, digest: dig, registry_id: registry_id, epoch: 1, count: 0, magic: _AUTHZ_REG_MAGIC })
+}
+
+pub fn authz_registry_load_signed(bundle: borrow Bytes, bundle_mac: borrow Bytes, signing_key: borrow Bytes, registry_id: Int, min_epoch: Int): Result[AuthzError, SubjectRegistry] with Foreign[Crypto] {
+    if registry_id < 0 || min_epoch < 1 { return Err(AuthzError::BadPolicy); }
+    _az_mac_err(_az_verify_mac("caiman:registry:v1:", bundle, bundle_mac, signing_key))?;
+    if bytes_len(bundle) < 32 || !bytes_eq(bundle, 0, bytes_from_str("CMREG1"), 0, 6)
+        || bytes_get_be(bundle, 6, 2) != 1 || bytes_get_be(bundle, 8, 8) != registry_id { return Err(AuthzError::BadPolicy); }
+    let ep = bytes_get_be(bundle, 16, 8);
+    if ep < 1 || ep < min_epoch { return Err(AuthzError::PolicyStale); }
+    let cnt = bytes_get_be(bundle, 24, 8);
+    if cnt < 0 || cnt > _AUTHZ_MAX_SUBJECTS || bytes_len(bundle) != 32 + cnt * _AUTHZ_REG_REC_LEN { return Err(AuthzError::BadPolicy); }
+    let recs = if cnt == 0 { bytes_new(0) } else { bd_sub(bundle, 32, cnt * _AUTHZ_REG_REC_LEN) };
+    if !_az_validate_reg_ct_buf(recs, cnt) { return Err(AuthzError::BadPolicy); }
+    let dig = match _az_reg_hash(registry_id, ep, recs) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    Ok(SubjectRegistry { records: recs, digest: dig, registry_id: registry_id, epoch: ep, count: cnt, magic: _AUTHZ_REG_MAGIC })
+}
+
+pub fn authz_registry_upsert(reg: var SubjectRegistry, sub_digest: borrow Bytes, tenant_id: Str, workload_uri: Str, roles_mask: Int, clearance: Int): Result[AuthzError, Unit] with Foreign[Crypto] {
+    if !_az_reg_ok(reg) || bytes_len(sub_digest) != 32 || !_az_roles_ok(roles_mask) || clearance < 0 { return Err(AuthzError::BadPolicy); }
+    let td = match _az_sha256_str("caiman:tenant:v1:", tenant_id) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let sp = match _az_spiffe_dig(workload_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let idx = _az_reg_find_ct_buf(reg.records, reg.count, sub_digest);
+    if idx < 0 && reg.count >= _AUTHZ_MAX_SUBJECTS { return Err(AuthzError::BadPolicy); }
+    let nr = _az_reg_upsert_buf(reg.records, sub_digest, td, sp, roles_mask, clearance, idx);
+    let nep = reg.epoch + 1;
+    let dig = match _az_reg_hash(reg.registry_id, nep, nr) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    reg.records = nr;
+    if idx < 0 { reg.count = reg.count + 1; }
+    reg.epoch = nep;
+    reg.digest = dig;
+    Ok({})
+}
+
+pub fn authz_registry_set_roles(reg: var SubjectRegistry, sub_digest: borrow Bytes, roles_mask: Int): Result[AuthzError, Unit] with Foreign[Crypto] {
+    if !_az_reg_ok(reg) || bytes_len(sub_digest) != 32 || !_az_roles_ok(roles_mask) { return Err(AuthzError::BadPolicy); }
+    let idx = _az_reg_find_ct_buf(reg.records, reg.count, sub_digest);
+    if idx < 0 { return Err(AuthzError::Unauthenticated); }
+    let nr = _az_reg_set_roles_buf(reg.records, idx, roles_mask);
+    let nep = reg.epoch + 1;
+    let dig = match _az_reg_hash(reg.registry_id, nep, nr) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    reg.records = nr;
+    reg.epoch = nep;
+    reg.digest = dig;
+    Ok({})
+}
+
+// ---------- Crypto Proof Bind, Authorize, Approve, Require ----------
+
+fn _az_live_ct(reg: borrow SubjectRegistry, pr: borrow AuthProof): Result[AuthzError, Unit] with Foreign[Crypto] {
+    if !_az_reg_ok(reg) || !_az_proof_ok(pr) { return Err(AuthzError::BadPolicy); }
+    if pr.registry_id != reg.registry_id || pr.subject_epoch != reg.epoch { return Err(AuthzError::SubjectStale); }
+    let idx = _az_reg_find_ct_buf(reg.records, reg.count, pr.sub_digest);
+    if idx < 0 { return Err(AuthzError::SubjectStale); }
+    let off = idx * _AUTHZ_REG_REC_LEN;
+    if bytes_get_be(reg.records, off + 96, 8) != pr.roles_mask || bytes_get_be(reg.records, off + 104, 8) != pr.clearance {
+        return Err(AuthzError::SubjectStale);
+    }
+    if !ct_equal(_az_slice32(reg.records, off + 32), pr.tenant_digest) { return Err(AuthzError::SubjectStale); }
+    if !_az_is_zero32(reg.records, off + 64) && !ct_equal(_az_slice32(reg.records, off + 64), pr.workload_digest) {
+        return Err(AuthzError::SubjectStale);
+    }
+    Ok({})
+}
+
+fn _az_spiffe_ct(pol: borrow PolicyStore, pr: borrow AuthProof, bit: Int, req_sp: borrow Bytes): Result[AuthzError, Unit] with Foreign[Crypto] {
+    if !_az_abac_req_spiffe(pol.abac_rules, bit) { return Ok({}); }
+    let p_off = _AUTHZ_ABAC_META_LEN + bit * 32;
+    let ok = _az_abac_has_spiffe(pol.abac_rules, bit) && !_az_is_zero32(pol.abac_rules, p_off)
+        && !_az_is_zero32(req_sp, 0) && ct_equal(pr.workload_digest, req_sp)
+        && ct_equal(pr.workload_digest, _az_slice32(pol.abac_rules, p_off));
+    if ok { Ok({}) } else { Err(AuthzError::WorkloadMismatch) }
+}
+
+fn _az_abac_ct(pol: borrow PolicyStore, pr: borrow AuthProof, bit: Int, req: borrow AuthzRequest, tdig: borrow Bytes, rsp: borrow Bytes, xten: Bool, sod: Bool): Result[AuthzError, Int] with Foreign[Crypto] {
+    if bit < 0 || bit > 63 || bytes_len(tdig) != 32 || bytes_len(rsp) != 32 { return Err(AuthzError::BadPolicy); }
+    _az_check_base(pol, pr, bit, req)?;
+    _az_spiffe_ct(pol, pr, bit, rsp)?;
+    _az_check_tmode(pol.abac_rules, bit, req, ct_equal(pr.tenant_digest, tdig), xten)?;
+    if !sod && _az_abac_req_sod(pol.abac_rules, bit) { return Err(AuthzError::SameDuty); }
+    Ok(_az_abac_ttl(pol.abac_rules, bit))
+}
+
+pub fn authz_proof_bind(reg: borrow SubjectRegistry, p: borrow AuthPrincipal, workload_uri: Str, sub_pepper: borrow PasetoLocalKey, sink: borrow AuditSink): Result[AuthzError, AuthProof] with Clock, Suspend, Foreign[Auth], Foreign[Crypto] {
+    if !_az_reg_ok(reg) { return Err(AuthzError::BadPolicy); }
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 { return Err(AuthzError::AuditUnavailable); }
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    let exp_w = principal_expires_ms(p);
+    if exp_w < 0 || exp_w > _AUTHZ_MAX_EXP_MS { return Err(AuthzError::BadPolicy); }
+    if now_w > exp_w { return Err(AuthzError::Expired); }
+    let sdig = match principal_sub_hmac(p, sub_pepper) { Ok(d) => d, Err(_) => { return Err(AuthzError::CryptoFailed); } };
+    if bytes_len(sdig) != 32 { return Err(AuthzError::CryptoFailed); }
+    let tid = principal_tenant(p);
+    let tdig = match _az_sha256_str("caiman:tenant:v1:", tid) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let wdig = match _az_spiffe_dig(workload_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let idx = _az_reg_find_ct_buf(reg.records, reg.count, sdig);
+    if idx < 0 { return Err(AuthzError::Unauthenticated); }
+    let off = idx * _AUTHZ_REG_REC_LEN;
+    if !ct_equal(_az_slice32(reg.records, off + 32), tdig) { return Err(AuthzError::TenantMismatch); }
+    if !_az_is_zero32(reg.records, off + 64) && !ct_equal(_az_slice32(reg.records, off + 64), wdig) {
+        return Err(AuthzError::WorkloadMismatch);
+    }
+    let pr = AuthProof {
+        sub: principal_sub(p), sub_masked: principal_sub_masked(p), tenant_id: tid,
+        workload_uri: classify(workload_uri), sub_digest: sdig, tenant_digest: tdig, workload_digest: wdig,
+        roles_mask: bytes_get_be(reg.records, off + 96, 8), clearance: bytes_get_be(reg.records, off + 104, 8),
+        registry_id: reg.registry_id, subject_epoch: reg.epoch,
+        token_exp_wall_ms: exp_w, token_exp_mono_ms: now_m + (exp_w - now_w), auth_mono_ms: now_m, magic: _AUTHZ_PROOF_MAGIC,
+    };
+    discard _az_emit(sink, AuAction::Login, pr, reg.registry_id, 0, 0, reg.epoch, "auth_bind")?;
+    Ok(pr)
+}
+
+fn _az_eval_ct(pol: borrow PolicyStore, reg: borrow SubjectRegistry, pr: borrow AuthProof, bit: Int, req: borrow AuthzRequest, tdig: borrow Bytes, rsp: borrow Bytes, now_w: Int, now_m: Int): Result[AuthzError, Int] with Foreign[Crypto] {
+    if !_az_pol_ok(pol) || !_az_reg_ok(reg) || !_az_proof_ok(pr) { return Err(AuthzError::BadPolicy); }
+    _az_live_ct(reg, pr)?;
+    _az_check_fresh(pr, now_w, now_m)?;
+    _az_abac_ct(pol, pr, bit, req, tdig, rsp, false, false)
+}
+
+pub fn authz_authorize[P: Permission](policy: borrow PolicyStore, reg: borrow SubjectRegistry, proof: borrow AuthProof, sink: borrow AuditSink, perm: P, req: borrow AuthzRequest): Result[AuthzError, Capability] with Clock, Suspend, Foreign[Crypto] {
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 { return Err(AuthzError::AuditUnavailable); }
+    let bit = perm.bit();
+    let tdig = match _az_sha256_str("caiman:tenant:v1:", req.target_tenant) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let rsp = match _az_spiffe_dig(req.expected_spiffe_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    let ttl = match _az_eval_ct(policy, reg, proof, bit, req, tdig, rsp, now_w, now_m) {
+        Ok(t) => t,
+        Err(e) => {
+            if _az_proof_ok(proof) { discard _az_emit(sink, AuAction::Deny, proof, req.target_resource_id, bit, 1, _az_err_code(e), "authz_deny"); }
+            return Err(e);
+        },
+    };
+    let seq = _az_emit(sink, AuAction::Approve, proof, req.target_resource_id, bit, 0, req.ticket_id, "cap_grant")?;
+    Ok(_az_mint_cap(policy, reg, proof, bit, req, tdig, _az_min(proof.token_exp_wall_ms, now_w + ttl), _az_min(proof.token_exp_mono_ms, now_m + ttl), seq))
+}
+
+pub fn authz_authorize_with_deadline[P: Permission](policy: borrow PolicyStore, reg: borrow SubjectRegistry, proof: borrow AuthProof, sink: borrow AuditSink, perm: P, req: borrow AuthzRequest, deadline_ms: Int): Result[AuthzError, Capability] with Clock, Suspend, Foreign[Crypto] {
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 || deadline_ms <= 0 { return Err(AuthzError::AuditUnavailable); }
+    let bit = perm.bit();
+    let tdig = match _az_sha256_str("caiman:tenant:v1:", req.target_tenant) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let rsp = match _az_spiffe_dig(req.expected_spiffe_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    let ttl = match _az_eval_ct(policy, reg, proof, bit, req, tdig, rsp, now_w, now_m) {
+        Ok(t) => t,
+        Err(e) => {
+            if _az_proof_ok(proof) { discard _az_emit_dl(sink, AuAction::Deny, proof, req.target_resource_id, bit, 1, _az_err_code(e), "authz_deny", deadline_ms); }
+            return Err(e);
+        },
+    };
+    let seq = _az_emit_dl(sink, AuAction::Approve, proof, req.target_resource_id, bit, 0, req.ticket_id, "cap_grant", deadline_ms)?;
+    Ok(_az_mint_cap(policy, reg, proof, bit, req, tdig, _az_min(proof.token_exp_wall_ms, now_w + ttl), _az_min(proof.token_exp_mono_ms, now_m + ttl), seq))
+}
+
+fn _az_xten_ct(pol: borrow PolicyStore, reg: borrow SubjectRegistry, pr: borrow AuthProof, ab: Int, tb: Int, req: borrow AuthzRequest, tdig: borrow Bytes, rsp: borrow Bytes, now_w: Int): Result[AuthzError, Int] with Clock, Foreign[Crypto] {
+    if !_az_pol_ok(pol) || !_az_reg_ok(reg) || !_az_proof_ok(pr) || ab < 0 || ab > 63 || tb < 0 || tb > 63 { return Err(AuthzError::BadPolicy); }
+    _az_live_ct(reg, pr)?;
+    _az_check_fresh(pr, now_w, monotonic_ms())?;
+    if !_az_rbac_holds(pol.rbac_matrix, pr.roles_mask, ab) { return Err(AuthzError::PolicyDenied); }
+    _az_abac_ct(pol, pr, tb, req, tdig, rsp, true, false)
+}
+
+pub fn authz_authorize_cross_tenant[A: Permission, P: Permission](policy: borrow PolicyStore, reg: borrow SubjectRegistry, proof: borrow AuthProof, sink: borrow AuditSink, admin_perm: A, target_perm: P, req: borrow AuthzRequest): Result[AuthzError, Capability] with Clock, Suspend, Foreign[Crypto] {
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 { return Err(AuthzError::AuditUnavailable); }
+    let ab = admin_perm.bit();
+    let tb = target_perm.bit();
+    let tdig = match _az_sha256_str("caiman:tenant:v1:", req.target_tenant) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let rsp = match _az_spiffe_dig(req.expected_spiffe_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    let ttl = match _az_xten_ct(policy, reg, proof, ab, tb, req, tdig, rsp, now_w) {
+        Ok(t) => t,
+        Err(e) => {
+            if _az_proof_ok(proof) { discard _az_emit(sink, AuAction::Deny, proof, req.target_resource_id, tb, 1, _az_err_code(e), "xtenant_deny"); }
+            return Err(e);
+        },
+    };
+    let seq = _az_emit(sink, AuAction::Approve, proof, bytes_get_be(tdig, 0, 8), tb, 0, req.ticket_id, "xtenant_override")?;
+    var cap = _az_mint_cap(policy, reg, proof, tb, req, tdig, _az_min(proof.token_exp_wall_ms, now_w + ttl), _az_min(proof.token_exp_mono_ms, now_m + ttl), seq);
+    cap.cross_tenant_approved = true;
+    Ok(cap)
+}
+
+fn _az_approve_ct(pol: borrow PolicyStore, reg: borrow SubjectRegistry, author: borrow AuthProof, approver: borrow AuthProof, bit: Int, req: borrow AuthzRequest, tdig: borrow Bytes, rsp: borrow Bytes, now_w: Int): Result[AuthzError, Int] with Clock, Foreign[Crypto] {
+    if !_az_pol_ok(pol) || !_az_reg_ok(reg) || !_az_proof_ok(author) || !_az_proof_ok(approver) { return Err(AuthzError::BadPolicy); }
+    _az_live_ct(reg, author)?;
+    _az_live_ct(reg, approver)?;
+    let now_m = monotonic_ms();
+    _az_check_fresh(author, now_w, now_m)?;
+    _az_check_fresh(approver, now_w, now_m)?;
+    let ttl = _az_abac_ct(pol, approver, bit, req, tdig, rsp, false, true)?;
+    if _az_abac_same_ten(pol.abac_rules, bit) && !ct_equal(author.tenant_digest, tdig) { return Err(AuthzError::TenantMismatch); }
+    if ct_equal(author.sub_digest, approver.sub_digest) { return Err(AuthzError::SameDuty); }
+    Ok(ttl)
+}
+
+pub fn authz_approve[P: Permission](policy: borrow PolicyStore, reg: borrow SubjectRegistry, author: borrow AuthProof, approver: borrow AuthProof, sink: borrow AuditSink, perm: P, req: borrow AuthzRequest): Result[AuthzError, Capability] with Clock, Suspend, Foreign[Crypto] {
+    if sink.magic != _AUTHZ_SINK_MAGIC || sink.algo != AU_ALGO_SHA256 { return Err(AuthzError::AuditUnavailable); }
+    let bit = perm.bit();
+    let tdig = match _az_sha256_str("caiman:tenant:v1:", req.target_tenant) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let rsp = match _az_spiffe_dig(req.expected_spiffe_uri) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    let ttl = match _az_approve_ct(policy, reg, author, approver, bit, req, tdig, rsp, now_w) {
+        Ok(t) => t,
+        Err(e) => {
+            if _az_proof_ok(approver) {
+                let lbl = if _az_err_code(e) == 7 { "sod_same_duty" } else { "authz_deny" };
+                discard _az_emit(sink, AuAction::Deny, approver, req.target_resource_id, bit, 1, _az_err_code(e), lbl);
+            }
+            return Err(e);
+        },
+    };
+    let seq = _az_emit(sink, AuAction::Approve, approver, req.target_resource_id, bit, 0, req.ticket_id, "sod_approve")?;
+    let ew = _az_min(_az_min(author.token_exp_wall_ms, approver.token_exp_wall_ms), now_w + ttl);
+    let em = _az_min(_az_min(author.token_exp_mono_ms, approver.token_exp_mono_ms), now_m + ttl);
+    var cap = _az_mint_cap(policy, reg, approver, bit, req, tdig, ew, em, seq);
+    cap.sod_verified = true;
+    Ok(cap)
+}
+
+pub fn authz_require_bit(cap: borrow Capability, perm_bit: Int, target_tenant: Str, target_resource_id: Int, expected_env: EnvStage, policy: borrow PolicyStore, reg: borrow SubjectRegistry): Result[AuthzError, Unit] with Clock, Foreign[Crypto] {
+    if !_az_cap_ok(cap) || !_az_pol_ok(policy) || !_az_reg_ok(reg) { return Err(AuthzError::BadPolicy); }
+    if cap.policy_id != policy.policy_id || cap.policy_epoch != policy.epoch || !ct_equal(cap.policy_digest, policy.digest) {
+        return Err(AuthzError::PolicyStale);
+    }
+    if cap.registry_id != reg.registry_id || cap.subject_epoch != reg.epoch { return Err(AuthzError::SubjectStale); }
+    _az_check_req_attrs(cap, perm_bit, target_resource_id, expected_env, policy)?;
+    let tdig = match _az_sha256_str("caiman:tenant:v1:", target_tenant) { Some(d) => d, None => { return Err(AuthzError::CryptoFailed); } };
+    if !ct_equal(cap.target_digest, tdig) { return Err(AuthzError::TenantMismatch); }
+    Ok({})
+}
+
+pub fn authz_require[P: Permission](cap: borrow Capability, perm: P, target_tenant: Str, target_resource_id: Int, expected_env: EnvStage, policy: borrow PolicyStore, reg: borrow SubjectRegistry): Result[AuthzError, Unit] with Clock, Foreign[Crypto] {
+    authz_require_bit(cap, perm.bit(), target_tenant, target_resource_id, expected_env, policy, reg)
+}
+
+// ---------- Pure Dual-Engine API (Zero Foreign Effects) ----------
+
+fn _az_live_pure(reg: borrow SubjectRegistry, pr: borrow AuthProof): Result[AuthzError, Unit] {
+    if !_az_reg_ok(reg) || !_az_proof_ok(pr) { return Err(AuthzError::BadPolicy); }
+    if pr.registry_id != reg.registry_id || pr.subject_epoch != reg.epoch { return Err(AuthzError::SubjectStale); }
+    let idx = _az_reg_find_pure_buf(reg.records, reg.count, pr.sub_digest);
+    if idx < 0 { return Err(AuthzError::SubjectStale); }
+    let off = idx * _AUTHZ_REG_REC_LEN;
+    if bytes_get_be(reg.records, off + 96, 8) != pr.roles_mask || bytes_get_be(reg.records, off + 104, 8) != pr.clearance {
+        return Err(AuthzError::SubjectStale);
+    }
+    if !_az_pure_ct_eq32(reg.records, off + 32, pr.tenant_digest, 0) { return Err(AuthzError::SubjectStale); }
+    if !_az_is_zero32(reg.records, off + 64) && !_az_pure_ct_eq32(reg.records, off + 64, pr.workload_digest, 0) {
+        return Err(AuthzError::SubjectStale);
+    }
+    Ok({})
+}
+
+fn _az_spiffe_pure(pol: borrow PolicyStore, pr: borrow AuthProof, bit: Int, rsp: borrow Bytes): Result[AuthzError, Unit] {
+    if !_az_abac_req_spiffe(pol.abac_rules, bit) { return Ok({}); }
+    let p_off = _AUTHZ_ABAC_META_LEN + bit * 32;
+    let ok = _az_abac_has_spiffe(pol.abac_rules, bit) && !_az_is_zero32(pol.abac_rules, p_off)
+        && !_az_is_zero32(rsp, 0) && _az_pure_ct_eq32(pr.workload_digest, 0, rsp, 0)
+        && _az_pure_ct_eq32(pr.workload_digest, 0, pol.abac_rules, p_off);
+    if ok { Ok({}) } else { Err(AuthzError::WorkloadMismatch) }
+}
+
+fn _az_abac_pure(pol: borrow PolicyStore, pr: borrow AuthProof, bit: Int, req: borrow AuthzRequest, tdig: borrow Bytes, rsp: borrow Bytes, xten: Bool, sod: Bool): Result[AuthzError, Int] {
+    if bit < 0 || bit > 63 || bytes_len(tdig) != 32 || bytes_len(rsp) != 32 { return Err(AuthzError::BadPolicy); }
+    _az_check_base(pol, pr, bit, req)?;
+    _az_spiffe_pure(pol, pr, bit, rsp)?;
+    _az_check_tmode(pol.abac_rules, bit, req, _az_pure_ct_eq32(pr.tenant_digest, 0, tdig, 0), xten)?;
+    if !sod && _az_abac_req_sod(pol.abac_rules, bit) { return Err(AuthzError::SameDuty); }
+    Ok(_az_abac_ttl(pol.abac_rules, bit))
+}
+
+pub fn authz_pure_policy_new(policy_id: Int): Result[AuthzError, PolicyStore] {
+    if policy_id < 0 { return Err(AuthzError::BadPolicy); }
+    let rbac = acl_policy_new();
+    let abac = bytes_new(_AUTHZ_ABAC_TOTAL_LEN);
+    let dig = _az_pure_digest32(101, policy_id, 1, rbac, abac);
+    Ok(PolicyStore { rbac_matrix: rbac, hier_buf: acl_hier_new(), abac_rules: abac, digest: dig, policy_id: policy_id, epoch: 1, magic: _AUTHZ_POLICY_MAGIC })
+}
+
+pub fn authz_pure_policy_allow_bit(policy: var PolicyStore, role_bit: Int, perm_bit: Int): Result[AuthzError, Unit] {
+    if !_az_pol_ok(policy) { return Err(AuthzError::BadPolicy); }
+    var nb = _az_copy_bytes(policy.rbac_matrix);
+    if !acl_policy_allow(nb, role_bit, perm_bit) { return Err(AuthzError::BadPolicy); }
+    policy.rbac_matrix = nb;
+    policy.epoch = policy.epoch + 1;
+    policy.digest = _az_pure_digest32(101, policy.policy_id, policy.epoch, policy.rbac_matrix, policy.abac_rules);
+    Ok({})
+}
+
+pub fn authz_pure_policy_set_rule(policy: var PolicyStore, rule: borrow AbacRule, expected_spiffe_digest: borrow Bytes): Result[AuthzError, Unit] {
+    if !_az_pol_ok(policy) { return Err(AuthzError::BadPolicy); }
+    var na = _az_copy_bytes(policy.abac_rules);
+    if !_az_abac_write_slot(na, rule.perm_bit, _az_rule_flags(rule), rule.min_clearance, rule.ttl_ms, expected_spiffe_digest) {
+        return Err(AuthzError::BadPolicy);
+    }
+    policy.abac_rules = na;
+    policy.epoch = policy.epoch + 1;
+    policy.digest = _az_pure_digest32(101, policy.policy_id, policy.epoch, policy.rbac_matrix, policy.abac_rules);
+    Ok({})
+}
+
+pub fn authz_pure_registry_new(registry_id: Int): Result[AuthzError, SubjectRegistry] {
+    if registry_id < 0 { return Err(AuthzError::BadPolicy); }
+    let recs = bytes_new(0);
+    let dig = _az_pure_digest32(202, registry_id, 1, recs, recs);
+    Ok(SubjectRegistry { records: recs, digest: dig, registry_id: registry_id, epoch: 1, count: 0, magic: _AUTHZ_REG_MAGIC })
+}
+
+pub fn authz_pure_registry_upsert(reg: var SubjectRegistry, sub_digest: borrow Bytes, tenant_digest: borrow Bytes, spiffe_digest: borrow Bytes, roles_mask: Int, clearance: Int): Result[AuthzError, Unit] {
+    if !_az_reg_ok(reg) || bytes_len(sub_digest) != 32 || bytes_len(tenant_digest) != 32
+        || bytes_len(spiffe_digest) != 32 || !_az_roles_ok(roles_mask) || clearance < 0 { return Err(AuthzError::BadPolicy); }
+    let idx = _az_reg_find_pure_buf(reg.records, reg.count, sub_digest);
+    if idx < 0 && reg.count >= _AUTHZ_MAX_SUBJECTS { return Err(AuthzError::BadPolicy); }
+    reg.records = _az_reg_upsert_buf(reg.records, sub_digest, tenant_digest, spiffe_digest, roles_mask, clearance, idx);
+    if idx < 0 { reg.count = reg.count + 1; }
+    reg.epoch = reg.epoch + 1;
+    reg.digest = _az_pure_digest32(202, reg.registry_id, reg.epoch, reg.records, bytes_new(0));
+    Ok({})
+}
+
+pub fn authz_pure_registry_set_roles(reg: var SubjectRegistry, sub_digest: borrow Bytes, roles_mask: Int): Result[AuthzError, Unit] {
+    if !_az_reg_ok(reg) || bytes_len(sub_digest) != 32 || !_az_roles_ok(roles_mask) { return Err(AuthzError::BadPolicy); }
+    let idx = _az_reg_find_pure_buf(reg.records, reg.count, sub_digest);
+    if idx < 0 { return Err(AuthzError::Unauthenticated); }
+    reg.records = _az_reg_set_roles_buf(reg.records, idx, roles_mask);
+    reg.epoch = reg.epoch + 1;
+    reg.digest = _az_pure_digest32(202, reg.registry_id, reg.epoch, reg.records, bytes_new(0));
+    Ok({})
+}
+
+pub fn authz_pure_proof_bind(reg: borrow SubjectRegistry, sub_raw: Str, tenant_id: Str, workload_uri: Str, sub_digest: borrow Bytes, tenant_digest: borrow Bytes, workload_digest: borrow Bytes, token_exp_wall_ms: Int): Result[AuthzError, AuthProof] with Clock {
+    if !_az_reg_ok(reg) || bytes_len(sub_digest) != 32 || bytes_len(tenant_digest) != 32
+        || bytes_len(workload_digest) != 32 || token_exp_wall_ms < 0 || token_exp_wall_ms > _AUTHZ_MAX_EXP_MS {
+        return Err(AuthzError::BadPolicy);
+    }
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    if now_w > token_exp_wall_ms { return Err(AuthzError::Expired); }
+    let idx = _az_reg_find_pure_buf(reg.records, reg.count, sub_digest);
+    if idx < 0 { return Err(AuthzError::Unauthenticated); }
+    let off = idx * _AUTHZ_REG_REC_LEN;
+    if !_az_pure_ct_eq32(reg.records, off + 32, tenant_digest, 0) { return Err(AuthzError::TenantMismatch); }
+    if !_az_is_zero32(reg.records, off + 64) && !_az_pure_ct_eq32(reg.records, off + 64, workload_digest, 0) {
+        return Err(AuthzError::WorkloadMismatch);
+    }
+    let sc = classify(sub_raw);
+    Ok(AuthProof {
+        sub: sc, sub_masked: cls_mask_last(sc, 4), tenant_id: tenant_id, workload_uri: classify(workload_uri),
+        sub_digest: _az_copy_bytes(sub_digest), tenant_digest: _az_copy_bytes(tenant_digest),
+        workload_digest: _az_copy_bytes(workload_digest),
+        roles_mask: bytes_get_be(reg.records, off + 96, 8), clearance: bytes_get_be(reg.records, off + 104, 8),
+        registry_id: reg.registry_id, subject_epoch: reg.epoch,
+        token_exp_wall_ms: token_exp_wall_ms, token_exp_mono_ms: now_m + (token_exp_wall_ms - now_w),
+        auth_mono_ms: now_m, magic: _AUTHZ_PROOF_MAGIC,
+    })
+}
+
+pub fn authz_pure_eval(policy: borrow PolicyStore, reg: borrow SubjectRegistry, proof: borrow AuthProof, perm_bit: Int, req: borrow AuthzRequest, target_digest: borrow Bytes, req_spiffe_digest: borrow Bytes, audit_seq: Int): Result[AuthzError, Capability] with Clock {
+    if !_az_pol_ok(policy) || !_az_reg_ok(reg) || !_az_proof_ok(proof) { return Err(AuthzError::BadPolicy); }
+    _az_live_pure(reg, proof)?;
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    _az_check_fresh(proof, now_w, now_m)?;
+    let ttl = _az_abac_pure(policy, proof, perm_bit, req, target_digest, req_spiffe_digest, false, false)?;
+    if audit_seq < 1 { return Err(AuthzError::AuditUnavailable); }
+    Ok(_az_mint_cap(policy, reg, proof, perm_bit, req, target_digest, _az_min(proof.token_exp_wall_ms, now_w + ttl), _az_min(proof.token_exp_mono_ms, now_m + ttl), audit_seq))
+}
+
+pub fn authz_pure_eval_cross_tenant(policy: borrow PolicyStore, reg: borrow SubjectRegistry, proof: borrow AuthProof, admin_bit: Int, target_bit: Int, req: borrow AuthzRequest, target_digest: borrow Bytes, req_spiffe_digest: borrow Bytes, audit_seq: Int): Result[AuthzError, Capability] with Clock {
+    if !_az_pol_ok(policy) || !_az_reg_ok(reg) || !_az_proof_ok(proof) || admin_bit < 0 || admin_bit > 63 || target_bit < 0 || target_bit > 63 {
+        return Err(AuthzError::BadPolicy);
+    }
+    _az_live_pure(reg, proof)?;
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    _az_check_fresh(proof, now_w, now_m)?;
+    if !_az_rbac_holds(policy.rbac_matrix, proof.roles_mask, admin_bit) { return Err(AuthzError::PolicyDenied); }
+    let ttl = _az_abac_pure(policy, proof, target_bit, req, target_digest, req_spiffe_digest, true, false)?;
+    if audit_seq < 1 { return Err(AuthzError::AuditUnavailable); }
+    var cap = _az_mint_cap(policy, reg, proof, target_bit, req, target_digest, _az_min(proof.token_exp_wall_ms, now_w + ttl), _az_min(proof.token_exp_mono_ms, now_m + ttl), audit_seq);
+    cap.cross_tenant_approved = true;
+    Ok(cap)
+}
+
+pub fn authz_pure_approve(policy: borrow PolicyStore, reg: borrow SubjectRegistry, author: borrow AuthProof, approver: borrow AuthProof, perm_bit: Int, req: borrow AuthzRequest, target_digest: borrow Bytes, req_spiffe_digest: borrow Bytes, audit_seq: Int): Result[AuthzError, Capability] with Clock {
+    if !_az_pol_ok(policy) || !_az_reg_ok(reg) || !_az_proof_ok(author) || !_az_proof_ok(approver) { return Err(AuthzError::BadPolicy); }
+    _az_live_pure(reg, author)?;
+    _az_live_pure(reg, approver)?;
+    let now_w = wall_clock_ms();
+    let now_m = monotonic_ms();
+    _az_check_fresh(author, now_w, now_m)?;
+    _az_check_fresh(approver, now_w, now_m)?;
+    let ttl = _az_abac_pure(policy, approver, perm_bit, req, target_digest, req_spiffe_digest, false, true)?;
+    if _az_abac_same_ten(policy.abac_rules, perm_bit) && !_az_pure_ct_eq32(author.tenant_digest, 0, target_digest, 0) {
+        return Err(AuthzError::TenantMismatch);
+    }
+    if _az_pure_ct_eq32(author.sub_digest, 0, approver.sub_digest, 0) { return Err(AuthzError::SameDuty); }
+    if audit_seq < 1 { return Err(AuthzError::AuditUnavailable); }
+    let ew = _az_min(_az_min(author.token_exp_wall_ms, approver.token_exp_wall_ms), now_w + ttl);
+    let em = _az_min(_az_min(author.token_exp_mono_ms, approver.token_exp_mono_ms), now_m + ttl);
+    var cap = _az_mint_cap(policy, reg, approver, perm_bit, req, target_digest, ew, em, audit_seq);
+    cap.sod_verified = true;
+    Ok(cap)
+}
+
+pub fn authz_pure_require_bit(cap: borrow Capability, perm_bit: Int, target_digest: borrow Bytes, target_resource_id: Int, expected_env: EnvStage, policy: borrow PolicyStore, reg: borrow SubjectRegistry): Result[AuthzError, Unit] with Clock {
+    if !_az_cap_ok(cap) || !_az_pol_ok(policy) || !_az_reg_ok(reg) || bytes_len(target_digest) != 32 { return Err(AuthzError::BadPolicy); }
+    if cap.policy_id != policy.policy_id || cap.policy_epoch != policy.epoch || !_az_pure_ct_eq32(cap.policy_digest, 0, policy.digest, 0) {
+        return Err(AuthzError::PolicyStale);
+    }
+    if cap.registry_id != reg.registry_id || cap.subject_epoch != reg.epoch { return Err(AuthzError::SubjectStale); }
+    _az_check_req_attrs(cap, perm_bit, target_resource_id, expected_env, policy)?;
+    if !_az_pure_ct_eq32(cap.target_digest, 0, target_digest, 0) { return Err(AuthzError::TenantMismatch); }
+    Ok({})
+}
+
+// ---------- Inline Pure Dual-Engine Tests (`--engine both`) ----------
+
+fn _t_d32(seed: Int): Bytes {
+    var b = bytes_new(32);
+    var i = 0;
+    while i < 32 { bytes_put_be(b, i, 1, (seed * 31 + i * 17 + 7) & 255); i = i + 1; }
+    b
+}
+fn _t_ec(r: Result[AuthzError, Capability]): Int { match r { Ok(_) => 0, Err(e) => _az_err_code(e) } }
+fn _t_ue(r: Result[AuthzError, Unit]): Int { match r { Ok(_) => 0, Err(e) => _az_err_code(e) } }
+
+fn _t_pure_rbac_check(): Bool with Clock {
+    var pol = match authz_pure_policy_new(10) { Ok(v) => v, Err(_) => { return false; } };
+    var reg = match authz_pure_registry_new(20) { Ok(v) => v, Err(_) => { return false; } };
+    let sa = _t_d32(1);
+    let ta = _t_d32(10);
+    let tb = _t_d32(11);
+    let sp = _t_d32(50);
+    if authz_pure_registry_upsert(reg, sa, ta, sp, 1, 3) is Err(_) || authz_pure_policy_allow_bit(pol, 0, 1) is Err(_) { return false; }
+    let pr = match authz_pure_proof_bind(reg, "alice@bank.example", "tenant-a", "spiffe://prod/pay", sa, ta, sp, wall_clock_ms() + 60000) { Ok(v) => v, Err(_) => { return false; } };
+    let rq = AuthzRequest { target_tenant: "tenant-a", target_resource_id: 42, env: EnvStage::Prod, required_clearance: 2, expected_spiffe_uri: "", ticket_id: 0 };
+    if _t_ec(authz_pure_eval(pol, reg, pr, 1, rq, ta, sp, 1)) != 2 { return false; }
+    let r1 = AbacRule { perm_bit: 1, require_same_tenant: true, allow_cross_tenant: false, min_clearance: 2, prod_only: true, require_spiffe_match: true, expected_spiffe_uri: "", require_sod_approval: false, ttl_ms: 30000 };
+    if authz_pure_policy_set_rule(pol, r1, sp) is Err(_) { return false; }
+    if _t_ec(authz_pure_eval(pol, reg, pr, 1, rq, tb, sp, 1)) != 3 || _t_ec(authz_pure_eval(pol, reg, pr, 1, rq, ta, _t_d32(51), 1)) != 4 { return false; }
+    let cap = match authz_pure_eval(pol, reg, pr, 1, rq, ta, sp, 7) { Ok(c) => c, Err(_) => { return false; } };
+    if _t_ue(authz_pure_require_bit(cap, 1, ta, 42, EnvStage::Prod, pol, reg)) != 0 || _t_ue(authz_pure_require_bit(cap, 1, ta, 99, EnvStage::Prod, pol, reg)) != 2 { return false; }
+    if authz_pure_registry_set_roles(reg, sa, 0) is Err(_) { return false; }
+    if _t_ue(authz_pure_require_bit(cap, 1, ta, 42, EnvStage::Prod, pol, reg)) != 9 { return false; }
+    if authz_pure_policy_allow_bit(pol, 0, 2) is Err(_) { return false; }
+    _t_ue(authz_pure_require_bit(cap, 1, ta, 42, EnvStage::Prod, pol, reg)) == 8
+}
+
+fn _t_pure_sod_xten_check(): Bool with Clock {
+    var pol = match authz_pure_policy_new(11) { Ok(v) => v, Err(_) => { return false; } };
+    var reg = match authz_pure_registry_new(21) { Ok(v) => v, Err(_) => { return false; } };
+    let sa = _t_d32(2);
+    let sb = _t_d32(3);
+    let ta = _t_d32(12);
+    let tb = _t_d32(13);
+    let z = bytes_new(32);
+    if authz_pure_registry_upsert(reg, sa, ta, z, 3, 5) is Err(_) || authz_pure_registry_upsert(reg, sb, ta, z, 3, 5) is Err(_) { return false; }
+    if authz_pure_policy_allow_bit(pol, 0, 4) is Err(_) || authz_pure_policy_allow_bit(pol, 1, 5) is Err(_) || authz_pure_policy_allow_bit(pol, 0, 6) is Err(_) { return false; }
+    let r4 = AbacRule { perm_bit: 4, require_same_tenant: true, allow_cross_tenant: false, min_clearance: 1, prod_only: true, require_spiffe_match: false, expected_spiffe_uri: "", require_sod_approval: true, ttl_ms: 30000 };
+    let r6 = AbacRule { perm_bit: 6, require_same_tenant: true, allow_cross_tenant: true, min_clearance: 1, prod_only: true, require_spiffe_match: false, expected_spiffe_uri: "", require_sod_approval: false, ttl_ms: 30000 };
+    if authz_pure_policy_set_rule(pol, r4, z) is Err(_) || authz_pure_policy_set_rule(pol, r6, z) is Err(_) { return false; }
+    let ew = wall_clock_ms() + 60000;
+    let pa = match authz_pure_proof_bind(reg, "author@bank.example", "tenant-a", "", sa, ta, z, ew) { Ok(v) => v, Err(_) => { return false; } };
+    let pb = match authz_pure_proof_bind(reg, "approver@bank.example", "tenant-a", "", sb, ta, z, ew) { Ok(v) => v, Err(_) => { return false; } };
+    let rsod = AuthzRequest { target_tenant: "tenant-a", target_resource_id: 77, env: EnvStage::Prod, required_clearance: 1, expected_spiffe_uri: "", ticket_id: 100 };
+    if _t_ec(authz_pure_eval(pol, reg, pa, 4, rsod, ta, z, 2)) != 7 || _t_ec(authz_pure_approve(pol, reg, pa, pa, 4, rsod, ta, z, 2)) != 7 { return false; }
+    let scap = match authz_pure_approve(pol, reg, pa, pb, 4, rsod, ta, z, 3) { Ok(c) => c, Err(_) => { return false; } };
+    let rx = AuthzRequest { target_tenant: "tenant-b", target_resource_id: AUTHZ_RESOURCE_ANY, env: EnvStage::Prod, required_clearance: 1, expected_spiffe_uri: "", ticket_id: 555 };
+    let xcap = match authz_pure_eval_cross_tenant(pol, reg, pa, 5, 6, rx, tb, z, 5) { Ok(c) => c, Err(_) => { return false; } };
+    _t_ue(authz_pure_require_bit(scap, 4, ta, 77, EnvStage::Prod, pol, reg)) == 0
+        && _t_ue(authz_pure_require_bit(xcap, 6, tb, 1234, EnvStage::Prod, pol, reg)) == 0
+        && _t_ue(authz_pure_require_bit(xcap, 6, ta, 1234, EnvStage::Prod, pol, reg)) == 3
+}
+
+test "pure authz RBAC, ABAC fail-closed, tenant isolation, and dual-epoch require" { check _t_pure_rbac_check(); }
+test "pure authz SoD approve and cross-tenant admin override" { check _t_pure_sod_xten_check(); }
+test "audit label clamping stays within AU_MAX_LABEL (64 bytes)" {
+    let long_lbl = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefEXTRA_TRUNCATED";
+    check bytes_len(_az_clamp_label(long_lbl)) == AU_MAX_LABEL;
+    check bytes_len(_az_clamp_label("cap_grant")) == 9;
+}

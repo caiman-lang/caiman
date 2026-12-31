@@ -1,0 +1,515 @@
+// Audit log writer (lane 311): write-ahead audit of a pretend sensitive action, one audit task that owns the log.
+//   caller --Channel[Bytes] (16, Block)--> audit task --Channel[Int] (2, Block, one per caller)--> caller
+// Per operation: Intent entry, fsync, reply (the seq), the effect (an 8-byte record in dir/effects.bin), Outcome entry.
+// The audit task appends, assigns seq and prev, syncs after every Intent, and rolls the segment when it reaches the limit.
+// Several callers (lane 382, B-1110): each caller has its own reply channel. Before a request it registers that channel
+// on a Channel[Channel[Int]] (`reg`) and sends the request, both under one lock (std.sync mutex) so that registrations
+// and requests reach the task in the same order; the task reads a registration and then a request, and answers on the
+// channel it read. The stop message is a registration followed by an empty Bytes; the task then signals `done`.
+// Run: caiman-proto --run-c examples/apps/audit_log/sha/main.cm DIR OPS [ROLL_BYTES] [CALLERS] [ALGO] [PENDING]
+// (DIR must exist; C only: real files). CALLERS (default 1) callers run OPS operations each, on disjoint ranges of the
+// operation number. On start it verifies what is already in DIR, cuts a torn tail and continues the chain (printing the
+// in-doubt Intents).
+// The hash in the log is SHA-256 (algorithm id 2, 32 bytes, lane 383, B-1111) from audit_sha.cm. A directory written with the
+// CRC-32C placeholder (algorithm 1) stays readable: the writer continues the last segment in its own algorithm and writes
+// algorithm 2 from the next roll on, the first new segment linking to the old head zero-extended to 32 bytes.
+// TEST ONLY: ALGO 1 forces the placeholder for every new segment (a legacy log for the migration tests); PENDING P makes the
+// last P operations of each caller stop after the Intent and its effect record (in-doubt Intents for the reconcile tests).
+// Reconcile (lane 383, B-1112): main DIR reconcile EFFECTS PRINCIPAL [ROLL_BYTES] appends an ordinary Outcome entry for every
+// Intent that has none (see reconcile below).
+import std.data;
+import std.audit;
+import std.sync;
+import audit_sha;
+import audit_files;
+
+enum WErr { Failed }
+impl Error for WErr { code: "E_WRITER", retryable: false, personal: false }
+
+struct SegEnd { status: Int, next: Int, last: Int }
+
+// Fail closed: a write that cannot be done stops the program with status 2.
+fn wr_append(f: borrow File, b: borrow Bytes) with Disk {
+    match file_append(f, b, 0, bytes_len(b)) {
+        Ok(_) => {},
+        Err(_) => {
+            exit(2);
+        },
+    }
+}
+
+fn wr_sync(f: borrow File) with Disk {
+    match file_sync(f) {
+        Ok(_) => {},
+        Err(_) => {
+            exit(2);
+        },
+    }
+}
+
+// A new segment file with its header (algorithm algo, previous head prev_last) written and synced. The file is created
+// empty first (or emptied).
+fn new_segment(path: Str, segno: Int, algo: Int, prev_last: borrow Bytes, first_seq: Int): Result[WErr, File] with Disk, Foreign[Crypto] {
+    let f = match file_create(path) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(WErr::Failed);
+        },
+    };
+    let fr = au_frame(au_make_header(algo, segno, prev_last, first_seq));
+    wr_append(f, fr);
+    wr_sync(f);
+    Ok(f)
+}
+
+// Reopen the last segment for appending after cutting a torn tail (keep: the bytes of complete frames).
+fn reopen(path: Str, keep: Int, torn: Bool): Result[WErr, File] with Disk {
+    let f = match file_open_append(path) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(WErr::Failed);
+        },
+    };
+    if torn {
+        match file_truncate(f, keep) {
+            Ok(_) => {},
+            Err(_) => {
+                exit(2);
+            },
+        }
+        wr_sync(f);
+    }
+    Ok(f)
+}
+
+fn dummy(): AuEntry {
+    AuEntry { seq: 0, time_utc: 0, principal: 0, action: AuAction::Login, object: 0, link: 0, outcome: 0, reason: 0, input_digest: 0 }
+}
+
+// Serve requests on one segment until the stop message (empty Bytes) or until the segment reaches roll bytes.
+// The file is synced and closed here. An Intent is synced before its reply; other entries are not (an Outcome that is
+// lost leaves its Intent in doubt, which is the safe direction). Every request is preceded by the reply channel of the
+// caller that sent it (registered under the callers' lock), so the reply goes to that caller. head (32 bytes) is the
+// chain head: read at the start, left at the last entry written. Returns the status (1: roll) and the next seq in next.
+fn audit_segment(f: File, req: Channel[Bytes], reg: Channel[Channel[Int]], size0: Int, roll: Int, next: var Bytes, head: var Bytes, algo: Int): Int with Disk, Suspend, Foreign[Crypto] {
+    var size = size0;
+    var status = 0;
+    var running = true;
+    while running {
+        let rep = recv(reg);
+        let m = recv(req);
+        if bytes_len(m) == 0 {
+            running = false;
+        } else {
+            let e = match au_decode(m, 0, bytes_len(m)) {
+                Ok(d) => d,
+                Err(_) => {
+                    exit(2);
+                    dummy()
+                },
+            };
+            let seq = au_get(next, 0);
+            let body = au_make_entry(algo, AuEntry { seq: seq, time_utc: e.time_utc, principal: e.principal, action: e.action, object: e.object, link: e.link, outcome: e.outcome, reason: e.reason, input_digest: e.input_digest }, au_rec_label(m, 0), head);
+            let fr = au_frame(body);
+            wr_append(f, fr);
+            if au_rec_action_code(body, 0) == 8 {
+                wr_sync(f);
+            }
+            discard send(rep, seq);
+            bytes_copy(head, 0, au_head_of(algo, body), 0, 32);
+            size = size + bytes_len(fr);
+            au_set(next, 0, seq + 1);
+            if size >= roll {
+                status = 1;
+                running = false;
+            }
+        }
+    }
+    wr_sync(f);
+    discard f.close();
+    status
+}
+
+// The file for the segment: mode 0 creates it with its header (a new or rewritten segment), mode 1 reopens the last one.
+fn open_segment(dir: Str, seg: Int, mode: Int, algo: Int, head: borrow Bytes, first_seq: Int, keep: Int, torn: Bool): Result[WErr, File] with Disk, Foreign[Crypto] {
+    if mode == 0 {
+        return new_segment(au_seg_path(dir, seg), seg, algo, head, first_seq);
+    }
+    reopen(au_seg_path(dir, seg), keep, torn)
+}
+
+// One task for the whole log, a segment per loop turn (a suspending function cannot recurse, E1101). A roll creates the
+// next file only after the previous one is synced and closed. The first segment is written (mode 0) or continued (mode 1)
+// in algorithm algo0 (the one of the segment as found); every segment after a roll is in algorithm algo_new.
+fn audit_task(req: Channel[Bytes], reg: Channel[Channel[Int]], done: Channel[Int], dir: Str, seg0: Int, mode0: Int, keep: Int, torn: Bool, roll: Int, next0: Int, last0: Bytes, algo0: Int, algo_new: Int): Int with Disk, Suspend, Foreign[Crypto] {
+    var seg = seg0;
+    var mode = mode0;
+    var next = bytes_new(8);
+    au_set(next, 0, next0);
+    var head = bytes_new(32);
+    bytes_copy(head, 0, last0, 0, 32);
+    var algo = algo0;
+    var size = if mode0 == 0 { 8 + au_header_len_w(au_hash_width(algo0)) } else { keep };
+    var running = true;
+    while running {
+        match open_segment(dir, seg, mode, algo, head, au_get(next, 0), keep, torn) {
+            Ok(f) => {
+                let status = audit_segment(f, req.clone(), reg.clone(), size, roll, next, head, algo);
+                if status == 0 {
+                    running = false;
+                } else {
+                    seg = seg + 1;
+                    mode = 0;
+                    algo = algo_new;
+                    size = 8 + au_header_len_w(au_hash_width(algo));
+                }
+            },
+            Err(_) => {
+                exit(2);
+            },
+        }
+    }
+    discard send(done, 0);
+    0
+}
+
+fn draft(t: Int, who: Int, act: AuAction, object: Int, link: Int, outcome: Int, reason: Int, label: Str): Bytes {
+    au_encode(AuEntry { seq: 0, time_utc: t, principal: who, action: act, object: object, link: link, outcome: outcome, reason: reason, input_digest: object * 31 }, bytes_from_str(label), 0)
+}
+
+// One request and its reply. The registration and the request go out under the lock, so the task reads them in pairs
+// and in the order of the requests; the reply comes back on this caller's own channel.
+fn ask(req: Channel[Bytes], reg: Channel[Channel[Int]], mx: Channel[Int], rep: Channel[Int], d: Bytes): Int with Suspend {
+    mx_lock(mx);
+    discard send(reg, rep.clone());
+    discard send(req, d);
+    mx_unlock(mx);
+    recv(rep)
+}
+
+// The operations of one caller: every 7th operation is a plain Read entry; the others are Intent, effect, Outcome. The last
+// pending operations (TEST ONLY) are Intent and effect record only: they stay in doubt.
+fn run_ops(req: Channel[Bytes], reg: Channel[Channel[Int]], mx: Channel[Int], effects: borrow File, ops: Int, first: Int, pending: Int): Int with Disk, Suspend {
+    let rep = channel(2, Block);
+    var i = 0;
+    while i < ops {
+        let k = first + i;
+        let t = 1700000000 + k;
+        let stop_after_intent = i >= ops - pending;
+        if k - (k / 7) * 7 == 3 && !stop_after_intent {
+            discard ask(req.clone(), reg.clone(), mx.clone(), rep.clone(), draft(t, 1 + k - (k / 5) * 5, AuAction::Read, 2000 + k, 0, 0, 1, "read"));
+        } else {
+            let s = ask(req.clone(), reg.clone(), mx.clone(), rep.clone(), draft(t, 1 + k - (k / 5) * 5, AuAction::Intent, 1000 + k, 3, 0, 1, "withdraw"));
+            if s < 0 {
+                return 0 - 1;
+            }
+            var rec = bytes_with_cap(8);
+            bytes_push_be(rec, 8, s);
+            wr_append(effects, rec);
+            if !stop_after_intent {
+                discard ask(req.clone(), reg.clone(), mx.clone(), rep.clone(), draft(t, 1 + k - (k / 5) * 5, AuAction::Outcome, 1000 + k, s, 1, 1, "done"));
+            }
+        }
+        i = i + 1;
+    }
+    i
+}
+
+// One caller task: its own effects handle (an 8-byte append is one write), its own reply channel, a done line, then it
+// reports to the wait group.
+fn caller(req: Channel[Bytes], reg: Channel[Channel[Int]], mx: Channel[Int], dir: Str, ops: Int, first: Int, pending: Int, wg: Channel[Int]) with Disk, Suspend {
+    match open_effects(dir) {
+        Ok(eff) => {
+            let n = run_ops(req, reg, mx, eff, ops, first, pending);
+            discard eff.close();
+            print("done", "ops=" + int_str(n));
+        },
+        Err(_) => {
+            exit(2);
+        },
+    }
+    wg_done(wg);
+}
+
+// Verify what is in dir, cut a torn tail and report. Returns where to continue; the open file comes from open_last.
+fn recover(dir: Str, st: var Bytes, open: var Bytes): DirScan with Disk, Foreign[Crypto] {
+    var fx = mi_new(1);
+    verify_dir(dir, st, open, fx)
+}
+
+fn report_resume(st: borrow Bytes, open: borrow Bytes) {
+    print("resume", "segments=" + int_str(au_segments(st)), "next_seq=" + int_str(au_last_seq(st) + 1), "last_hash=" + au_head_text(st),
+        "torn_tail=" + int_str(if au_torn(st) { 1 } else { 0 }), "in_doubt=" + int_str(au_in_doubt(open)));
+    var i = 0;
+    while i < au_in_doubt(open) && i < 20 {
+        print("in_doubt", "seq=" + int_str(au_in_doubt_seq(open, i)));
+        i = i + 1;
+    }
+}
+
+fn open_effects(dir: Str): Result[WErr, File] with Disk {
+    match file_open_append(dir + "/effects.bin") {
+        Ok(v) => Ok(v),
+        Err(_) => Err(WErr::Failed),
+    }
+}
+
+// Where to continue, as found by the recovery scan.
+struct Resume { seg: Int, mode: Int, keep: Int, torn: Bool, algo0: Int }
+
+fn resume_point(scan: DirScan, st: borrow Bytes, algo_new: Int): Resume {
+    let segs = au_segments(st);
+    if segs == 0 {
+        return Resume { seg: 1, mode: 0, keep: 0, torn: false, algo0: algo_new };
+    }
+    if scan.files > segs {
+        // the last file has no complete header (a crash between creating it and syncing its header): rewrite it
+        return Resume { seg: scan.files, mode: 0, keep: 0, torn: false, algo0: algo_new };
+    }
+    Resume { seg: segs, mode: 1, keep: au_valid_end(st), torn: au_torn(st), algo0: au_algo(st) }
+}
+
+// mode 0: create segment seg (header first); mode 1: reopen it, cutting a torn tail down to keep bytes.
+// callers tasks run ops operations each (caller c starts at operation number next + c * ops); when all finished, the stop
+// message (a registration and an empty Bytes) ends the audit task, which signals done after its file is synced and closed.
+fn launch(dir: Str, r: Resume, algo_new: Int, roll: Int, next: Int, last: borrow Bytes, ops: Int, callers: Int, pending: Int): Int with Disk, Spawn, Suspend, Foreign[Crypto] {
+    let req = channel(16, Block);
+    let reg: Channel[Channel[Int]] = channel(16, Block);
+    let done = channel(1, Block);
+    let mx = mx_new();
+    let wg = wg_new(callers);
+    spawn audit_task(req.clone(), reg.clone(), done.clone(), dir, r.seg, r.mode, r.keep, r.torn, roll, next, bd_sub(last, 0, 32), r.algo0, algo_new);
+    var c = 0;
+    while c < callers {
+        spawn caller(req.clone(), reg.clone(), mx.clone(), dir, ops, next + c * ops, pending, wg.clone());
+        c = c + 1;
+    }
+    wg_wait(wg, callers);
+    let stopper = channel(1, Block);
+    discard send(reg, stopper);
+    discard send(req, bytes_new(0));
+    discard recv(done);
+    callers * ops
+}
+
+// ---------- reconcile (lane 383, B-1112, DECISIONS 117.383 D5) ----------
+
+// The smallest in-doubt seq above after, or -1 when there is none.
+fn next_open(open: borrow Bytes, after: Int): Int {
+    var best = 0 - 1;
+    var i = 0;
+    while i < mi_len(open) {
+        let k = mi_key_at(open, i);
+        if k > after && (best < 0 || k < best) {
+            best = k;
+        }
+        i = i + 1;
+    }
+    best
+}
+
+// Appends, for every in-doubt Intent in seq order, an ORDINARY Outcome entry (action 9, link = the Intent's seq, principal
+// who): outcome 1 (done), reason 4, label "reconciled" when the seq is in the effects map; outcome 3 (cancelled), reason 5,
+// label "cancelled" when it is not. The same audit task and chain as the writer: the entries are appended exactly as a
+// caller's would be. Prints one line per Intent. Returns the count.
+fn reconcile_all(req: Channel[Bytes], reg: Channel[Channel[Int]], mx: Channel[Int], open: borrow Bytes, fx: borrow Bytes, who: Int): Int with Suspend {
+    let rep = channel(2, Block);
+    var count = 0;
+    var seq = next_open(open, 0);
+    while seq >= 0 {
+        let performed = mi_has(fx, seq);
+        let d = if performed {
+            draft(0, who, AuAction::Outcome, 0, seq, 1, 4, "reconciled")
+        } else {
+            draft(0, who, AuAction::Outcome, 0, seq, 3, 5, "cancelled")
+        };
+        discard ask(req.clone(), reg.clone(), mx.clone(), rep.clone(), d);
+        print("reconciled", "seq=" + int_str(seq), "outcome=" + (if performed { "done" } else { "cancelled" }));
+        count = count + 1;
+        seq = next_open(open, seq);
+    }
+    count
+}
+
+fn launch_reconcile(dir: Str, r: Resume, algo_new: Int, roll: Int, next: Int, last: borrow Bytes, open: borrow Bytes, fx: borrow Bytes, who: Int): Int with Disk, Spawn, Suspend, Foreign[Crypto] {
+    let req = channel(16, Block);
+    let reg: Channel[Channel[Int]] = channel(16, Block);
+    let done = channel(1, Block);
+    let mx = mx_new();
+    spawn audit_task(req.clone(), reg.clone(), done.clone(), dir, r.seg, r.mode, r.keep, r.torn, roll, next, bd_sub(last, 0, 32), r.algo0, algo_new);
+    let n = reconcile_all(req.clone(), reg.clone(), mx.clone(), open, fx, who);
+    let stopper = channel(1, Block);
+    discard send(reg, stopper);
+    discard send(req, bytes_new(0));
+    discard recv(done);
+    n
+}
+
+fn arg_pos(idx: Int): Str {
+    var i = 0;
+    var p = 0;
+    while arg(i) != "" {
+        let a = arg(i);
+        if a == "--hmac-key" {
+            i = i + 2;
+        } else {
+            if p == idx {
+                return a;
+            }
+            p = p + 1;
+            i = i + 1;
+        }
+    }
+    ""
+}
+
+fn find_flag_val(flag: Str): Str {
+    var i = 1;
+    while arg(i) != "" {
+        if arg(i) == flag {
+            return arg(i + 1);
+        }
+        i = i + 1;
+    }
+    ""
+}
+
+fn has_flag(flag: Str): Bool {
+    var i = 1;
+    while arg(i) != "" {
+        if arg(i) == flag {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn load_key_or_exit(path: Str): Bytes with Disk {
+    var ok = bytes_new(1);
+    let key = au_read_hmac_key(path, ok);
+    if bytes_get(ok, 0) == 0 {
+        print("cannot read hmac key (missing, empty, or over 4096 bytes):", path);
+        exit(2);
+    }
+    key
+}
+
+fn print_keyed_checkpoint(dir: Str, key: var Bytes) with Disk, Foreign[Crypto] {
+    var st = au_vs_new(true);
+    var open = au_open_new();
+    let scan = recover(dir, st, open);
+    if scan.status != 0 {
+        au_wipe_key(key);
+        print("cannot emit keyed checkpoint: log verification failed");
+        exit(3);
+    }
+    var ok = bytes_new(1);
+    let seq = au_last_seq(st);
+    let h32 = au_last_hash_w(st);
+    let mac = au_hmac_checkpoint(key, seq, h32, ok);
+    au_wipe_key(key);
+    if bytes_get(ok, 0) == 0 {
+        print("hmac_sha256 failed: checkpoint tag not computed");
+        exit(2);
+    }
+    print("checkpoint", "seq=" + int_str(seq), "hash=" + au_head_text(st), "tag=" + au_hash_str(AU_ALGO_SHA256, mac));
+}
+
+fn refuse_recovery(dir: Str, status: Int, st: borrow Bytes) {
+    if status < 0 {
+        if status == 0 - 2 {
+            print("recovery refused: the log in", dir, "cannot be read: io_error (permission denied)");
+        } else {
+            print("recovery refused: the log in", dir, "cannot be read: io_error");
+        }
+    } else {
+        print("recovery refused: the log in", dir, "is damaged:", au_err_name(status), "first_bad_seq=" + int_str(au_first_bad_seq(st)));
+    }
+    exit(3);
+}
+
+// main DIR reconcile EFFECTS PRINCIPAL [ROLL_BYTES] [--hmac-key KEYFILE]. Refuses (exit 3, nothing written) a log that does not verify, exit 2 for
+// bad arguments or an unreadable effects file; a PRINCIPAL of 0 is refused (the log shows who reconciled).
+fn reconcile_main(dir: Str, algo_new: Int, key_path: Str) with Disk, Spawn, Suspend, Foreign[Crypto] {
+    let who = match parse_int(arg_pos(3)) { Ok(v) => v, Err(_) => 0 };
+    let roll = if arg_pos(4) == "" { 8192 } else { match parse_int(arg_pos(4)) { Ok(v) => v, Err(_) => 8192 } };
+    if arg_pos(2) == "" || who < 1 {
+        print("usage: main DIR reconcile EFFECTS PRINCIPAL [ROLL_BYTES] [--hmac-key KEYFILE]   (PRINCIPAL is who reconciles, 1 or more)");
+        exit(2);
+    }
+    var key = if key_path != "" { load_key_or_exit(key_path) } else { bytes_new(0) };
+    var fx = mi_new(100000);
+    if load_effects(arg_pos(2), fx) < 0 {
+        if key_path != "" { au_wipe_key(key); }
+        print("cannot read the effects file (or it holds more than 100000 effects)", arg_pos(2));
+        exit(2);
+    }
+    var st = au_vs_new(true);
+    var open = au_open_new();
+    let scan = recover(dir, st, open);
+    if scan.status != 0 {
+        if key_path != "" { au_wipe_key(key); }
+        refuse_recovery(dir, scan.status, st);
+    }
+    if scan.files == 0 {
+        if key_path != "" { au_wipe_key(key); }
+        print("no audit log in", dir, "(the directory is missing or holds no segment file): nothing reconciled");
+        exit(2);
+    }
+    if au_in_doubt(open) == 0 {
+        print("reconciled", 0);
+    } else {
+        let r = resume_point(scan, st, algo_new);
+        let n = launch_reconcile(dir, r, algo_new, roll, au_last_seq(st) + 1, au_last_hash_w(st), open, fx, who);
+        print("reconciled", n);
+    }
+    if key_path != "" {
+        print_keyed_checkpoint(dir, key);
+    }
+}
+
+pub fn main() with Disk, Spawn, Suspend, Foreign[Crypto] {
+    let dir = arg_pos(0);
+    let key_flag = has_flag("--hmac-key");
+    let key_path = find_flag_val("--hmac-key");
+    if key_flag && key_path == "" {
+        print("usage: --hmac-key needs a key file path");
+        exit(2);
+    }
+    let algo_new = if arg_pos(4) == "1" && arg_pos(1) != "reconcile" { 1 } else { 2 };
+    if dir != "" && arg_pos(1) == "reconcile" {
+        reconcile_main(dir, algo_new, key_path);
+    } else {
+        writer_main(dir, algo_new, key_path);
+    }
+}
+
+fn writer_main(dir: Str, algo_new: Int, key_path: Str) with Disk, Spawn, Suspend, Foreign[Crypto] {
+    let ops = match parse_int(arg_pos(1)) { Ok(v) => v, Err(_) => 0 - 1 };
+    let roll = match parse_int(arg_pos(2)) { Ok(v) => v, Err(_) => 8192 };
+    let callers = if arg_pos(3) == "" { 1 } else { match parse_int(arg_pos(3)) { Ok(v) => v, Err(_) => 0 - 1 } };
+    let pending = if arg_pos(5) == "" { 0 } else { match parse_int(arg_pos(5)) { Ok(v) => v, Err(_) => 0 - 1 } };
+    if dir == "" || ops < 0 || callers < 1 || pending < 0 || pending > ops {
+        print("usage: main DIR OPS [ROLL_BYTES] [CALLERS] [ALGO] [PENDING] [--hmac-key KEYFILE]   |   main DIR reconcile EFFECTS PRINCIPAL [ROLL_BYTES] [--hmac-key KEYFILE]");
+        exit(2);
+    }
+    var key = if key_path != "" { load_key_or_exit(key_path) } else { bytes_new(0) };
+    var st = au_vs_new(true);
+    var open = au_open_new();
+    let scan = recover(dir, st, open);
+    if scan.status != 0 {
+        if key_path != "" { au_wipe_key(key); }
+        refuse_recovery(dir, scan.status, st);
+    }
+    report_resume(st, open);
+    if algo_new == 1 && au_algo(st) == AU_ALGO_SHA256 {
+        if key_path != "" { au_wipe_key(key); }
+        print("refused: algorithm 1 cannot follow an algorithm 2 segment");
+        exit(2);
+    }
+    discard launch(dir, resume_point(scan, st, algo_new), algo_new, roll, au_last_seq(st) + 1, au_last_hash_w(st), ops, callers, pending);
+    if key_path != "" {
+        print_keyed_checkpoint(dir, key);
+    }
+}

@@ -1,0 +1,284 @@
+// Pure-Caiman HTTP/2 (RFC 9113) 9-byte binary frame codec, strict validator,
+// deterministic stream FSM, WINDOW_UPDATE flow control, and Rapid-Reset GOAWAY containment.
+import std.data;
+
+static H2_DATA: Int = 0;
+static H2_HEADERS: Int = 1;
+static H2_RST_STREAM: Int = 3;
+static H2_SETTINGS: Int = 4;
+static H2_PING: Int = 6;
+static H2_GOAWAY: Int = 7;
+static H2_WINDOW_UPDATE: Int = 8;
+
+static H2_FLAG_END_STREAM: Int = 1;
+static H2_FLAG_ACK: Int = 1;
+static H2_FLAG_END_HEADERS: Int = 4;
+
+static H2_MAX_WINDOW: Int = 2147483647;
+static H2_DEFAULT_MAX_FRAME: Int = 16384;
+static H2_ERR_ENHANCE_YOUR_CALM: Int = 11;
+
+enum H2Err {
+    Truncated,
+    FrameSizeError,
+    ProtocolError,
+    FlowControlError,
+    StreamClosed,
+    EnhanceYourCalm,
+}
+
+impl Error for H2Err { code: "E_H2", retryable: false, personal: false }
+
+struct H2FrameHdr {
+    length: Int,
+    frame_type: Int,
+    flags: Int,
+    stream_id: Int,
+}
+
+enum H2StreamState {
+    Idle,
+    Open,
+    HalfClosedLocal,
+    HalfClosedRemote,
+    Closed,
+}
+
+enum H2StreamEvent {
+    SendHeaders(Bool),
+    RecvHeaders(Bool),
+    SendData(Bool),
+    RecvData(Bool),
+    SendRst,
+    RecvRst,
+}
+
+pub fn h2_encode_hdr(out: var Bytes, ftype: Int, flags: Int, stream_id: Int, length: Int): Bool {
+    if length < 0 || length > 16777215 || ftype < 0 || ftype > 255 || flags < 0 || flags > 255 || stream_id < 0 {
+        return false;
+    }
+    bytes_push_be(out, 3, length);
+    bytes_push_be(out, 1, ftype);
+    bytes_push_be(out, 1, flags);
+    bytes_push_be(out, 4, stream_id & H2_MAX_WINDOW);
+    true
+}
+
+pub fn h2_decode_hdr(buf: borrow Bytes, pos: Int): Result[H2Err, H2FrameHdr] {
+    if pos < 0 || pos + 9 > bytes_len(buf) {
+        return Err(H2Err::Truncated);
+    }
+    let length = bytes_get_be(buf, pos, 3);
+    let ftype = bd_u8(buf, pos + 3);
+    let flags = bd_u8(buf, pos + 4);
+    let sid = bytes_get_be(buf, pos + 5, 4) & H2_MAX_WINDOW;
+    Ok(H2FrameHdr { length: length, frame_type: ftype, flags: flags, stream_id: sid })
+}
+
+fn _validate_payload(hdr: borrow H2FrameHdr, buf: borrow Bytes, payload_pos: Int): Result[H2Err, Int] {
+    let ftype = hdr.frame_type;
+    let len = hdr.length;
+    let sid = hdr.stream_id;
+    if ftype == H2_DATA || ftype == H2_HEADERS {
+        if sid == 0 { return Err(H2Err::ProtocolError); }
+    } else if ftype == H2_RST_STREAM {
+        if sid == 0 { return Err(H2Err::ProtocolError); }
+        if len != 4 { return Err(H2Err::FrameSizeError); }
+    } else if ftype == H2_SETTINGS {
+        if sid != 0 { return Err(H2Err::ProtocolError); }
+        if (hdr.flags & H2_FLAG_ACK) != 0 && len != 0 { return Err(H2Err::FrameSizeError); }
+        if len % 6 != 0 { return Err(H2Err::FrameSizeError); }
+    } else if ftype == H2_PING {
+        if sid != 0 { return Err(H2Err::ProtocolError); }
+        if len != 8 { return Err(H2Err::FrameSizeError); }
+    } else if ftype == H2_GOAWAY {
+        if sid != 0 { return Err(H2Err::ProtocolError); }
+        if len < 8 { return Err(H2Err::FrameSizeError); }
+    } else if ftype == H2_WINDOW_UPDATE {
+        if len != 4 { return Err(H2Err::FrameSizeError); }
+        let inc = bytes_get_be(buf, payload_pos, 4) & H2_MAX_WINDOW;
+        if inc == 0 { return Err(H2Err::ProtocolError); }
+    }
+    Ok(len)
+}
+
+pub fn h2_decode_validate(buf: borrow Bytes, pos: Int, max_frame_size: Int): Result[H2Err, H2FrameHdr] {
+    let hdr = h2_decode_hdr(buf, pos)?;
+    if hdr.length > max_frame_size {
+        return Err(H2Err::FrameSizeError);
+    }
+    if pos + 9 + hdr.length > bytes_len(buf) {
+        return Err(H2Err::Truncated);
+    }
+    discard _validate_payload(hdr, buf, pos + 9)?;
+    Ok(hdr)
+}
+
+pub fn h2_encode_frame(out: var Bytes, ftype: Int, flags: Int, stream_id: Int, payload: borrow Bytes): Bool {
+    if !h2_encode_hdr(out, ftype, flags, stream_id, bytes_len(payload)) {
+        return false;
+    }
+    bytes_push_copy(out, payload, 0, bytes_len(payload));
+    true
+}
+
+pub fn h2_encode_window_update(out: var Bytes, stream_id: Int, inc: Int): Bool {
+    if inc <= 0 || inc > H2_MAX_WINDOW {
+        return false;
+    }
+    if !h2_encode_hdr(out, H2_WINDOW_UPDATE, 0, stream_id, 4) {
+        return false;
+    }
+    bytes_push_be(out, 4, inc & H2_MAX_WINDOW);
+    true
+}
+
+pub fn h2_encode_rst_stream(out: var Bytes, stream_id: Int, err_code: Int): Bool {
+    if stream_id <= 0 {
+        return false;
+    }
+    if !h2_encode_hdr(out, H2_RST_STREAM, 0, stream_id, 4) {
+        return false;
+    }
+    bytes_push_be(out, 4, err_code);
+    true
+}
+
+pub fn h2_encode_goaway(out: var Bytes, last_stream_id: Int, err_code: Int): Bool {
+    if last_stream_id < 0 {
+        return false;
+    }
+    if !h2_encode_hdr(out, H2_GOAWAY, 0, 0, 8) {
+        return false;
+    }
+    bytes_push_be(out, 4, last_stream_id & H2_MAX_WINDOW);
+    bytes_push_be(out, 4, err_code);
+    true
+}
+
+pub fn h2_stream_step(st: H2StreamState, ev: H2StreamEvent): Result[H2Err, H2StreamState] {
+    match st {
+        H2StreamState::Idle => match ev {
+            H2StreamEvent::SendHeaders(es) => Ok(if es { H2StreamState::HalfClosedLocal } else { H2StreamState::Open }),
+            H2StreamEvent::RecvHeaders(es) => Ok(if es { H2StreamState::HalfClosedRemote } else { H2StreamState::Open }),
+            H2StreamEvent::RecvRst => Err(H2Err::ProtocolError),
+            _ => Err(H2Err::ProtocolError),
+        },
+        H2StreamState::Open => match ev {
+            H2StreamEvent::SendData(es) => Ok(if es { H2StreamState::HalfClosedLocal } else { H2StreamState::Open }),
+            H2StreamEvent::RecvData(es) => Ok(if es { H2StreamState::HalfClosedRemote } else { H2StreamState::Open }),
+            H2StreamEvent::SendHeaders(es) => Ok(if es { H2StreamState::HalfClosedLocal } else { H2StreamState::Open }),
+            H2StreamEvent::RecvHeaders(es) => Ok(if es { H2StreamState::HalfClosedRemote } else { H2StreamState::Open }),
+            H2StreamEvent::SendRst => Ok(H2StreamState::Closed),
+            H2StreamEvent::RecvRst => Ok(H2StreamState::Closed),
+        },
+        H2StreamState::HalfClosedLocal => match ev {
+            H2StreamEvent::RecvData(es) => Ok(if es { H2StreamState::Closed } else { H2StreamState::HalfClosedLocal }),
+            H2StreamEvent::RecvHeaders(es) => Ok(if es { H2StreamState::Closed } else { H2StreamState::HalfClosedLocal }),
+            H2StreamEvent::SendRst => Ok(H2StreamState::Closed),
+            H2StreamEvent::RecvRst => Ok(H2StreamState::Closed),
+            _ => Err(H2Err::StreamClosed),
+        },
+        H2StreamState::HalfClosedRemote => match ev {
+            H2StreamEvent::SendData(es) => Ok(if es { H2StreamState::Closed } else { H2StreamState::HalfClosedRemote }),
+            H2StreamEvent::SendHeaders(es) => Ok(if es { H2StreamState::Closed } else { H2StreamState::HalfClosedRemote }),
+            H2StreamEvent::SendRst => Ok(H2StreamState::Closed),
+            H2StreamEvent::RecvRst => Ok(H2StreamState::Closed),
+            _ => Err(H2Err::StreamClosed),
+        },
+        H2StreamState::Closed => Err(H2Err::StreamClosed),
+    }
+}
+
+pub fn h2_stream_state_code(st: H2StreamState): Int {
+    match st {
+        H2StreamState::Idle => 0,
+        H2StreamState::Open => 1,
+        H2StreamState::HalfClosedLocal => 2,
+        H2StreamState::HalfClosedRemote => 3,
+        H2StreamState::Closed => 4,
+    }
+}
+
+// Connection state buffer (64 bytes = 8 x 8-byte BE ints):
+// [0]: conn_send_win, [1]: conn_recv_win, [2]: max_frame_size, [3]: rst_count,
+// [4]: rst_limit, [5]: goaway_sent, [6]: last_stream_id, [7]: active_streams.
+pub fn h2_conn_new(init_win: Int, max_frame_size: Int, rst_limit: Int): Bytes {
+    var c = bytes_new(64);
+    bytes_put_be(c, 0, 8, init_win);
+    bytes_put_be(c, 8, 8, init_win);
+    bytes_put_be(c, 16, 8, max_frame_size);
+    bytes_put_be(c, 24, 8, 0);
+    bytes_put_be(c, 32, 8, rst_limit);
+    bytes_put_be(c, 40, 8, 0);
+    bytes_put_be(c, 48, 8, 0);
+    bytes_put_be(c, 56, 8, 0);
+    c
+}
+
+pub fn h2_conn_send_win(c: borrow Bytes): Int { bytes_get_be(c, 0, 8) }
+pub fn h2_conn_rst_count(c: borrow Bytes): Int { bytes_get_be(c, 24, 8) }
+pub fn h2_conn_goaway_sent(c: borrow Bytes): Bool { bytes_get_be(c, 40, 8) != 0 }
+pub fn h2_conn_last_stream_id(c: borrow Bytes): Int { bytes_get_be(c, 48, 8) }
+pub fn h2_conn_active_streams(c: borrow Bytes): Int { bytes_get_be(c, 56, 8) }
+
+pub fn h2_conn_consume_send(c: var Bytes, stream_win: Int, n: Int): Result[H2Err, Int] {
+    if n < 0 {
+        return Err(H2Err::FlowControlError);
+    }
+    let cw = bytes_get_be(c, 0, 8);
+    if n > cw || n > stream_win {
+        return Err(H2Err::FlowControlError);
+    }
+    bytes_put_be(c, 0, 8, cw - n);
+    Ok(stream_win - n)
+}
+
+pub fn h2_conn_window_update(c: var Bytes, stream_id: Int, stream_win: Int, inc: Int): Result[H2Err, Int] {
+    if inc <= 0 || inc > H2_MAX_WINDOW {
+        return Err(H2Err::ProtocolError);
+    }
+    if stream_id == 0 {
+        let cw = bytes_get_be(c, 0, 8);
+        if cw > H2_MAX_WINDOW - inc {
+            return Err(H2Err::FlowControlError);
+        }
+        bytes_put_be(c, 0, 8, cw + inc);
+        return Ok(stream_win);
+    }
+    if stream_win > H2_MAX_WINDOW - inc {
+        return Err(H2Err::FlowControlError);
+    }
+    Ok(stream_win + inc)
+}
+
+// Processes a stream open + RST_STREAM burst for deterministic Rapid-Reset containment.
+pub fn h2_conn_on_stream_open(c: var Bytes, stream_id: Int): Result[H2Err, Int] {
+    if bytes_get_be(c, 40, 8) != 0 {
+        return Err(H2Err::EnhanceYourCalm);
+    }
+    let act = bytes_get_be(c, 56, 8) + 1;
+    bytes_put_be(c, 56, 8, act);
+    bytes_put_be(c, 48, 8, stream_id);
+    Ok(act)
+}
+
+pub fn h2_conn_on_rst_stream(c: var Bytes, stream_id: Int, goaway_out: var Bytes): Result[H2Err, Int] {
+    if stream_id <= 0 {
+        return Err(H2Err::ProtocolError);
+    }
+    let act = bytes_get_be(c, 56, 8);
+    if act > 0 {
+        bytes_put_be(c, 56, 8, act - 1);
+    }
+    let rsts = bytes_get_be(c, 24, 8) + 1;
+    bytes_put_be(c, 24, 8, rsts);
+    let limit = bytes_get_be(c, 32, 8);
+    if rsts >= limit {
+        bytes_put_be(c, 40, 8, 1);
+        let last_sid = bytes_get_be(c, 48, 8);
+        discard h2_encode_goaway(goaway_out, last_sid, H2_ERR_ENHANCE_YOUR_CALM);
+        return Err(H2Err::EnhanceYourCalm);
+    }
+    Ok(rsts)
+}

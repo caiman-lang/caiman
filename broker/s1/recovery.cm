@@ -1,0 +1,883 @@
+// allow: file_too_long reason="checkpoint, clean startup, windowed crash recovery, atomic multi-group truncate, and HW ftab replay"
+// broker/s1/recovery.cm: CMSNAP01 checkpoint.meta, clean.marker fast startup,
+// and 2 MiB bounded-window crash recovery with torn-tail truncation, fencing & snap replay.
+import std.data;
+import std.io;
+import std.streamstore;
+import wal;
+import index;
+import fencing;
+import snapshots;
+import repl;
+
+static S1_CFG_DIGEST: Int = 6002401001;
+static REC_WIN_BYTES: Int = 2097152;
+static REC_NUM_GROUPS: Int = 32;
+static REC_GRP_STRIDE: Int = 24;
+static REC_IX_MAGIC: Int = 1230516273;
+
+struct RecCkpt { gen: Int, wal_seg: Int, wal_pos: Int }
+struct RecStartup { gen: Int, wal_seg: Int, wal_pos: Int, clean_hit: Bool }
+struct RecSegScan { good_pos: Int, truncated: Bool }
+struct RecSpan { pos: Int, rlen: Int, seg: Int, good_pos: Int }
+struct RecTruncSpec { gid: Int, matched_epoch: Int, end_seq: Int, leader_hw: Int }
+struct RecHwSpan { gid: Int, old_hw: Int, new_hw: Int, start_seg: Int, start_pos: Int }
+struct RecHwPos { seg: Int, pos: Int }
+
+pub fn rec_groups_new(): Bytes {
+    var g = bytes_new(REC_NUM_GROUPS * REC_GRP_STRIDE);
+    var i = 0;
+    while i < REC_NUM_GROUPS {
+        bytes_put_be(g, i * REC_GRP_STRIDE + 8, 8, -1);
+        i = i + 1;
+    }
+    g
+}
+
+pub fn rec_group_epoch(g: borrow Bytes, gid: Int): Int { widen(bytes_get_i32(g, gid * REC_GRP_STRIDE)) }
+pub fn rec_group_hw(g: borrow Bytes, gid: Int): Int { widen(bytes_get_i64(g, gid * REC_GRP_STRIDE + 8)) }
+pub fn rec_group_next(g: borrow Bytes, gid: Int): Int { widen(bytes_get_i64(g, gid * REC_GRP_STRIDE + 16)) }
+
+pub fn rec_group_set(g: var Bytes, gid: Int, epoch: Int, hw: Int, next_seq: Int) {
+    let off = gid * REC_GRP_STRIDE;
+    bytes_put_be(g, off, 4, epoch);
+    bytes_put_be(g, off + 8, 8, hw);
+    bytes_put_be(g, off + 16, 8, next_seq);
+}
+
+pub fn rec_max_next_seq(groups: borrow Bytes): Int {
+    var mx = 0;
+    var g = 0;
+    while g < REC_NUM_GROUPS {
+        let s = rec_group_next(groups, g);
+        if s > mx { mx = s; }
+        g = g + 1;
+    }
+    mx
+}
+
+fn _rec_encode_part(out: var Bytes, ix: borrow Bytes, ftab: borrow Bytes, pid: Int) {
+    bytes_push_be(out, 4, pid);
+    bytes_push_be(out, 8, ix_hw(ix, pid));
+    bytes_push_be(out, 8, ix_next(ix, pid));
+    let ec = ix_epoch_count(ix, pid);
+    bytes_push_be(out, 2, ec);
+    var j = 0;
+    while j < ec {
+        bytes_push_be(out, 4, ix_epoch_at(ix, pid, j));
+        bytes_push_be(out, 8, ix_epoch_start_at(ix, pid, j));
+        j = j + 1;
+    }
+    fence_export_part(ftab, pid, out);
+}
+
+// allow: too_many_params reason="serializes all flat Bytes state buffers into CMSNAP01 checkpoint"
+pub fn rec_encode_state(ix: borrow Bytes, groups: borrow Bytes, ftab: borrow Bytes, sk_map: borrow Bytes, sk_vals: borrow Bytes, rstate: borrow Bytes, wal_seg: Int, wal_pos: Int): Bytes {
+    let np = ix_num_parts(ix);
+    var st = bytes_with_cap(1024 + np * 64);
+    bytes_push_be(st, 8, wal_seg);
+    bytes_push_be(st, 8, wal_pos);
+    bytes_push_be(st, 4, np);
+    bytes_push_be(st, 4, REC_NUM_GROUPS);
+    var g = 0;
+    while g < REC_NUM_GROUPS {
+        bytes_push_be(st, 4, rec_group_epoch(groups, g));
+        bytes_push_be(st, 8, rec_group_hw(groups, g));
+        bytes_push_be(st, 8, rec_group_next(groups, g));
+        g = g + 1;
+    }
+    var p = 0;
+    while p < np { _rec_encode_part(st, ix, ftab, p); p = p + 1; }
+    bytes_push_be(st, 4, REC_IX_MAGIC);
+    p = 0;
+    while p < np { ix_export_sparse(ix, p, st); p = p + 1; }
+    snap_export_all(sk_map, sk_vals, st);
+    repl_export_state(rstate, st);
+    st
+}
+
+// allow: too_many_params reason="writes checkpoint.meta from flat Bytes state buffers"
+pub fn rec_write_checkpoint(data_dir: Str, ix: borrow Bytes, groups: borrow Bytes, ftab: borrow Bytes, sk_map: borrow Bytes, sk_vals: borrow Bytes, rstate: borrow Bytes, ckpt: RecCkpt): Result[IoErr, Int] with Disk {
+    let st = rec_encode_state(ix, groups, ftab, sk_map, sk_vals, rstate, ckpt.wal_seg, ckpt.wal_pos);
+    var frm = bytes_with_cap(bytes_len(st) + 96);
+    ss_snap_encode(frm, st, 0, ckpt.gen, ckpt.wal_pos, ckpt.wal_seg, S1_CFG_DIGEST, 0, ix_num_parts(ix));
+    file_replace(data_dir + "/checkpoint.meta", frm, 0, bytes_len(frm))?;
+    Ok(bytes_len(frm))
+}
+
+pub fn rec_write_clean_marker(data_dir: Str, wal_seg: Int, wal_pos: Int): Result[IoErr, Int] with Disk {
+    var b = bytes_with_cap(16);
+    bytes_push_be(b, 8, wal_seg);
+    bytes_push_be(b, 8, wal_pos);
+    file_replace(data_dir + "/clean.marker", b, 0, 16)?;
+    Ok(16)
+}
+
+fn _rec_decode_part(b: borrow Bytes, pos: Int, end: Int, ix: var Bytes, ftab: var Bytes): Int {
+    if pos + 22 > end { return -1; }
+    let pid = bytes_get_be(b, pos, 4);
+    if pid < 0 || pid >= ix_num_parts(ix) { return -1; }
+    ix_set_hw(ix, pid, widen(bytes_get_i64(b, pos + 4)));
+    ix_set_next(ix, pid, widen(bytes_get_i64(b, pos + 12)));
+    let ec = bytes_get_be(b, pos + 20, 2);
+    var p = pos + 22;
+    if ec > 16 || p + ec * 12 + 2 > end { return -1; }
+    var j = 0;
+    while j < ec {
+        ix_epoch_push(ix, pid, widen(bytes_get_i32(b, p)), widen(bytes_get_i64(b, p + 4)));
+        p = p + 12;
+        j = j + 1;
+    }
+    fence_import_part(ftab, pid, b, p, end)
+}
+
+fn _rec_decode_sparse(b: borrow Bytes, pos: Int, end: Int, ix: var Bytes, np: Int): Int {
+    if pos + 4 > end || bytes_get_be(b, pos, 4) != REC_IX_MAGIC { return -1; }
+    var p = pos + 4;
+    var pid = 0;
+    while pid < np {
+        if p + 4 > end { return -1; }
+        let sc = bytes_get_be(b, p, 4);
+        p = p + 4;
+        if p + sc * 32 > end { return -1; }
+        var j = 0;
+        while j < sc {
+            let e = IxEntry {
+                base: widen(bytes_get_i64(b, p)), seg: widen(bytes_get_i64(b, p + 8)),
+                pos: widen(bytes_get_i64(b, p + 16)), epoch: widen(bytes_get_i32(b, p + 24)),
+                blen: widen(bytes_get_i32(b, p + 28)),
+            };
+            ix_record_sparse(ix, pid, e);
+            p = p + 32;
+            j = j + 1;
+        }
+        pid = pid + 1;
+    }
+    p
+}
+
+// allow: too_many_params reason="restores all flat Bytes state buffers from decoded checkpoint"
+fn _rec_decode_state(b: borrow Bytes, span: RecSpan, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Option[RecCkpt] {
+    let off = span.pos;
+    let end = off + span.rlen;
+    if span.rlen < 24 + REC_NUM_GROUPS * 20 { return None; }
+    let wal_seg = widen(bytes_get_i64(b, off));
+    let wal_pos = widen(bytes_get_i64(b, off + 8));
+    let np = bytes_get_be(b, off + 16, 4);
+    let ng = bytes_get_be(b, off + 20, 4);
+    if ng != REC_NUM_GROUPS || np > ix_num_parts(ix) { return None; }
+    var p = off + 24;
+    var g = 0;
+    while g < ng {
+        rec_group_set(groups, g, widen(bytes_get_i32(b, p)), widen(bytes_get_i64(b, p + 4)), widen(bytes_get_i64(b, p + 12)));
+        p = p + 20;
+        g = g + 1;
+    }
+    var pid = 0;
+    while pid < np {
+        p = _rec_decode_part(b, p, end, ix, ftab);
+        if p < 0 { return None; }
+        pid = pid + 1;
+    }
+    if p < end {
+        p = _rec_decode_sparse(b, p, end, ix, np);
+        if p < 0 { return None; }
+    }
+    if p < end {
+        p = snap_import_all(sk_map, sk_vals, b, p, end);
+        if p < 0 { return None; }
+    }
+    if p < end {
+        p = repl_import_state(rstate, b, p, end);
+        if p < 0 { return None; }
+    }
+    Some(RecCkpt { gen: 0, wal_seg: wal_seg, wal_pos: wal_pos })
+}
+
+// allow: too_many_params reason="loads checkpoint.meta into all flat Bytes state buffers"
+pub fn rec_load_checkpoint(data_dir: Str, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Option[RecCkpt] with Disk {
+    let buf = match io_file_read_path(data_dir + "/checkpoint.meta", 16777216) {
+        Ok(b) => b, Err(_) => { return None; },
+    };
+    let snap = match ss_snap_decode(buf, S1_CFG_DIGEST) {
+        Some(s) => s, None => { return None; },
+    };
+    let span = RecSpan { pos: snap.state_off, rlen: snap.state_len, seg: 0, good_pos: 0 };
+    match _rec_decode_state(buf, span, ix, groups, ftab, sk_map, sk_vals, rstate) {
+        Some(c) => Some(RecCkpt { gen: snap.gen, wal_seg: c.wal_seg, wal_pos: c.wal_pos }),
+        None => None,
+    }
+}
+
+// allow: too_many_params reason="applies one WAL record across index, group, fencing, snapshot, and repl state"
+fn _rec_apply_record(reg: borrow PartRegistry, win: borrow Bytes, sp: RecSpan, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes) {
+    let pid = wal_rec_part(win, sp.pos);
+    let ep = wal_rec_epoch(win, sp.pos);
+    let gseq = wal_rec_seq(win, sp.pos);
+    let boff = wal_rec_base(win, sp.pos);
+    let cnt = wal_batch_last_delta(win, sp.pos + WAL_REC_HDR) + 1;
+    if pid >= 0 && pid < ix_num_parts(ix) {
+        let blen = sp.rlen - WAL_REC_HDR;
+        let gid = pid % REC_NUM_GROUPS;
+        let ent = IxEntry { base: boff, seg: sp.seg, pos: sp.good_pos, epoch: ep, blen: blen };
+        ix_record_batch(ix, pid, ent, sp.rlen, cnt);
+        let nid = repl_node_id(rstate);
+        let committed = nid < 0 || gseq <= repl_group_hw(rstate, gid);
+        if committed {
+            ix_set_hw(ix, pid, boff + cnt);
+            fence_replay_batch(ftab, pid, win, sp.pos + WAL_REC_HDR, boff);
+        }
+        let ghw = if nid < 0 { gseq } else { repl_group_hw(rstate, gid) };
+        rec_group_set(groups, gid, ep, ghw, gseq + 1);
+        repl_epoch_record(rstate, gid, ep, gseq);
+        repl_group_set_promised(rstate, gid, ep);
+        if nid >= 0 { discard repl_record_durable(rstate, gid, nid, gseq, 0); }
+        if snap_is_snap_part(reg, pid) {
+            snap_record_batch(sk_map, sk_vals, pid, win, sp.pos + WAL_REC_HDR, SnapLoc { seg: sp.seg, pos: sp.good_pos, base: boff, blen: blen });
+        }
+    }
+}
+
+fn _rec_shift_window(win: var Bytes, pos: Int) {
+    let n = bytes_len(win);
+    if pos >= n { bytes_clear(win); }
+    else if pos > 0 {
+        let rem = n - pos;
+        var tmp = bytes_new(rem);
+        bytes_copy(tmp, 0, win, pos, rem);
+        bytes_clear(win);
+        bytes_push_copy(win, tmp, 0, rem);
+    }
+}
+
+fn _rec_fill_window(f: borrow File, read_off: Int, fsize: Int, win: var Bytes): Result[IoErr, Int] with Disk {
+    var cur = read_off;
+    while cur < fsize && bytes_len(win) < REC_WIN_BYTES {
+        let at = bytes_len(win);
+        var want = REC_WIN_BYTES - at;
+        if want > fsize - cur { want = fsize - cur; }
+        let r = file_read_at(f, cur, win, at, want)?;
+        if r <= 0 { return Err(IoErr::Short); }
+        cur = cur + r;
+    }
+    Ok(cur)
+}
+
+fn _rec_large_need(win: borrow Bytes, read_off: Int, fsize: Int): Int {
+    let blen = bytes_len(win);
+    let plen = wal_rec_hdr_ok(win, 0, blen);
+    if plen <= 0 { return 0; }
+    let need = WAL_HDR_PREFIX + plen;
+    if need <= blen || need > WAL_HDR_PREFIX + MAX_WAL_REC_LEN { return 0; }
+    if read_off + (need - blen) > fsize { return 0; }
+    need
+}
+
+fn _rec_read_large(f: borrow File, read_off: Int, need: Int, win: borrow Bytes, big: var Bytes): Result[IoErr, Int] with Disk {
+    let blen = bytes_len(win);
+    bytes_push_copy(big, win, 0, blen);
+    var cur = read_off;
+    while bytes_len(big) < need {
+        let at = bytes_len(big);
+        let r = file_read_at(f, cur, big, at, need - at)?;
+        if r <= 0 { return Err(IoErr::Short); }
+        cur = cur + r;
+    }
+    Ok(cur)
+}
+
+// allow: too_many_params reason="validates and applies one >2 MiB WAL record using a temporary bounded buffer"
+fn _rec_scan_large_rec(f: borrow File, reg: borrow PartRegistry, seg: RecSpan, read_off: var Int, good_pos: var Int, win: borrow Bytes, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Result[IoErr, Bool] with Disk {
+    let ro = read_off + 0;
+    let gp = good_pos + 0;
+    let need = _rec_large_need(win, ro, seg.rlen);
+    if need <= 0 { return Ok(false); }
+    var big = bytes_with_cap(need);
+    read_off = _rec_read_large(f, ro, need, win, big)?;
+    let brlen = wal_rec_check(big, 0, need);
+    if brlen <= 0 { return Ok(false); }
+    _rec_apply_record(reg, big, RecSpan { pos: 0, rlen: brlen, seg: seg.seg, good_pos: gp }, ix, groups, ftab, sk_map, sk_vals, rstate);
+    good_pos = gp + brlen;
+    Ok(true)
+}
+
+// allow: too_many_params reason="2 MiB windowed scan updating index, groups, fencing, snapshots, and repl"
+fn _rec_scan_open_seg(f: borrow File, reg: borrow PartRegistry, seg: RecSpan, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Result[IoErr, RecSegScan] with Disk {
+    var win = bytes_with_cap(REC_WIN_BYTES);
+    var read_off = seg.pos;
+    var good_pos = seg.pos;
+    var done = false;
+    var trunc = false;
+    while !done {
+        read_off = _rec_fill_window(f, read_off, seg.rlen, win)?;
+        let blen = bytes_len(win);
+        if blen == 0 { done = true; }
+        var pos = 0;
+        var inner = blen > 0;
+        while pos < blen && inner {
+            let rlen = wal_rec_check(win, pos, blen);
+            if rlen > 0 {
+                _rec_apply_record(reg, win, RecSpan { pos: pos, rlen: rlen, seg: seg.seg, good_pos: good_pos }, ix, groups, ftab, sk_map, sk_vals, rstate);
+                pos = pos + rlen;
+                good_pos = good_pos + rlen;
+            } else if rlen == -1 && read_off < seg.rlen && pos > 0 { inner = false; }
+            else if rlen == -1 && read_off < seg.rlen && pos == 0 {
+                if _rec_scan_large_rec(f, reg, seg, read_off, good_pos, win, ix, groups, ftab, sk_map, sk_vals, rstate)? {
+                    pos = blen;
+                } else { trunc = true; inner = false; done = true; }
+            } else { trunc = true; inner = false; done = true; }
+        }
+        _rec_shift_window(win, pos);
+    }
+    Ok(RecSegScan { good_pos: good_pos, truncated: trunc })
+}
+
+// allow: too_many_params reason="scans one WAL segment and truncates torn tail"
+fn _rec_scan_segment(data_dir: Str, reg: borrow PartRegistry, seg_seq: Int, start_pos: Int, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Result[IoErr, RecSegScan] with Disk {
+    let f = file_open_append(wal_seg_path(data_dir, seg_seq))?;
+    let fsize = match file_size(f) { Ok(s) => s, Err(_) => { discard f.close(); return Err(IoErr::Failed); } };
+    let s0 = if start_pos > fsize { 0 } else { start_pos };
+    let res = _rec_scan_open_seg(f, reg, RecSpan { pos: s0, rlen: fsize, seg: seg_seq, good_pos: 0 }, ix, groups, ftab, sk_map, sk_vals, rstate);
+    let sc = match res { Ok(v) => v, Err(e) => { discard f.close(); return Err(e); } };
+    if sc.good_pos < fsize {
+        let tr = file_truncate(f, sc.good_pos);
+        let sy = file_sync(f);
+        discard f.close();
+        tr?;
+        sy?;
+        dir_sync(data_dir)?;
+        return Ok(RecSegScan { good_pos: sc.good_pos, truncated: true });
+    }
+    discard f.close();
+    Ok(sc)
+}
+
+fn _rec_unlink_after(data_dir: Str, segs: borrow Bytes, from_idx: Int) with Disk {
+    let n = bytes_len(segs) / 8;
+    var i = from_idx;
+    while i < n {
+        discard file_unlink(wal_seg_path(data_dir, widen(bytes_get_i64(segs, i * 8))));
+        i = i + 1;
+    }
+    if from_idx < n { discard dir_sync(data_dir); }
+}
+
+fn _rec_has_clean_marker(data_dir: Str): Bool with Disk {
+    match file_open_read(data_dir + "/clean.marker") {
+        Ok(f) => { discard f.close(); true },
+        Err(_) => false,
+    }
+}
+
+// allow: too_many_params reason="checks clean.marker and loads checkpoint into all flat state buffers"
+fn _rec_try_clean(data_dir: Str, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Option[RecStartup] with Disk {
+    if !_rec_has_clean_marker(data_dir) { return None; }
+    let ckpt = match rec_load_checkpoint(data_dir, ix, groups, ftab, sk_map, sk_vals, rstate) { Some(c) => c, None => { return None; } };
+    let seg_ok = match file_open_read(wal_seg_path(data_dir, ckpt.wal_seg)) {
+        Ok(f) => { discard f.close(); true }, Err(_) => false,
+    };
+    if !seg_ok { return None; }
+    discard file_unlink(data_dir + "/clean.marker");
+    discard dir_sync(data_dir);
+    Some(RecStartup { gen: ckpt.gen + 1, wal_seg: ckpt.wal_seg, wal_pos: ckpt.wal_pos, clean_hit: true })
+}
+
+// allow: too_many_params reason="scans WAL segments from checkpoint into all recovery state buffers"
+fn _rec_scan_all(data_dir: Str, reg: borrow PartRegistry, segs: borrow Bytes, ckpt: RecCkpt, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Result[IoErr, RecStartup] with Disk {
+    let n = bytes_len(segs) / 8;
+    var last_seg = 0;
+    var last_pos = 0;
+    var i = 0;
+    while i < n {
+        let s = widen(bytes_get_i64(segs, i * 8));
+        if s >= ckpt.wal_seg {
+            let sp = if s == ckpt.wal_seg { ckpt.wal_pos } else { 0 };
+            let sc = _rec_scan_segment(data_dir, reg, s, sp, ix, groups, ftab, sk_map, sk_vals, rstate)?;
+            if sc.good_pos == 0 && i > 0 {
+                _rec_unlink_after(data_dir, segs, i);
+                return Ok(RecStartup { gen: ckpt.gen, wal_seg: last_seg, wal_pos: last_pos, clean_hit: false });
+            }
+            last_seg = s;
+            last_pos = sc.good_pos;
+            if sc.truncated {
+                _rec_unlink_after(data_dir, segs, i + 1);
+                return Ok(RecStartup { gen: ckpt.gen, wal_seg: last_seg, wal_pos: last_pos, clean_hit: false });
+            }
+        }
+        i = i + 1;
+    }
+    Ok(RecStartup { gen: ckpt.gen, wal_seg: last_seg, wal_pos: last_pos, clean_hit: false })
+}
+
+// allow: too_many_params reason="startup entry initializing index, groups, fencing, snapshot, and repl state"
+pub fn rec_startup(data_dir: Str, reg: borrow PartRegistry, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes): Result[IoErr, RecStartup] with Disk {
+    match _rec_try_clean(data_dir, ix, groups, ftab, sk_map, sk_vals, rstate) {
+        Some(st) => { return Ok(st); }, None => {},
+    }
+    discard file_unlink(data_dir + "/clean.marker");
+    var ckpt = RecCkpt { gen: 1, wal_seg: 0, wal_pos: 0 };
+    match rec_load_checkpoint(data_dir, ix, groups, ftab, sk_map, sk_vals, rstate) {
+        Some(c) => { ckpt = RecCkpt { gen: c.gen + 1, wal_seg: c.wal_seg, wal_pos: c.wal_pos }; }, None => {},
+    }
+    let segs = wal_list_segments(data_dir)?;
+    if bytes_len(segs) == 0 {
+        let f = wal_create_segment(data_dir, 0)?;
+        discard f.close();
+        return Ok(RecStartup { gen: ckpt.gen, wal_seg: 0, wal_pos: 0, clean_hit: false });
+    }
+    _rec_scan_all(data_dir, reg, segs, ckpt, ix, groups, ftab, sk_map, sk_vals, rstate)
+}
+
+fn _rec_copy_buf(dst: var Bytes, src: borrow Bytes) {
+    bytes_clear(dst);
+    bytes_push_copy(dst, src, 0, bytes_len(src));
+}
+
+fn _rec_should_drop(rg: Int, ep: Int, gs: Int, spec: RecTruncSpec): Bool {
+    if rg != spec.gid { return false; }
+    if gs > spec.end_seq { return true; }
+    if spec.matched_epoch >= 0 {
+        if ep > spec.matched_epoch { return true; }
+        if gs == spec.end_seq && ep != spec.matched_epoch { return true; }
+    }
+    false
+}
+
+fn _rec_drop_large_rec(f: borrow File, fsize: Int, read_off: var Int, win: borrow Bytes, spec: RecTruncSpec): Result[IoErr, Int] with Disk {
+    let ro = read_off + 0;
+    let need = _rec_large_need(win, ro, fsize);
+    if need <= 0 { return Ok(-1); }
+    var big = bytes_with_cap(need);
+    read_off = _rec_read_large(f, ro, need, win, big)?;
+    let brlen = wal_rec_check(big, 0, need);
+    if brlen <= 0 { return Ok(-1); }
+    let rg = wal_rec_part(big, 0) % REC_NUM_GROUPS;
+    if _rec_should_drop(rg, wal_rec_epoch(big, 0), wal_rec_seq(big, 0), spec) { return Ok(1); }
+    Ok(0)
+}
+
+fn _rec_seg_has_drop(f: borrow File, fsize: Int, spec: RecTruncSpec): Result[IoErr, Bool] with Disk {
+    var win = bytes_with_cap(REC_WIN_BYTES);
+    var read_off = 0;
+    var done = false;
+    while !done {
+        read_off = _rec_fill_window(f, read_off, fsize, win)?;
+        let blen = bytes_len(win);
+        if blen == 0 { done = true; }
+        var pos = 0;
+        var inner = blen > 0;
+        while pos < blen && inner {
+            let rlen = wal_rec_check(win, pos, blen);
+            if rlen > 0 {
+                let rg = wal_rec_part(win, pos) % REC_NUM_GROUPS;
+                if _rec_should_drop(rg, wal_rec_epoch(win, pos), wal_rec_seq(win, pos), spec) {
+                    return Ok(true);
+                }
+                pos = pos + rlen;
+            } else if rlen == -1 && read_off < fsize && pos > 0 { inner = false; }
+            else if rlen == -1 && read_off < fsize && pos == 0 {
+                let lr = _rec_drop_large_rec(f, fsize, read_off, win, spec)?;
+                if lr == 1 { return Ok(true); }
+                if lr == 0 { pos = blen; }
+                else { inner = false; done = true; }
+            } else { inner = false; done = true; }
+        }
+        _rec_shift_window(win, pos);
+    }
+    Ok(false)
+}
+
+fn _rec_keep_one(win: borrow Bytes, pos: Int, rlen: Int, dst: borrow File, spec: RecTruncSpec): Result[IoErr, Int] with Disk {
+    let rg = wal_rec_part(win, pos) % REC_NUM_GROUPS;
+    if _rec_should_drop(rg, wal_rec_epoch(win, pos), wal_rec_seq(win, pos), spec) { return Ok(0); }
+    let w = file_append(dst, win, pos, rlen)?;
+    if w != rlen { return Err(IoErr::Short); }
+    Ok(rlen)
+}
+
+fn _rec_keep_large_rec(src: borrow File, fsize: Int, read_off: var Int, win: borrow Bytes, dst: borrow File, spec: RecTruncSpec): Result[IoErr, Int] with Disk {
+    let ro = read_off + 0;
+    let need = _rec_large_need(win, ro, fsize);
+    if need <= 0 { return Ok(-1); }
+    var big = bytes_with_cap(need);
+    read_off = _rec_read_large(src, ro, need, win, big)?;
+    let brlen = wal_rec_check(big, 0, need);
+    if brlen <= 0 { return Ok(-1); }
+    _rec_keep_one(big, 0, brlen, dst, spec)
+}
+
+fn _rec_stream_keep_into(src: borrow File, fsize: Int, dst: borrow File, spec: RecTruncSpec): Result[IoErr, Int] with Disk {
+    var win = bytes_with_cap(REC_WIN_BYTES);
+    var read_off = 0;
+    var kept_bytes = 0;
+    var done = false;
+    while !done {
+        read_off = _rec_fill_window(src, read_off, fsize, win)?;
+        let blen = bytes_len(win);
+        if blen == 0 { done = true; }
+        var pos = 0;
+        var inner = blen > 0;
+        while pos < blen && inner {
+            let rlen = wal_rec_check(win, pos, blen);
+            if rlen > 0 {
+                kept_bytes = kept_bytes + _rec_keep_one(win, pos, rlen, dst, spec)?;
+                pos = pos + rlen;
+            } else if rlen == -1 && read_off < fsize && pos > 0 { inner = false; }
+            else if rlen == -1 && read_off < fsize && pos == 0 {
+                let lr = _rec_keep_large_rec(src, fsize, read_off, win, dst, spec)?;
+                if lr >= 0 { kept_bytes = kept_bytes + lr; pos = blen; }
+                else { inner = false; done = true; }
+            } else { inner = false; done = true; }
+        }
+        _rec_shift_window(win, pos);
+    }
+    Ok(kept_bytes)
+}
+
+fn _rec_rewrite_seg_atomic(data_dir: Str, seg_seq: Int, spec: RecTruncSpec): Result[IoErr, Int] with Disk {
+    let spath = wal_seg_path(data_dir, seg_seq);
+    let fh = file_open_read(spath)?;
+    let fsz = match file_size(fh) { Ok(v) => v, Err(e) => { discard fh.close(); return Err(convert(e)); } };
+    let drop_any = match _rec_seg_has_drop(fh, fsz, spec) {
+        Ok(v) => v, Err(e) => { discard fh.close(); return Err(e); },
+    };
+    if !drop_any { discard fh.close(); return Ok(0); }
+    let tpath = spath + ".trunc.tmp";
+    discard file_unlink(tpath);
+    let tf = match file_open_append(tpath) {
+        Ok(x) => x, Err(e) => { discard fh.close(); return Err(convert(e)); },
+    };
+    let kbytes = match _rec_stream_keep_into(fh, fsz, tf, spec) {
+        Ok(v) => v,
+        Err(e) => { discard tf.close(); discard fh.close(); discard file_unlink(tpath); return Err(e); },
+    };
+    let sy = file_sync(tf);
+    discard tf.close();
+    discard fh.close();
+    if sy is Err(e) { discard file_unlink(tpath); return Err(convert(e)); }
+    if kbytes == 0 {
+        discard file_unlink(tpath);
+        return Ok(2);
+    }
+    file_rename(tpath, spath)?;
+    dir_sync(data_dir)?;
+    Ok(1)
+}
+
+fn _rec_replay_hw_rec(win: borrow Bytes, pos: Int, ix: var Bytes, ftab: var Bytes, span: RecHwSpan) {
+    let pid = wal_rec_part(win, pos);
+    let gseq = wal_rec_seq(win, pos);
+    if pid < 0 || pid >= ix_num_parts(ix) { return {}; }
+    if pid % REC_NUM_GROUPS != span.gid || gseq <= span.old_hw || gseq > span.new_hw { return {}; }
+    let boff = wal_rec_base(win, pos);
+    let cnt = wal_batch_last_delta(win, pos + WAL_REC_HDR) + 1;
+    if boff + cnt > ix_hw(ix, pid) { ix_set_hw(ix, pid, boff + cnt); }
+    fence_replay_batch(ftab, pid, win, pos + WAL_REC_HDR, boff);
+}
+
+// allow: too_many_params reason="replays one >2 MiB WAL record during high-watermark advancement"
+fn _rec_hw_large_rec(fh: borrow File, fsize: Int, read_off: var Int, abs_pos: var Int, last_hit_end: var Int, win: borrow Bytes, ix: var Bytes, ftab: var Bytes, span: RecHwSpan): Bool with Disk {
+    let ro = read_off + 0;
+    let ap = abs_pos + 0;
+    let need = _rec_large_need(win, ro, fsize);
+    if need <= 0 { return false; }
+    var big = bytes_with_cap(need);
+    read_off = match _rec_read_large(fh, ro, need, win, big) { Ok(r) => r, Err(_) => { return false; } };
+    let brlen = wal_rec_check(big, 0, need);
+    if brlen <= 0 { return false; }
+    let gseq = wal_rec_seq(big, 0);
+    let rg = wal_rec_part(big, 0) % REC_NUM_GROUPS;
+    _rec_replay_hw_rec(big, 0, ix, ftab, span);
+    let np = ap + brlen;
+    abs_pos = np;
+    if rg == span.gid && gseq <= span.new_hw { last_hit_end = np; }
+    true
+}
+
+fn _rec_replay_hw_fh(fh: borrow File, fsize: Int, start_pos: Int, ix: var Bytes, ftab: var Bytes, span: RecHwSpan): Int with Disk {
+    var read_off = if start_pos > 0 && start_pos <= fsize { start_pos } else { 0 };
+    var abs_pos = read_off;
+    var last_hit_end = read_off;
+    let rem0 = fsize - read_off;
+    if rem0 <= 0 { return read_off; }
+    let wcap = if rem0 < 4096 { 4096 } else if rem0 > REC_WIN_BYTES { REC_WIN_BYTES } else { rem0 };
+    var win = bytes_with_cap(wcap);
+    var done = false;
+    while !done {
+        read_off = match _rec_fill_window(fh, read_off, fsize, win) { Ok(r) => r, Err(_) => { return last_hit_end; } };
+        let blen = bytes_len(win);
+        if blen == 0 { done = true; }
+        var pos = 0;
+        var inner = blen > 0;
+        while pos < blen && inner {
+            let rlen = wal_rec_check(win, pos, blen);
+            if rlen > 0 {
+                let gseq = wal_rec_seq(win, pos);
+                let rg = wal_rec_part(win, pos) % REC_NUM_GROUPS;
+                _rec_replay_hw_rec(win, pos, ix, ftab, span);
+                pos = pos + rlen;
+                abs_pos = abs_pos + rlen;
+                if rg == span.gid && gseq <= span.new_hw { last_hit_end = abs_pos; }
+            } else if rlen == -1 && read_off < fsize && pos > 0 { inner = false; }
+            else if rlen == -1 && read_off < fsize && pos == 0 {
+                if _rec_hw_large_rec(fh, fsize, read_off, abs_pos, last_hit_end, win, ix, ftab, span) { pos = blen; }
+                else { inner = false; done = true; }
+            } else { inner = false; done = true; }
+        }
+        _rec_shift_window(win, pos);
+    }
+    last_hit_end
+}
+
+fn _rec_replay_hw_closed_seg(data_dir: Str, s: Int, sp: Int, ix: var Bytes, ftab: var Bytes, span: RecHwSpan): Int with Disk {
+    match file_open_read(wal_seg_path(data_dir, s)) {
+        Ok(fh) => {
+            let p = match file_size(fh) {
+                Ok(fsz) => _rec_replay_hw_fh(fh, fsz, sp, ix, ftab, span),
+                Err(_) => sp,
+            };
+            discard fh.close();
+            p
+        },
+        Err(_) => sp,
+    }
+}
+
+pub fn rec_replay_group_hw(f: borrow File, data_dir: Str, cur_seg: Int, ix: var Bytes, ftab: var Bytes, span: RecHwSpan): RecHwPos with Disk {
+    if span.new_hw <= span.old_hw { return RecHwPos { seg: span.start_seg, pos: span.start_pos }; }
+    if span.start_seg == cur_seg {
+        match file_size(f) {
+            Ok(fsz) => {
+                let ep = _rec_replay_hw_fh(f, fsz, span.start_pos, ix, ftab, span);
+                return RecHwPos { seg: cur_seg, pos: ep };
+            },
+            Err(_) => { return RecHwPos { seg: span.start_seg, pos: span.start_pos }; },
+        }
+    }
+    let segs = match wal_list_segments(data_dir) { Ok(s) => s, Err(_) => { return RecHwPos { seg: span.start_seg, pos: span.start_pos }; } };
+    let n = bytes_len(segs) / 8;
+    var out_seg = span.start_seg;
+    var out_pos = span.start_pos;
+    var i = 0;
+    while i < n {
+        let s = widen(bytes_get_i64(segs, i * 8));
+        if s >= span.start_seg {
+            let sp = if s == span.start_seg { span.start_pos } else { 0 };
+            if s == cur_seg {
+                match file_size(f) {
+                    Ok(fsz) => { out_pos = _rec_replay_hw_fh(f, fsz, sp, ix, ftab, span); out_seg = s; },
+                    Err(_) => {},
+                }
+            } else {
+                out_pos = _rec_replay_hw_closed_seg(data_dir, s, sp, ix, ftab, span);
+                out_seg = s;
+            }
+        }
+        i = i + 1;
+    }
+    RecHwPos { seg: out_seg, pos: out_pos }
+}
+
+// allow: too_many_params reason="atomically truncates WAL for one group preserving sibling groups and rebuilds state"
+pub fn rec_truncate_group(data_dir: Str, reg: borrow PartRegistry, ix: var Bytes, groups: var Bytes, ftab: var Bytes, sk_map: var Bytes, sk_vals: var Bytes, rstate: var Bytes, spec: RecTruncSpec): Result[IoErr, RecStartup] with Disk {
+    let segs = wal_list_segments(data_dir)?;
+    let n = bytes_len(segs) / 8;
+    var changed = false;
+    var i = 0;
+    while i < n {
+        let s = widen(bytes_get_i64(segs, i * 8));
+        let rc = _rec_rewrite_seg_atomic(data_dir, s, spec)?;
+        if rc > 0 { changed = true; }
+        if rc == 2 {
+            if i == 0 {
+                file_replace(wal_seg_path(data_dir, s), bytes_new(0), 0, 0)?;
+            } else {
+                discard file_unlink(wal_seg_path(data_dir, s));
+                discard dir_sync(data_dir);
+            }
+        }
+        i = i + 1;
+    }
+    if !changed { return Ok(RecStartup { gen: 0, wal_seg: -1, wal_pos: 0, clean_hit: false }); }
+    _rec_copy_buf(ix, ix_new(part_reg_count(reg)));
+    let fresh_g = rec_groups_new();
+    bytes_copy(groups, 0, fresh_g, 0, bytes_len(fresh_g));
+    _rec_copy_buf(ftab, fence_new());
+    _rec_copy_buf(sk_map, snap_map_new());
+    _rec_copy_buf(sk_vals, snap_vals_new());
+    repl_reset_one_group_log(rstate, spec.gid);
+    let eff_hw = if spec.leader_hw <= spec.end_seq { spec.leader_hw } else { spec.end_seq };
+    if eff_hw >= 0 { repl_set_group_hw_floor(rstate, spec.gid, eff_hw); }
+    let segs2 = wal_list_segments(data_dir)?;
+    _rec_scan_all(data_dir, reg, segs2, RecCkpt { gen: 1, wal_seg: 0, wal_pos: 0 }, ix, groups, ftab, sk_map, sk_vals, rstate)
+}
+
+pub fn rec_fill_window(f: borrow File, read_off: Int, fsize: Int, win: var Bytes): Result[IoErr, Int] with Disk {
+    _rec_fill_window(f, read_off, fsize, win)
+}
+
+pub fn rec_shift_window(win: var Bytes, pos: Int) {
+    _rec_shift_window(win, pos);
+}
+
+// ---------- module unit tests (dual engine: interp + c) ----------
+
+fn _rec_test_batch(base: Int): Bytes {
+    var recs = bytes_with_cap(16);
+    var r = bytes_with_cap(16);
+    bytes_push_be(r, 1, 0); bytes_push_be(r, 1, 0); bytes_push_be(r, 1, 0);
+    bytes_push_be(r, 1, 1); bytes_push_be(r, 1, 2); bytes_push_be(r, 1, 65); bytes_push_be(r, 1, 0);
+    discard vr_put(recs, bytes_len(r));
+    bytes_push_copy(recs, r, 0, bytes_len(r));
+    let tail_len = 40 + bytes_len(recs);
+    var out = bytes_with_cap(21 + tail_len);
+    bytes_push_be(out, 8, base); bytes_push_be(out, 4, 9 + tail_len); bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 1, 2); bytes_push_be(out, 4, 0); bytes_push_be(out, 2, 0);
+    bytes_push_be(out, 4, 0); bytes_push_be(out, 8, 1000); bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, -1); bytes_push_be(out, 2, -1); bytes_push_be(out, 4, -1);
+    bytes_push_be(out, 4, 1); bytes_push_copy(out, recs, 0, bytes_len(recs));
+    bytes_put_be(out, 17, 4, widen(crc32c(out, 21, tail_len)));
+    out
+}
+
+test "checkpoint, clean.marker fast startup, and torn-tail windowed crash recovery" {
+    let d = "s1_rec_test_dir";
+    check match dir_create(d) { Ok(_) => true, Err(_) => false };
+    var reg = part_reg_new();
+    match part_reg_ensure_spec(reg, "events:2") {
+        Ok(r2) => {
+            var ix = ix_new(2);
+            var groups = rec_groups_new();
+            var ftab = fence_new();
+            var smap = snap_map_new();
+            var svals = snap_vals_new();
+            var rs = repl_state_new(-1, 0);
+            var wbuf = bytes_with_cap(256);
+            let b0 = _rec_test_batch(0);
+            let b1 = _rec_test_batch(0);
+            wal_rec_write(wbuf, WalRecHdr { part_id: 0, epoch: 1, seq: 0, base: 0 }, b0, 0, bytes_len(b0));
+            wal_rec_write(wbuf, WalRecHdr { part_id: 1, epoch: 1, seq: 1, base: 0 }, b1, 0, bytes_len(b1));
+            let good_len = bytes_len(wbuf);
+            bytes_push_be(wbuf, 4, 128);
+            bytes_push_be(wbuf, 4, 999);
+            match wal_create_segment(d, 0) {
+                Ok(f) => { check match io_file_append_all(f, wbuf) { Ok(_) => true, Err(_) => false }; discard f.close(); },
+                Err(_) => { check false; },
+            }
+            match rec_startup(d, r2, ix, groups, ftab, smap, svals, rs) {
+                Ok(st) => {
+                    check !st.clean_hit && st.wal_seg == 0 && st.wal_pos == good_len;
+                    check ix_hw(ix, 0) == 1 && ix_hw(ix, 1) == 1;
+                },
+                Err(_) => { check false; },
+            }
+            check match rec_write_checkpoint(d, ix, groups, ftab, smap, svals, rs, RecCkpt { gen: 1, wal_seg: 0, wal_pos: good_len }) { Ok(_) => true, Err(_) => false };
+            check match rec_write_clean_marker(d, 0, good_len) { Ok(_) => true, Err(_) => false };
+
+            var ix2 = ix_new(2);
+            var groups2 = rec_groups_new();
+            var ftab2 = fence_new();
+            var smap2 = snap_map_new();
+            var svals2 = snap_vals_new();
+            var rs2 = repl_state_new(-1, 0);
+            match rec_startup(d, r2, ix2, groups2, ftab2, smap2, svals2, rs2) {
+                Ok(st2) => {
+                    check st2.clean_hit && st2.wal_seg == 0 && st2.wal_pos == good_len;
+                    check ix_hw(ix2, 0) == 1 && ix_seek(ix2, 1, 0).found;
+                },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+}
+
+fn _rec_test_fenced_batch(base: Int, pid: Int, pep: Int, bseq: Int): Bytes {
+    var b = _rec_test_batch(base);
+    bytes_put_be(b, 43, 8, pid);
+    bytes_put_be(b, 51, 2, pep);
+    bytes_put_be(b, 53, 4, bseq);
+    bytes_put_be(b, 17, 4, widen(crc32c(b, 21, bytes_len(b) - 21)));
+    b
+}
+
+test "atomic multi-group rec_truncate_group preserves sibling groups and post-HW ftab safety" {
+    let d = "s1_rec_trunc_multi_dir";
+    check match dir_create(d) { Ok(_) => true, Err(_) => false };
+    var reg = part_reg_new();
+    match part_reg_ensure_spec(reg, "events:2") {
+        Ok(r2) => {
+            var ix = ix_new(2);
+            var groups = rec_groups_new();
+            var ftab = fence_new();
+            var smap = snap_map_new();
+            var svals = snap_vals_new();
+            var rs = repl_state_new(1, 0);
+            repl_set_group_hw_floor(rs, 0, 0);
+            repl_set_group_hw_floor(rs, 1, 1);
+            var wbuf = bytes_with_cap(512);
+            // Group 0 committed seq 0 (ep 1), uncommitted diverged seq 1 (ep 2, prodEpoch 5)
+            // Group 1 sibling committed seq 0 & seq 1 (ep 1, prodEpoch 2)
+            let g0s0 = _rec_test_fenced_batch(0, 1048576, 1, 0);
+            let g1s0 = _rec_test_fenced_batch(0, 2097152, 2, 0);
+            let g0s1_bad = _rec_test_fenced_batch(1, 1048576, 5, 0);
+            let g1s1 = _rec_test_fenced_batch(1, 2097152, 2, 1);
+            wal_rec_write(wbuf, WalRecHdr { part_id: 0, epoch: 1, seq: 0, base: 0 }, g0s0, 0, bytes_len(g0s0));
+            wal_rec_write(wbuf, WalRecHdr { part_id: 1, epoch: 1, seq: 0, base: 0 }, g1s0, 0, bytes_len(g1s0));
+            wal_rec_write(wbuf, WalRecHdr { part_id: 0, epoch: 2, seq: 1, base: 1 }, g0s1_bad, 0, bytes_len(g0s1_bad));
+            wal_rec_write(wbuf, WalRecHdr { part_id: 1, epoch: 1, seq: 1, base: 1 }, g1s1, 0, bytes_len(g1s1));
+            match wal_create_segment(d, 0) {
+                Ok(f) => { check match io_file_append_all(f, wbuf) { Ok(_) => true, Err(_) => false }; discard f.close(); },
+                Err(_) => { check false; },
+            }
+            // Recovery must NOT poison ftab for pid 0 with uncommitted gseq=1 (prodEpoch 5 > HW 0)
+            check rec_startup(d, r2, ix, groups, ftab, smap, svals, rs) is Ok(_);
+            let probe_ep2 = _rec_test_fenced_batch(1, 1048576, 2, 0);
+            check fence_check_staged(ftab, bytes_new(0), 0, probe_ep2, 0).status == 0;
+            // Atomic truncate of group 0 at (matched_epoch=1, end_seq=0) must drop g0s1_bad and preserve group 1's 2 records!
+            let spec = RecTruncSpec { gid: 0, matched_epoch: 1, end_seq: 0, leader_hw: 0 };
+            check rec_truncate_group(d, r2, ix, groups, ftab, smap, svals, rs, spec) is Ok(_);
+            check rec_group_next(groups, 0) == 1 && ix_hw(ix, 0) == 1;
+            check rec_group_next(groups, 1) == 2 && ix_hw(ix, 1) == 2;
+            check fence_check_staged(ftab, bytes_new(0), 0, probe_ep2, 0).status == 0;
+            let probe_g1_stale = _rec_test_fenced_batch(2, 2097152, 1, 0);
+            check fence_check_staged(ftab, bytes_new(0), 1, probe_g1_stale, 0).status == 47;
+        },
+        Err(_) => { check false; },
+    }
+}
+
+test "checkpoint encode/decode round-trips rec_group_epoch, rec_group_hw, and rec_group_next" {
+    let d = "s1_rec_ckpt_groups_dir";
+    check match dir_create(d) { Ok(_) => true, Err(_) => false };
+    var ix = ix_new(4);
+    var groups = rec_groups_new();
+    var ftab = fence_new();
+    var smap = snap_map_new();
+    var svals = snap_vals_new();
+    var rs = repl_state_new(-1, 0);
+    rec_group_set(groups, 0, 1, -1, 0);
+    rec_group_set(groups, 1, 2, 0, 1);
+    rec_group_set(groups, 2, 4, 5, 9);
+    rec_group_set(groups, 3, 9, 100, 107);
+    rec_group_set(groups, 31, 13, 42, 55);
+    check rec_write_checkpoint(d, ix, groups, ftab, smap, svals, rs, RecCkpt { gen: 7, wal_seg: 2, wal_pos: 4096 }) is Ok(_);
+
+    var ix2 = ix_new(4);
+    var groups2 = rec_groups_new();
+    var ftab2 = fence_new();
+    var smap2 = snap_map_new();
+    var svals2 = snap_vals_new();
+    var rs2 = repl_state_new(-1, 0);
+    match rec_load_checkpoint(d, ix2, groups2, ftab2, smap2, svals2, rs2) {
+        Some(c) => {
+            check c.gen == 7 && c.wal_seg == 2 && c.wal_pos == 4096;
+            check rec_group_epoch(groups2, 0) == 1 && rec_group_hw(groups2, 0) == -1 && rec_group_next(groups2, 0) == 0;
+            check rec_group_epoch(groups2, 1) == 2 && rec_group_hw(groups2, 1) == 0 && rec_group_next(groups2, 1) == 1;
+            check rec_group_epoch(groups2, 2) == 4 && rec_group_hw(groups2, 2) == 5 && rec_group_next(groups2, 2) == 9;
+            check rec_group_epoch(groups2, 3) == 9 && rec_group_hw(groups2, 3) == 100 && rec_group_next(groups2, 3) == 107;
+            check rec_group_epoch(groups2, 31) == 13 && rec_group_hw(groups2, 31) == 42 && rec_group_next(groups2, 31) == 55;
+        },
+        None => { check false; },
+    }
+}

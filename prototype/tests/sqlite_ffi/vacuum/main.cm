@@ -1,0 +1,192 @@
+// Lane 489 (lane 480a FINDING 2): a plain VACUUM works again under the authorizer; VACUUM INTO a file and every other ATTACH and DETACH stay refused.
+//   caiman-proto --run-c main.cm <scratch directory>
+// The database files are made in the directory the test passes and removed by the test.
+import std.sqlite.sqlite;
+
+fn code_of(e: SqlError): Str {
+    match e {
+        SqlError::Busy => "Busy",
+        SqlError::Locked => "Locked",
+        SqlError::Constraint => "Constraint",
+        SqlError::Syntax => "Syntax",
+        SqlError::Misuse => "Misuse",
+        SqlError::Range => "Range",
+        SqlError::Io => "Io",
+        SqlError::Full => "Full",
+        SqlError::Corrupt => "Corrupt",
+        SqlError::Limit => "Limit",
+        SqlError::Utf8 => "Utf8",
+        SqlError::ReadOnly => "ReadOnly",
+        _ => "Other",
+    }
+}
+
+fn show(r: Result[SqlError, Int]): Str {
+    match r {
+        Ok(n) => "Ok(" + int_str(n) + ")",
+        Err(e) => "Err(" + code_of(e) + ")",
+    }
+}
+
+// The first column of the first row as an integer; -9999 when there is no row or the statement fails.
+fn num(db: borrow Db, sql: Str): Int with Foreign[Sqlite] {
+    var out = -9999;
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            match sqlite_step(db, st) {
+                Ok(row) => {
+                    if row { out = sqlite_col_int(db, st, 0); }
+                },
+                Err(e) => { },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { },
+    }
+    out
+}
+
+fn text_of(db: borrow Db, sql: Str): Str with Foreign[Sqlite] {
+    var out = "<none>";
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            match sqlite_step(db, st) {
+                Ok(row) => {
+                    if row {
+                        match sqlite_col_text(db, st, 0) {
+                            Ok(s) => { out = s; },
+                            Err(e) => { out = "<error>"; },
+                        }
+                    }
+                },
+                Err(e) => { out = "<step Err(" + code_of(e) + ")>"; },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { out = "<prepare Err(" + code_of(e) + ")>"; },
+    }
+    out
+}
+
+fn exists(path: Str): Bool with Disk {
+    match file_open_read(path) {
+        Ok(f) => { discard f.close(); true },
+        Err(e) => false,
+    }
+}
+
+fn yes(b: Bool): Str {
+    if b { "true" } else { "false" }
+}
+
+// 300 rows of 200 bytes in big, then all of them deleted (the pages go to the free list); 5 rows in keep (sum 15).
+fn fill(db: borrow Db) with Foreign[Sqlite] {
+    discard sqlite_exec(db, "CREATE TABLE big (a INTEGER PRIMARY KEY, b TEXT)");
+    discard sqlite_exec(db, "CREATE TABLE keep (k INTEGER)");
+    discard sqlite_exec(db, "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 300) INSERT INTO big SELECT i, hex(zeroblob(100)) FROM r");
+    discard sqlite_exec(db, "INSERT INTO keep VALUES (1), (2), (3), (4), (5)");
+    discard sqlite_exec(db, "DELETE FROM big");
+}
+
+// A file-backed database that has had its rows deleted, VACUUM run on it, and the free list and the size read before and after.
+fn compact(dir: Str, file: Str, sql: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(dir + "/" + file, false) {
+        Ok(db) => {
+            fill(db);
+            let free0 = num(db, "PRAGMA freelist_count");
+            let pages0 = num(db, "PRAGMA page_count");
+            let r = sqlite_exec(db, sql);
+            let free1 = num(db, "PRAGMA freelist_count");
+            let pages1 = num(db, "PRAGMA page_count");
+            print("compact", sql, "|", "freelist before > 0", yes(free0 > 0), "|", show(r), "|", "freelist after", free1, "pages smaller", yes(pages1 < pages0), "|", "keep rows", num(db, "SELECT count(*) FROM keep"), "sum", num(db, "SELECT sum(k) FROM keep"), "big rows", num(db, "SELECT count(*) FROM big"), "|", "database_list rows", num(db, "SELECT count(*) FROM pragma_database_list"));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+// What a refused text must not have changed: the three settings the pragma fixture reads, and no file at the two target names.
+fn effects(db: borrow Db, dir: Str): Str with Foreign[Sqlite], Disk {
+    "trusted_schema " + text_of(db, "PRAGMA trusted_schema") + " busy_timeout " + text_of(db, "PRAGMA busy_timeout") + " foreign_keys " + text_of(db, "PRAGMA foreign_keys") + " out.db exists " + yes(exists(dir + "/out.db")) + " att.db exists " + yes(exists(dir + "/att.db"))
+}
+
+fn outcome(tag: Str, dir: Str, n: Int, label: Str, sql: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(dir + "/r" + int_str(n) + ".db", false) {
+        Ok(db) => {
+            fill(db);
+            let r = sqlite_exec(db, sql);
+            print(tag, label, show(r), "|", effects(db, dir), "| freelist still > 0", yes(num(db, "PRAGMA freelist_count") > 0));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+// A statement with a text bound to parameter 1, stepped to its end: the prepare or the step answers the status.
+fn refused(dir: Str, n: Int, label: Str, sql: Str) with Foreign[Sqlite], Disk {
+    outcome("refused", dir, n, label, sql);
+}
+
+fn refused_bound(dir: Str, n: Int, label: Str, sql: Str, value: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(dir + "/r" + int_str(n) + ".db", false) {
+        Ok(db) => {
+            fill(db);
+            var out = "";
+            match sqlite_prepare(db, sql) {
+                Ok(st) => {
+                    discard sqlite_bind_text(db, st, 1, value);
+                    match sqlite_step(db, st) {
+                        Ok(row) => { out = "Ok"; },
+                        Err(e) => { out = "step Err(" + code_of(e) + ")"; },
+                    }
+                    discard sqlite_finalize(db, st);
+                },
+                Err(e) => { out = "prepare Err(" + code_of(e) + ")"; },
+            }
+            print("refused", label, out, "|", effects(db, dir), "| freelist still > 0", yes(num(db, "PRAGMA freelist_count") > 0));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+// ATTACH '' opens a private temporary database: the answer, a table made in it, and the directory.
+fn private_database(dir: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(dir + "/private.db", false) {
+        Ok(db) => {
+            print("private ATTACH", show(sqlite_exec(db, "ATTACH '' AS t")));
+            print("private table in it", show(sqlite_exec(db, "CREATE TABLE t.x (a INTEGER)")), show(sqlite_exec(db, "INSERT INTO t.x VALUES (7), (8)")), "sum", num(db, "SELECT sum(a) FROM t.x"));
+            print("private database_list", num(db, "SELECT count(*) FROM pragma_database_list"));
+            print("private DETACH", show(sqlite_exec(db, "DETACH t")));
+            print("private still attached", num(db, "SELECT count(*) FROM t.x"));
+            print("private main has no x", show(sqlite_exec(db, "SELECT * FROM main.x")));
+            print("private ATTACH again", show(sqlite_exec(db, "ATTACH '' AS t")));
+            print("private ATTACH other name", show(sqlite_exec(db, "ATTACH '' AS u")));
+            print("private ATTACH file after", show(sqlite_exec(db, "ATTACH '" + dir + "/att.db' AS b")), "att.db exists", yes(exists(dir + "/att.db")));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+    print("private.db files", yes(exists(dir + "/private.db")), "no other file", yes(!exists(dir + "/att.db") && !exists(dir + "/out.db")));
+}
+
+pub fn main() with Foreign[Sqlite], Disk {
+    let dir = arg(0);
+    compact(dir, "plain.db", "VACUUM");
+    compact(dir, "main.db", "VACUUM main");
+    refused(dir, 1, "VACUUM INTO a file", "VACUUM INTO '" + dir + "/out.db'");
+    refused_bound(dir, 2, "VACUUM INTO a bound parameter", "VACUUM INTO ?1", dir + "/out.db");
+    refused(dir, 3, "ATTACH a file", "ATTACH DATABASE '" + dir + "/att.db' AS b");
+    refused(dir, 4, "ATTACH :memory:", "ATTACH ':memory:' AS b");
+    refused(dir, 5, "ATTACH an expression", "ATTACH ('' || '') AS b");
+    refused_bound(dir, 6, "ATTACH a bound parameter", "ATTACH ?1 AS b", "");
+    refused_bound(dir, 7, "ATTACH a bound file", "ATTACH ?1 AS b", dir + "/att.db");
+    refused(dir, 8, "DETACH", "DETACH DATABASE b");
+    refused(dir, 9, "DETACH main", "DETACH main");
+    refused(dir, 10, "DETACH temp", "DETACH temp");
+    refused(dir, 11, "DETACH a name without the keyword", "DETACH b");
+    private_database(dir);
+    // an empty target is a private temporary database that is discarded (D3): it answers like the plain VACUUM and makes no file
+    outcome("allowed", dir, 12, "VACUUM INTO empty", "VACUUM INTO ''");
+    print("live", sqlite_live());
+}

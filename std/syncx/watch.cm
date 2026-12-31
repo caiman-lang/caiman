@@ -1,0 +1,96 @@
+// std/syncx/watch.cm: Zero-lock O(1) counted snapshot Watch[T] & RwSnapshot[T] (<= 12 instr, P-CTX-2) + DrainState bridge (B-2496).
+import std.ctx.ctx;
+import std.ctx.drain;
+import types;
+
+/// Creates a paired `(WatchTx[T], WatchRx[T])` initialized with `init`.
+pub fn watch_new[T](init: T): WatchPair[T] {
+    __syncx_rcu_new(init)
+}
+
+/// Alias for `watch_new`.
+pub fn watch_channel[T](init: T): WatchPair[T] {
+    __syncx_rcu_new(init)
+}
+
+/// Creates a new subscriber handle `WatchRx[T]` tracking the publisher's current version.
+pub fn watch_subscribe[T](tx: borrow WatchTx[T]): WatchRx[T] {
+    __syncx_rcu_sub(tx)
+}
+
+/// Publishes a new immutable snapshot `next` and wakes waiting subscribers (`O(1)`, zero reader blocking).
+pub fn watch_publish[T](tx: borrow WatchTx[T], next: T) {
+    __syncx_rcu_publish(tx, next);
+}
+
+/// Reads the latest snapshot with zero locks and zero heap allocations (`<= 12 instructions:u`, `P-CTX-2`).
+pub fn watch_get[T](rx: borrow WatchRx[T]): T {
+    __syncx_rcu_load(rx)
+}
+
+/// Returns the monotonic snapshot publication version.
+pub fn watch_version[T](rx: borrow WatchRx[T]): Int {
+    __syncx_rcu_seq(rx)
+}
+
+/// Returns `true` when `tx` has published a version newer than this receiver's last seen version.
+pub fn watch_has_changed[T](rx: borrow WatchRx[T]): Bool {
+    __syncx_rcu_seq(rx) != __syncx_rcu_seen_seq(rx)
+}
+
+/// Suspends until a newer snapshot is published (or `ctx` finishes), marks it seen, and returns it.
+pub fn watch_changed[T](ctx: borrow Context, rx: borrow WatchRx[T]): Result[SyncxErr, T] with Suspend, Clock {
+    ctx_check(ctx)?;
+    while true {
+        let seq = __syncx_rcu_seq(rx);
+        if seq != __syncx_rcu_seen_seq(rx) {
+            __syncx_rcu_mark_seen(rx, seq);
+            return Ok(__syncx_rcu_load(rx));
+        }
+        let wch = __syncx_rcu_wait_chan(rx);
+        select {
+            _ <- recv(wch) => {},
+            ce <- ctx_done(ctx) => {
+                let se: SyncxErr = convert(ce);
+                return Err(se);
+            },
+        }
+    }
+    Err(SyncxErr::Closed)
+}
+
+/// Projects a read-only `RwSnapshot[T]` handle from `rx`.
+pub fn watch_as_snapshot[T](rx: borrow WatchRx[T]): RwSnapshot[T] {
+    __syncx_rcu_snap(rx)
+}
+
+/// Creates a paired `(WatchTx[T], WatchRx[T])` snapshot cell.
+pub fn rwsnap_new[T](init: T): WatchPair[T] {
+    __syncx_rcu_new(init)
+}
+
+/// Reads the current snapshot from `RwSnapshot[T]` (`<= 12 instructions:u`, `P-CTX-2`).
+pub fn rwsnap_load[T](s: borrow RwSnapshot[T]): T {
+    __syncx_rcu_load(s)
+}
+
+/// Returns a `WatchRx[DrainState]` initialized to the current pod drain state.
+pub fn syncx_drain_watch(dh: borrow DrainHandle): WatchRx[DrainState] {
+    let (tx, rx) = __syncx_rcu_new(drain_state(dh));
+    let _unused = tx;
+    rx
+}
+
+/// Bridges `drain_events(dh)` into `tx` until `DrainState::Stopped` is reached.
+pub fn syncx_drain_pump(dh: borrow DrainHandle, tx: borrow WatchTx[DrainState]) with Suspend {
+    let ev = drain_events(dh);
+    var running = true;
+    while running {
+        let _sig = recv(ev);
+        let st = drain_state(dh);
+        __syncx_rcu_publish(tx, st);
+        if st is DrainState::Stopped(_) {
+            running = false;
+        }
+    }
+}

@@ -1,0 +1,253 @@
+// std/workflow/schema.cm: Pure 0-effect workflow schema versioning (v1 -> v2 -> v3) via closed Registry upcaster chain.
+import std.data;
+import core;
+import journal;
+
+struct StateV1 {
+    order_id: Int,
+    amount_cents: Int,
+}
+
+struct StateV2 {
+    order_id: Int,
+    currency_code: Int,
+    amount_cents: Int,
+}
+
+struct StateV3 {
+    order_id: Int,
+    currency_code: Int,
+    amount_cents: Int,
+    compliance_tier: Int,
+}
+
+/// core: id=std.workflow.encode_state_v1 cost=O1 alloc=bounded syscalls=0 hot=none tune=16B big-endian V1 state
+pub fn encode_state_v1(s: borrow StateV1): Bytes {
+    var b = bytes_with_cap(16);
+    bytes_push_be(b, 8, s.order_id);
+    bytes_push_be(b, 8, s.amount_cents);
+    b
+}
+
+/// core: id=std.workflow.decode_state_v1 cost=O1 alloc=no syscalls=0 hot=none tune=strict 16B V1 decode
+pub fn decode_state_v1(raw: borrow Bytes): Result[WfErr, StateV1] {
+    if bytes_len(raw) != 16 { return Err(WfErr::MalformedEvent); }
+    Ok(StateV1 { order_id: bytes_get_be(raw, 0, 8), amount_cents: bytes_get_be(raw, 8, 8) })
+}
+
+/// core: id=std.workflow.encode_state_v2 cost=O1 alloc=bounded syscalls=0 hot=none tune=24B big-endian V2 state
+pub fn encode_state_v2(s: borrow StateV2): Bytes {
+    var b = bytes_with_cap(24);
+    bytes_push_be(b, 8, s.order_id);
+    bytes_push_be(b, 8, s.currency_code);
+    bytes_push_be(b, 8, s.amount_cents);
+    b
+}
+
+/// core: id=std.workflow.decode_state_v2 cost=O1 alloc=no syscalls=0 hot=none tune=strict 24B V2 decode
+pub fn decode_state_v2(raw: borrow Bytes): Result[WfErr, StateV2] {
+    if bytes_len(raw) != 24 { return Err(WfErr::MalformedEvent); }
+    Ok(StateV2 {
+        order_id: bytes_get_be(raw, 0, 8),
+        currency_code: bytes_get_be(raw, 8, 8),
+        amount_cents: bytes_get_be(raw, 16, 8),
+    })
+}
+
+/// core: id=std.workflow.encode_state_v3 cost=O1 alloc=bounded syscalls=0 hot=none tune=32B big-endian V3 state
+pub fn encode_state_v3(s: borrow StateV3): Bytes {
+    var b = bytes_with_cap(32);
+    bytes_push_be(b, 8, s.order_id);
+    bytes_push_be(b, 8, s.currency_code);
+    bytes_push_be(b, 8, s.amount_cents);
+    bytes_push_be(b, 8, s.compliance_tier);
+    b
+}
+
+/// core: id=std.workflow.decode_state_v3 cost=O1 alloc=no syscalls=0 hot=none tune=strict 32B V3 decode
+pub fn decode_state_v3(raw: borrow Bytes): Result[WfErr, StateV3] {
+    if bytes_len(raw) != 32 { return Err(WfErr::MalformedEvent); }
+    Ok(StateV3 {
+        order_id: bytes_get_be(raw, 0, 8),
+        currency_code: bytes_get_be(raw, 8, 8),
+        amount_cents: bytes_get_be(raw, 16, 8),
+        compliance_tier: bytes_get_be(raw, 24, 8),
+    })
+}
+
+/// core: id=std.workflow.upcast_v1_to_v2 cost=O1 alloc=no syscalls=0 hot=none tune=pure 0-effect V1->V2 upcast (USD=840)
+pub fn upcast_v1_to_v2(old: borrow StateV1): StateV2 {
+    StateV2 { order_id: old.order_id, currency_code: 840, amount_cents: old.amount_cents }
+}
+
+/// core: id=std.workflow.upcast_v2_to_v3 cost=O1 alloc=no syscalls=0 hot=none tune=pure 0-effect V2->V3 upcast (tier=1)
+pub fn upcast_v2_to_v3(old: borrow StateV2): StateV3 {
+    StateV3 { order_id: old.order_id, currency_code: old.currency_code, amount_cents: old.amount_cents, compliance_tier: 1 }
+}
+
+/// core: id=std.workflow.step_v1_to_v2 cost=O1 alloc=bounded syscalls=0 hot=none tune=registry step V1->V2
+pub fn step_v1_to_v2(raw: borrow Bytes): Result[WfErr, Bytes] {
+    let v1 = decode_state_v1(raw)?;
+    let v2 = upcast_v1_to_v2(v1);
+    Ok(encode_state_v2(v2))
+}
+
+/// core: id=std.workflow.step_v2_to_v3 cost=O1 alloc=bounded syscalls=0 hot=none tune=registry step V2->V3
+pub fn step_v2_to_v3(raw: borrow Bytes): Result[WfErr, Bytes] {
+    let v2 = decode_state_v2(raw)?;
+    let v3 = upcast_v2_to_v3(v2);
+    Ok(encode_state_v3(v3))
+}
+
+unique enum UpcastStepRes {
+    Migrated(Bytes),
+    Failed(WfErr),
+}
+
+fn _upcast_step_1(raw: borrow Bytes): UpcastStepRes {
+    match step_v1_to_v2(raw) {
+        Ok(b) => UpcastStepRes::Migrated(b),
+        Err(e) => UpcastStepRes::Failed(e),
+    }
+}
+
+fn _upcast_step_2(raw: borrow Bytes): UpcastStepRes {
+    match step_v2_to_v3(raw) {
+        Ok(b) => UpcastStepRes::Migrated(b),
+        Err(e) => UpcastStepRes::Failed(e),
+    }
+}
+
+registry UPCAST_STEPS: Registry[Int, fn(borrow Bytes): UpcastStepRes] {
+    1 => _upcast_step_1,
+    2 => _upcast_step_2,
+};
+
+fn _sch_copy(b: borrow Bytes): Bytes {
+    let n = bytes_len(b);
+    if n == 0 { bytes_new(0) } else { bd_sub(b, 0, n) }
+}
+
+fn _sch_check_exact(b: borrow Bytes, ver: Int): Result[WfErr, Unit] {
+    if ver < 1 || ver > 3 { return Err(WfErr::SchemaGap); }
+    if ver == 1 && bytes_len(b) != 16 { return Err(WfErr::MalformedEvent); }
+    if ver == 2 && bytes_len(b) != 24 { return Err(WfErr::MalformedEvent); }
+    if ver == 3 && bytes_len(b) != 32 { return Err(WfErr::MalformedEvent); }
+    Ok({})
+}
+
+/// core: id=std.workflow.decode_versioned_state cost=On alloc=bounded syscalls=0 hot=none tune=fail-closed sequential Registry upcast
+pub fn decode_versioned_state(raw: borrow Bytes, ver: Int, current_ver: Int): Result[WfErr, Bytes] {
+    if ver <= 0 || current_ver <= 0 { return Err(WfErr::MalformedEvent); }
+    if ver > current_ver { return Err(WfErr::SchemaGap); }
+    var cur = _sch_copy(raw);
+    var v = ver;
+    while v < current_ver {
+        match UPCAST_STEPS.call(v, cur) {
+            None => { return Err(WfErr::SchemaGap); },
+            Some(UpcastStepRes::Failed(e)) => { return Err(e); },
+            Some(UpcastStepRes::Migrated(nxt)) => {
+                cur = nxt;
+                v = v + 1;
+            },
+        }
+    }
+    _sch_check_exact(cur, current_ver)?;
+    Ok(cur)
+}
+
+/// core: id=std.workflow.wf_upcast_snapshot_and_tail cost=On alloc=yes syscalls=0 hot=none tune=CMSNAP01 + WFJ1 rolling upcast
+pub fn wf_upcast_snapshot_and_tail(
+    snap_frame: borrow Bytes,
+    tail_buf: borrow Bytes,
+    workflow_id: borrow Bytes,
+    workflow_kind_id: Int,
+    current_ver: Int
+): Result[WfErr, Bytes] {
+    if bytes_len(workflow_id) != 16 || current_ver <= 0 { return Err(WfErr::MalformedEvent); }
+    let parts = wf_snap_decode(snap_frame, workflow_kind_id)?;
+    let expected_chk = widen(crc32c(workflow_id, 0, 16));
+    if parts.meta.input_chk != 0 && parts.meta.input_chk != expected_chk { return Err(WfErr::Corrupt); }
+    var latest = decode_versioned_state(parts.wf_state_bytes, parts.meta.schema_ver, current_ver)?;
+    let total = bytes_len(tail_buf);
+    var off = 0;
+    var cur_seq = parts.meta.resume_seq;
+    while off < total {
+        let dec = wfj1_decode_at(tail_buf, off)?;
+        if !bytes_eq(dec.rec.workflow_id, 0, workflow_id, 0, 16) { return Err(WfErr::MalformedEvent); }
+        if dec.rec.seq_no - 1 != cur_seq { return Err(WfErr::MalformedEvent); }
+        if bytes_len(dec.rec.payload) > 0 {
+            latest = decode_versioned_state(dec.rec.payload, dec.rec.schema_ver, current_ver)?;
+        } else if dec.rec.schema_ver > current_ver {
+            return Err(WfErr::SchemaGap);
+        }
+        cur_seq = dec.rec.seq_no;
+        off = dec.next_off;
+    }
+    Ok(latest)
+}
+
+test "decode_versioned_state migrates v1 -> v2 -> v3 and fails closed on gaps or malformed bytes" {
+    let s1 = StateV1 { order_id: 777, amount_cents: 4500 };
+    let b1 = encode_state_v1(s1);
+    check bytes_len(b1) == 16;
+
+    match decode_versioned_state(b1, 1, 2) {
+        Ok(b2) => {
+            match decode_state_v2(b2) {
+                Ok(v2) => { check v2.order_id == 777 && v2.currency_code == 840 && v2.amount_cents == 4500; },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+
+    match decode_versioned_state(b1, 1, 3) {
+        Ok(b3) => {
+            match decode_state_v3(b3) {
+                Ok(v3) => { check v3.order_id == 777 && v3.currency_code == 840 && v3.amount_cents == 4500 && v3.compliance_tier == 1; },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+
+    // Fail-closed checks: missing v3->v4 upcaster, future version, ver <= 0, wrong length
+    check decode_versioned_state(b1, 1, 4) is Err(SchemaGap);
+    check decode_versioned_state(b1, 5, 3) is Err(SchemaGap);
+    check decode_versioned_state(b1, 0, 2) is Err(MalformedEvent);
+    check decode_versioned_state(bytes_new(7), 1, 2) is Err(MalformedEvent);
+}
+
+test "wf_upcast_snapshot_and_tail loads v1 CMSNAP01 + v1 WFJ1 tail on v3 engine" {
+    let wfid = wf_id_make(55, 66);
+    let kind_id = 12;
+    let s1_snap = encode_state_v1(StateV1 { order_id: 100, amount_cents: 1000 });
+    let meta = WfSnapMeta {
+        gen: 1, partition: 0, resume_seq: 42, input_chk: widen(crc32c(wfid, 0, 16)),
+        cfg_digest: wf_kind_cfg_digest(kind_id), rule_digest: 1, nrec: 0,
+        schema_ver: 1, flags: 0, wal_resume_offset: 420,
+    };
+    let snap = match wf_snap_encode(meta, s1_snap, bytes_new(0), bytes_new(0), bytes_new(0), bytes_new(0)) {
+        Ok(f) => f,
+        Err(_) => bytes_new(0),
+    };
+    var tail = bytes_with_cap(256);
+    let r43 = Wfj1Record {
+        record_kind: WFJ_ACTIVITY_COMPLETED, schema_ver: 1, flags: 0,
+        workflow_id: wf_id_make(55, 66), seq_no: 43, logical_ts_ms: 2000,
+        payload: encode_state_v1(StateV1 { order_id: 100, amount_cents: 2500 }),
+    };
+    check wfj1_encode_into(tail, r43) is Ok(_);
+
+    match wf_upcast_snapshot_and_tail(snap, tail, wfid, kind_id, 3) {
+        Ok(b3) => {
+            match decode_state_v3(b3) {
+                Ok(v3) => { check v3.order_id == 100 && v3.currency_code == 840 && v3.amount_cents == 2500 && v3.compliance_tier == 1; },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+    check wf_upcast_snapshot_and_tail(snap, tail, wfid, kind_id, 4) is Err(SchemaGap);
+}

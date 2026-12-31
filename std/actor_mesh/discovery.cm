@@ -1,0 +1,583 @@
+// std/actor_mesh/discovery.cm: Layer-2 channel-port K8s Headless DNS SRV+A/AAAA discovery,
+// canonical node_id ordering, stabilization_ms anti-flap hysteresis, and mTLS/SPIFFE verification port.
+import std.data;
+import lease_port;
+
+static MESH_DNS_Q_SRV: Int = 1;
+static MESH_DNS_Q_HOST: Int = 2;
+static MESH_DNS_ERR_OK: Int = 0;
+static MESH_DNS_ERR_NXDOMAIN: Int = 3;
+
+static _DISC_HDR: Int = 96;
+static _DISC_BUF_CAP: Int = 4096;
+static _DISC_SCRATCH_OFF: Int = 96;
+static _DISC_TMP_OFF: Int = 608;
+static _DISC_CAND_OFF: Int = 4704;
+static _DISC_ACT_OFF: Int = 8800;
+static _DISC_PEND_OFF: Int = 12896;
+static _DISC_META_OFF: Int = 16992;
+static _DISC_MAX_EPS: Int = 128;
+static _DISC_TOTAL_BYTES: Int = 19040;
+
+unique type DnsTargetCfg { service_name: Bytes, namespace_dns: Bytes, port_name: Bytes, poll_ms: Int, stabilization_ms: Int, require_mtls: Bool }
+unique type MeshDnsQueryReq { seq: Int, kind: Int, name: Bytes, reply_ch: Channel[MeshDnsQueryResp] }
+unique type MeshDnsQueryResp { ok: Bool, srv_records: Bytes, a_records: Bytes, err_code: Int }
+unique type MeshPeerVerifyReq { seq: Int, target_host: Bytes, port: Int, expected_spiffe: Bytes, reply_ch: Channel[Bool] }
+unique type MeshEndpoint { node_id: Int, pod_id: Bytes, host: Bytes, port: Int, weight: Int, spiffe_id: Bytes, verified: Bool }
+unique type MeshTopology { epoch: Int, endpoints: Bytes, count: Int, healthy: Bool }
+unique type DiscPorts { dns_port: Channel[MeshDnsQueryReq], auth_port: Channel[MeshPeerVerifyReq], topo_ch: Channel[MeshTopology], stop_ch: Channel[Int] }
+
+// ---------- Pack / Unpack Helpers for SRV, A/AAAA, and MeshTopology ----------
+
+pub fn disc_srv_pack_init(): Bytes {
+    var b = bytes_with_cap(512);
+    bytes_push_be(b, 2, 0);
+    b
+}
+
+pub fn disc_srv_pack_add(buf: var Bytes, port: Int, weight: Int, host: borrow Bytes, pod_id: borrow Bytes): Bool {
+    let hl = bytes_len(host);
+    let pl = bytes_len(pod_id);
+    if bytes_len(buf) < 2 || hl < 1 || hl > 1024 || pl > 256 { return false; }
+    let cnt = bytes_get_be(buf, 0, 2);
+    bytes_put_be(buf, 0, 2, cnt + 1);
+    bytes_push_be(buf, 2, port & 65535);
+    bytes_push_be(buf, 2, weight & 65535);
+    bytes_push_be(buf, 2, hl);
+    bytes_push_copy(buf, host, 0, hl);
+    bytes_push_be(buf, 2, pl);
+    if pl > 0 { bytes_push_copy(buf, pod_id, 0, pl); }
+    true
+}
+
+pub fn disc_a_pack_init(): Bytes {
+    var b = bytes_with_cap(256);
+    bytes_push_be(b, 2, 0);
+    b
+}
+
+pub fn disc_a_pack_add(buf: var Bytes, port: Int, addr: borrow Bytes): Bool {
+    let al = bytes_len(addr);
+    if bytes_len(buf) < 2 || al < 1 || al > 256 { return false; }
+    let cnt = bytes_get_be(buf, 0, 2);
+    bytes_put_be(buf, 0, 2, cnt + 1);
+    bytes_push_be(buf, 2, port & 65535);
+    bytes_push_be(buf, 2, al);
+    bytes_push_copy(buf, addr, 0, al);
+    true
+}
+
+pub fn disc_build_srv_qname(cfg: borrow DnsTargetCfg): Bytes {
+    let pn = bytes_len(cfg.port_name);
+    let sn = bytes_len(cfg.service_name);
+    let ns = bytes_len(cfg.namespace_dns);
+    var out = bytes_with_cap(pn + sn + ns + 16);
+    bytes_push_be(out, 1, 95);
+    if pn > 0 { bytes_push_copy(out, cfg.port_name, 0, pn); }
+    bytes_push_copy(out, bytes_from_str("._tcp."), 0, 6);
+    if sn > 0 { bytes_push_copy(out, cfg.service_name, 0, sn); }
+    if ns > 0 {
+        bytes_push_be(out, 1, 46);
+        bytes_push_copy(out, cfg.namespace_dns, 0, ns);
+    }
+    out
+}
+
+pub fn disc_build_host_qname(cfg: borrow DnsTargetCfg): Bytes {
+    let sn = bytes_len(cfg.service_name);
+    let ns = bytes_len(cfg.namespace_dns);
+    var out = bytes_with_cap(sn + ns + 4);
+    if sn > 0 { bytes_push_copy(out, cfg.service_name, 0, sn); }
+    if ns > 0 {
+        bytes_push_be(out, 1, 46);
+        bytes_push_copy(out, cfg.namespace_dns, 0, ns);
+    }
+    out
+}
+
+fn _disc_write_canon_fqdn(st: var Bytes, out_off: Int, src: borrow Bytes, src_off: Int, slen: Int): Int {
+    var n = slen;
+    if n > 1 && widen(bytes_get(src, src_off + n - 1)) == 46 { n = n - 1; }
+    if n > 300 { n = 300; }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(src, src_off + i));
+        let lo = if c >= 65 && c <= 90 { c + 32 } else { c };
+        bytes_put_be(st, out_off + i, 1, lo);
+        i = i + 1;
+    }
+    n
+}
+
+pub fn disc_node_id_for(fqdn: borrow Bytes, port: Int): Int {
+    let n = bytes_len(fqdn);
+    let ptxt = int_str(port);
+    let pb = bytes_from_str(ptxt);
+    var clean = n;
+    if clean > 1 && widen(bytes_get(fqdn, clean - 1)) == 46 { clean = clean - 1; }
+    var buf = bytes_with_cap(clean + 1 + bytes_len(pb));
+    var i = 0;
+    while i < clean {
+        let c = widen(bytes_get(fqdn, i));
+        bytes_push_be(buf, 1, if c >= 65 && c <= 90 { c + 32 } else { c });
+        i = i + 1;
+    }
+    bytes_push_be(buf, 1, 58);
+    bytes_push_copy(buf, pb, 0, bytes_len(pb));
+    ch64(buf, 0, bytes_len(buf))
+}
+
+fn _disc_node_id_scratch(st: var Bytes, host_src: borrow Bytes, host_off: Int, hlen: Int, port: Int): Int {
+    let cn = _disc_write_canon_fqdn(st, _DISC_SCRATCH_OFF, host_src, host_off, hlen);
+    bytes_put_be(st, _DISC_SCRATCH_OFF + cn, 1, 58);
+    let end = bytes_put_text_int(st, _DISC_SCRATCH_OFF + cn + 1, port);
+    ch64(st, _DISC_SCRATCH_OFF, end - _DISC_SCRATCH_OFF)
+}
+
+pub fn disc_topo_count(topo: borrow MeshTopology): Int {
+    if bytes_len(topo.endpoints) < 2 { return 0; }
+    bytes_get_be(topo.endpoints, 0, 2)
+}
+
+fn _disc_topo_seek(ep: borrow Bytes, idx: Int): Int {
+    let total = bytes_len(ep);
+    if total < 2 { return -1; }
+    let cnt = bytes_get_be(ep, 0, 2);
+    if idx < 0 || idx >= cnt { return -1; }
+    var p = 2;
+    var k = 0;
+    while k < idx {
+        if p + 15 > total { return -1; }
+        let hl = bytes_get_be(ep, p + 13, 2);
+        let po = p + 15 + hl;
+        if po + 2 > total { return -1; }
+        let pl = bytes_get_be(ep, po, 2);
+        let so = po + 2 + pl;
+        if so + 2 > total { return -1; }
+        p = so + 2 + bytes_get_be(ep, so, 2);
+        k = k + 1;
+    }
+    p
+}
+
+pub fn disc_topo_get(topo: borrow MeshTopology, idx: Int): Option[MeshEndpoint] {
+    let p = _disc_topo_seek(topo.endpoints, idx);
+    let total = bytes_len(topo.endpoints);
+    if p < 0 || p + 15 > total { return None; }
+    let hl = bytes_get_be(topo.endpoints, p + 13, 2);
+    let po = p + 15 + hl;
+    if po + 2 > total { return None; }
+    let pl = bytes_get_be(topo.endpoints, po, 2);
+    let so = po + 2 + pl;
+    if so + 2 > total { return None; }
+    let sl = bytes_get_be(topo.endpoints, so, 2);
+    if so + 2 + sl > total { return None; }
+    Some(MeshEndpoint {
+        node_id: widen(bytes_get_i64(topo.endpoints, p)),
+        pod_id: if pl > 0 { bd_sub(topo.endpoints, po + 2, pl) } else { bytes_new(0) },
+        host: if hl > 0 { bd_sub(topo.endpoints, p + 15, hl) } else { bytes_new(0) },
+        port: bytes_get_be(topo.endpoints, p + 8, 2),
+        weight: bytes_get_be(topo.endpoints, p + 10, 2),
+        spiffe_id: if sl > 0 { bd_sub(topo.endpoints, so + 2, sl) } else { bytes_new(0) },
+        verified: widen(bytes_get(topo.endpoints, p + 12)) != 0,
+    })
+}
+
+pub fn disc_topo_pack_pods(topo: borrow MeshTopology, out_pods: var Bytes): Int {
+    bytes_clear(out_pods);
+    let cnt = disc_topo_count(topo);
+    var i = 0;
+    var written = 0;
+    while i < cnt {
+        match disc_topo_get(topo, i) {
+            Some(ep) => {
+                if bytes_len(out_pods) + 16 <= bytes_cap(out_pods) {
+                    bytes_push_be(out_pods, 8, ep.node_id);
+                    bytes_push_be(out_pods, 8, if ep.verified { 1 } else { 0 });
+                    written = written + 1;
+                }
+            },
+            None => {},
+        }
+        i = i + 1;
+    }
+    written
+}
+
+// ---------- Discovery State Machine (<= 4 steady-state allocs/poll) ----------
+
+pub fn disc_state_new(default_port: Int): Bytes {
+    var st = bytes_new(_DISC_TOTAL_BYTES);
+    bytes_put_be(st, 40, 8, default_port);
+    bytes_put_be(st, _DISC_ACT_OFF, 2, 0);
+    bytes_put_be(st, _DISC_CAND_OFF, 2, 0);
+    bytes_put_be(st, _DISC_PEND_OFF, 2, 0);
+    st
+}
+
+fn _drd(st: borrow Bytes, off: Int): Int { widen(bytes_get_i64(st, off)) }
+fn _dwr(st: var Bytes, off: Int, v: Int) { bytes_put_be(st, off, 8, v); }
+
+struct _DiscRecSpan { hoff: Int, hlen: Int, poff: Int, plen: Int, port_w: Int, ver_flag: Int }
+
+fn _disc_copy_internal(st: var Bytes, dst: Int, src: Int, len: Int) {
+    var i = 0;
+    while i < len {
+        let b = widen(bytes_get(st, src + i));
+        bytes_put_be(st, dst + i, 1, b);
+        i = i + 1;
+    }
+}
+
+fn _disc_append_tmp_rec(st: var Bytes, tp0: Int, cnt: Int, src: borrow Bytes, sp: _DiscRecSpan): Int {
+    if cnt >= _DISC_MAX_EPS { return tp0; }
+    let port = u64_shr(sp.port_w, 16) & 65535;
+    let weight = sp.port_w & 65535;
+    let nid = _disc_node_id_scratch(st, src, sp.hoff, sp.hlen, port);
+    let rec_len = 19 + sp.hlen + sp.plen;
+    if tp0 + rec_len > _DISC_TMP_OFF + _DISC_BUF_CAP { return tp0; }
+    _dwr(st, _DISC_META_OFF + cnt * 16, nid);
+    _dwr(st, _DISC_META_OFF + cnt * 16 + 8, tp0);
+    bytes_put_be(st, tp0, 8, nid);
+    bytes_put_be(st, tp0 + 8, 2, port);
+    bytes_put_be(st, tp0 + 10, 2, weight);
+    bytes_put_be(st, tp0 + 12, 1, sp.ver_flag);
+    bytes_put_be(st, tp0 + 13, 2, sp.hlen);
+    var k = 0;
+    while k < sp.hlen {
+        let c = widen(bytes_get(src, sp.hoff + k));
+        bytes_put_be(st, tp0 + 15 + k, 1, if c >= 65 && c <= 90 { c + 32 } else { c });
+        k = k + 1;
+    }
+    bytes_put_be(st, tp0 + 15 + sp.hlen, 2, sp.plen);
+    if sp.plen > 0 { bytes_copy(st, tp0 + 17 + sp.hlen, src, sp.poff, sp.plen); }
+    bytes_put_be(st, tp0 + 17 + sp.hlen + sp.plen, 2, 0);
+    tp0 + rec_len
+}
+
+fn _disc_parse_srv_into_tmp(st: var Bytes, srv: borrow Bytes): Int {
+    let total = bytes_len(srv);
+    if total < 2 { return 0; }
+    let n = bytes_get_be(srv, 0, 2);
+    var p = 2;
+    var tp = _DISC_TMP_OFF;
+    var cnt = 0;
+    var i = 0;
+    while i < n && p + 6 <= total {
+        let port = bytes_get_be(srv, p, 2);
+        let weight = bytes_get_be(srv, p + 2, 2);
+        let hl = bytes_get_be(srv, p + 4, 2);
+        if p + 6 + hl + 2 > total { return cnt; }
+        let pl = bytes_get_be(srv, p + 6 + hl, 2);
+        if p + 8 + hl + pl > total { return cnt; }
+        let sp = _DiscRecSpan { hoff: p + 6, hlen: hl, poff: p + 8 + hl, plen: pl, port_w: (port << 16) | weight, ver_flag: 1 };
+        let nxt_tp = _disc_append_tmp_rec(st, tp, cnt, srv, sp);
+        if nxt_tp > tp { cnt = cnt + 1; tp = nxt_tp; }
+        p = p + 8 + hl + pl;
+        i = i + 1;
+    }
+    cnt
+}
+
+fn _disc_parse_a_into_tmp(st: var Bytes, arecs: borrow Bytes, def_port: Int): Int {
+    let total = bytes_len(arecs);
+    if total < 2 { return 0; }
+    let n = bytes_get_be(arecs, 0, 2);
+    var p = 2;
+    var tp = _DISC_TMP_OFF;
+    var cnt = 0;
+    var i = 0;
+    while i < n && p + 4 <= total {
+        let rp = bytes_get_be(arecs, p, 2);
+        let al = bytes_get_be(arecs, p + 2, 2);
+        if p + 4 + al > total { return cnt; }
+        let port = if rp > 0 { rp } else { def_port };
+        let sp = _DiscRecSpan { hoff: p + 4, hlen: al, poff: 0, plen: 0, port_w: (port << 16) | 100, ver_flag: 1 };
+        let nxt_tp = _disc_append_tmp_rec(st, tp, cnt, arecs, sp);
+        if nxt_tp > tp { cnt = cnt + 1; tp = nxt_tp; }
+        p = p + 4 + al;
+        i = i + 1;
+    }
+    cnt
+}
+
+fn _disc_sort_meta(st: var Bytes, cnt: Int) {
+    var i = 1;
+    while i < cnt {
+        let knid = _drd(st, _DISC_META_OFF + i * 16);
+        let koff = _drd(st, _DISC_META_OFF + i * 16 + 8);
+        var j = i - 1;
+        while j >= 0 && _drd(st, _DISC_META_OFF + j * 16) > knid {
+            let n2 = _drd(st, _DISC_META_OFF + j * 16);
+            let o2 = _drd(st, _DISC_META_OFF + j * 16 + 8);
+            _dwr(st, _DISC_META_OFF + (j + 1) * 16, n2);
+            _dwr(st, _DISC_META_OFF + (j + 1) * 16 + 8, o2);
+            j = j - 1;
+        }
+        _dwr(st, _DISC_META_OFF + (j + 1) * 16, knid);
+        _dwr(st, _DISC_META_OFF + (j + 1) * 16 + 8, koff);
+        i = i + 1;
+    }
+}
+
+fn _disc_rec_size(st: borrow Bytes, off: Int): Int {
+    let hl = bytes_get_be(st, off + 13, 2);
+    let pl = bytes_get_be(st, off + 15 + hl, 2);
+    let sl = bytes_get_be(st, off + 17 + hl + pl, 2);
+    19 + hl + pl + sl
+}
+
+fn _disc_emit_sorted_cand(st: var Bytes, cnt: Int): Int {
+    _disc_sort_meta(st, cnt);
+    var cp = _DISC_CAND_OFF + 2;
+    var kept = 0;
+    var i = 0;
+    while i < cnt {
+        let roff = _drd(st, _DISC_META_OFF + i * 16 + 8);
+        if widen(bytes_get(st, roff + 12)) != 0 {
+            let rlen = _disc_rec_size(st, roff);
+            if cp + rlen <= _DISC_CAND_OFF + _DISC_BUF_CAP {
+                _disc_copy_internal(st, cp, roff, rlen);
+                cp = cp + rlen;
+                kept = kept + 1;
+            }
+        }
+        i = i + 1;
+    }
+    bytes_put_be(st, _DISC_CAND_OFF, 2, kept);
+    cp - _DISC_CAND_OFF
+}
+
+fn _disc_verify_tmp(
+    st: var Bytes, cnt: Int, auth_port: Channel[MeshPeerVerifyReq],
+    auth_rep: Channel[Bool], expected_spiffe: borrow Bytes
+) with Suspend {
+    let slen = bytes_len(expected_spiffe);
+    var i = 0;
+    while i < cnt {
+        let roff = _drd(st, _DISC_META_OFF + i * 16 + 8);
+        let port = bytes_get_be(st, roff + 8, 2);
+        let hl = bytes_get_be(st, roff + 13, 2);
+        let seq = _drd(st, 0) + 1;
+        _dwr(st, 0, seq);
+        let req = MeshPeerVerifyReq {
+            seq: seq, target_host: bd_sub(st, roff + 15, hl), port: port,
+            expected_spiffe: if slen > 0 { bd_sub(expected_spiffe, 0, slen) } else { bytes_new(0) },
+            reply_ch: auth_rep.clone(),
+        };
+        if send(auth_port, req) is Ok(_) {
+            let ok = recv(auth_rep);
+            bytes_put_be(st, roff + 12, 1, if ok { 1 } else { 0 });
+        } else {
+            bytes_put_be(st, roff + 12, 1, 0);
+        }
+        i = i + 1;
+    }
+}
+
+fn _disc_query_dns(
+    st: var Bytes, dns_port: Channel[MeshDnsQueryReq],
+    dns_rep: Channel[MeshDnsQueryResp], kind: Int, qname: borrow Bytes
+): MeshDnsQueryResp with Suspend {
+    let seq = _drd(st, 0) + 1;
+    _dwr(st, 0, seq);
+    let qn = bd_sub(qname, 0, bytes_len(qname));
+    discard send(dns_port, MeshDnsQueryReq { seq: seq, kind: kind, name: qn, reply_ch: dns_rep.clone() });
+    recv(dns_rep)
+}
+
+fn _disc_commit_topology(st: var Bytes, cand_len: Int, cand_hash: Int): MeshTopology {
+    let ep_epoch = _drd(st, 8) + 1;
+    _dwr(st, 8, ep_epoch);
+    _dwr(st, 16, cand_hash);
+    _dwr(st, 24, 0);
+    _dwr(st, 32, 0);
+    _dwr(st, 56, cand_len);
+    _disc_copy_internal(st, _DISC_ACT_OFF, _DISC_CAND_OFF, cand_len);
+    let cnt = bytes_get_be(st, _DISC_ACT_OFF, 2);
+    MeshTopology { epoch: ep_epoch, endpoints: bd_sub(st, _DISC_ACT_OFF, cand_len), count: cnt, healthy: cnt > 0 }
+}
+
+pub fn disc_poll_once(
+    st: var Bytes, cfg: borrow DnsTargetCfg, ports: borrow DiscPorts,
+    dns_rep: Channel[MeshDnsQueryResp], auth_rep: Channel[Bool], now_ms: Int
+): Option[MeshTopology] with Suspend {
+    let r1 = _disc_query_dns(st, ports.dns_port, dns_rep.clone(), MESH_DNS_Q_SRV, disc_build_srv_qname(cfg));
+    let MeshDnsQueryResp { ok, srv_records, a_records, err_code } = r1;
+    let _ = a_records; let _ = err_code;
+    let use_a = !ok || bytes_len(srv_records) < 4 || bytes_get_be(srv_records, 0, 2) == 0;
+    let raw_b = if use_a {
+        let r2 = _disc_query_dns(st, ports.dns_port, dns_rep, MESH_DNS_Q_HOST, disc_build_host_qname(cfg));
+        let MeshDnsQueryResp { ok, srv_records, a_records, err_code } = r2;
+        let _ = ok; let _ = srv_records; let _ = err_code;
+        a_records
+    } else {
+        srv_records
+    };
+    let raw_h = ch64(raw_b, 0, bytes_len(raw_b));
+    if _drd(st, 8) > 0 && _drd(st, 24) == 0 && raw_h == _drd(st, 48) { return None; }
+    _dwr(st, 48, raw_h);
+    let def_p = _drd(st, 40);
+    let cnt = if use_a { _disc_parse_a_into_tmp(st, raw_b, def_p) } else { _disc_parse_srv_into_tmp(st, raw_b) };
+    if cfg.require_mtls { _disc_verify_tmp(st, cnt, ports.auth_port, auth_rep, cfg.service_name); }
+    let cand_len = _disc_emit_sorted_cand(st, cnt);
+    let cand_hash = ch64(st, _DISC_CAND_OFF, cand_len);
+    if cand_hash == _drd(st, 16) && _drd(st, 8) > 0 { _dwr(st, 24, 0); return None; }
+    if cand_hash != _drd(st, 24) {
+        _dwr(st, 24, cand_hash);
+        _dwr(st, 32, now_ms);
+        if cfg.stabilization_ms > 0 { return None; }
+    }
+    if now_ms - _drd(st, 32) < cfg.stabilization_ms { return None; }
+    Some(_disc_commit_topology(st, cand_len, cand_hash))
+}
+
+pub fn disc_poll_fast(
+    st: var Bytes, cfg: borrow DnsTargetCfg, srv_q: borrow Bytes,
+    ports: borrow DiscPorts, dns_rep: Channel[MeshDnsQueryResp], now_ms: Int
+): Option[MeshTopology] with Suspend {
+    let r1 = _disc_query_dns(st, ports.dns_port, dns_rep, MESH_DNS_Q_SRV, srv_q);
+    if !r1.ok { return None; }
+    let raw_h = ch64(r1.srv_records, 0, bytes_len(r1.srv_records));
+    if _drd(st, 8) > 0 && _drd(st, 24) == 0 && raw_h == _drd(st, 48) { return None; }
+    _dwr(st, 48, raw_h);
+    let cnt = _disc_parse_srv_into_tmp(st, r1.srv_records);
+    let cand_len = _disc_emit_sorted_cand(st, cnt);
+    let cand_hash = ch64(st, _DISC_CAND_OFF, cand_len);
+    if cand_hash == _drd(st, 16) && _drd(st, 8) > 0 { _dwr(st, 24, 0); return None; }
+    if cand_hash != _drd(st, 24) { _dwr(st, 24, cand_hash); _dwr(st, 32, now_ms); }
+    if now_ms - _drd(st, 32) < cfg.stabilization_ms { return None; }
+    Some(_disc_commit_topology(st, cand_len, cand_hash))
+}
+
+fn _disc_sleep_or_stop(stop_ch: Channel[Int], poll_ms: Int): Bool with Suspend, Clock {
+    let target = monotonic_ms() + (if poll_ms < 1 { 1 } else { poll_ms });
+    while monotonic_ms() < target {
+        if try_recv(stop_ch) is Some(_) { return true; }
+        yield();
+    }
+    try_recv(stop_ch) is Some(_)
+}
+
+pub fn discovery_run_loop(cfg: DnsTargetCfg, ports: DiscPorts, default_port: Int) with Suspend, Clock {
+    var st = disc_state_new(default_port);
+    let dns_rep: Channel[MeshDnsQueryResp] = channel(1, Block);
+    let auth_rep: Channel[Bool] = channel(1, Block);
+    var stopped = try_recv(ports.stop_ch) is Some(_);
+    while !stopped {
+        let opt_t = disc_poll_once(st, cfg, ports, dns_rep.clone(), auth_rep.clone(), monotonic_ms());
+        match opt_t {
+            Some(topo) => { discard send(ports.topo_ch, topo); },
+            None => {},
+        }
+        stopped = _disc_sleep_or_stop(ports.stop_ch, cfg.poll_ms);
+    }
+}
+
+fn _test_mock_dns_srv(dns_port: Channel[MeshDnsQueryReq], srv_b: Bytes, a_b: Bytes, n_reqs: Int) with Suspend {
+    var i = 0;
+    while i < n_reqs {
+        let req = recv(dns_port);
+        if req.kind == MESH_DNS_Q_SRV && i < 2 {
+            discard send(req.reply_ch, MeshDnsQueryResp {
+                ok: true, srv_records: bd_sub(srv_b, 0, bytes_len(srv_b)), a_records: bytes_new(0), err_code: 0,
+            });
+        } else if req.kind == MESH_DNS_Q_SRV {
+            discard send(req.reply_ch, MeshDnsQueryResp {
+                ok: false, srv_records: bytes_new(0), a_records: bytes_new(0), err_code: MESH_DNS_ERR_NXDOMAIN,
+            });
+        } else {
+            discard send(req.reply_ch, MeshDnsQueryResp {
+                ok: true, srv_records: bytes_new(0), a_records: bd_sub(a_b, 0, bytes_len(a_b)), err_code: 0,
+            });
+        }
+        i = i + 1;
+    }
+}
+
+fn _test_mock_auth_srv(auth_port: Channel[MeshPeerVerifyReq], n_reqs: Int) with Suspend {
+    var i = 0;
+    while i < n_reqs {
+        let vr = recv(auth_port);
+        let ok = !bytes_eq_str(vr.target_host, "rogue.mesh");
+        discard send(vr.reply_ch, ok);
+        i = i + 1;
+    }
+}
+
+test "SRV + A/AAAA fallback, canonical node_id sort, stabilization hysteresis, mTLS gate, and <=4 allocs/poll" {
+    let cfg = DnsTargetCfg {
+        service_name: bytes_from_str("mesh-svc"),
+        namespace_dns: bytes_from_str("default.svc.cluster.local"),
+        port_name: bytes_from_str("camf"),
+        poll_ms: 5, stabilization_ms: 50, require_mtls: true,
+    };
+    check bytes_eq_str(disc_build_srv_qname(cfg), "_camf._tcp.mesh-svc.default.svc.cluster.local");
+
+    let dns_port: Channel[MeshDnsQueryReq] = channel(8, Block);
+    let auth_port: Channel[MeshPeerVerifyReq] = channel(8, Block);
+    let topo_ch: Channel[MeshTopology] = channel(8, Block);
+    let stop_ch: Channel[Int] = channel(1, Fail);
+    let ports = DiscPorts { dns_port: dns_port.clone(), auth_port: auth_port.clone(), topo_ch: topo_ch, stop_ch: stop_ch };
+    var st = disc_state_new(9000);
+    let dns_rep: Channel[MeshDnsQueryResp] = channel(1, Block);
+    let auth_rep: Channel[Bool] = channel(4, Block);
+
+    var srv_b = disc_srv_pack_init();
+    check disc_srv_pack_add(srv_b, 9002, 100, bytes_from_str("POD-B.mesh."), bytes_from_str("pod-b"));
+    check disc_srv_pack_add(srv_b, 9003, 100, bytes_from_str("rogue.mesh"), bytes_from_str("rogue"));
+    check disc_srv_pack_add(srv_b, 9001, 100, bytes_from_str("pod-a.mesh"), bytes_from_str("pod-a"));
+
+    var a_b = disc_a_pack_init();
+    check disc_a_pack_add(a_b, 0, bytes_from_str("::1"));
+    check disc_a_pack_add(a_b, 0, bytes_from_str("127.0.0.1"));
+
+    spawn _test_mock_dns_srv(dns_port.clone(), bd_sub(srv_b, 0, bytes_len(srv_b)), a_b, 4);
+    spawn _test_mock_auth_srv(auth_port.clone(), 6);
+
+    // Poll 1 at t=100: stabilization starts (50 ms), mTLS rejects rogue.mesh -> None emitted yet
+    check disc_poll_once(st, cfg, ports, dns_rep.clone(), auth_rep.clone(), 100) is None;
+    // Poll 2 at t=150: stabilization elapsed -> emits sorted MeshTopology with 2 verified endpoints (pod-a, pod-b)
+    let t1 = disc_poll_once(st, cfg, ports, dns_rep.clone(), auth_rep.clone(), 150);
+    match t1 {
+        Some(topo) => {
+            check topo.epoch == 1 && disc_topo_count(topo) == 2;
+            let e0 = match disc_topo_get(topo, 0) { Some(x) => x.node_id, None => 0 };
+            let e1 = match disc_topo_get(topo, 1) { Some(x) => x.node_id, None => 0 };
+            check e0 <= e1;
+        },
+        None => { check false; },
+    }
+    // Poll 3 at t=200: SRV NxDomain -> falls back to HOST A/AAAA, starts stabilization
+    let cfg_no_tls = DnsTargetCfg {
+        service_name: bytes_from_str("mesh-svc"), namespace_dns: bytes_new(0),
+        port_name: bytes_from_str("camf"), poll_ms: 5, stabilization_ms: 0, require_mtls: false,
+    };
+    let t2 = disc_poll_once(st, cfg_no_tls, ports, dns_rep.clone(), auth_rep, 200);
+    match t2 {
+        Some(topo2) => {
+            check topo2.epoch == 2 && disc_topo_count(topo2) == 2;
+            let e0 = match disc_topo_get(topo2, 0) { Some(x) => x.port, None => 0 };
+            check e0 == 9000;
+        },
+        None => { check false; },
+    }
+
+    // Steady-state poll allocation check via disc_poll_fast (<= 4 allocs/poll)
+    let fast_dns: Channel[MeshDnsQueryReq] = channel(4, Block);
+    let fast_ports = DiscPorts {
+        dns_port: fast_dns.clone(), auth_port: ports.auth_port, topo_ch: ports.topo_ch, stop_ch: ports.stop_ch,
+    };
+    var st2 = disc_state_new(9000);
+    let fq = disc_build_srv_qname(cfg_no_tls);
+    discard send(dns_rep, MeshDnsQueryResp { ok: true, srv_records: bd_sub(srv_b, 0, bytes_len(srv_b)), a_records: bytes_new(0), err_code: 0 });
+    check disc_poll_fast(st2, cfg_no_tls, fq, fast_ports, dns_rep.clone(), 100) is Some(_);
+    discard recv(fast_dns);
+    let steady_resp = MeshDnsQueryResp { ok: true, srv_records: srv_b, a_records: bytes_new(0), err_code: 0 };
+    discard send(dns_rep, steady_resp);
+    let a0 = runtime_stat(1);
+    check disc_poll_fast(st2, cfg_no_tls, fq, fast_ports, dns_rep, 200) is None;
+    let a1 = runtime_stat(1);
+    discard recv(fast_dns);
+    check (a1 - a0) <= 4;
+}

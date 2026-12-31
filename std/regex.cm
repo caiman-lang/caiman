@@ -1,0 +1,2292 @@
+// std/regex.cm: a linear-time regular expression engine written in Caiman (lane 309, B-965; FULL_SCOPE 3.1, DECISIONS 117.32).
+// A pattern is parsed into a small tree, compiled to a program of byte instructions, and run by a Pike VM: the threads of
+// all the live alternatives advance in lockstep over the text, one position at a time, with a visited mark per
+// instruction and position. One call therefore visits each instruction at most twice per position (once to add a thread,
+// once to step it), so the work is bounded by the pattern size times the text size and no pattern can make it explode.
+// Semantics are leftmost-first as in Perl and PCRE2. Pattern and text are bytes; `.` and a negated class match one
+// well-formed UTF-8 scalar (compiled to byte-range alternatives), so ill-formed text runs but never matches them.
+// Inline flag groups (lane 422): `(?i)` folds the ASCII letters (a letter of a literal, of an `\xHH` or of a class matches both
+// cases; ASCII folding path stays unchanged per DECISIONS 117.422 D2 and `regex_422_flags_04.cm`, while `std/text.cm` now
+// provides `text_u8_fold` / `text_u8_fold_table` for a future lane to widen `(?i)` and update `flag_differences.tsv`), `(?m)` lets `^` and `$` also match at a line feed; `(?i-m)`, `(?i:...)` and the empty lists are
+// accepted as PCRE2 accepts them. Not supported, each a compile error with code 2: back-references, look-around, possessive
+// quantifiers, atomic and named groups, the other inline flags PCRE2 accepts (`s x n U J a r`, `(?C`, `(?R)`, `(?^`, `(?#`, `(?|`),
+// `\p`, POSIX classes, a class range above U+007F. An ASCII letter PCRE2 refuses after `(?` is a syntax error (code 1), and a
+// quantifier after a quantifier is code 1 as in PCRE2 (lane 423). The failure of a compile is a value, never a stop; so is
+// every misuse of the matcher that the engine can see: an odd `out` of rx_find_all answers -1, and a program whose bytes were
+// edited is refused by rx_valid and rx_scratch_new, or at worst gives a wrong match, but never stops a run (lane 469: for an edit
+// that does not also rewrite the check word below; a forger who recomputes it can still reach a clean "bytes index out of range" stop).
+// Chunks (lane 424, B-1100): rx_stream_new makes a state, one Bytes, and rx_stream_feed takes the text a chunk at a time (any size,
+// also empty), keeping the thread lists between calls; the answer is the one rx_find gives for the text of all the chunks, the
+// memory does not depend on the length of the text, and the match is read with rx_end and rx_group_* as absolute offsets (section
+// "third part" below; docs/spec/STD_REGEX.md section 7).
+// The program and the scratch are plain Bytes made once and passed in; a `var` parameter cannot be reassigned in the callee.
+// Layout of a program: 16-byte header (magic, instruction count, group count, loop slots), then 20 bytes per instruction
+// (op and four operand words, big-endian). The last instruction is the MATCH, which has no operands: its operand x holds the
+// check word (lane 469), a CRC-32C of the other bytes of the program that rx_compile stores and rx_valid recomputes, so a
+// program that is not edited skips the structural walk. Layout of a scratch: see _rx_sc_*. Docs: docs/spec/STD_REGEX.md.
+// allow: file_too_long reason="parser, compiler and Pike VM share the node and program layouts; the split into files waits for the import lane (B-979)"
+import std.data;
+import std.text;
+
+// ---------- word access ----------
+
+// Word k (4 bytes, big-endian, unsigned) of b.
+fn _rw(b: borrow Bytes, k: Int): Int {
+    bytes_get_be(b, k * 4, 4)
+}
+
+fn _ww(b: var Bytes, k: Int, v: Int) {
+    bytes_put_be(b, k * 4, 4, v);
+}
+
+// ---------- compile context: state words, then the node arena, then the class pool ----------
+// State words (index): 0 cursor in the pattern, 1 error code, 2 error offset, 3 next node, 4 group count, 5 class pool top
+// (absolute byte offset), 6 work counter, 7 instruction count, 8 pending alternative kind, 9 its length, 10..17 its
+// pairs, 19 jump chain, 20 split stack depth, 21 node capacity, 22 flag word (bit 0 (?i), bit 1 (?m); saved at a group's
+// entry and put back at its closing parenthesis), 24.. split stack, 100.. quantifier temporaries.
+// Node: 6 words (type, a, b, c, first child, next sibling); node 0 is the null node. Types: 1 CAT, 2 ALT, 3 LIT (a scalar,
+// or b=1: a raw byte; c=1: an ASCII letter under (?i), it matches both cases), 4 SET (a = class record offset), 5 GROUP (a =
+// capture index or 0), 6 REPEAT (a min, b max+1 or 0 for no bound, c lazy), 7 BOL, 8 EOL (a=1 under (?m)), 9 WB, 10 NWB,
+// 11 EMPTY.
+// Class record at offset p: words 0..3 the ASCII bitmap, 4 the non-ASCII mode (1: all scalars except the list), 5 count, then
+// the sorted list of non-ASCII scalars.
+
+fn _cg(cx: borrow Bytes, k: Int): Int {
+    bytes_get_be(cx, k * 4, 4)
+}
+
+fn _cs(cx: var Bytes, k: Int, v: Int) {
+    bytes_put_be(cx, k * 4, 4, v);
+}
+
+fn _adv(cx: var Bytes) {
+    let at = _cg(cx, 0);
+    _cs(cx, 0, at + 1);
+}
+
+fn _fail(cx: var Bytes, code: Int, off: Int): Int {
+    if _cg(cx, 1) == 0 {
+        _cs(cx, 1, code);
+        _cs(cx, 2, off);
+    }
+    0
+}
+
+fn _nf(cx: borrow Bytes, i: Int, f: Int): Int {
+    bytes_get_be(cx, 2048 + i * 24 + f * 4, 4)
+}
+
+fn _ns(cx: var Bytes, i: Int, f: Int, v: Int) {
+    bytes_put_be(cx, 2048 + i * 24 + f * 4, 4, v);
+}
+
+fn _nnew(cx: var Bytes, ty: Int, a: Int, b: Int, c: Int, first: Int): Int {
+    let n = _cg(cx, 3);
+    if n >= _cg(cx, 21) {
+        let at = _cg(cx, 0);
+        return _fail(cx, 3, at);
+    }
+    _cs(cx, 3, n + 1);
+    _ns(cx, n, 0, ty);
+    _ns(cx, n, 1, a);
+    _ns(cx, n, 2, b);
+    _ns(cx, n, 3, c);
+    _ns(cx, n, 4, first);
+    n
+}
+
+// ---------- class records ----------
+
+fn _pg(cx: borrow Bytes, p: Int, k: Int): Int {
+    bytes_get_be(cx, p + k * 4, 4)
+}
+
+fn _ps(cx: var Bytes, p: Int, k: Int, v: Int) {
+    bytes_put_be(cx, p + k * 4, 4, v);
+}
+
+fn _class_new(cx: var Bytes): Int {
+    let p = _cg(cx, 5);
+    _cs(cx, 5, p + 24);
+    p
+}
+
+fn _class_or(cx: var Bytes, p: Int, k: Int, v: Int) {
+    let w = _pg(cx, p, k) | v;
+    _ps(cx, p, k, w);
+}
+
+fn _class_bit(cx: var Bytes, p: Int, c: Int) {
+    _class_or(cx, p, c >> 5, 1 << (c & 31));
+}
+
+// Union with every non-ASCII scalar.
+fn _class_all_na(cx: var Bytes, p: Int) {
+    _ps(cx, p, 4, 1);
+    _ps(cx, p, 5, 0);
+    _cs(cx, 5, p + 24);
+}
+
+// Adds the non-ASCII scalar cp: into the list in the include mode, out of the list in the all-except mode.
+fn _class_add_na(cx: var Bytes, p: Int, cp: Int) {
+    let cnt = _pg(cx, p, 5);
+    var i = 0;
+    while i < cnt && _pg(cx, p, 6 + i) < cp {
+        i = i + 1;
+    }
+    let present = i < cnt && _pg(cx, p, 6 + i) == cp;
+    let all = _pg(cx, p, 4);
+    if all == 0 && !present {
+        var j = cnt;
+        while j > i {
+            let v = _pg(cx, p, 5 + j);
+            _ps(cx, p, 6 + j, v);
+            j = j - 1;
+        }
+        _ps(cx, p, 6 + i, cp);
+        _ps(cx, p, 5, cnt + 1);
+        _cs(cx, 5, p + 24 + 4 * (cnt + 1));
+    } else if all == 1 && present {
+        var j = i;
+        while j + 1 < cnt {
+            let v = _pg(cx, p, 7 + j);
+            _ps(cx, p, 6 + j, v);
+            j = j + 1;
+        }
+        _ps(cx, p, 5, cnt - 1);
+        _cs(cx, 5, p + 24 + 4 * (cnt - 1));
+    }
+}
+
+fn _class_add_cp(cx: var Bytes, p: Int, cp: Int) {
+    if cp < 128 {
+        _class_bit(cx, p, cp);
+    } else {
+        _class_add_na(cx, p, cp);
+    }
+}
+
+fn _class_negate(cx: var Bytes, p: Int) {
+    var k = 0;
+    while k < 4 {
+        let w = 4294967295 - _pg(cx, p, k);
+        _ps(cx, p, k, w);
+        k = k + 1;
+    }
+    let all = 1 - _pg(cx, p, 4);
+    _ps(cx, p, 4, all);
+}
+
+// Adds an ASCII range lo..hi (both below 128).
+fn _class_range(cx: var Bytes, p: Int, lo: Int, hi: Int) {
+    var c = lo;
+    while c <= hi {
+        _class_bit(cx, p, c);
+        c = c + 1;
+    }
+}
+
+// Under (?i), adds the other case of every ASCII letter of the class (before a negation is applied).
+fn _class_fold(cx: var Bytes, p: Int) {
+    let up = (_pg(cx, p, 2) >> 1) & 67108863;
+    let lo = (_pg(cx, p, 3) >> 1) & 67108863;
+    let both = (up | lo) << 1;
+    _class_or(cx, p, 2, both);
+    _class_or(cx, p, 3, both);
+}
+
+// 1 when the literal cp is an ASCII letter and (?i) is on: it then matches both cases.
+fn _lit_fold(cx: borrow Bytes, cp: Int): Int {
+    if (_cg(cx, 22) & 1) == 1 && _is_alpha(cp) {
+        1
+    } else {
+        0
+    }
+}
+
+// Adds \d \w \s (lower case) or their complements \D \W \S (upper case, which include every non-ASCII scalar).
+fn _class_shorthand(cx: var Bytes, p: Int, ch: Int) {
+    let lower = ch | 32;
+    var w1 = 0;
+    var w2 = 0;
+    var w3 = 0;
+    var w0 = 0;
+    if lower == 100 {
+        w1 = 67043328;
+    } else if lower == 119 {
+        w1 = 67043328;
+        w2 = 2281701374;
+        w3 = 134217726;
+    } else {
+        w0 = 15872;
+        w1 = 1;
+    }
+    if ch < 97 {
+        w0 = 4294967295 - w0;
+        w1 = 4294967295 - w1;
+        w2 = 4294967295 - w2;
+        w3 = 4294967295 - w3;
+        _class_all_na(cx, p);
+    }
+    _class_or(cx, p, 0, w0);
+    _class_or(cx, p, 1, w1);
+    _class_or(cx, p, 2, w2);
+    _class_or(cx, p, 3, w3);
+}
+
+// ---------- pattern reading ----------
+
+fn _pb(pat: borrow Bytes, i: Int): Int {
+    if i < 0 || i >= bytes_len(pat) {
+        -1
+    } else {
+        widen(bytes_get(pat, i))
+    }
+}
+
+fn _hexv(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+fn _is_alpha(c: Int): Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn _is_alnum(c: Int): Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// The control escapes \n \t \r \f \a \e: the byte value, or -1.
+fn _ctl_esc(c: Int): Int {
+    if c == 110 {
+        10
+    } else if c == 116 {
+        9
+    } else if c == 114 {
+        13
+    } else if c == 102 {
+        12
+    } else if c == 97 {
+        7
+    } else if c == 101 {
+        27
+    } else {
+        -1
+    }
+}
+
+// Escapes PCRE2 knows that this engine does not support (code 2); any other letter is a syntax error (code 1).
+fn _esc_unsupported(c: Int): Bool {
+    c == 48 || (c >= 49 && c <= 57) || c == 107 || c == 103 || c == 112 || c == 80 || c == 88 || c == 82 || c == 75
+        || c == 65 || c == 122 || c == 90 || c == 71 || c == 81 || c == 69 || c == 104 || c == 72 || c == 118
+        || c == 86 || c == 78 || c == 99 || c == 111 || c == 67 || c == 117 || c == 85 || c == 108 || c == 76
+}
+
+// ---------- class parsing ----------
+
+// Reads one class item at the cursor (after a backslash check). Returns the scalar value of a single character, -2 for a
+// shorthand already added to the class, -1 after an error. The cursor moves past the item.
+fn _class_item(pat: borrow Bytes, cx: var Bytes, p: Int): Int {
+    let at = _cg(cx, 0);
+    let c = _pb(pat, at);
+    if c == 91 {
+        let d = _pb(pat, at + 1);
+        if d == 58 || d == 46 || d == 61 {
+            _fail(cx, 2, at);
+            return -1;
+        }
+    }
+    if c != 92 {
+        let cp = text_u8_at(pat, at);
+        _cs(cx, 0, text_u8_next(pat, at));
+        return cp;
+    }
+    let e = _pb(pat, at + 1);
+    if e < 0 {
+        _fail(cx, 1, at);
+        return -1;
+    }
+    _cs(cx, 0, at + 2);
+    if e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83 {
+        _class_shorthand(cx, p, e);
+        return -2;
+    }
+    let ctl = _ctl_esc(e);
+    if ctl >= 0 {
+        return ctl;
+    }
+    if e == 120 {
+        return _hex_escape(pat, cx, at, true);
+    }
+    if e >= 128 {
+        _cs(cx, 0, at + 1);
+        let cp = text_u8_at(pat, at + 1);
+        _cs(cx, 0, text_u8_next(pat, at + 1));
+        return cp;
+    }
+    if _is_alnum(e) {
+        if _esc_unsupported(e) || e == 98 {
+            _fail(cx, 2, at);
+        } else {
+            _fail(cx, 1, at);
+        }
+        return -1;
+    }
+    e
+}
+
+// \xHH at `at` (the backslash): the byte value 0..255 (one or two hex digits, as PCRE2) and the cursor after the digits; -1 after an error. In a class a
+// value of 0x80 or more has no single-byte meaning (code 2).
+fn _hex_escape(pat: borrow Bytes, cx: var Bytes, at: Int, in_class: Bool): Int {
+    let h1 = _hexv(_pb(pat, at + 2));
+    let h2 = _hexv(_pb(pat, at + 3));
+    if _pb(pat, at + 2) == 123 {
+        _fail(cx, 2, at);
+        return -1;
+    }
+    if h1 < 0 {
+        _fail(cx, 1, at);
+        return -1;
+    }
+    var v = h1;
+    var len = 3;
+    if h2 >= 0 {
+        v = h1 * 16 + h2;
+        len = 4;
+    }
+    if in_class && v >= 128 {
+        _fail(cx, 2, at);
+        return -1;
+    }
+    _cs(cx, 0, at + len);
+    v
+}
+
+// Parses a class after its `[` and returns its SET node.
+fn _parse_class(pat: borrow Bytes, cx: var Bytes): Int {
+    let open = _cg(cx, 0) - 1;
+    let p = _class_new(cx);
+    var neg = false;
+    if _pb(pat, _cg(cx, 0)) == 94 {
+        neg = true;
+        _cs(cx, 0, open + 2);
+    }
+    var first = true;
+    while _cg(cx, 1) == 0 {
+        let at = _cg(cx, 0);
+        let c = _pb(pat, at);
+        if c < 0 {
+            return _fail(cx, 1, open);
+        }
+        if c == 93 && !first {
+            _cs(cx, 0, at + 1);
+            if (_cg(cx, 22) & 1) == 1 {
+                _class_fold(cx, p);
+            }
+            if neg {
+                _class_negate(cx, p);
+            }
+            return _nnew(cx, 4, p, 0, 0, 0);
+        }
+        first = false;
+        let lo = _class_item(pat, cx, p);
+        let here = _cg(cx, 0);
+        if lo >= 0 {
+            _class_finish_item(pat, cx, p, lo, at);
+        } else if lo == -2 && _pb(pat, here) == 45 && _pb(pat, here + 1) != 93 && _pb(pat, here + 1) >= 0 {
+            _fail(cx, 1, here);
+        }
+    }
+    0
+}
+
+// After a single character lo (read at offset `at`): a range `lo-hi` or the character itself.
+fn _class_finish_item(pat: borrow Bytes, cx: var Bytes, p: Int, lo: Int, at: Int) {
+    let here = _cg(cx, 0);
+    if _pb(pat, here) == 45 && _pb(pat, here + 1) != 93 && _pb(pat, here + 1) >= 0 {
+        _cs(cx, 0, here + 1);
+        let hi = _class_item(pat, cx, p);
+        if hi == -2 {
+            _fail(cx, 1, at);
+        } else if hi >= 0 {
+            if hi < lo {
+                _fail(cx, 1, at);
+            } else if hi >= 128 || lo >= 128 {
+                _fail(cx, 2, at);
+            } else {
+                _class_range(cx, p, lo, hi);
+            }
+        }
+    } else {
+        _class_add_cp(cx, p, lo);
+    }
+}
+
+// ---------- atoms ----------
+
+fn _any_node(cx: var Bytes): Int {
+    let p = _class_new(cx);
+    _class_or(cx, p, 0, 4294966271);
+    _class_or(cx, p, 1, 4294967295);
+    _class_or(cx, p, 2, 4294967295);
+    _class_or(cx, p, 3, 4294967295);
+    _class_all_na(cx, p);
+    _nnew(cx, 4, p, 0, 0, 0)
+}
+
+// A backslash escape outside a class; the cursor is on the backslash.
+fn _parse_escape(pat: borrow Bytes, cx: var Bytes): Int {
+    let at = _cg(cx, 0);
+    let e = _pb(pat, at + 1);
+    if e < 0 {
+        return _fail(cx, 1, at);
+    }
+    if e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83 {
+        _cs(cx, 0, at + 2);
+        let p = _class_new(cx);
+        _class_shorthand(cx, p, e);
+        return _nnew(cx, 4, p, 0, 0, 0);
+    }
+    if e == 98 || e == 66 {
+        _cs(cx, 0, at + 2);
+        if e == 98 {
+            return _nnew(cx, 9, 0, 0, 0, 0);
+        }
+        return _nnew(cx, 10, 0, 0, 0, 0);
+    }
+    let ctl = _ctl_esc(e);
+    if ctl >= 0 {
+        _cs(cx, 0, at + 2);
+        return _nnew(cx, 3, ctl, 0, 0, 0);
+    }
+    if e == 120 {
+        let v = _hex_escape(pat, cx, at, false);
+        if v < 0 {
+            return 0;
+        }
+        let fold = _lit_fold(cx, v);
+        return _nnew(cx, 3, v, if v >= 128 { 1 } else { 0 }, fold, 0);
+    }
+    if _is_alnum(e) {
+        if _esc_unsupported(e) {
+            return _fail(cx, 2, at);
+        }
+        return _fail(cx, 1, at);
+    }
+    let cp = text_u8_at(pat, at + 1);
+    _cs(cx, 0, text_u8_next(pat, at + 1));
+    _nnew(cx, 3, cp, 0, 0, 0)
+}
+
+// True when a valid quantifier starts at i: `*`, `+`, `?`, or `{n}`, `{n,}`, `{n,m}`, `{,m}`.
+// The first offset at or after i whose byte is not a space or a tab (PCRE2 10.43 and later allow both inside `{ }`).
+fn _sp(pat: borrow Bytes, i: Int): Int {
+    var j = i;
+    while _pb(pat, j) == 32 || _pb(pat, j) == 9 {
+        j = j + 1;
+    }
+    j
+}
+
+fn _quant_at(pat: borrow Bytes, i: Int): Bool {
+    let c = _pb(pat, i);
+    if c == 42 || c == 43 || c == 63 {
+        return true;
+    }
+    if c != 123 {
+        return false;
+    }
+    var j = _sp(pat, i + 1);
+    var nd = 0;
+    while _pb(pat, j) >= 48 && _pb(pat, j) <= 57 {
+        j = j + 1;
+        nd = nd + 1;
+    }
+    j = _sp(pat, j);
+    if _pb(pat, j) == 125 {
+        return nd > 0;
+    }
+    if _pb(pat, j) != 44 {
+        return false;
+    }
+    j = _sp(pat, j + 1);
+    var nd2 = 0;
+    while _pb(pat, j) >= 48 && _pb(pat, j) <= 57 {
+        j = j + 1;
+        nd2 = nd2 + 1;
+    }
+    j = _sp(pat, j);
+    _pb(pat, j) == 125 && (nd > 0 || nd2 > 0)
+}
+
+// Reads digits at the cursor; the value is clamped at 100000. Leaves the cursor after the digits.
+fn _read_num(pat: borrow Bytes, cx: var Bytes): Int {
+    var v = 0;
+    var i = _sp(pat, _cg(cx, 0));
+    while _pb(pat, i) >= 48 && _pb(pat, i) <= 57 {
+        if v < 100000 {
+            v = v * 10 + (_pb(pat, i) - 48);
+        }
+        i = i + 1;
+    }
+    _cs(cx, 0, _sp(pat, i));
+    v
+}
+
+// Parses the quantifier at the cursor (already checked by _quant_at) and wraps `atom` in a REPEAT node.
+fn _parse_quant(pat: borrow Bytes, cx: var Bytes, atom: Int): Int {
+    let at = _cg(cx, 0);
+    let c = _pb(pat, at);
+    var mn = 0;
+    var mx = 0;
+    _cs(cx, 0, at + 1);
+    if c == 43 {
+        mn = 1;
+    } else if c == 63 {
+        mx = 2;
+    } else if c == 123 {
+        mn = _read_num(pat, cx);
+        if _pb(pat, _cg(cx, 0)) == 125 {
+            mx = mn + 1;
+        } else {
+            _adv(cx);
+            let j = _sp(pat, _cg(cx, 0));
+            if _pb(pat, j) != 125 {
+                mx = _read_num(pat, cx) + 1;
+            } else {
+                _cs(cx, 0, j);
+            }
+        }
+        _adv(cx);
+        if mn > 1000 || mx > 1001 {
+            return _fail(cx, 3, at);
+        }
+        if mx != 0 && mx - 1 < mn {
+            return _fail(cx, 1, at);
+        }
+    }
+    var lazy = 0;
+    let s = _pb(pat, _cg(cx, 0));
+    if s == 63 {
+        lazy = 1;
+        _adv(cx);
+    } else if s == 43 {
+        let here = _cg(cx, 0);
+        if _quant_at(pat, here + 1) {
+            return _fail(cx, 1, here + 1);
+        }
+        return _fail(cx, 2, here);
+    }
+    _nnew(cx, 6, mn, mx, lazy, atom)
+}
+
+// Applies the switch letter c (i or m) to the flag word, on or off.
+fn _flag_set(cx: var Bytes, c: Int, on: Bool) {
+    let bit = if c == 105 { 1 } else { 2 };
+    let w = _cg(cx, 22);
+    if on {
+        _cs(cx, 22, w | bit);
+    } else {
+        _cs(cx, 22, w - (w & bit));
+    }
+}
+
+// True when PCRE2 10.49 accepts the ASCII letter c at this place of a flag list (the table of D2, regenerated from the oracle by
+// the 208 letter rows of prototype/tests/regex/letter_rows.tsv): the letters a i m n r s x J U everywhere; right after `(?` also
+// R (a recursion, when `)` follows), C (a callout, when `)`, a digit or a string delimiter follows) and P (a named group or
+// reference, when `<`, `=` or `>` follows). Every other ASCII letter is a syntax error in PCRE2.
+fn _flag_letter_known(c: Int, first: Bool, next: Int): Bool {
+    if c == 97 || c == 105 || c == 109 || c == 110 || c == 114 || c == 115 || c == 120 || c == 74 || c == 85 {
+        return true;
+    }
+    if !first {
+        return false;
+    }
+    if c == 82 {
+        return next == 41;
+    }
+    if c == 67 {
+        return next == 41 || (next >= 48 && next <= 57) || next == 96 || next == 39 || next == 34 || next == 94 || next == 37
+            || next == 35 || next == 36 || next == 123;
+    }
+    c == 80 && (next == 60 || next == 61 || next == 62)
+}
+
+// After `(?`: the kind of group. Returns 0 for a non-capturing group (cursor after the `:`), 1 for a complete flag group
+// `(?i)` (cursor after the `)`, the flag word changed), or fails. The grammar (D1): letters from {i, m}, then optionally `-` and
+// letters from {i, m}, then `)` or `:`; the switches apply in order. A second `-`, a missing `)` or `:` and the end of the
+// pattern are code 1 at the open parenthesis. An ASCII letter that PCRE2 refuses (the first character, or one after a valid flag
+// letter or the dash; see _flag_letter_known) is code 1 at the letter (lane 423, D2); a letter PCRE2 accepts but the engine does
+// not support (`s x n U J a r`, a callout, a recursion, a named group) and any other character is code 2 at the open parenthesis
+// (stopping at the first unsupported construct; hence `(?sz)a`, `(?is)z`, `(?R)a`, `(?^z)a`, `(?C^)a`, `(?C256)a`, `(?P=n)`
+// intentionally return code 2 at offset 0, pinned in regex_423_differences.cm for 423 FINDINGS 4, 7, 8 / B-1674).
+fn _group_kind(pat: borrow Bytes, cx: var Bytes, open: Int): Int {
+    let k = _pb(pat, open + 2);
+    if k < 0 {
+        return _fail(cx, 1, open);
+    }
+    var i = open + 2;
+    var on = true;
+    var dash = false;
+    var go = true;
+    var kind = 0;
+    while go {
+        let c = _pb(pat, i);
+        if c < 0 {
+            _fail(cx, 1, open);
+            go = false;
+        } else if c == 105 || c == 109 {
+            _flag_set(cx, c, on);
+            i = i + 1;
+        } else if c == 45 {
+            if dash {
+                _fail(cx, 1, open);
+                go = false;
+            } else {
+                dash = true;
+                on = false;
+                i = i + 1;
+            }
+        } else if c == 41 || c == 58 {
+            _cs(cx, 0, i + 1);
+            kind = if c == 41 { 1 } else { 0 };
+            go = false;
+        } else if _is_alpha(c) && !_flag_letter_known(c, i == open + 2, _pb(pat, i + 1)) {
+            _fail(cx, 1, i);
+            go = false;
+        } else {
+            _fail(cx, 2, open);
+            go = false;
+        }
+    }
+    kind
+}
+
+// A group after its `(` at the cursor. A flag group `(?i)` answers -1 (no node); the flag word it sets lasts to the end of
+// the enclosing group, later branches included, because only a closing parenthesis puts the saved word back.
+fn _parse_group(pat: borrow Bytes, cx: var Bytes, depth: Int): Int {
+    let open = _cg(cx, 0);
+    if depth + 1 > 64 {
+        return _fail(cx, 4, open);
+    }
+    var idx = 0;
+    let verb = _pb(pat, open + 2);
+    if _pb(pat, open + 1) == 42 && (_is_alpha(verb) || verb == 58) {
+        return _fail(cx, 2, open);
+    }
+    let saved = _cg(cx, 22);
+    if _pb(pat, open + 1) == 63 {
+        let r = _group_kind(pat, cx, open);
+        if _cg(cx, 1) != 0 {
+            return r;
+        }
+        if r == 1 {
+            return -1;
+        }
+    } else {
+        let g = _cg(cx, 4) + 1;
+        if g > 16 {
+            return _fail(cx, 3, open);
+        }
+        _cs(cx, 4, g);
+        idx = g;
+        _cs(cx, 0, open + 1);
+    }
+    let inner = _parse_alt(pat, cx, depth + 1);
+    if _cg(cx, 1) != 0 {
+        return 0;
+    }
+    if _pb(pat, _cg(cx, 0)) != 41 {
+        return _fail(cx, 1, open);
+    }
+    _adv(cx);
+    _cs(cx, 22, saved);
+    _nnew(cx, 5, idx, 0, 0, inner)
+}
+
+// One atom at the cursor (never a quantifier).
+fn _parse_atom(pat: borrow Bytes, cx: var Bytes, depth: Int): Int {
+    let at = _cg(cx, 0);
+    let c = _pb(pat, at);
+    if c == 40 {
+        let g = _parse_group(pat, cx, depth);
+        return g;
+    }
+    if c == 91 {
+        _cs(cx, 0, at + 1);
+        return _parse_class(pat, cx);
+    }
+    if c == 92 {
+        return _parse_escape(pat, cx);
+    }
+    if c == 42 || c == 43 || c == 63 || (c == 123 && _quant_at(pat, at)) {
+        return _fail(cx, 1, at);
+    }
+    _cs(cx, 0, at + 1);
+    if c == 46 {
+        return _any_node(cx);
+    }
+    let ml = (_cg(cx, 22) >> 1) & 1;
+    if c == 94 {
+        return _nnew(cx, 7, ml, 0, 0, 0);
+    }
+    if c == 36 {
+        return _nnew(cx, 8, ml, 0, 0, 0);
+    }
+    let cp = text_u8_at(pat, at);
+    _cs(cx, 0, text_u8_next(pat, at));
+    let fold = _lit_fold(cx, cp);
+    _nnew(cx, 3, cp, 0, fold, 0)
+}
+
+// A concatenation: atoms with their quantifiers, up to `|`, `)` or the end.
+fn _parse_cat(pat: borrow Bytes, cx: var Bytes, depth: Int): Int {
+    let cat = _nnew(cx, 1, 0, 0, 0, 0);
+    var tail = 0;
+    var count = 0;
+    var only = 0;
+    while _cg(cx, 1) == 0 {
+        let c = _pb(pat, _cg(cx, 0));
+        if c < 0 || c == 124 || c == 41 {
+            break;
+        }
+        var node = _parse_atom(pat, cx, depth);
+        if _cg(cx, 1) != 0 {
+            return 0;
+        }
+        if node >= 0 {
+            let qat = _cg(cx, 0);
+            if _quant_at(pat, qat) && _nf(cx, node, 0) >= 7 && _nf(cx, node, 0) <= 10 {
+                return _fail(cx, 1, qat);
+            }
+            if _quant_at(pat, _cg(cx, 0)) {
+                node = _parse_quant(pat, cx, node);
+                let here = _cg(cx, 0);
+                if _cg(cx, 1) == 0 && _quant_at(pat, here) {
+                    return _fail(cx, 1, here);
+                }
+            }
+            if tail == 0 {
+                _ns(cx, cat, 4, node);
+                only = node;
+            } else {
+                _ns(cx, tail, 5, node);
+            }
+            tail = node;
+            count = count + 1;
+        }
+    }
+    if count == 0 {
+        return _nnew(cx, 11, 0, 0, 0, 0);
+    }
+    if count == 1 {
+        return only;
+    }
+    cat
+}
+
+// An alternation: concatenations separated by `|`.
+fn _parse_alt(pat: borrow Bytes, cx: var Bytes, depth: Int): Int {
+    let first = _parse_cat(pat, cx, depth);
+    if _cg(cx, 1) != 0 || _pb(pat, _cg(cx, 0)) != 124 {
+        return first;
+    }
+    let alt = _nnew(cx, 2, 0, 0, 0, first);
+    var tail = first;
+    while _cg(cx, 1) == 0 && _pb(pat, _cg(cx, 0)) == 124 {
+        _adv(cx);
+        let nx = _parse_cat(pat, cx, depth);
+        if _cg(cx, 1) != 0 {
+            return 0;
+        }
+        _ns(cx, tail, 5, nx);
+        tail = nx;
+    }
+    alt
+}
+
+// ---------- emitting the program ----------
+// Instructions (op; operands x y z w): 0 MATCH, 1 RANGE lo hi (one byte in lo..hi), 2 SET w0 w1 w2 w3 (one ASCII byte whose
+// bit is set in the 128-bit map), 3 SPLIT x y (try x first, then y), 4 JMP x, 5 SAVE slot, 6 BOL, 7 EOL, 8 WB, 9 NWB,
+// 10 LOOPBEG slot (remember the position), 11 LOOPEND slot target (an iteration that matched the empty text jumps to target),
+// 12 BOL under (?m) (offset 0, or right after a line feed that is not the last byte), 13 EOL under (?m) (before a line feed, or
+// at the end).
+
+fn _iw(pg: borrow Bytes, i: Int, f: Int): Int {
+    if 16 + i * 20 + f * 4 + 4 <= bytes_len(pg) {
+        bytes_get_be(pg, 16 + i * 20 + f * 4, 4)
+    } else {
+        0
+    }
+}
+
+// Sets operand word f of instruction i; a no-op after an error left the instruction unwritten.
+fn _patch(pg: var Bytes, i: Int, f: Int, v: Int) {
+    if 16 + i * 20 + f * 4 + 4 <= bytes_len(pg) {
+        bytes_put_be(pg, 16 + i * 20 + f * 4, 4, v);
+    }
+}
+
+// Appends an instruction and returns its index. At 8192 instructions it fails with code 3.
+fn _ins(cx: var Bytes, pg: var Bytes, op: Int, x: Int, y: Int, z: Int): Int {
+    let i = _cg(cx, 7);
+    if i >= 8192 {
+        _fail(cx, 3, 0);
+        return i;
+    }
+    bytes_push_be(pg, 4, op);
+    bytes_push_be(pg, 4, x);
+    bytes_push_be(pg, 4, y);
+    bytes_push_be(pg, 4, z);
+    bytes_push_be(pg, 4, 0);
+    _cs(cx, 7, i + 1);
+    i
+}
+
+fn _emit_bytes(cx: var Bytes, pg: var Bytes, cp: Int) {
+    if cp < 2048 {
+        _ins(cx, pg, 1, 192 | (cp >> 6), 192 | (cp >> 6), 0);
+        _ins(cx, pg, 1, 128 | (cp & 63), 128 | (cp & 63), 0);
+    } else if cp < 65536 {
+        _ins(cx, pg, 1, 224 | (cp >> 12), 224 | (cp >> 12), 0);
+        _ins(cx, pg, 1, 128 | ((cp >> 6) & 63), 128 | ((cp >> 6) & 63), 0);
+        _ins(cx, pg, 1, 128 | (cp & 63), 128 | (cp & 63), 0);
+    } else {
+        _ins(cx, pg, 1, 240 | (cp >> 18), 240 | (cp >> 18), 0);
+        _ins(cx, pg, 1, 128 | ((cp >> 12) & 63), 128 | ((cp >> 12) & 63), 0);
+        _ins(cx, pg, 1, 128 | ((cp >> 6) & 63), 128 | ((cp >> 6) & 63), 0);
+        _ins(cx, pg, 1, 128 | (cp & 63), 128 | (cp & 63), 0);
+    }
+}
+
+fn _emit_lit(cx: var Bytes, pg: var Bytes, node: Int) {
+    let cp = _nf(cx, node, 1);
+    if _nf(cx, node, 3) == 1 {
+        let bit = 1 << (cp & 31);
+        let i = _ins(cx, pg, 2, 0, 0, bit);
+        _patch(pg, i, 4, bit);
+    } else if cp < 128 || _nf(cx, node, 2) == 1 {
+        _ins(cx, pg, 1, cp, cp, 0);
+    } else {
+        _emit_bytes(cx, pg, cp);
+    }
+}
+
+// Alternatives of a class (an ASCII map and UTF-8 byte-range sequences) are emitted one behind the other with the last
+// one held back, so a SPLIT goes in front of every alternative but the last. State words: 8 kind (0 none, 1 map, 2
+// sequence), 9 length, 10.. operands; 19 the chain of jumps to patch to the end.
+fn _alt_code(cx: var Bytes, pg: var Bytes) {
+    if _cg(cx, 8) == 1 {
+        let w0 = _cg(cx, 10);
+        let w1 = _cg(cx, 11);
+        let w2 = _cg(cx, 12);
+        let w = _cg(cx, 13);
+        let s = _ins(cx, pg, 2, w0, w1, w2);
+        _patch(pg, s, 4, w);
+    } else {
+        var k = 0;
+        while k < _cg(cx, 9) {
+            let lo = _cg(cx, 10 + 2 * k);
+            let hi = _cg(cx, 11 + 2 * k);
+            _ins(cx, pg, 1, lo, hi, 0);
+            k = k + 1;
+        }
+    }
+}
+
+fn _alt_flush(cx: var Bytes, pg: var Bytes, last: Bool) {
+    if _cg(cx, 8) == 0 {
+        // nothing is held back
+    } else if last {
+        _alt_code(cx, pg);
+        _cs(cx, 8, 0);
+    } else {
+        let s = _ins(cx, pg, 3, 0, 0, 0);
+        _patch(pg, s, 1, s + 1);
+        _alt_code(cx, pg);
+        let chain = _cg(cx, 19);
+        let j = _ins(cx, pg, 4, chain, 0, 0);
+        _cs(cx, 19, j + 1);
+        let here = _cg(cx, 7);
+        _patch(pg, s, 2, here);
+        _cs(cx, 8, 0);
+    }
+}
+
+fn _alt_end(cx: var Bytes, pg: var Bytes) {
+    if _cg(cx, 8) == 0 && _cg(cx, 19) == 0 {
+        _ins(cx, pg, 1, 1, 0, 0);
+    } else {
+        _alt_flush(cx, pg, true);
+        var chain = _cg(cx, 19);
+        let here = _cg(cx, 7);
+        while chain != 0 {
+            let link = _iw(pg, chain - 1, 1);
+            _patch(pg, chain - 1, 1, here);
+            chain = link;
+        }
+        _cs(cx, 19, 0);
+    }
+}
+
+fn _alt_set(cx: var Bytes, pg: var Bytes, w0: Int, w1: Int, w2: Int, w3: Int) {
+    _alt_flush(cx, pg, false);
+    _cs(cx, 8, 1);
+    _cs(cx, 10, w0);
+    _cs(cx, 11, w1);
+    _cs(cx, 12, w2);
+    _cs(cx, 13, w3);
+}
+
+// Starts a sequence alternative of n byte ranges; the ranges are in state words 110.. (lo, hi pairs).
+fn _alt_seq(cx: var Bytes, pg: var Bytes, n: Int) {
+    _alt_flush(cx, pg, false);
+    _cs(cx, 8, 2);
+    _cs(cx, 9, n);
+    var k = 0;
+    while k < 2 * n {
+        let v = _cg(cx, 110 + k);
+        _cs(cx, 10 + k, v);
+        k = k + 1;
+    }
+}
+
+fn _split_push(cx: var Bytes, lo: Int, hi: Int) {
+    let sp = _cg(cx, 20);
+    if sp >= 60 {
+        _fail(cx, 3, 0);
+    } else {
+        _cs(cx, 24 + 2 * sp, lo);
+        _cs(cx, 25 + 2 * sp, hi);
+        _cs(cx, 20, sp + 1);
+    }
+}
+
+// The UTF-8 byte of position i (0 lead) of the scalar cp of encoded length n.
+fn _u8_byte(cp: Int, n: Int, i: Int): Int {
+    if n == 1 {
+        return cp;
+    }
+    let shift = 6 * (n - 1 - i);
+    if i == 0 {
+        let lead = if n == 2 { 192 } else if n == 3 { 224 } else { 240 };
+        return lead | (cp >> shift);
+    }
+    128 | ((cp >> shift) & 63)
+}
+
+fn _u8_len(cp: Int): Int {
+    if cp < 128 {
+        1
+    } else if cp < 2048 {
+        2
+    } else if cp < 65536 {
+        3
+    } else {
+        4
+    }
+}
+
+// One step of the range splitter on the pair (lo, hi) in words 100 and 101: either splits it (pushes one half, shrinks the
+// other, returns true) or leaves a range that is one byte sequence (returns false).
+fn _split_step(cx: var Bytes): Bool {
+    let lo = _cg(cx, 100);
+    let hi = _cg(cx, 101);
+    if lo < 57344 && hi > 55295 {
+        _split_push(cx, 57344, hi);
+        _cs(cx, 101, 55295);
+        return true;
+    }
+    var i = 0;
+    while i < 3 {
+        let mx = if i == 0 { 127 } else if i == 1 { 2047 } else { 65535 };
+        if lo <= mx && mx < hi {
+            _split_push(cx, mx + 1, hi);
+            _cs(cx, 101, mx);
+            return true;
+        }
+        i = i + 1;
+    }
+    var j = 1;
+    while j < 4 {
+        let m = (1 << (6 * j)) - 1;
+        if lo - (lo & m) != hi - (hi & m) {
+            if (lo & m) != 0 {
+                _split_push(cx, (lo | m) + 1, hi);
+                _cs(cx, 101, lo | m);
+                return true;
+            }
+            if (hi & m) != m {
+                _split_push(cx, hi - (hi & m), hi);
+                _cs(cx, 101, hi - (hi & m) - 1);
+                return true;
+            }
+        }
+        j = j + 1;
+    }
+    false
+}
+
+// Emits the byte sequences for the scalars lo..hi (both 0x80 or more) as alternatives (the algorithm of utf8-ranges).
+fn _split_range(cx: var Bytes, pg: var Bytes, lo: Int, hi: Int) {
+    _cs(cx, 20, 0);
+    _split_push(cx, lo, hi);
+    while _cg(cx, 20) > 0 && _cg(cx, 1) == 0 {
+        let sp = _cg(cx, 20) - 1;
+        _cs(cx, 20, sp);
+        let a = _cg(cx, 24 + 2 * sp);
+        let b = _cg(cx, 25 + 2 * sp);
+        _cs(cx, 100, a);
+        _cs(cx, 101, b);
+        while _cg(cx, 100) <= _cg(cx, 101) && _split_step(cx) && _cg(cx, 1) == 0 {
+        }
+        let l2 = _cg(cx, 100);
+        let h2 = _cg(cx, 101);
+        if l2 <= h2 {
+            let n = _u8_len(l2);
+            var k = 0;
+            while k < n {
+                _cs(cx, 110 + 2 * k, _u8_byte(l2, n, k));
+                _cs(cx, 111 + 2 * k, _u8_byte(h2, n, k));
+                k = k + 1;
+            }
+            _alt_seq(cx, pg, n);
+        }
+    }
+}
+
+fn _emit_class(cx: var Bytes, pg: var Bytes, p: Int) {
+    _cs(cx, 8, 0);
+    _cs(cx, 19, 0);
+    let w0 = _pg(cx, p, 0);
+    let w1 = _pg(cx, p, 1);
+    let w2 = _pg(cx, p, 2);
+    let w3 = _pg(cx, p, 3);
+    if (w0 | w1 | w2 | w3) != 0 {
+        _alt_set(cx, pg, w0, w1, w2, w3);
+    }
+    let cnt = _pg(cx, p, 5);
+    var i = 0;
+    if _pg(cx, p, 4) == 0 {
+        while i < cnt && _cg(cx, 1) == 0 {
+            let lo = _pg(cx, p, 6 + i);
+            var hi = lo;
+            while i + 1 < cnt && _pg(cx, p, 7 + i) == hi + 1 {
+                hi = hi + 1;
+                i = i + 1;
+            }
+            _split_range(cx, pg, lo, hi);
+            i = i + 1;
+        }
+    } else {
+        var next = 128;
+        while i < cnt && _cg(cx, 1) == 0 {
+            let e = _pg(cx, p, 6 + i);
+            if e > next {
+                _split_range(cx, pg, next, e - 1);
+            }
+            next = e + 1;
+            i = i + 1;
+        }
+        if next <= 1114111 && _cg(cx, 1) == 0 {
+            _split_range(cx, pg, next, 1114111);
+        }
+    }
+    _alt_end(cx, pg);
+}
+
+fn _emit_alt(cx: var Bytes, pg: var Bytes, node: Int) {
+    var chain = 0;
+    var ch = _nf(cx, node, 4);
+    while ch != 0 && _cg(cx, 1) == 0 {
+        let nx = _nf(cx, ch, 5);
+        if nx != 0 {
+            let s = _ins(cx, pg, 3, 0, 0, 0);
+            _patch(pg, s, 1, s + 1);
+            _emit(cx, pg, ch);
+            let j = _ins(cx, pg, 4, chain, 0, 0);
+            chain = j + 1;
+            let here = _cg(cx, 7);
+            _patch(pg, s, 2, here);
+        } else {
+            _emit(cx, pg, ch);
+        }
+        ch = nx;
+    }
+    let here = _cg(cx, 7);
+    while chain != 0 {
+        let link = _iw(pg, chain - 1, 1);
+        _patch(pg, chain - 1, 1, here);
+        chain = link;
+    }
+}
+
+fn _emit_group(cx: var Bytes, pg: var Bytes, node: Int) {
+    let idx = _nf(cx, node, 1);
+    let child = _nf(cx, node, 4);
+    if idx > 0 {
+        _ins(cx, pg, 5, 2 * idx, 0, 0);
+    }
+    _emit(cx, pg, child);
+    if idx > 0 {
+        _ins(cx, pg, 5, 2 * idx + 1, 0, 0);
+    }
+}
+
+// Sets the two targets of the SPLIT at s: the body (next instruction) is tried first unless the repeat is lazy.
+fn _split_to(pg: var Bytes, s: Int, exit: Int, lazy: Int) {
+    if lazy == 0 {
+        _patch(pg, s, 1, s + 1);
+        _patch(pg, s, 2, exit);
+    } else {
+        _patch(pg, s, 1, exit);
+        _patch(pg, s, 2, s + 1);
+    }
+}
+
+// True when the node can match the empty text (so a loop over it can have an empty iteration).
+fn _nullable(cx: borrow Bytes, node: Int): Bool {
+    let ty = _nf(cx, node, 0);
+    if ty == 3 || ty == 4 {
+        return false;
+    }
+    if ty == 1 {
+        var ch = _nf(cx, node, 4);
+        while ch != 0 {
+            if !_nullable(cx, ch) {
+                return false;
+            }
+            ch = _nf(cx, ch, 5);
+        }
+        return true;
+    }
+    if ty == 2 {
+        var ch = _nf(cx, node, 4);
+        while ch != 0 {
+            if _nullable(cx, ch) {
+                return true;
+            }
+            ch = _nf(cx, ch, 5);
+        }
+        return false;
+    }
+    if ty == 5 || ty == 6 {
+        let inner = _nullable(cx, _nf(cx, node, 4));
+        if ty == 6 {
+            return _nf(cx, node, 1) == 0 || _nf(cx, node, 2) == 1 || inner;
+        }
+        return inner;
+    }
+    true
+}
+
+fn _emit_copies(cx: var Bytes, pg: var Bytes, child: Int, n: Int) {
+    var i = 0;
+    while i < n && _cg(cx, 1) == 0 {
+        _emit(cx, pg, child);
+        i = i + 1;
+    }
+}
+
+// x{mn,} : the copies, then a loop. With mn = 0 the loop test comes first (x*), otherwise it follows the last copy (x+).
+// A body that can match the empty text gets a LOOPBEG/LOOPEND pair: an empty iteration leaves the loop (as in Perl and
+// PCRE2) instead of starting another one at the same position.
+fn _emit_unbounded(cx: var Bytes, pg: var Bytes, child: Int, mn: Int, lazy: Int) {
+    let empty_ok = _nullable(cx, child);
+    var w = 0;
+    var pend = 0;
+    if empty_ok {
+        w = _cg(cx, 23);
+        _cs(cx, 23, w + 1);
+    }
+    if mn == 0 {
+        let l = _cg(cx, 7);
+        let s = _ins(cx, pg, 3, 0, 0, 0);
+        if empty_ok {
+            _ins(cx, pg, 10, w, 0, 0);
+        }
+        _emit(cx, pg, child);
+        if empty_ok {
+            pend = _ins(cx, pg, 11, w, 0, 0);
+        }
+        _ins(cx, pg, 4, l, 0, 0);
+        let here = _cg(cx, 7);
+        _split_to(pg, s, here, lazy);
+        if empty_ok {
+            _patch(pg, pend, 2, here);
+        }
+    } else {
+        _emit_copies(cx, pg, child, mn - 1);
+        let l = _cg(cx, 7);
+        if empty_ok {
+            _ins(cx, pg, 10, w, 0, 0);
+        }
+        _emit(cx, pg, child);
+        if empty_ok {
+            pend = _ins(cx, pg, 11, w, 0, 0);
+        }
+        let s = _ins(cx, pg, 3, 0, 0, 0);
+        if empty_ok {
+            _patch(pg, pend, 2, s + 1);
+        }
+        if lazy == 0 {
+            _patch(pg, s, 1, l);
+            _patch(pg, s, 2, s + 1);
+        } else {
+            _patch(pg, s, 1, s + 1);
+            _patch(pg, s, 2, l);
+        }
+    }
+}
+
+// x{mn,mx} with a bound: mn copies, then mx - mn nested optional copies that all leave to the same end.
+fn _emit_bounded(cx: var Bytes, pg: var Bytes, child: Int, mn: Int, mx: Int, lazy: Int) {
+    _emit_copies(cx, pg, child, mn);
+    var chain = 0;
+    var i = 0;
+    let fld = 2 - lazy;
+    while i < mx - mn && _cg(cx, 1) == 0 {
+        let s = _ins(cx, pg, 3, 0, 0, 0);
+        _patch(pg, s, 3 - fld, s + 1);
+        _patch(pg, s, fld, chain);
+        chain = s + 1;
+        _emit(cx, pg, child);
+        i = i + 1;
+    }
+    let here = _cg(cx, 7);
+    while chain != 0 {
+        let link = _iw(pg, chain - 1, fld);
+        _patch(pg, chain - 1, fld, here);
+        chain = link;
+    }
+}
+
+fn _emit_repeat(cx: var Bytes, pg: var Bytes, node: Int) {
+    let mn = _nf(cx, node, 1);
+    let mxe = _nf(cx, node, 2);
+    let lazy = _nf(cx, node, 3);
+    let child = _nf(cx, node, 4);
+    if mxe == 0 {
+        _emit_unbounded(cx, pg, child, mn, lazy);
+    } else if mxe > 1 {
+        _emit_bounded(cx, pg, child, mn, mxe - 1, lazy);
+    }
+}
+
+fn _emit(cx: var Bytes, pg: var Bytes, node: Int) {
+    let w = _cg(cx, 6) + 1;
+    _cs(cx, 6, w);
+    if w > 400000 {
+        _fail(cx, 3, 0);
+    }
+    if _cg(cx, 1) == 0 {
+        _emit_node(cx, pg, node);
+    }
+}
+
+fn _emit_node(cx: var Bytes, pg: var Bytes, node: Int) {
+    let ty = _nf(cx, node, 0);
+    if ty == 1 {
+        var ch = _nf(cx, node, 4);
+        while ch != 0 && _cg(cx, 1) == 0 {
+            _emit(cx, pg, ch);
+            ch = _nf(cx, ch, 5);
+        }
+    } else if ty == 2 {
+        _emit_alt(cx, pg, node);
+    } else if ty == 3 {
+        _emit_lit(cx, pg, node);
+    } else if ty == 4 {
+        let p = _nf(cx, node, 1);
+        _emit_class(cx, pg, p);
+    } else if ty == 5 {
+        _emit_group(cx, pg, node);
+    } else if ty == 6 {
+        _emit_repeat(cx, pg, node);
+    } else if ty == 7 || ty == 8 {
+        let op = ty - 1 + 6 * _nf(cx, node, 1);
+        _ins(cx, pg, op, 0, 0, 0);
+    } else if ty == 9 || ty == 10 {
+        _ins(cx, pg, ty - 1, 0, 0, 0);
+    }
+}
+
+// ---------- compile ----------
+
+// An error record: three words (0, code, offset). A program starts with its magic word instead.
+fn _rx_errrec(code: Int, off: Int): Bytes {
+    var r = bytes_new(12);
+    _ww(r, 1, code);
+    _ww(r, 2, off);
+    r
+}
+
+fn _rx_is_prog(b: borrow Bytes): Bool {
+    bytes_len(b) >= 36 && _rw(b, 0) == 1381511218 && bytes_len(b) == 16 + 20 * _rw(b, 1)
+}
+
+// The check word of a program with m instructions (lane 469, DECISIONS 117.469): the CRC-32C of the header words 1 to 3 and of every
+// instruction byte but the word it is kept in, operand x of the last instruction (the MATCH, byte 20 * m). The program must be
+// 16 + 20 * m bytes long with m at least 1. rx_compile stores it; rx_valid recomputes it.
+fn _rx_code(prog: borrow Bytes, m: Int): Int {
+    widen(crc32c_update(crc32c(prog, 4, 20 * m - 4), prog, 20 * m + 4, 12))
+}
+
+// Parses, compiles and returns a program, or an error record.
+fn _rx_run(pat: borrow Bytes): Bytes {
+    let n = bytes_len(pat);
+    if n > 4096 {
+        return _rx_errrec(3, 4096);
+    }
+    let vp = text_u8_valid_prefix(pat, 0, n);
+    if vp != n {
+        return _rx_errrec(5, vp);
+    }
+    let nc = 3 * n + 32;
+    var cx = bytes_new(2048 + nc * 24 + 28 * (n + 2) + 64);
+    _cs(cx, 3, 1);
+    _cs(cx, 5, 2048 + nc * 24);
+    _cs(cx, 21, nc);
+    let root = _parse_alt(pat, cx, 0);
+    let at = _cg(cx, 0);
+    if _cg(cx, 1) == 0 && at < n {
+        _fail(cx, 1, at);
+    }
+    if _cg(cx, 1) != 0 {
+        return _rx_errrec(_cg(cx, 1), _cg(cx, 2));
+    }
+    var pg = bytes_with_cap(16 + 20 * 8192 + 64);
+    bytes_push_be(pg, 8, 0);
+    bytes_push_be(pg, 8, 0);
+    _ins(cx, pg, 5, 0, 0, 0);
+    _emit(cx, pg, root);
+    _ins(cx, pg, 5, 1, 0, 0);
+    _ins(cx, pg, 0, 0, 0, 0);
+    if _cg(cx, 1) != 0 {
+        return _rx_errrec(_cg(cx, 1), _cg(cx, 2));
+    }
+    var out = bytes_with_cap(bytes_len(pg));
+    bytes_push_be(out, 4, 1381511218);
+    bytes_push_be(out, 4, _cg(cx, 7));
+    bytes_push_be(out, 4, _cg(cx, 4));
+    bytes_push_be(out, 4, _cg(cx, 23));
+    bytes_push_copy(out, pg, 16, bytes_len(pg) - 16);
+    let code = _rx_code(out, _cg(cx, 7));
+    bytes_put_be(out, 20 * _cg(cx, 7), 4, code);
+    out
+}
+
+// Compiles a pattern to a program. Failure answers an empty Bytes; rx_err and rx_err_offset give the code and the offset.
+// core: id=std.regex.rx_compile cost=On alloc=yes syscalls=0 hot=none tune=one pass; limits of 4096 bytes and 8192 instructions
+fn rx_compile(pat: borrow Bytes): Bytes {
+    let r = _rx_run(pat);
+    if _rx_is_prog(r) {
+        r
+    } else {
+        bytes_new(0)
+    }
+}
+
+// The error code of compiling pat: 0 none, 1 syntax, 2 unsupported feature, 3 too big, 4 nesting too deep, 5 not UTF-8.
+// core: id=std.regex.rx_err cost=On alloc=yes syscalls=0 hot=none tune=compiles again
+fn rx_err(pat: borrow Bytes): Int {
+    let r = _rx_run(pat);
+    if _rx_is_prog(r) {
+        0
+    } else {
+        _rw(r, 1)
+    }
+}
+
+// The pattern offset of the error of compiling pat (0 when there is none).
+// core: id=std.regex.rx_err_offset cost=On alloc=yes syscalls=0 hot=none tune=compiles again
+fn rx_err_offset(pat: borrow Bytes): Int {
+    let r = _rx_run(pat);
+    if _rx_is_prog(r) {
+        0
+    } else {
+        _rw(r, 2)
+    }
+}
+
+// The number of capture groups of a program (group 0, the whole match, not counted); 0 for an empty program.
+// core: id=std.regex.rx_groups cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rx_groups(prog: borrow Bytes): Int {
+    if _rx_is_prog(prog) {
+        _rw(prog, 2)
+    } else {
+        0
+    }
+}
+
+// True when one instruction at byte offset base is well formed for a program of m instructions, g groups and lp loop slots.
+fn _rx_ins_ok(prog: borrow Bytes, base: Int, m: Int, g: Int, lp: Int): Bool {
+    let op = bytes_get_be(prog, base, 4);
+    let x = bytes_get_be(prog, base + 4, 4);
+    let y = bytes_get_be(prog, base + 8, 4);
+    if op > 13 {
+        false
+    } else if op == 1 {
+        x <= 255 && y <= 255
+    } else if op == 3 {
+        x < m && y < m
+    } else if op == 4 {
+        x < m
+    } else if op == 5 {
+        x < 2 * (g + 1)
+    } else if op == 10 {
+        x < lp
+    } else if op == 11 {
+        x < lp && y < m
+    } else {
+        true
+    }
+}
+
+// True exactly when prog is a program rx_compile could have made, as far as the engine reads it (lane 423, D5): the magic and
+// the length rule of the header, 1 to 8192 instructions, at most 16 groups, at most m loop slots, every op at most 13, every
+// SPLIT, JMP and LOOPEND target below m, every SAVE slot below 2 * (groups + 1), every LOOPBEG and LOOPEND slot below the loop
+// slots, every byte range with lo and hi at most 255 (lo above hi is the empty class, `[^\w\W]`, which never matches), and a MATCH as the last instruction. A
+// program that is valid cannot make rx_scratch_new walk outside the program; the run loop checks the same operands again.
+// Lane 469: the header rules are tested first; then, when the recomputed check word equals the one rx_compile stored (one CRC over
+// the program, about a third of the walk), the program is taken as unedited and the walk is skipped; any other program gets the
+// walk, so an edit that leaves the word stale gets the verdict of the rules above. A forger who recomputes the word after an
+// edit is trusted past the header rules and can reach a clean "bytes index out of range" stop (the accesses stay bounds-checked).
+// core: id=std.regex.rx_valid cost=On alloc=no syscalls=0 hot=none tune=one CRC pass over the program, one walk for an edited one
+fn rx_valid(prog: borrow Bytes): Bool {
+    if !_rx_is_prog(prog) {
+        return false;
+    }
+    let m = _rw(prog, 1);
+    let g = _rw(prog, 2);
+    let lp = _rw(prog, 3);
+    if m < 1 || m > 8192 || g > 16 || lp > m || _rw(prog, 4 + 5 * (m - 1)) != 0 {
+        return false;
+    }
+    if _rw(prog, 5 * m) == _rx_code(prog, m) {
+        return true;
+    }
+    var i = 0;
+    var ok = true;
+    while ok && i < m {
+        ok = _rx_ins_ok(prog, 16 + 20 * i, m, g, lp);
+        i = i + 1;
+    }
+    ok
+}
+
+// ---------- scratch ----------
+// Scratch words: 0 magic, 1 instruction count m, 2 group count, 3 next stamp, 4 step counter, 5 matched, 6 stamp in use, 8 loop slots,
+// 7 list being filled, 14 start of the loop slots, 9 words per list entry (a pc and the capture slots), 10 marks, 11 and 12 the two lists, 13 the stack,
+// 15 whether a scan may skip (the pattern cannot match the empty text), 16.. the capture slots of the last match (pos + 1, 0
+// unset), 52..59 the bytes that can start a match, 64.. the working capture slots, 128.. marks, lists, stack, loop slots. Words 50,
+// 51 and 60..62 hold the header of a stream state (lane 424, see the third part); the other free words (63) are unused.
+
+// Makes the matcher state for a program once; a run allocates nothing after that. An empty Bytes for an empty program and for
+// a program rx_valid refuses (lane 423, D5), before any operand is read.
+// core: id=std.regex.rx_scratch_new cost=alloc alloc=yes syscalls=0 hot=none tune=one allocation sized by the program
+fn rx_scratch_new(prog: borrow Bytes): Bytes {
+    if !rx_valid(prog) {
+        return bytes_new(0);
+    }
+    let m = _rw(prog, 1);
+    let g = _rw(prog, 2);
+    let ent = 1 + 2 * (g + 1);
+    let mk = 128;
+    let la = mk + m;
+    let lb = la + 1 + m * ent;
+    let sk = lb + 1 + m * ent;
+    let lw = sk + 2 * (3 * m + 8);
+    var sc = bytes_new((lw + _rw(prog, 3) + 1) * 4);
+    _ww(sc, 14, lw);
+    _ww(sc, 0, 1381183537);
+    _ww(sc, 1, m);
+    _ww(sc, 2, g);
+    _ww(sc, 3, 1);
+    _ww(sc, 8, _rw(prog, 3));
+    _ww(sc, 9, ent);
+    _ww(sc, 10, mk);
+    _ww(sc, 11, la);
+    _ww(sc, 12, lb);
+    _ww(sc, 13, sk);
+    _rx_first_init(prog, sc, sk);
+    sc
+}
+
+// Adds the bytes lo..hi to the first-byte set (words 52..59).
+fn _rx_first_add(sc: var Bytes, lo: Int, hi: Int) {
+    var c = lo;
+    while c <= hi {
+        let w = 52 + (c >> 5);
+        let v = _rw(sc, w) | (1 << (c & 31));
+        _ww(sc, w, v);
+        c = c + 1;
+    }
+}
+
+fn _rx_first_set_bits(prog: borrow Bytes, sc: var Bytes, base: Int) {
+    var c = 0;
+    while c < 128 {
+        if ((bytes_get_be(prog, base + 4 + (c >> 5) * 4, 4) >> (c & 31)) & 1) == 1 {
+            _rx_first_add(sc, c, c);
+        }
+        c = c + 1;
+    }
+}
+
+// The bytes that can start a match: a walk over the instructions reachable from the start without consuming a byte
+// (assertions count as passing, so the set is a superset). Word 15 is 1 when the pattern cannot match the empty text,
+// so a scan may skip every position whose byte is outside the set. The walk marks with 4294967295, a stamp no search uses.
+fn _rx_first_init(prog: borrow Bytes, sc: var Bytes, sk: Int) {
+    let mk = _rw(sc, 10);
+    var usable = 1;
+    _push2(sc, sk, 0, 0, 0);
+    var sp = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let pc = _rw(sc, sk + 2 * sp);
+        if _rw(sc, mk + pc) != 4294967295 {
+            _ww(sc, mk + pc, 4294967295);
+            let base = 16 + pc * 20;
+            let op = bytes_get_be(prog, base, 4);
+            let x = bytes_get_be(prog, base + 4, 4);
+            let y = bytes_get_be(prog, base + 8, 4);
+            if op == 0 {
+                usable = 0;
+            } else if op == 1 {
+                _rx_first_add(sc, x, y);
+            } else if op == 2 {
+                _rx_first_set_bits(prog, sc, base);
+            } else if op == 3 {
+                _push2(sc, sk, sp, y, 0);
+                _push2(sc, sk, sp + 1, x, 0);
+                sp = sp + 2;
+            } else if op == 4 {
+                _push2(sc, sk, sp, x, 0);
+                sp = sp + 1;
+            } else {
+                _push2(sc, sk, sp, pc + 1, 0);
+                sp = sp + 1;
+                if op == 11 {
+                    _push2(sc, sk, sp, y, 0);
+                    sp = sp + 1;
+                }
+            }
+        }
+    }
+    _ww(sc, 15, usable);
+}
+
+// The first position at or after pos whose byte is in the first-byte set, or the text length.
+fn _rx_skip(sc: borrow Bytes, text: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(text);
+    var i = pos;
+    while i < n && ((_rw(sc, 52 + (widen(bytes_get(text, i)) >> 5)) >> (widen(bytes_get(text, i)) & 31)) & 1) == 0 {
+        i = i + 1;
+    }
+    i
+}
+
+fn _rx_sc_ok(sc: borrow Bytes): Bool {
+    bytes_len(sc) >= 512 && _rw(sc, 0) == 1381183537
+}
+
+// ---------- the Pike VM ----------
+
+// The VM reads the text through three values (lane 424): text holds the bytes from the absolute offset off, and tn is the
+// absolute length of the whole text, or a value past 4294967295 while the end is not known (a stream before its last chunk).
+// rx_find passes the whole text: off 0 and tn the length. A position at or past tn is the end; the bytes the VM may read lie
+// in [off, tn) and, for a stream, in the window the feed built (at most 3 bytes before the position and 2 after it).
+fn _isw(text: borrow Bytes, off: Int, tn: Int, i: Int): Bool {
+    if i < 0 || i >= tn {
+        return false;
+    }
+    let c = widen(bytes_get(text, i - off));
+    _is_alnum(c) || c == 95
+}
+
+// True when pos lies inside a well-formed multi-byte scalar (a match never starts there).
+// The scalar that starts at q is decoded from the bytes q to q + 3, so this reads up to 2 bytes after pos.
+fn _rx_mid(text: borrow Bytes, off: Int, tn: Int, pos: Int): Bool {
+    if pos <= 0 || pos >= tn {
+        return false;
+    }
+    let c = widen(bytes_get(text, pos - off));
+    if c < 128 || c > 191 {
+        return false;
+    }
+    var q = pos - 1;
+    while q > 0 && q > pos - 3 && widen(bytes_get(text, q - off)) >= 128 && widen(bytes_get(text, q - off)) <= 191 {
+        q = q - 1;
+    }
+    let nx = text_u8_next(text, q - off);
+    nx >= 0 && nx + off > pos
+}
+
+fn _push2(sc: var Bytes, sk: Int, sp: Int, v0: Int, v1: Int) {
+    _ww(sc, sk + 2 * sp, v0);
+    _ww(sc, sk + 2 * sp + 1, v1);
+}
+
+// Appends the thread for the leaf instruction pc, with the working capture slots, to the list in word 7.
+fn _rx_leaf(sc: var Bytes, pc: Int) {
+    let lb = _rw(sc, 7);
+    let len = _rw(sc, lb);
+    let ent = _rw(sc, 9);
+    let e = lb + 1 + len * ent;
+    _ww(sc, e, pc);
+    var k = 0;
+    while k < ent - 1 {
+        let v = _rw(sc, 64 + k);
+        _ww(sc, e + 1 + k, v);
+        k = k + 1;
+    }
+    _ww(sc, lb, len + 1);
+}
+
+// The multi-line anchors (D3): op 12 passes at offset 0 and right after a line feed that is not the last byte; op 13 passes
+// before a line feed and at the end.
+fn _rx_ml_pass(text: borrow Bytes, off: Int, tn: Int, op: Int, pos: Int): Bool {
+    if op == 12 {
+        pos == 0 || (pos < tn && widen(bytes_get(text, pos - 1 - off)) == 10)
+    } else {
+        pos == tn || widen(bytes_get(text, pos - off)) == 10
+    }
+}
+
+// Pushes the instruction index t when it lies inside the program (a target read from the program bytes is untrusted, lane 423 D5:
+// a value at or above 2147483648 would also be taken for an undo record); returns the new stack depth.
+fn _rx_push_pc(sc: var Bytes, sk: Int, sp: Int, t: Int): Int {
+    if t < _rw(sc, 1) {
+        _push2(sc, sk, sp, t, 0);
+        sp + 1
+    } else {
+        sp
+    }
+}
+
+// allow: too_many_params reason="the VM reads the text through text, off and tn (lane 424): the window of a stream and the whole text of rx_find share this code; bundling them in the scratch would add a word read to every assertion"
+// Follows one instruction of the closure walk at pos and pushes what comes next; returns the new stack depth. An operand that
+// would index outside the program or the scratch drops the thread (lane 423, D5 layer 3: a wrong match, never a stop).
+fn _rx_add_op(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, off: Int, tn: Int, pc: Int, pos: Int, sp0: Int): Int {
+    let base = 16 + pc * 20;
+    let op = bytes_get_be(prog, base, 4);
+    let x = bytes_get_be(prog, base + 4, 4);
+    let sk = _rw(sc, 13);
+    var sp = sp0;
+    if op == 3 {
+        sp = _rx_push_pc(sc, sk, sp, bytes_get_be(prog, base + 8, 4));
+        return _rx_push_pc(sc, sk, sp, x);
+    }
+    if op == 4 {
+        return _rx_push_pc(sc, sk, sp, x);
+    }
+    if (op == 5 && x >= _rw(sc, 9) - 1) || ((op == 10 || op == 11) && x >= _rw(sc, 8)) {
+        return sp;
+    }
+    if op == 5 {
+        let old = _rw(sc, 64 + x);
+        _push2(sc, sk, sp, 2147483648 + 64 + x, old);
+        _push2(sc, sk, sp + 1, pc + 1, 0);
+        _ww(sc, 64 + x, pos + 1);
+        return sp + 2;
+    }
+    if op == 10 {
+        let slot = _rw(sc, 14) + x;
+        let old = _rw(sc, slot);
+        _push2(sc, sk, sp, 2147483648 + slot, old);
+        _push2(sc, sk, sp + 1, pc + 1, 0);
+        _ww(sc, slot, pos + 1);
+        return sp + 2;
+    }
+    if op == 11 {
+        if _rw(sc, _rw(sc, 14) + x) == pos + 1 {
+            return _rx_push_pc(sc, sk, sp, bytes_get_be(prog, base + 8, 4));
+        }
+        _push2(sc, sk, sp, pc + 1, 0);
+        return sp + 1;
+    }
+    var pass = false;
+    if op == 6 {
+        pass = pos == 0;
+    } else if op == 7 {
+        pass = pos == tn;
+    } else if op == 12 || op == 13 {
+        pass = _rx_ml_pass(text, off, tn, op, pos);
+    } else if op == 8 {
+        pass = _isw(text, off, tn, pos - 1) != _isw(text, off, tn, pos);
+    } else if op == 9 {
+        pass = _isw(text, off, tn, pos - 1) == _isw(text, off, tn, pos);
+    } else {
+        _rx_leaf(sc, pc);
+        return sp;
+    }
+    if pass {
+        _push2(sc, sk, sp, pc + 1, 0);
+        sp = sp + 1;
+    }
+    sp
+}
+
+// allow: too_many_params reason="the VM reads the text through text, off and tn (lane 424): the window of a stream and the whole text of rx_find share this code; bundling them in the scratch would add a word read to every assertion"
+// Adds the thread that starts at instruction pc0 at position pos, with the working capture slots, to the list in word 7:
+// follows jumps, splits, saves and assertions with an explicit stack, visiting each instruction once per stamp (word 6). A target
+// at or past the program length is dropped (lane 423, D5 layer 3: an edited program may give a wrong match, never a stop).
+fn _rx_add(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, off: Int, tn: Int, pc0: Int, pos: Int) {
+    let mk = _rw(sc, 10);
+    let sk = _rw(sc, 13);
+    let stamp = _rw(sc, 6);
+    let m = _rw(sc, 1);
+    var steps = _rw(sc, 4);
+    _push2(sc, sk, 0, pc0, 0);
+    var sp = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let e0 = _rw(sc, sk + 2 * sp);
+        let e1 = _rw(sc, sk + 2 * sp + 1);
+        if e0 >= 2147483648 {
+            _ww(sc, e0 - 2147483648, e1);
+        } else if e0 < m && _rw(sc, mk + e0) != stamp {
+            _ww(sc, mk + e0, stamp);
+            steps = steps + 1;
+            _ww(sc, 4, steps);
+            sp = _rx_add_op(prog, sc, text, off, tn, e0, pos, sp);
+        }
+    }
+}
+
+// Loads the capture slots of list entry e into the working slots.
+fn _rx_load(sc: var Bytes, e: Int) {
+    let ent = _rw(sc, 9);
+    var k = 0;
+    while k < ent - 1 {
+        let v = _rw(sc, e + 1 + k);
+        _ww(sc, 64 + k, v);
+        k = k + 1;
+    }
+}
+
+// allow: too_many_params reason="the VM reads the text through text, off and tn (lane 424): the window of a stream and the whole text of rx_find share this code; bundling them in the scratch would add a word read to every assertion"
+// Steps every thread of list cl over the byte at pos into list nl (stamp in word 6). A MATCH thread records the result and
+// drops the lower-priority threads behind it. Returns true when a match was recorded.
+fn _rx_step(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, off: Int, tn: Int, cl: Int, nl: Int, pos: Int): Bool {
+    let n = _rw(sc, cl);
+    let ent = _rw(sc, 9);
+    let c = if pos < tn { widen(bytes_get(text, pos - off)) } else { -1 };
+    _ww(sc, nl, 0);
+    _ww(sc, 7, nl);
+    var i = 0;
+    while i < n {
+        let e = cl + 1 + i * ent;
+        let pc = _rw(sc, e);
+        let base = 16 + pc * 20;
+        let op = bytes_get_be(prog, base, 4);
+        let steps = _rw(sc, 4) + 1;
+        _ww(sc, 4, steps);
+        if op == 0 {
+            _rx_copy_result(sc, e);
+            return true;
+        }
+        var hit = false;
+        if op == 1 && c >= 0 {
+            hit = c >= bytes_get_be(prog, base + 4, 4) && c <= bytes_get_be(prog, base + 8, 4);
+        } else if op == 2 && c >= 0 && c < 128 {
+            let w = bytes_get_be(prog, base + 4 + (c >> 5) * 4, 4);
+            hit = ((w >> (c & 31)) & 1) == 1;
+        }
+        if hit {
+            _rx_load(sc, e);
+            _rx_add(prog, sc, text, off, tn, pc + 1, pos + 1);
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn _rx_copy_result(sc: var Bytes, e: Int) {
+    let ent = _rw(sc, 9);
+    var k = 0;
+    while k < ent - 1 {
+        let v = _rw(sc, e + 1 + k);
+        _ww(sc, 16 + k, v);
+        k = k + 1;
+    }
+    _ww(sc, 5, 1);
+}
+
+fn _rx_clear_work(sc: var Bytes) {
+    let ent = _rw(sc, 9);
+    var k = 0;
+    while k < ent - 1 {
+        _ww(sc, 64 + k, 0);
+        k = k + 1;
+    }
+}
+
+// The scan: at each position from `from` a new thread is added with the lowest priority (until a match was found), then
+// the list is stepped over the byte there.
+fn _rx_search(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, from: Int) {
+    let n = bytes_len(text);
+    var stamp = _rw(sc, 3);
+    var cl = _rw(sc, 11);
+    var nl = _rw(sc, 12);
+    _ww(sc, cl, 0);
+    var pos = from;
+    var go = true;
+    let skip = _rw(sc, 15) == 1;
+    while go {
+        if skip && _rw(sc, 5) == 0 && _rw(sc, cl) == 0 {
+            // A jump needs a fresh stamp: the marks of the failed closures at the old position carry the current one.
+            let np = _rx_skip(sc, text, pos);
+            if np != pos {
+                stamp = stamp + 1;
+                pos = np;
+            }
+        }
+        if skip && pos >= n && _rw(sc, cl) == 0 {
+            go = false;
+        } else {
+            _ww(sc, 6, stamp);
+            _rx_scan_step(prog, sc, text, 0, n, cl, nl, pos);
+            let t = cl;
+            cl = nl;
+            nl = t;
+            stamp = stamp + 1;
+            if pos >= n {
+                go = false;
+            } else {
+                pos = pos + 1;
+                if _rw(sc, 5) == 1 && _rw(sc, cl) == 0 {
+                    go = false;
+                }
+            }
+        }
+    }
+    _ww(sc, 3, stamp + 2);
+}
+
+// allow: too_many_params reason="the VM reads the text through text, off and tn (lane 424): the window of a stream and the whole text of rx_find share this code; bundling them in the scratch would add a word read to every assertion"
+// One position of the scan: seed, then step.
+fn _rx_scan_step(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, off: Int, tn: Int, cl: Int, nl: Int, pos: Int) {
+    let stamp = _rw(sc, 6);
+    _ww(sc, 7, cl);
+    if _rw(sc, 5) == 0 && !_rx_mid(text, off, tn, pos) {
+        _rx_clear_work(sc);
+        _rx_add(prog, sc, text, off, tn, 0, pos);
+    }
+    _ww(sc, 6, stamp + 1);
+    _rx_step(prog, sc, text, off, tn, cl, nl, pos);
+}
+
+fn _rx_ok(prog: borrow Bytes, sc: borrow Bytes): Bool {
+    _rx_is_prog(prog) && _rx_sc_ok(sc) && _rw(sc, 1) == _rw(prog, 1) && _rw(sc, 2) == _rw(prog, 2) && _rw(sc, 8) == _rw(prog, 3)
+}
+
+// Finds the leftmost-first match that starts at or after `from`: its start offset, or -1 (no match, an out-of-range `from`,
+// a program that is empty, a scratch made for another program, or a stream state of rx_stream_new, which it leaves unchanged). The last match is read with rx_end and rx_group_*.
+// core: id=std.regex.rx_find cost=On alloc=no syscalls=0 hot=none tune=pattern size times text size; first-byte skip is a lever (not started)
+fn rx_find(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, from: Int): Int {
+    if _rx_is_stream(sc) {
+        return -1;
+    }
+    if _rx_sc_ok(sc) {
+        _ww(sc, 5, 0);
+        _ww(sc, 4, 0);
+    }
+    if !_rx_ok(prog, sc) {
+        return -1;
+    }
+    let n = bytes_len(text);
+    if from < 0 || from > n {
+        return -1;
+    }
+    if _rw(sc, 3) + 2 * n + 8 > 4294967000 {
+        var i = 0;
+        let mk = _rw(sc, 10);
+        while i < _rw(sc, 1) {
+            _ww(sc, mk + i, 0);
+            i = i + 1;
+        }
+        _ww(sc, 3, 1);
+    }
+    _rx_search(prog, sc, text, from);
+    if _rw(sc, 5) == 1 {
+        _rw(sc, 16) - 1
+    } else {
+        -1
+    }
+}
+
+// The end offset of the last match, or -1 when the last rx_find found none.
+// core: id=std.regex.rx_end cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rx_end(sc: borrow Bytes): Int {
+    if _rx_sc_ok(sc) && _rw(sc, 5) == 1 {
+        _rw(sc, 17) - 1
+    } else {
+        -1
+    }
+}
+
+// The start offset of capture group g of the last match (0 is the whole match); -1 for a group that did not take part.
+// core: id=std.regex.rx_group_start cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rx_group_start(sc: borrow Bytes, g: Int): Int {
+    if _rx_sc_ok(sc) && _rw(sc, 5) == 1 && g >= 0 && g <= _rw(sc, 2) {
+        _rw(sc, 16 + 2 * g) - 1
+    } else {
+        -1
+    }
+}
+
+// The end offset of capture group g of the last match; -1 for a group that did not take part.
+// core: id=std.regex.rx_group_end cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rx_group_end(sc: borrow Bytes, g: Int): Int {
+    if _rx_sc_ok(sc) && _rw(sc, 5) == 1 && g >= 0 && g <= _rw(sc, 2) {
+        _rw(sc, 17 + 2 * g) - 1
+    } else {
+        -1
+    }
+}
+
+// True when the text holds a match (rx_find from 0).
+// core: id=std.regex.rx_is_match cost=On alloc=no syscalls=0 hot=none tune=none
+fn rx_is_match(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes): Bool {
+    rx_find(prog, sc, text, 0) >= 0
+}
+
+// The instruction-visit counter of the last rx_find: at most 4 times the program length times (n + 1) for n bytes searched.
+// core: id=std.regex.rx_steps cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rx_steps(sc: borrow Bytes): Int {
+    if _rx_sc_ok(sc) {
+        _rw(sc, 4)
+    } else {
+        0
+    }
+}
+
+// ---------- second part: all matches and replacement ----------
+
+// The offset where the search after the match [s, e) continues: e, or one scalar past an empty match (one byte when the
+// scalar there is not well-formed, or the text ends).
+fn _rx_after(text: borrow Bytes, s: Int, e: Int): Int {
+    if e > s {
+        e
+    } else {
+        let nx = text_u8_next(text, s);
+        if nx < 0 {
+            s + 1
+        } else {
+            nx
+        }
+    }
+}
+
+// Appends the start and end of every non-overlapping match at or after `from` to out (a vi_ vector made with vi_new; it
+// stops when out is full). An empty match is followed by an advance of one scalar. Answers the number of matches stored.
+// Lane 423 (D4): an out of odd length is a misuse (the pairs are start and end): the answer is -1 and nothing is stored. On every
+// exit the scratch holds no match, so rx_end and rx_group_start answer -1 afterwards and a match that was found and did not
+// fit in out cannot be read. If a crafted or edited program matches without a valid end (e < s or past the text), the loop stops cleanly.
+// core: id=std.regex.rx_find_all cost=On alloc=no syscalls=0 hot=none tune=repeats rx_find from the end of the last match
+fn rx_find_all(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, from: Int, out: var Bytes): Int {
+    if vi_len(out) % 2 != 0 {
+        _rx_forget(sc);
+        return -1;
+    }
+    let n = bytes_len(text);
+    var pos = from;
+    var count = 0;
+    var go = true;
+    while go && pos >= 0 && pos <= n {
+        let s = rx_find(prog, sc, text, pos);
+        let e = if s < 0 || s > n { -1 } else { rx_end(sc) };
+        if s < 0 || s > n || e < s || e > n || vi_capacity(out) - vi_len(out) < 2 {
+            go = false;
+        } else {
+            vi_push(out, s);
+            vi_push(out, e);
+            count = count + 1;
+            let next_pos = _rx_after(text, s, e);
+            if next_pos <= pos {
+                go = false;
+            } else {
+                pos = next_pos;
+            }
+        }
+    }
+    _rx_forget(sc);
+    count
+}
+
+// Marks the scratch as holding no match (the matched flag, word 5); nothing for an empty or foreign scratch.
+fn _rx_forget(sc: var Bytes) {
+    if _rx_sc_ok(sc) && !_rx_is_stream(sc) {
+        _ww(sc, 5, 0);
+    }
+}
+
+// Appends the expansion of repl for the last match: `$1` to `$9` is the text of that group (empty when it did not take
+// part or does not exist), `$$` is a dollar sign, any other `$` is kept.
+fn _rx_expand(sc: borrow Bytes, text: borrow Bytes, repl: borrow Bytes, w: var Bytes) {
+    let n = bytes_len(repl);
+    let tn = bytes_len(text);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(repl, i));
+        let d = if i + 1 < n { widen(bytes_get(repl, i + 1)) } else { -1 };
+        if c == 36 && d >= 49 && d <= 57 {
+            let gs = rx_group_start(sc, d - 48);
+            let ge = rx_group_end(sc, d - 48);
+            if gs >= 0 && ge >= gs && ge <= tn {
+                bytes_push_copy(w, text, gs, ge - gs);
+            }
+            i = i + 2;
+        } else if c == 36 && d == 36 {
+            bytes_push_be(w, 1, 36);
+            i = i + 2;
+        } else {
+            bytes_push_be(w, 1, c);
+            i = i + 1;
+        }
+    }
+}
+
+// The text with every match replaced by repl (see _rx_expand for `$1` and `$$`); the text itself when there is no match.
+// If a crafted or edited program matches without a valid end (e < s or past the text), it stops cleanly without trapping.
+// core: id=std.regex.rx_replace_all cost=On alloc=yes syscalls=0 hot=none tune=one growable output
+fn rx_replace_all(prog: borrow Bytes, sc: var Bytes, text: borrow Bytes, repl: borrow Bytes): Bytes {
+    let n = bytes_len(text);
+    var w = bytes_with_cap(n + 16);
+    var last = 0;
+    var pos = 0;
+    var go = true;
+    while go && pos <= n {
+        let s = rx_find(prog, sc, text, pos);
+        let e = if s < 0 || s > n { -1 } else { rx_end(sc) };
+        if s < 0 || s > n || e < s || e > n {
+            go = false;
+        } else {
+            if s >= last {
+                bytes_push_copy(w, text, last, s - last);
+                _rx_expand(sc, text, repl, w);
+                last = e;
+            }
+            let next_pos = _rx_after(text, s, e);
+            if next_pos <= pos {
+                go = false;
+            } else {
+                pos = next_pos;
+            }
+        }
+    }
+    if last < n {
+        bytes_push_copy(w, text, last, n - last);
+    }
+    w
+}
+
+// ---------- third part: a match over chunks (lane 424, B-1100) ----------
+// A stream state is a scratch (rx_scratch_new) with a header in the words the scratch leaves free: 50 the stream magic, 51 K the
+// bytes fed so far, 60 the decision (low 4 bits: 0 open, 1 a match is decided, 2 no match, 3 misuse) with 16 * the carried bytes
+// and 256 * the bytes not stepped yet, 61 and 62 the carried bytes (byte offsets 244 to 251; the carried byte j is the byte at
+// K - carried + j). The VM steps the position p once the bytes p - 3 to p + 2 are known (or the text ended): the closure at
+// p + 1 evaluates `$` and `\b` there, and a position inside a scalar needs up to two bytes after p. The bytes between p - 3 and the
+// end of the chunk are the carry; it is at most 5 bytes, so the state never grows with the text. The positions are absolute and
+// the VM code is the one rx_find runs: a position is stepped over the chunk itself when its window lies in the chunk, and over an
+// 8-byte window copied from the carry and the chunk when it does not.
+
+fn _rx_is_stream(sc: borrow Bytes): Bool {
+    _rx_sc_ok(sc) && _rw(sc, 50) == 1381193556
+}
+
+// A matcher state for chunks: the scratch of the program with the stream header. An empty Bytes for an empty program and for a
+// program rx_valid refuses, like rx_scratch_new. Its size is the size of the scratch, whatever the length of the text.
+// core: id=std.regex.rx_stream_new cost=alloc alloc=yes syscalls=0 hot=none tune=one allocation sized by the program
+fn rx_stream_new(prog: borrow Bytes): Bytes {
+    var st = rx_scratch_new(prog);
+    if bytes_len(st) > 0 {
+        _ww(st, 50, 1381193556);
+    }
+    st
+}
+
+// The byte at the absolute offset i of the stream: from the chunk, from the carry, or 0 when the stream has no such byte.
+fn _rx_sb(st: borrow Bytes, chunk: borrow Bytes, k0: Int, cn: Int, kt: Int, i: Int): Int {
+    if i < 0 || i >= kt {
+        0
+    } else if i >= k0 {
+        widen(bytes_get(chunk, i - k0))
+    } else if i >= k0 - cn {
+        widen(bytes_get(st, 244 + i - (k0 - cn)))
+    } else {
+        0
+    }
+}
+
+// allow: too_many_params reason="the window is made from the carry in st and the chunk: the stream position k0 cn kt and p are the state of one feed"
+// Copies the bytes p - 3 to p + 2 (6 bytes, 0 where the stream has none) into win; answers the offset of win[0].
+fn _rx_win(win: var Bytes, st: borrow Bytes, chunk: borrow Bytes, k0: Int, cn: Int, kt: Int, p: Int): Int {
+    let lo = if p > 3 { p - 3 } else { 0 };
+    var j = 0;
+    while j < 6 {
+        bytes_put_be(win, j, 1, _rx_sb(st, chunk, k0, cn, kt, lo + j));
+        j = j + 1;
+    }
+    lo
+}
+
+// allow: too_many_params reason="the stream position k0 cn kt and p, the chunk and last are the state of one feed"
+// True when position p can be stepped: the end is known (last), or the byte p + 1 is, and the byte p + 2 as well when the byte at
+// p could continue a scalar and a seed may start at p (the check for a position inside a scalar reads two bytes ahead).
+fn _rx_can(st: borrow Bytes, chunk: borrow Bytes, k0: Int, cn: Int, kt: Int, last: Bool, p: Int): Bool {
+    if last {
+        return p <= kt;
+    }
+    if kt < p + 2 {
+        return false;
+    }
+    if kt >= p + 3 {
+        return true;
+    }
+    let c = _rx_sb(st, chunk, k0, cn, kt, p);
+    _rw(st, 5) == 1 || c < 128 || c > 191
+}
+
+// Before the stamp counter of the marks passes the 4-byte limit: clears the marks and gives the threads of the current list the
+// stamp 1, so the seed of the position about to be stepped does not add them twice.
+fn _rx_restamp(st: var Bytes) {
+    let mk = _rw(st, 10);
+    let m = _rw(st, 1);
+    var i = 0;
+    while i < m {
+        _ww(st, mk + i, 0);
+        i = i + 1;
+    }
+    let cl = _rw(st, 11);
+    let n = _rw(st, cl);
+    let ent = _rw(st, 9);
+    var j = 0;
+    while j < n {
+        let pc = _rw(st, cl + 1 + j * ent);
+        if pc < m {
+            _ww(st, mk + pc, 1);
+        }
+        j = j + 1;
+    }
+    _ww(st, 3, 1);
+}
+
+// One position of the scan for a stream: the same seed and step as rx_find, then the two lists swap.
+fn _rx_stream_pos(prog: borrow Bytes, st: var Bytes, text: borrow Bytes, off: Int, tn: Int, p: Int) {
+    let stamp = _rw(st, 3);
+    let cl = _rw(st, 11);
+    let nl = _rw(st, 12);
+    _ww(st, 6, stamp);
+    _rx_scan_step(prog, st, text, off, tn, cl, nl, p);
+    _ww(st, 11, nl);
+    _ww(st, 12, cl);
+    _ww(st, 3, stamp + 1);
+}
+
+// Keeps the bytes from p - 3 (at most the 3 before p, none before the start) to the end of the stream in the header.
+fn _rx_keep(st: var Bytes, chunk: borrow Bytes, k0: Int, cn: Int, kt: Int, p: Int) {
+    let keep = if p > 3 { 3 } else { p };
+    let ncn = keep + (kt - p);
+    let first = kt - ncn;
+    let v0 = if ncn > 0 { _rx_sb(st, chunk, k0, cn, kt, first) } else { 0 };
+    let v1 = if ncn > 1 { _rx_sb(st, chunk, k0, cn, kt, first + 1) } else { 0 };
+    let v2 = if ncn > 2 { _rx_sb(st, chunk, k0, cn, kt, first + 2) } else { 0 };
+    let v3 = if ncn > 3 { _rx_sb(st, chunk, k0, cn, kt, first + 3) } else { 0 };
+    let v4 = if ncn > 4 { _rx_sb(st, chunk, k0, cn, kt, first + 4) } else { 0 };
+    _ww(st, 61, v0 * 16777216 + v1 * 65536 + v2 * 256 + v3);
+    _ww(st, 62, v4 * 16777216);
+    _ww(st, 51, kt);
+    _ww(st, 60, 16 * ncn + 256 * (kt - p));
+}
+
+// The checks of a feed: -2 for misuse (the state is marked), 1 or -1 for a state that is decided already, 2 to go on.
+fn _rx_feed_gate(prog: borrow Bytes, st: var Bytes, chunk: borrow Bytes): Int {
+    if !_rx_ok(prog, st) || !_rx_is_stream(st) {
+        return -2;
+    }
+    let dec = _rw(st, 60) & 15;
+    if dec == 1 {
+        return 1;
+    }
+    if dec == 2 {
+        return -1;
+    }
+    if dec == 3 {
+        return -2;
+    }
+    if _rw(st, 51) + bytes_len(chunk) > 4294967294 {
+        _ww(st, 60, 3);
+        return -2;
+    }
+    2
+}
+
+// Feeds a chunk (any length, also empty) to the stream state st made by rx_stream_new for prog; last is true on the final chunk.
+// Answers 0: no decision yet (more input could change the answer); 1: a match is decided and final, the one rx_find gives on the
+// text made of all the chunks (read it with rx_end, rx_group_start and rx_group_end, absolute offsets from the first byte of the
+// first chunk; before the 1 they hold at most a candidate that later input can replace); -1: no match, only once last was fed;
+// -2: misuse (an empty or invalid program, a state that is not a stream state or was made for another program, a stream longer
+// than 4294967294 bytes, a feed after a -2). After a 1 or a -1 every call answers the same and changes nothing; a call with last
+// true always decides. A position is stepped when the bytes up to two after it are known, so a decision can come two bytes
+// after the match; the chunk itself is read in place and only an 8-byte window is allocated.
+// core: id=std.regex.rx_stream_feed cost=On alloc=yes syscalls=0 hot=none tune=pattern size times chunk size; one 8-byte window per call
+fn rx_stream_feed(prog: borrow Bytes, st: var Bytes, chunk: borrow Bytes, last: Bool): Int {
+    let gate = _rx_feed_gate(prog, st, chunk);
+    if gate != 2 {
+        return gate;
+    }
+    let k0 = _rw(st, 51);
+    let kt = k0 + bytes_len(chunk);
+    let cn0 = (_rw(st, 60) >> 4) & 15;
+    let u0 = (_rw(st, 60) >> 8) & 15;
+    let cn = if cn0 > 5 || cn0 > k0 { 0 } else { cn0 };
+    let u = if u0 > 2 || u0 > k0 { 0 } else { u0 };
+    let tn = if last { kt } else { 4294967296 };
+    var win = bytes_new(8);
+    var p = k0 - u;
+    var decided = 0;
+    var go = true;
+    while go {
+        if !_rx_can(st, chunk, k0, cn, kt, last, p) {
+            go = false;
+        } else {
+            if _rw(st, 3) > 4294967000 {
+                _rx_restamp(st);
+            }
+            if p >= k0 + 3 && p + 3 <= kt {
+                _rx_stream_pos(prog, st, chunk, k0, tn, p);
+            } else {
+                let off = _rx_win(win, st, chunk, k0, cn, kt, p);
+                _rx_stream_pos(prog, st, win, off, tn, p);
+            }
+            if p >= tn {
+                decided = if _rw(st, 5) == 1 { 1 } else { 2 };
+                go = false;
+            } else {
+                p = p + 1;
+                if _rw(st, 5) == 1 && _rw(st, _rw(st, 11)) == 0 {
+                    decided = 1;
+                    go = false;
+                }
+            }
+        }
+    }
+    if decided == 0 {
+        _rx_keep(st, chunk, k0, cn, kt, p);
+        0
+    } else {
+        _ww(st, 60, decided);
+        if decided == 1 { 1 } else { -1 }
+    }
+}

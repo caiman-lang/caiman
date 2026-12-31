@@ -1,0 +1,910 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reference Service 1 (DECISIONS 66.2, P-dev):
+// Multi-tenant payment/order JSON validation, deterministic merchant/country enrichment,
+// active + shadow policy rules evaluation (std/rules), and canonical JSON decision emission
+// across a 4-stage bounded-channel riverflow pipeline (ingest -> validate_enrich -> evaluate_rules -> sink).
+
+import std.data;
+import std.io;
+import std.json;
+import std.jsondecode;
+import std.stream;
+import std.rules;
+
+// ---------- Domain Types & Traits ----------
+
+enum Currency { Usd, Eur, Gbp }
+impl Eq for Currency {}
+
+enum RiskTier { Standard, Elevated, HighRisk }
+impl Eq for RiskTier {}
+
+enum Verdict { Approve, Review, Block, Reject }
+impl Eq for Verdict {}
+
+enum OrderErr {
+    Syntax(Int),
+    BadType(Int),
+    Missing(Int),
+    Duplicate(Int),
+    Range(Int),
+    UnknownKey(Int),
+    Limit(Int),
+    BadSchema,
+    BadCurrency,
+    BadCountry,
+    UnknownMerchant(Int),
+    BadRules(Int),
+}
+impl Error for OrderErr { code: "E_ORDER", retryable: false, personal: false }
+impl Eq for OrderErr {}
+
+// Composite multi-tenant key for std/data hk_* hash map lookup.
+struct MerchantKey { tenant_id: Int, merchant_id: Int }
+impl Eq for MerchantKey {}
+
+impl Hash for MerchantKey {
+    fn hash(borrow self): Int {
+        hash_mix(hash_mix(17, self.tenant_id), self.merchant_id)
+    }
+}
+
+impl Encode for MerchantKey {
+    fn encode(borrow self, w: var Bytes) {
+        bytes_push_be(w, 8, self.tenant_id);
+        bytes_push_be(w, 8, self.merchant_id);
+    }
+}
+
+struct DecodedOrder {
+    tenant_id: Int,
+    account_id: Int,
+    currency: Currency,
+    minor_units: Int,
+    country_code: Int,
+    merchant_id: Int,
+    tag_count: Int,
+    tag_weight: Int,
+    wcount: Int,
+    wsum: Int,
+}
+impl Eq for DecodedOrder {}
+
+struct EnrichedOrder {
+    tenant_id: Int,
+    account_id: Int,
+    currency: Currency,
+    usd_minor: Int,
+    country_code: Int,
+    country_surcharge: Int,
+    merchant_id: Int,
+    tier: RiskTier,
+    prior_count: Int,
+    prior_sum: Int,
+    wcount: Int,
+    effective_wsum: Int,
+    since_ms: Int,
+}
+impl Eq for EnrichedOrder {}
+
+struct RuleDecision {
+    verdict: Verdict,
+    active_score: Int,
+    active_mask: Int,
+    active_alert: Bool,
+    active_ovf: Int,
+    shadow_score: Int,
+    shadow_mask: Int,
+    shadow_alert: Bool,
+    shadow_diff: Bool,
+}
+impl Eq for RuleDecision {}
+
+enum ValidateMsg {
+    Valid(Int, EnrichedOrder),
+    Rejected(Int, Int, Int),
+    EndOfStream,
+}
+
+enum DecisionMsg {
+    Evaluated(Int, EnrichedOrder, RuleDecision, Int),
+    Invalid(Int, Int, Int),
+    Done(Int),
+}
+
+struct PipelineSummary {
+    total: Int,
+    approved: Int,
+    reviewed: Int,
+    blocked: Int,
+    rejected: Int,
+    shadow_diffs: Int,
+    output_bytes: Int,
+    output_crc: Int,
+    all_valid_json: Bool,
+}
+impl Eq for PipelineSummary {}
+
+// ---------- Pure Helpers & Codecs ----------
+
+fn currency_parse(s: Str): Result[OrderErr, Currency] {
+    if s == "USD" {
+        Ok(Currency::Usd)
+    } else if s == "EUR" {
+        Ok(Currency::Eur)
+    } else if s == "GBP" {
+        Ok(Currency::Gbp)
+    } else {
+        Err(OrderErr::BadCurrency)
+    }
+}
+
+fn currency_fx_bps(c: Currency): Int {
+    match c {
+        Currency::Usd => 10000,
+        Currency::Eur => 10800,
+        Currency::Gbp => 12700,
+    }
+}
+
+fn currency_code_str(c: Currency): Str {
+    match c {
+        Currency::Usd => "USD",
+        Currency::Eur => "EUR",
+        Currency::Gbp => "GBP",
+    }
+}
+
+fn tier_from_code(code: Int): RiskTier {
+    if code == 2 {
+        RiskTier::HighRisk
+    } else if code == 1 {
+        RiskTier::Elevated
+    } else {
+        RiskTier::Standard
+    }
+}
+
+fn tier_bonus_score(t: RiskTier): Int {
+    match t {
+        RiskTier::Standard => 0,
+        RiskTier::Elevated => 20,
+        RiskTier::HighRisk => 45,
+    }
+}
+
+fn tier_name(t: RiskTier): Str {
+    match t {
+        RiskTier::Standard => "STANDARD",
+        RiskTier::Elevated => "ELEVATED",
+        RiskTier::HighRisk => "HIGH_RISK",
+    }
+}
+
+fn verdict_name(v: Verdict): Str {
+    match v {
+        Verdict::Approve => "APPROVE",
+        Verdict::Review => "REVIEW",
+        Verdict::Block => "BLOCK",
+        Verdict::Reject => "REJECT",
+    }
+}
+
+fn pack_country(s: Str): Result[OrderErr, Int] {
+    let b = bytes_from_str(s);
+    if bytes_len(b) != 2 {
+        return Err(OrderErr::BadCountry);
+    }
+    let c0 = widen(bytes_get(b, 0));
+    let c1 = widen(bytes_get(b, 1));
+    if c0 < 65 || c0 > 90 || c1 < 65 || c1 > 90 {
+        return Err(OrderErr::BadCountry);
+    }
+    Ok(c0 * 256 + c1)
+}
+
+fn country_bytes(code: Int): Bytes {
+    var b = bytes_with_cap(2);
+    bytes_push_be(b, 1, (code >> 8) & 255);
+    bytes_push_be(b, 1, code & 255);
+    b
+}
+
+fn jd_code_to_err(code: Int, off: Int): OrderErr {
+    if code == 1 {
+        OrderErr::Syntax(off)
+    } else if code == 2 {
+        OrderErr::BadType(off)
+    } else if code == 3 {
+        OrderErr::Missing(off)
+    } else if code == 4 {
+        OrderErr::Duplicate(off)
+    } else if code == 5 {
+        OrderErr::Range(off)
+    } else if code == 6 {
+        OrderErr::UnknownKey(off)
+    } else if code == 7 {
+        OrderErr::Limit(off)
+    } else {
+        OrderErr::BadSchema
+    }
+}
+
+fn err_kind_name(code: Int): Str {
+    if code == 1 {
+        "syntax"
+    } else if code == 2 {
+        "type"
+    } else if code == 3 {
+        "missing"
+    } else if code == 4 {
+        "duplicate"
+    } else if code == 5 {
+        "range"
+    } else if code == 6 {
+        "unknown_key"
+    } else if code == 7 {
+        "limit"
+    } else if code == 11 {
+        "bad_currency"
+    } else if code == 12 {
+        "bad_country"
+    } else if code == 13 {
+        "unknown_merchant"
+    } else {
+        "schema"
+    }
+}
+
+fn order_err_code(e: OrderErr): Int {
+    match e {
+        OrderErr::Syntax(_) => 1,
+        OrderErr::BadType(_) => 2,
+        OrderErr::Missing(_) => 3,
+        OrderErr::Duplicate(_) => 4,
+        OrderErr::Range(_) => 5,
+        OrderErr::UnknownKey(_) => 6,
+        OrderErr::Limit(_) => 7,
+        OrderErr::BadSchema => 8,
+        OrderErr::BadCurrency => 11,
+        OrderErr::BadCountry => 12,
+        OrderErr::UnknownMerchant(_) => 13,
+        OrderErr::BadRules(_) => 14,
+    }
+}
+
+fn order_err_offset(e: OrderErr): Int {
+    match e {
+        OrderErr::Syntax(o) => o,
+        OrderErr::BadType(o) => o,
+        OrderErr::Missing(o) => o,
+        OrderErr::Duplicate(o) => o,
+        OrderErr::Range(o) => o,
+        OrderErr::UnknownKey(o) => o,
+        OrderErr::Limit(o) => o,
+        _ => 0,
+    }
+}
+
+// ---------- Schema & Strict JSON Decode (std/jsondecode) ----------
+
+fn build_order_schema(): Bytes {
+    var sc = jd_schema(10);
+    let f0 = jd_add_int_range(sc, -1, "tenant_id", 0, 1, 999999);
+    let f1 = jd_add_int_range(sc, -1, "account_id", 0, 1000, 999999999);
+    let f2 = jd_add_str(sc, -1, "currency", 0, 3);
+    let f3 = jd_add_int_range(sc, -1, "minor_units", 0, 1, 500000000);
+    let f4 = jd_add_str(sc, -1, "country", 0, 2);
+    let f5 = jd_add_int_range(sc, -1, "merchant_id", 0, 1, 999999);
+    let f6 = jd_add_ints(sc, -1, "tags", 0, 8);
+    let f7 = jd_add_obj(sc, -1, "telemetry", 0);
+    let f8 = jd_add_int_range(sc, f7, "wcount", 0, 0, 1000000);
+    let f9 = jd_add_int_range(sc, f7, "wsum", 0, 0, 100000000000);
+    if f0 != 0 || f1 != 1 || f2 != 2 || f3 != 3 || f4 != 4 || f5 != 5 || f6 != 6 || f8 != 8 || f9 != 9 {
+        return bytes_new(0);
+    }
+    sc
+}
+
+// Strict decode (flags = 1 rejects any undeclared JSON key with UnknownKey code 6).
+fn decode_order_strict(sc: borrow Bytes, raw: borrow Bytes): Result[OrderErr, DecodedOrder] {
+    let slots = jd_decode(sc, raw, 1);
+    if !jd_ok(slots) {
+        return Err(jd_code_to_err(jd_err(slots), jd_err_offset(slots)));
+    }
+    let curr = currency_parse(jd_get_str(slots, 2))?;
+    let ccode = pack_country(jd_get_str(slots, 4))?;
+    let nt = jd_arr_len(slots, 6);
+    var tw = 0;
+    var i = 0;
+    while i < nt {
+        let tag = jd_arr_int(slots, 6, i);
+        if tag > 0 {
+            tw = se_sat_add(tw, tag);
+        }
+        i = i + 1;
+    }
+    Ok(DecodedOrder {
+        tenant_id: jd_get_int(slots, 0),
+        account_id: jd_get_int(slots, 1),
+        currency: curr,
+        minor_units: jd_get_int(slots, 3),
+        country_code: ccode,
+        merchant_id: jd_get_int(slots, 5),
+        tag_count: nt,
+        tag_weight: tw,
+        wcount: jd_get_int(slots, 8),
+        wsum: jd_get_int(slots, 9),
+    })
+}
+
+// ---------- Merchant & Country Reference Catalogs (std/data hk_ & mi_) ----------
+
+// Packs merchant profile into 62-bit Int: tier (0..2), prior_count (0..1023), prior_avg_cents (0..10000000).
+fn pack_merchant_profile(tier_code: Int, prior_count: Int, prior_avg: Int): Int {
+    tier_code * 1073741824 + prior_count * 1048576 + prior_avg
+}
+
+fn build_merchant_catalog(): Bytes {
+    var cat = hk_new(16, 16);
+    let ok1 = hk_put(cat, MerchantKey { tenant_id: 10, merchant_id: 101 }, pack_merchant_profile(0, 12, 15000));
+    let ok2 = hk_put(cat, MerchantKey { tenant_id: 10, merchant_id: 202 }, pack_merchant_profile(1, 8, 18000));
+    let ok3 = hk_put(cat, MerchantKey { tenant_id: 10, merchant_id: 909 }, pack_merchant_profile(2, 6, 12000));
+    let ok4 = hk_put(cat, MerchantKey { tenant_id: 20, merchant_id: 301 }, pack_merchant_profile(0, 20, 25000));
+    let ok5 = hk_put(cat, MerchantKey { tenant_id: 20, merchant_id: 404 }, pack_merchant_profile(2, 5, 10000));
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+        return bytes_new(0);
+    }
+    cat
+}
+
+fn build_country_risk_map(): Bytes {
+    var m = mi_new(16);
+    // Packed 2-byte ASCII keys: US=21843, DE=17477, GB=18242, FR=17994, NG=20039, BR=16978
+    let ok1 = mi_put(m, 21843, 0);
+    let ok2 = mi_put(m, 17477, 0);
+    let ok3 = mi_put(m, 18242, 0);
+    let ok4 = mi_put(m, 17994, 5);
+    let ok5 = mi_put(m, 16978, 15);
+    let ok6 = mi_put(m, 20039, 30);
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+        return bytes_new(0);
+    }
+    m
+}
+
+fn enrich_order(merchants: borrow Bytes, countries: borrow Bytes, d: DecodedOrder): Result[OrderErr, EnrichedOrder] {
+    let key = MerchantKey { tenant_id: d.tenant_id, merchant_id: d.merchant_id };
+    match hk_get(merchants, key) {
+        None => Err(OrderErr::UnknownMerchant(d.merchant_id)),
+        Some(prof) => {
+            let tier_code = prof / 1073741824;
+            let pcount = (prof / 1048576) % 1024;
+            let pavg = prof % 1048576;
+            let psum = se_sat_mul(pcount, pavg);
+            let fx = currency_fx_bps(d.currency);
+            let usd_minor = se_sat_mul(d.minor_units, fx) / 10000;
+            let c_risk = mi_get_or(countries, d.country_code, 10);
+            let tag_bump = se_sat_mul(d.tag_weight, 1000);
+            let eff_wsum = se_sat_add(se_sat_add(d.wsum, usd_minor), tag_bump);
+            Ok(EnrichedOrder {
+                tenant_id: d.tenant_id,
+                account_id: d.account_id,
+                currency: d.currency,
+                usd_minor: usd_minor,
+                country_code: d.country_code,
+                country_surcharge: c_risk,
+                merchant_id: d.merchant_id,
+                tier: tier_from_code(tier_code),
+                prior_count: pcount,
+                prior_sum: psum,
+                wcount: d.wcount + 1,
+                effective_wsum: eff_wsum,
+                since_ms: 120000,
+            })
+        },
+    }
+}
+
+// ---------- Policy Rules Compilation & Active/Shadow Evaluation (std/rules) ----------
+
+fn active_rules_dsl(): Str {
+    "ruleset version=1 name=payments_active threshold=100 cooldown_ms=30000\nrule large_ticket weight=55 when amount >= 100000\nrule velocity_burst weight=60 when wcount >= 6\nrule spend_spike weight=50 when pcount >= 4 and amount >= 30000 and amount * pcount > 4 * psum\nrule window_volume weight=45 when wsum >= 300000\nend\n"
+}
+
+fn shadow_rules_dsl(): Str {
+    "ruleset version=2 name=payments_shadow threshold=100 cooldown_ms=30000\nrule large_ticket weight=55 when amount >= 65000\nrule velocity_burst weight=65 when wcount >= 4\nrule spend_spike weight=50 when pcount >= 4 and amount >= 25000 and amount * pcount > 3 * psum\nrule window_volume weight=45 when wsum >= 180000\nend\n"
+}
+
+fn compile_ruleset(dsl: Str): Result[OrderErr, Bytes] {
+    let src = bytes_from_str(dsl);
+    var table = bytes_new(0);
+    let rc = rl_parse(src, 0, bytes_len(src), table);
+    if rc != 0 || !rl_valid(table) {
+        return Err(OrderErr::BadRules(rl_err_code(rc)));
+    }
+    Ok(table)
+}
+
+fn saturate_score(raw_score: Int, bonus: Int): Int {
+    let total = se_sat_add(raw_score, bonus);
+    if total > 1000 { 1000 } else { total }
+}
+
+fn evaluate_order_rules(active_tbl: borrow Bytes, shadow_tbl: borrow Bytes, e: borrow EnrichedOrder, diff_log: var Bytes, seq: Int): RuleDecision {
+    let feat = SeFeat {
+        amount: e.usd_minor,
+        wcount: e.wcount,
+        wsum: e.effective_wsum,
+        pcount: e.prior_count,
+        psum: e.prior_sum,
+        since_a: e.since_ms,
+        since_s: e.since_ms,
+    };
+    let d = rl_shadow_step(active_tbl, shadow_tbl, feat, feat.since_a, feat.since_s);
+    if d.differ {
+        rl_w_diff(diff_log, seq, e.account_id, d);
+    }
+    let bonus = tier_bonus_score(e.tier) + e.country_surcharge;
+    let final_active = saturate_score(d.a.score, bonus);
+    let final_shadow = saturate_score(d.s.score, bonus);
+    var verdict = Verdict::Approve;
+    if d.a.alert || final_active >= 100 {
+        verdict = Verdict::Block;
+    } else if final_active >= 55 {
+        verdict = Verdict::Review;
+    }
+    RuleDecision {
+        verdict: verdict,
+        active_score: final_active,
+        active_mask: d.a.mask,
+        active_alert: d.a.alert,
+        active_ovf: d.a.ovf,
+        shadow_score: final_shadow,
+        shadow_mask: d.s.mask,
+        shadow_alert: d.s.alert,
+        shadow_diff: d.differ || ((final_active >= 100) != (final_shadow >= 100)),
+    }
+}
+
+// ---------- Canonical JSON Decision Writer (std/json) ----------
+
+fn write_valid_decision_json(w: var Bytes, seq: Int, e: borrow EnrichedOrder, dec: borrow RuleDecision, active_digest: Int) {
+    js_w_open_obj(w);
+    js_w_member_int(w, bytes_from_str("seq"), seq);
+    js_w_member_str(w, bytes_from_str("status"), bytes_from_str("evaluated"));
+    js_w_member_str(w, bytes_from_str("verdict"), bytes_from_str(verdict_name(dec.verdict)));
+    js_w_member_int(w, bytes_from_str("tenant_id"), e.tenant_id);
+    js_w_member_int(w, bytes_from_str("account_id"), e.account_id);
+    js_w_member_str(w, bytes_from_str("currency"), bytes_from_str(currency_code_str(e.currency)));
+    js_w_member_int(w, bytes_from_str("usd_minor"), e.usd_minor);
+    js_w_member_str(w, bytes_from_str("country"), country_bytes(e.country_code));
+    js_w_member_str(w, bytes_from_str("tier"), bytes_from_str(tier_name(e.tier)));
+    js_w_member_int(w, bytes_from_str("active_score"), dec.active_score);
+    js_w_member_int(w, bytes_from_str("active_mask"), dec.active_mask);
+    js_w_member_int(w, bytes_from_str("shadow_score"), dec.shadow_score);
+    js_w_key(w, bytes_from_str("shadow_diff"));
+    js_w_bool(w, dec.shadow_diff);
+    js_w_member_int(w, bytes_from_str("rules_digest"), active_digest);
+    js_w_close_obj(w);
+}
+
+fn write_rejected_decision_json(w: var Bytes, seq: Int, code: Int, offset: Int) {
+    js_w_open_obj(w);
+    js_w_member_int(w, bytes_from_str("seq"), seq);
+    js_w_member_str(w, bytes_from_str("status"), bytes_from_str("rejected"));
+    js_w_member_str(w, bytes_from_str("verdict"), bytes_from_str("REJECT"));
+    js_w_member_int(w, bytes_from_str("err_code"), code);
+    js_w_member_str(w, bytes_from_str("err_kind"), bytes_from_str(err_kind_name(code)));
+    js_w_member_int(w, bytes_from_str("err_offset"), offset);
+    js_w_close_obj(w);
+}
+
+// ---------- 4-Stage Bounded-Channel Riverflow Pipeline ----------
+
+fn send_msg[T](ch: Channel[T], v: T): Bool with Suspend {
+    match send(ch, v) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn send_buf(ch: Channel[Bytes], b: Bytes): Bool with Suspend {
+    match send(ch, b) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn stage_ingest(batch: Bytes, ch_raw: Channel[Bytes]): Int with Suspend {
+    var cur = vb_first(batch);
+    var sent = 0;
+    while cur >= 0 {
+        let len = vb_cursor_len(batch, cur);
+        let off = vb_cursor_offset(batch, cur);
+        if len > 0 && off >= 0 {
+            let item = bd_sub(batch, off, len);
+            if send_buf(ch_raw, item) {
+                sent = sent + 1;
+            }
+        }
+        cur = vb_next(batch, cur);
+    }
+    // Empty buffer sentinel signals clean end-of-stream across bounded channel.
+    if !send_buf(ch_raw, bytes_new(0)) {
+        return -1;
+    }
+    sent
+}
+
+fn stage_validate_enrich(ch_raw: Channel[Bytes], ch_mid: Channel[ValidateMsg]): Int with Suspend {
+    let sc = build_order_schema();
+    let merchants = build_merchant_catalog();
+    let countries = build_country_risk_map();
+    var seq = 0;
+    var going = true;
+    while going {
+        let raw = recv(ch_raw);
+        if bytes_len(raw) == 0 {
+            going = false;
+        } else {
+            seq = seq + 1;
+            match decode_order_strict(sc, raw) {
+                Err(e) => {
+                    let ok = send_msg(ch_mid, ValidateMsg::Rejected(seq, order_err_code(e), order_err_offset(e)));
+                    if !ok { going = false; }
+                },
+                Ok(dec) => {
+                    match enrich_order(merchants, countries, dec) {
+                        Err(e2) => {
+                            let ok = send_msg(ch_mid, ValidateMsg::Rejected(seq, order_err_code(e2), 0));
+                            if !ok { going = false; }
+                        },
+                        Ok(enr) => {
+                            let ok = send_msg(ch_mid, ValidateMsg::Valid(seq, enr));
+                            if !ok { going = false; }
+                        },
+                    }
+                },
+            }
+        }
+    }
+    if !send_msg(ch_mid, ValidateMsg::EndOfStream) {
+        return -1;
+    }
+    seq
+}
+
+fn must_table(dsl: Str): Bytes {
+    match compile_ruleset(dsl) {
+        Ok(t) => t,
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn stage_evaluate_rules(active_dsl: Str, shadow_dsl: Str, ch_mid: Channel[ValidateMsg], ch_dec: Channel[DecisionMsg]): Int with Suspend {
+    let active_tbl = must_table(active_dsl);
+    let shadow_tbl = must_table(shadow_dsl);
+    let dig = rl_digest(active_tbl);
+    var diff_log = bytes_with_cap(512);
+    var diffs = 0;
+    var going = true;
+    while going {
+        match recv(ch_mid) {
+            ValidateMsg::EndOfStream => {
+                going = false;
+            },
+            ValidateMsg::Rejected(seq, code, off) => {
+                if !send_msg(ch_dec, DecisionMsg::Invalid(seq, code, off)) {
+                    going = false;
+                }
+            },
+            ValidateMsg::Valid(seq, enr) => {
+                let dec = evaluate_order_rules(active_tbl, shadow_tbl, enr, diff_log, seq);
+                if dec.shadow_diff {
+                    diffs = diffs + 1;
+                }
+                if !send_msg(ch_dec, DecisionMsg::Evaluated(seq, enr, dec, dig)) {
+                    going = false;
+                }
+            },
+        }
+    }
+    if !send_msg(ch_dec, DecisionMsg::Done(bytes_len(diff_log))) {
+        return -1;
+    }
+    diffs
+}
+
+fn stage_sink(ch_dec: Channel[DecisionMsg]): PipelineSummary with Suspend {
+    var out = bytes_with_cap(2048);
+    js_w_open_arr(out);
+    var total = 0;
+    var approved = 0;
+    var reviewed = 0;
+    var blocked = 0;
+    var rejected = 0;
+    var shadow_diffs = 0;
+    var going = true;
+    while going {
+        match recv(ch_dec) {
+            DecisionMsg::Done(_) => {
+                going = false;
+            },
+            DecisionMsg::Invalid(seq, code, off) => {
+                total = total + 1;
+                rejected = rejected + 1;
+                write_rejected_decision_json(out, seq, code, off);
+            },
+            DecisionMsg::Evaluated(seq, enr, dec, dig) => {
+                total = total + 1;
+                if dec.shadow_diff {
+                    shadow_diffs = shadow_diffs + 1;
+                }
+                match dec.verdict {
+                    Verdict::Approve => { approved = approved + 1; },
+                    Verdict::Review => { reviewed = reviewed + 1; },
+                    Verdict::Block => { blocked = blocked + 1; },
+                    Verdict::Reject => { rejected = rejected + 1; },
+                }
+                write_valid_decision_json(out, seq, enr, dec, dig);
+            },
+        }
+    }
+    js_w_close_arr(out);
+    var canon = bytes_with_cap(bytes_len(out));
+    let is_canon = js_valid(out) && js_canon(out, 0, canon) && canon == out;
+    PipelineSummary {
+        total: total,
+        approved: approved,
+        reviewed: reviewed,
+        blocked: blocked,
+        rejected: rejected,
+        shadow_diffs: shadow_diffs,
+        output_bytes: bytes_len(out),
+        output_crc: widen(crc32c(out, 0, bytes_len(out))),
+        all_valid_json: is_canon,
+    }
+}
+
+fn run_order_pipeline(batch: Bytes, active_dsl: Str, shadow_dsl: Str): PipelineSummary with Spawn, Suspend {
+    let ch_raw: Channel[Bytes] = channel(2, Block);
+    let ch_mid: Channel[ValidateMsg] = channel(2, Block);
+    let ch_dec: Channel[DecisionMsg] = channel(2, Block);
+    let h_in = spawn stage_ingest(batch, ch_raw);
+    let h_val = spawn stage_validate_enrich(ch_raw, ch_mid);
+    let h_rul = spawn stage_evaluate_rules(active_dsl, shadow_dsl, ch_mid, ch_dec);
+    let h_snk = spawn stage_sink(ch_dec);
+    let sent = h_in.join();
+    let seen = h_val.join();
+    let diffs = h_rul.join();
+    let sum = h_snk.join();
+    if sent < 0 || seen < 0 || diffs < 0 {
+        return PipelineSummary { total: -1, approved: 0, reviewed: 0, blocked: 0, rejected: 0, shadow_diffs: 0, output_bytes: 0, output_crc: 0, all_valid_json: false };
+    }
+    sum
+}
+
+// ---------- Sample Workload Builders ----------
+
+fn push_json(batch: var Bytes, s: Str): Bool {
+    vb_push(batch, bytes_from_str(s))
+}
+
+fn build_demo_batch(): Bytes {
+    var b = vb_new(4096);
+    // 1. Low-risk standard USD order -> APPROVE (active=0, shadow=0, no diff)
+    let ok1 = push_json(b, "{\"tenant_id\":10,\"account_id\":5001,\"currency\":\"USD\",\"minor_units\":12500,\"country\":\"US\",\"merchant_id\":101,\"tags\":[1,2],\"telemetry\":{\"wcount\":1,\"wsum\":20000}}");
+    // 2. Mid-ticket EUR order with velocity 4 -> active REVIEW (score 20+50=70? Let's check: EUR 70000 -> 75600 USD; active=0+20=20 APPROVE/REVIEW; shadow fires large_ticket 55 + velocity_burst 65 = 120 ALERT -> SHADOW DIFF!)
+    let ok2 = push_json(b, "{\"tenant_id\":10,\"account_id\":5002,\"currency\":\"EUR\",\"minor_units\":70000,\"country\":\"DE\",\"merchant_id\":202,\"tags\":[5],\"telemetry\":{\"wcount\":3,\"wsum\":110000}}");
+    // 3. High-risk GBP velocity + spike + high-risk merchant + NG surcharge -> BLOCK on both active and shadow
+    let ok3 = push_json(b, "{\"tenant_id\":10,\"account_id\":5003,\"currency\":\"GBP\",\"minor_units\":120000,\"country\":\"NG\",\"merchant_id\":909,\"tags\":[10,20,30],\"telemetry\":{\"wcount\":7,\"wsum\":320000}}");
+    // 4. Strict unknown-key injection attempt -> REJECT (code 6 UnknownKey)
+    let ok4 = push_json(b, "{\"tenant_id\":10,\"account_id\":5004,\"currency\":\"USD\",\"minor_units\":5000,\"country\":\"US\",\"merchant_id\":101,\"tags\":[],\"telemetry\":{\"wcount\":0,\"wsum\":0},\"admin_override\":true}");
+    // 5. Malformed JSON syntax -> REJECT (code 1 Syntax)
+    let ok5 = push_json(b, "{\"tenant_id\":10,\"account_id\":5005,\"currency\":\"USD\",\"minor_units\":");
+    // 6. Negative / out-of-range minor_units -> REJECT (code 5 Range)
+    let ok6 = push_json(b, "{\"tenant_id\":20,\"account_id\":6001,\"currency\":\"USD\",\"minor_units\":0,\"country\":\"US\",\"merchant_id\":301,\"tags\":[],\"telemetry\":{\"wcount\":0,\"wsum\":0}}");
+    // 7. Unknown merchant for tenant -> REJECT (code 13 UnknownMerchant)
+    let ok7 = push_json(b, "{\"tenant_id\":20,\"account_id\":6002,\"currency\":\"USD\",\"minor_units\":9500,\"country\":\"US\",\"merchant_id\":999,\"tags\":[1],\"telemetry\":{\"wcount\":1,\"wsum\":9500}}");
+    // 8. Elevated ticket USD 80000 on standard merchant -> active REVIEW (spend_spike 50? 80000*20 > 4*500000 is false, active=0 APPROVE; shadow large_ticket 55 -> REVIEW, no alert diff unless >=100)
+    let ok8 = push_json(b, "{\"tenant_id\":20,\"account_id\":6003,\"currency\":\"USD\",\"minor_units\":80000,\"country\":\"BR\",\"merchant_id\":301,\"tags\":[4,4],\"telemetry\":{\"wcount\":3,\"wsum\":120000}}");
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 {
+        return bytes_new(0);
+    }
+    b
+}
+
+// ---------- Entry Point ----------
+
+pub fn main() with Spawn, Suspend {
+    let batch = build_demo_batch();
+    let s = run_order_pipeline(batch, active_rules_dsl(), shadow_rules_dsl());
+    print("p_dev_json_rules_pipeline summary:");
+    print("total", s.total, "approved", s.approved, "reviewed", s.reviewed, "blocked", s.blocked, "rejected", s.rejected);
+    print("shadow_diffs", s.shadow_diffs, "canonical_json", s.all_valid_json, "bytes", s.output_bytes, "crc32c", s.output_crc);
+}
+
+// ---------- Examples & Unit Tests (Both Engines: interp + c) ----------
+
+examples currency_parse {
+    "USD" => Ok(Currency::Usd);
+    "EUR" => Ok(Currency::Eur);
+    "GBP" => Ok(Currency::Gbp);
+    "JPY" => Err(OrderErr::BadCurrency);
+    ""    => Err(OrderErr::BadCurrency);
+}
+
+examples pack_country {
+    "US"  => Ok(21843);
+    "DE"  => Ok(17477);
+    "NG"  => Ok(20039);
+    "us"  => Err(OrderErr::BadCountry);
+    "USA" => Err(OrderErr::BadCountry);
+    "U"   => Err(OrderErr::BadCountry);
+}
+
+examples saturate_score {
+    (0, 0)     => 0;
+    (55, 20)   => 75;
+    (980, 45)  => 1000;
+    (1500, 50) => 1000;
+}
+
+test "normal low-risk payment decodes, enriches, and approves cleanly" {
+    let sc = build_order_schema();
+    let merchants = build_merchant_catalog();
+    let countries = build_country_risk_map();
+    let active_tbl = compile_ruleset(active_rules_dsl())?;
+    let shadow_tbl = compile_ruleset(shadow_rules_dsl())?;
+    let raw = bytes_from_str("{\"tenant_id\":10,\"account_id\":5001,\"currency\":\"USD\",\"minor_units\":12500,\"country\":\"US\",\"merchant_id\":101,\"tags\":[1,2],\"telemetry\":{\"wcount\":1,\"wsum\":20000}}");
+    let dec = decode_order_strict(sc, raw)?;
+    check dec.tenant_id == 10;
+    check dec.account_id == 5001;
+    check dec.tag_count == 2;
+    check dec.tag_weight == 3;
+    let enr = enrich_order(merchants, countries, dec)?;
+    check enr.usd_minor == 12500;
+    check enr.tier == RiskTier::Standard;
+    check enr.wcount == 2;
+    var diff_log = bytes_new(0);
+    let res = evaluate_order_rules(active_tbl, shadow_tbl, enr, diff_log, 1);
+    check res.verdict == Verdict::Approve;
+    check res.active_score == 0;
+    check !res.shadow_diff;
+    check bytes_len(diff_log) == 0;
+}
+
+test "high-risk velocity burst + FX normalization triggers block and score saturation" {
+    let sc = build_order_schema();
+    let merchants = build_merchant_catalog();
+    let countries = build_country_risk_map();
+    let active_tbl = compile_ruleset(active_rules_dsl())?;
+    let shadow_tbl = compile_ruleset(shadow_rules_dsl())?;
+    let raw = bytes_from_str("{\"tenant_id\":10,\"account_id\":5003,\"currency\":\"GBP\",\"minor_units\":120000,\"country\":\"NG\",\"merchant_id\":909,\"tags\":[10,20,30],\"telemetry\":{\"wcount\":7,\"wsum\":320000}}");
+    let dec = decode_order_strict(sc, raw)?;
+    let enr = enrich_order(merchants, countries, dec)?;
+    // 120000 GBP * 1.27 = 152400 USD minor units
+    check enr.usd_minor == 152400;
+    check enr.tier == RiskTier::HighRisk;
+    check enr.country_surcharge == 30;
+    var diff_log = bytes_new(0);
+    let res = evaluate_order_rules(active_tbl, shadow_tbl, enr, diff_log, 3);
+    check res.verdict == Verdict::Block;
+    check res.active_alert;
+    check res.active_score >= 200;
+    check res.active_score <= 1000;
+}
+
+test "shadow rule-set divergence emits structured diff line without blocking active path" {
+    let sc = build_order_schema();
+    let merchants = build_merchant_catalog();
+    let countries = build_country_risk_map();
+    let active_tbl = compile_ruleset(active_rules_dsl())?;
+    let shadow_tbl = compile_ruleset(shadow_rules_dsl())?;
+    let raw = bytes_from_str("{\"tenant_id\":10,\"account_id\":5002,\"currency\":\"EUR\",\"minor_units\":70000,\"country\":\"DE\",\"merchant_id\":202,\"tags\":[5],\"telemetry\":{\"wcount\":3,\"wsum\":110000}}");
+    let dec = decode_order_strict(sc, raw)?;
+    let enr = enrich_order(merchants, countries, dec)?;
+    // 70000 EUR * 1.08 = 75600 USD minor units; wcount becomes 4
+    check enr.usd_minor == 75600;
+    check enr.wcount == 4;
+    var diff_log = bytes_new(0);
+    let res = evaluate_order_rules(active_tbl, shadow_tbl, enr, diff_log, 2);
+    check !res.active_alert;
+    check res.shadow_alert;
+    check res.shadow_diff;
+    check res.verdict == Verdict::Review;
+    check bytes_len(diff_log) > 20;
+    check bd_starts_with(diff_log, bytes_from_str("diff offset=2 key=5002 active=0 shadow=1"));
+}
+
+test "product overflow in std/rules saturates safely without panicking" {
+    let active_tbl = compile_ruleset(active_rules_dsl())?;
+    let huge_feat = SeFeat {
+        amount: 3037000500,
+        wcount: 1,
+        wsum: 3037000500,
+        pcount: 3037000500,
+        psum: 1000,
+        since_a: 60000,
+        since_s: 60000,
+    };
+    let out = rl_eval(active_tbl, huge_feat, 60000);
+    check out.ovf == 1;
+    check out.score == 100;
+}
+
+test "strict unknown-key rejection, malformed JSON, duplicate key, and missing field" {
+    let sc = build_order_schema();
+    // 1. Undeclared field rejected under flags=1
+    let unk = bytes_from_str("{\"tenant_id\":10,\"account_id\":5001,\"currency\":\"USD\",\"minor_units\":100,\"country\":\"US\",\"merchant_id\":101,\"tags\":[],\"telemetry\":{\"wcount\":0,\"wsum\":0},\"sneaky\":1}");
+    check decode_order_strict(sc, unk) is Err(OrderErr::UnknownKey(_));
+
+    // 2. Truncated syntax rejected
+    let syn = bytes_from_str("{\"tenant_id\":10,\"account_id\":");
+    check decode_order_strict(sc, syn) is Err(OrderErr::Syntax(_));
+
+    // 3. Wrong type (string for minor_units) rejected
+    let typ = bytes_from_str("{\"tenant_id\":10,\"account_id\":5001,\"currency\":\"USD\",\"minor_units\":\"100\",\"country\":\"US\",\"merchant_id\":101,\"tags\":[],\"telemetry\":{\"wcount\":0,\"wsum\":0}}");
+    check decode_order_strict(sc, typ) is Err(OrderErr::BadType(_));
+
+    // 4. Missing required nested telemetry.wsum rejected
+    let mis = bytes_from_str("{\"tenant_id\":10,\"account_id\":5001,\"currency\":\"USD\",\"minor_units\":100,\"country\":\"US\",\"merchant_id\":101,\"tags\":[],\"telemetry\":{\"wcount\":0}}");
+    check decode_order_strict(sc, mis) is Err(OrderErr::Missing(_));
+
+    // 5. Duplicate key rejected
+    let dup = bytes_from_str("{\"tenant_id\":10,\"tenant_id\":10,\"account_id\":5001,\"currency\":\"USD\",\"minor_units\":100,\"country\":\"US\",\"merchant_id\":101,\"tags\":[],\"telemetry\":{\"wcount\":0,\"wsum\":0}}");
+    check decode_order_strict(sc, dup) is Err(OrderErr::Duplicate(_));
+}
+
+test "canonical JSON output validates and round-trips idempotently under js_canon" {
+    let enr = EnrichedOrder {
+        tenant_id: 10,
+        account_id: 5001,
+        currency: Currency::Usd,
+        usd_minor: 12500,
+        country_code: 21843,
+        country_surcharge: 0,
+        merchant_id: 101,
+        tier: RiskTier::Standard,
+        prior_count: 12,
+        prior_sum: 180000,
+        wcount: 2,
+        effective_wsum: 35500,
+        since_ms: 120000,
+    };
+    let dec = RuleDecision {
+        verdict: Verdict::Approve,
+        active_score: 0,
+        active_mask: 0,
+        active_alert: false,
+        active_ovf: 0,
+        shadow_score: 0,
+        shadow_mask: 0,
+        shadow_alert: false,
+        shadow_diff: false,
+    };
+    var w = bytes_with_cap(256);
+    write_valid_decision_json(w, 1, enr, dec, 123456);
+    check js_valid(w);
+    var c = bytes_with_cap(256);
+    check js_canon(w, 0, c);
+    check w == c;
+    check js_obj_get(w, 0, bytes_from_str("verdict")) > 0;
+}
+
+test "4-stage riverflow pipeline processes mixed batch deterministically across bounded channels" {
+    let batch = build_demo_batch();
+    let s1 = run_order_pipeline(batch, active_rules_dsl(), shadow_rules_dsl());
+    let batch2 = build_demo_batch();
+    let s2 = run_order_pipeline(batch2, active_rules_dsl(), shadow_rules_dsl());
+    check s1 == s2;
+    check s1.total == 8;
+    check s1.approved == 2;
+    check s1.reviewed == 1;
+    check s1.blocked == 1;
+    check s1.rejected == 4;
+    check s1.shadow_diffs == 2;
+    check s1.all_valid_json;
+    check s1.output_bytes > 500;
+}

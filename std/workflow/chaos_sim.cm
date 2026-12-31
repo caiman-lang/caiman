@@ -1,0 +1,435 @@
+// std/workflow/chaos_sim.cm: Deterministic 10-trace adversarial chaos verifier (I1..I10, 200 seeds) for std/workflow & std/resilience (B-2484).
+import std.data;
+import std.classified;
+import std.actor_mesh.camf;
+import std.actor_mesh.directory;
+import std.actor_mesh.host;
+import std.lease.lease;
+import std.lease.voter;
+import std.resilience.types;
+import std.resilience.gcra;
+import std.resilience.breaker;
+import std.resilience.adaptive;
+import std.resilience.bulkhead;
+import std.resilience.hedge;
+import core;
+import journal;
+import schema;
+import timer_wheel;
+import saga;
+import engine;
+
+struct _T2VoteReq { epoch: Int, holder: Int, now_ms: Int }
+
+/// core: id=std.workflow.wf_chaos_trace1 cost=On alloc=bounded syscalls=0 hot=none tune=T1 crash between side-effect commit and WFJ1 ack
+pub fn wf_chaos_trace1(seed: Int): Int {
+    let wf_id = wf_id_make(1000 + seed, 2000 + seed);
+    let ep = 10 + (seed % 50); var store = wf_fenced_store_new(); var jbuf = bytes_with_cap(256);
+    let k1 = match wf_derive_idem_key(wf_id, 2) { Ok(k) => k, Err(_) => { return 1; } };
+    let r_sched = Wfj1Record {
+        record_kind: WFJ_ACTIVITY_SCHEDULED, schema_ver: 1, flags: 0, workflow_id: bd_sub(wf_id, 0, 16),
+        seq_no: 1, logical_ts_ms: 1000, payload: wf_build_cmd_frame(k1, 2, bytes_from_str("charge")),
+    };
+    if wfj1_encode_into(jbuf, r_sched) is Err(_) { return 2; }
+    if wf_fenced_store_exec(store, ep, k1, 200) != Ok(200) { return 3; }
+    if wfj1_verify_tail(jbuf, wf_id, 0) != Ok(1) { return 4; }
+    let k2 = match wf_derive_idem_key(wf_id, 2) { Ok(k) => k, Err(_) => { return 5; } };
+    if !bytes_eq(wf_idem_bytes(k1), 0, wf_idem_bytes(k2), 0, 32) { return 6; }
+    if wf_fenced_store_exec(store, ep + 1, k2, 200) != Ok(200) || store.exec_count != 1 || store.dedup_hits != 1 { return 7; }
+    let r_done = Wfj1Record {
+        record_kind: WFJ_ACTIVITY_COMPLETED, schema_ver: 1, flags: 0, workflow_id: bd_sub(wf_id, 0, 16),
+        seq_no: 2, logical_ts_ms: 1050, payload: bytes_from_str("ok"),
+    };
+    if wfj1_encode_into(jbuf, r_done) is Err(_) || wfj1_verify_tail(jbuf, wf_id, 0) != Ok(2) { return 8; }
+    let d1 = decide_step(wf_state_new(1, 1, wf_id, classify("buyer-0001")), WfEvent::ActivityOk(2, bytes_from_str("ok")));
+    let d2 = decide_step(wf_state_new(1, 1, wf_id, classify("buyer-0001")), WfEvent::ActivityOk(2, bytes_from_str("ok")));
+    if (d1 is WfDecision::Complete(_)) == (d2 is WfDecision::Complete(_)) { 0 } else { 9 }
+}
+
+fn _t2_quorum_lease(slot_key: borrow Bytes, req: borrow _T2VoteReq, v0: var Bytes, v1: var Bytes, v2: var Bytes): Bool {
+    let cfg = lease_config_default();
+    let pmsg = lease_msg_prepare(slot_key, req.epoch, 0, 0); var pok = 0;
+    if voter_handle_mem(v0, pmsg, req.now_ms).ok { pok = pok + 1; }
+    if voter_handle_mem(v1, pmsg, req.now_ms).ok { pok = pok + 1; }
+    if voter_handle_mem(v2, pmsg, req.now_ms).ok { pok = pok + 1; }
+    if lease_quorum_eval_promises(pok, 3 - pok, 3) != 1 { return false; }
+    let amsg = lease_msg_accept(slot_key, req.epoch, req.holder, cfg.ttl_ms); var aok = 0;
+    if voter_handle_mem(v0, amsg, req.now_ms).ok { aok = aok + 1; }
+    if voter_handle_mem(v1, amsg, req.now_ms).ok { aok = aok + 1; }
+    if voter_handle_mem(v2, amsg, req.now_ms).ok { aok = aok + 1; }
+    lease_quorum_eval_accepts(aok, 3 - aok, 3) == 1
+}
+
+fn _t2_check_interleaving(seed: Int, store: var WfFencedStore, kc2: borrow IdempotencyKey, ep_old: Int, ep_new: Int): Bool {
+    if (seed & 1) == 0 {
+        let r_new = wf_fenced_store_exec(store, ep_new, kc2, 22);
+        let r_z = wf_fenced_store_exec(store, ep_old, kc2, 22);
+        r_new == Ok(22) && r_z is Err(ActivityErr::Fenced) && store.exec_count == 1 && store.fenced_rejects == 1
+    } else {
+        let r_z = wf_fenced_store_exec(store, ep_old, kc2, 22);
+        let r_new = wf_fenced_store_exec(store, ep_new, kc2, 22);
+        r_z == Ok(22) && r_new == Ok(22) && store.exec_count == 1 && store.dedup_hits == 1
+    }
+}
+
+fn _t2_broker_check(wf_id: borrow Bytes, jbuf: borrow Bytes, ep_old: Int, ep_new: Int): Bool {
+    var bf = wf_broker_fence_new();
+    let b_old = wf_broker_encode_batch(wf_id, jbuf, 7, ep_old, 0);
+    let b_new = wf_broker_encode_batch(wf_id, jbuf, 7, ep_new, 0);
+    let ok1 = wf_broker_produce_quorum(bf, b_old, 7).ok && wf_broker_produce_quorum(bf, b_new, 6).ok;
+    let ok2 = wf_broker_produce_quorum(bf, b_old, 7).err_code == WF_KAFKA_ERR_EPOCH;
+    ok1 && ok2 && wf_broker_produce_quorum(bf, wf_broker_encode_batch(wf_id, jbuf, 7, ep_new, 4), 7).err_code == WF_KAFKA_ERR_SEQ
+}
+
+/// core: id=std.workflow.wf_chaos_trace2 cost=On alloc=bounded syscalls=0 hot=none tune=T2 2-vs-1 lease takeover mid-compensation and 32767->32768 rollover
+pub fn wf_chaos_trace2(seed: Int): Int {
+    let wf_id = wf_id_make(2000 + seed, 3000 + seed); let cfg = lease_config_default();
+    var v0 = voter_new_with_buckets(cfg, 16); var v1 = voter_new_with_buckets(cfg, 16); var v2 = voter_new_with_buckets(cfg, 16);
+    let sk = bytes_from_str("slot/7"); let ep_old = 32767; let ep_new = 32768;
+    let exp_at = lease_voter_expire(1000, cfg.ttl_ms, cfg);
+    if !_t2_quorum_lease(sk, _T2VoteReq { epoch: ep_old, holder: 1, now_ms: 1000 }, v0, v1, v2) { return 1; }
+    if lease_valid_until(1000, cfg) >= exp_at || !_t2_quorum_lease(sk, _T2VoteReq { epoch: ep_new, holder: 2, now_ms: exp_at + 10 }, v0, v1, v2) { return 2; }
+    var jbuf = bytes_with_cap(512); var s = saga_stack_new();
+    let p1 = SagaPushReq { step_seq: 1, handler_id: 11, max_attempts: 8, seq_no: 1, logical_ts_ms: 100, schema_ver: 1 };
+    let p2 = SagaPushReq { step_seq: 2, handler_id: 12, max_attempts: 8, seq_no: 2, logical_ts_ms: 110, schema_ver: 1 };
+    let p3 = SagaPushReq { step_seq: 3, handler_id: 13, max_attempts: 8, seq_no: 3, logical_ts_ms: 120, schema_ver: 1 };
+    if saga_push_and_journal(s, jbuf, wf_id, p1, bytes_from_str("c1")) is Err(_) { return 3; }
+    let kc2 = match saga_push_and_journal(s, jbuf, wf_id, p2, bytes_from_str("c2")) { Ok(k) => k, Err(_) => { return 4; } };
+    if saga_push_and_journal(s, jbuf, wf_id, p3, bytes_from_str("c3")) is Err(_) || saga_record_applied(s, jbuf, wf_id, 4, 130) != Ok(3) { return 5; }
+    if !_t2_broker_check(wf_id, jbuf, ep_old, ep_new) { return 6; }
+    var store = wf_fenced_store_new();
+    if !_t2_check_interleaving(seed, store, kc2, ep_old, ep_new) { return 7; }
+    var rec_s = match saga_replay_from_journal(jbuf, wf_id) { Ok(rs) => rs, Err(_) => { return 8; } };
+    if saga_record_applied(rec_s, jbuf, wf_id, 5, 140) != Ok(2) || saga_record_applied(rec_s, jbuf, wf_id, 6, 150) != Ok(1) { return 9; }
+    if saga_depth(rec_s) == 0 { 0 } else { 10 }
+}
+
+/// core: id=std.workflow.wf_chaos_trace3 cost=On alloc=bounded syscalls=0 hot=none tune=T3 NTP jumps and 30-day timer wheel with zero idle wakeups
+pub fn wf_chaos_trace3(seed: Int): Int {
+    let wf_id = wf_id_make(3000 + seed, 4000 + seed);
+    let d30 = 2592000000; let start_m = 10000 + seed * 7; let start_w = 1700000000000;
+    var tw = match tw_new(64, start_m) { Ok(t) => t, Err(_) => { return 1; } };
+    var jbuf = bytes_with_cap(256); let tid = 7 + (seed % 100);
+    let req = TwArmReq { timer_id: tid, seq_no: 1, delay_ms: d30, now_mono_ms: start_m, wall_now_ms: start_w, schema_ver: 1 };
+    let bad = TwArmReq { timer_id: 999, seq_no: 2, delay_ms: -5, now_mono_ms: start_m, wall_now_ms: start_w, schema_ver: 1 };
+    if tw_journal_and_arm(tw, jbuf, wf_id, req) is Err(_) || tw_journal_and_arm(tw, jbuf, wf_id, bad) != Err(WfErr::InvalidTimerDuration) { return 2; }
+    if tw_active_count(tw) != 1 || tw_next_deadline_ms(tw) != start_m + d30 || tw_idle_wakeups(tw) != 0 { return 3; }
+    var fired = bytes_with_cap(32);
+    if tw_advance_and_journal(tw, jbuf, wf_id, 2, start_m + 1000, fired) != Ok(0) { return 4; }
+    if tw_advance_and_journal(tw, jbuf, wf_id, 2, start_m + d30, fired) != Ok(1) { return 5; }
+    if bytes_len(fired) != 16 || bytes_get_be(fired, 0, 8) != tid || tw_idle_wakeups(tw) != 0 { return 6; }
+    let fw = start_w + d30;
+    if tw_recover_remaining_ms(fw, start_w - 21600000, d30) != d30 || tw_recover_remaining_ms(fw, fw + 43200000, d30) != 0 { return 7; }
+    if tw_decode_state(tw_encode_state(tw), 64, start_m + d30) is Ok(_) { 0 } else { 8 }
+}
+
+/// core: id=std.workflow.wf_chaos_trace4 cost=On alloc=bounded syscalls=0 hot=none tune=T4 corrupt WFJ1 fail-stop and 100-attempt poison-pill quarantine
+pub fn wf_chaos_trace4(seed: Int): Int {
+    let wf_id = wf_id_make(4000 + seed, 5000 + seed); var jbuf = bytes_with_cap(512);
+    let r0 = Wfj1Record { record_kind: WFJ_START, schema_ver: 1, flags: 0, workflow_id: bd_sub(wf_id, 0, 16), seq_no: 1, logical_ts_ms: 500, payload: bytes_from_str("hi") };
+    var bad = match wfj1_encode(r0) { Ok(b) => b, Err(_) => { return 1; } };
+    bytes_put_be(bad, 52, 1, widen(bytes_get(bad, 52)) ^ 255);
+    var over = match wfj1_encode(r0) { Ok(b) => b, Err(_) => { return 2; } };
+    bytes_put_be(over, 48, 4, WFJ1_MAX_PAYLOAD + 1);
+    if wfj1_decode_at(bad, 0) is Ok(_) || wfj1_decode_at(over, 0) is Ok(_) { return 3; }
+    var s = saga_stack_new();
+    let pr = SagaPushReq { step_seq: 2, handler_id: 22, max_attempts: SAGA_DEFAULT_MAX_ATTEMPTS, seq_no: 1, logical_ts_ms: 500, schema_ver: 1 };
+    if saga_push_and_journal(s, jbuf, wf_id, pr, bytes_from_str("undo")) is Err(_) { return 4; }
+    var att = 0; var poison_hits = 0; var i = 1;
+    while i <= 100 {
+        let fr = SagaFailReq { seq_no: i + 1, logical_ts_ms: 500 + i * 10, err_code: 503, retryable: true, schema_ver: 1 };
+        match saga_record_failure(s, jbuf, wf_id, fr) {
+            Ok(CompOutcome::RetryAfterMs(_)) => { att = att + 1; },
+            Ok(CompOutcome::Poisoned(_)) => { att = att + 1; poison_hits = poison_hits + 1; },
+            Err(WfErr::Poisoned) => {},
+            _ => { return 5; },
+        }
+        i = i + 1;
+    }
+    if att != 8 || poison_hits != 1 || !saga_is_poisoned(s) || saga_depth(s) != 0 || !saga_verify_poison_audit(saga_audit_bytes(s)) { return 6; }
+    var eng = match wf_engine_new(1, 3, 1, wf_id, classify("pii-t4-9999")) { Ok(e) => e, Err(_) => { return 7; } };
+    eng.poisoned = true; var dedup = wf_dedup_new(); var k = 0;
+    while k < 50 {
+        if wf_engine_deliver_signal(eng, dedup, jbuf, wf_id_make(99, k), classify("sender-0001"), 9000 + k) != Err(WfErr::Poisoned) { return 8; }
+        k = k + 1;
+    }
+    0
+}
+
+fn _t5_run_samples(lim: var AdaptiveLimiter, n: Int, rtt_ms: Int): Bool {
+    var i = 0;
+    while i < n {
+        let p = match adaptive_try_acquire_at(lim, 1000) { Ok(p) => p, Err(_) => { return false; } };
+        if adaptive_release_at(lim, p, 1000 + rtt_ms) is Err(_) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _t5_check_shed503(): Bool {
+    var slim = match adaptive_new(2, 2, 10) { Ok(l) => l, Err(_) => { return false; } };
+    let sp1 = match adaptive_try_acquire_at(slim, 10) { Ok(p) => p, Err(_) => { return false; } };
+    let sp2 = match adaptive_try_acquire_at(slim, 10) { Ok(p) => p, Err(_) => { discard adaptive_release_ns(slim, sp1, -1); return false; } };
+    let shed = match adaptive_try_acquire_at(slim, 10) {
+        Err(e) => resilience_http_status(e) == 503,
+        Ok(p3) => { discard adaptive_release_ns(slim, p3, -1); false },
+    };
+    discard adaptive_release_ns(slim, sp1, -1); discard adaptive_release_ns(slim, sp2, -1);
+    shed && adaptive_in_flight(slim) == 0
+}
+
+fn _t5_check_deadband(lim: var AdaptiveLimiter): Bool {
+    var lo = 1000; var hi = 0; var c = 0;
+    while c < 60 {
+        if !_t5_run_samples(lim, 1, 8) { return false; }
+        let lv = adaptive_limit(lim);
+        if lv < lo { lo = lv; }
+        if lv > hi { hi = lv; }
+        c = c + 1;
+    }
+    let allowed = if (hi * 15) / 100 < 3 { 3 } else { (hi * 15) / 100 };
+    hi - lo <= allowed
+}
+
+/// core: id=std.workflow.wf_chaos_trace5 cost=On alloc=no syscalls=0 hot=none tune=T5 4-phase adaptive concurrency stability and 0ms non-collapse
+pub fn wf_chaos_trace5(seed: Int): Int {
+    var lim = match adaptive_new(4, 20, 100) { Ok(l) => l, Err(_) => { return 1; } };
+    if !_t5_run_samples(lim, 50, 0) || adaptive_limit(lim) < 20 || adaptive_noload_ns(lim) < 1000000 { return 2; }
+    if !_t5_run_samples(lim, 120, 40 + (seed % 5)) { return 3; }
+    let pout = match adaptive_try_acquire_at(lim, 1000) { Ok(p) => p, Err(_) => { return 4; } };
+    if adaptive_release_ns(lim, pout, 60000000000) is Err(_) || adaptive_limit(lim) < 4 { return 5; }
+    if !_t5_check_shed503() || !_t5_check_deadband(lim) { return 6; }
+    if !_t5_run_samples(lim, 80, 2) || !_t5_run_samples(lim, 110, 10) { return 7; }
+    if adaptive_in_flight(lim) == 0 && adaptive_limit(lim) >= 4 && adaptive_limit(lim) <= 100 { 0 } else { 8 }
+}
+
+/// core: id=std.workflow.wf_chaos_trace6 cost=On alloc=bounded syscalls=0 hot=none tune=T6 hedged-read race cancellation and permit unwind
+pub fn wf_chaos_trace6(seed: Int): Int with Clock, Suspend, Spawn {
+    let wreq = wf_id_make(6, seed + 1);
+    let _w = hedge_read_witness(wreq);
+    if hedge_sim_trace6(seed) != 1 { return 1; }
+    let bcfg = BulkheadConfig { max_concurrent: 2, queue_capacity: 2, policy: BulkheadQueuePolicy::FailImmediate, retry_after_ms: 50 };
+    let bh = match bulkhead_new(bcfg) { Ok(b) => b, Err(_) => { return 2; } };
+    let p1 = match bulkhead_try_acquire(bh) { Ok(p) => p, Err(_) => { return 3; } };
+    let p2 = match bulkhead_try_acquire(bh) { Ok(p) => p, Err(_) => { discard bulkhead_release(bh, p1); return 4; } };
+    let full = match bulkhead_try_acquire(bh) {
+        Ok(p3) => { discard bulkhead_release(bh, p3); false },
+        Err(ResilienceErr::BulkheadFull(_)) => true,
+        Err(_) => false,
+    };
+    discard bulkhead_release(bh, p1); discard bulkhead_release(bh, p2);
+    if !full || bulkhead_available(bh) != 2 { return 5; }
+    var cb = match breaker_new(breaker_config_default()) { Ok(c) => c, Err(_) => { return 6; } };
+    breaker_drain_cancels(cb);
+    if breaker_epoch(cb) >= 1 { 0 } else { 7 }
+}
+
+fn _t7_trip_open(cb: var CircuitBreaker, t0: Int): Int {
+    var i = 0;
+    while i < 4 {
+        match breaker_allow_at(cb, t0) { Ok(p) => { discard breaker_finish_err_at(cb, p, t0); }, Err(_) => {} }
+        i = i + 1;
+    }
+    if breaker_state(cb) is BreakerState::Open(_) { 0 } else { 6 }
+}
+
+fn _t7_probe_leaf(cb: var CircuitBreaker, s1: ProbePermit, t_half: Int): Int {
+    let hp1 = match breaker_allow_at(cb, t_half) {
+        Ok(p) => p,
+        Err(_) => { discard breaker_finish_err_at(cb, s1, t_half); return 8; },
+    };
+    discard breaker_finish_err_at(cb, s1, t_half);
+    let ok_ho = breaker_state(cb) is BreakerState::HalfOpen(_, _, _);
+    discard breaker_finish_ok_at(cb, hp1, t_half);
+    if ok_ho { 0 } else { 7 }
+}
+
+fn _t7_fire_one_stale(cb: var CircuitBreaker, t0: Int, t_half: Int, rem: Int): Int {
+    let s1 = match breaker_allow_at(cb, t0) { Ok(p) => p, Err(_) => { return 1; } };
+    let rc = if rem > 1 { _t7_fire_one_stale(cb, t0, t_half, rem - 1) } else { _t7_trip_open(cb, t0) };
+    if rc == 0 && rem == 1 { return _t7_probe_leaf(cb, s1, t_half); }
+    let ep_chk = permit_epoch(s1);
+    discard breaker_finish_err_at(cb, s1, t_half);
+    if rc != 0 { return rc; }
+    if ep_chk < breaker_epoch(cb) && breaker_state(cb) is BreakerState::HalfOpen(_, _, _) { 0 } else { 8 }
+}
+
+fn _t7_breaker_stale(seed: Int): Int {
+    let cfg = BreakerConfig {
+        ring_len: 16, bucket_ns: 1000000000, min_samples: 4, failure_bps: 5000,
+        open_duration_ns: 1000000000, max_probes: 2, success_threshold: 2,
+    };
+    var cb = match breaker_new(cfg) { Ok(c) => c, Err(_) => { return 1; } };
+    let t0 = 10000000000 + seed * 1000;
+    let t_half = t0 + 2000000000;
+    // Acquires 20 pre-Open permits, trips Open, enters HalfOpen, and fires all 20 stale errors
+    if _t7_fire_one_stale(cb, t0, t_half, 20) != 0 { return 2; }
+    let hp2 = match breaker_allow_at(cb, t_half) { Ok(p) => p, Err(_) => { return 3; } };
+    discard breaker_finish_ok_at(cb, hp2, t_half);
+    if breaker_state(cb) is BreakerState::Closed { 0 } else { 4 }
+}
+
+fn _t7_gcra_evict(seed: Int): Int {
+    var evl = match gcra_new(64, 8, 100, 5, FullPolicy::EvictExpired) { Ok(l) => l, Err(_) => { return 4; } };
+    var j = 0;
+    while j < 64 { if gcra_check_int_at(evl, j + 1 + seed, 1000000000) is Err(_) { return 5; } j = j + 1; }
+    var kbuf = bytes_new(8); bytes_put_be(kbuf, 0, 8, 88888);
+    if gcra_check_int_at(evl, 99999, 5000000000) is Err(_) { return 6; }
+    if gcra_check_slice_at(evl, kbuf, 0, 8, 6000000000) is Err(_) { return 6; }
+    0
+}
+
+/// core: id=std.workflow.wf_chaos_trace7 cost=On alloc=no syscalls=0 hot=none tune=T7 GCRA INT64_MAX overflow table flood and stale breaker epochs
+pub fn wf_chaos_trace7(seed: Int): Int {
+    var lim = match gcra_new(64, 8, 100, 5, FullPolicy::Reject) { Ok(l) => l, Err(_) => { return 1; } };
+    if gcra_table_bytes(lim) != 56 + 34 * 64 { return 2; }
+    if gcra_check_int_at(lim, 1, 9223372036854775807 - 5000000) != Err(ResilienceErr::ClockOverflow) { return 2; }
+    let spoof_extra = if seed == 0 { 5000 } else { 64 };
+    var full_cnt = 0; var i = 0;
+    while i < 64 + spoof_extra {
+        match gcra_check_int_at(lim, 10000 + seed * 10000 + i, 1000000000) {
+            Ok(_) => {}, Err(ResilienceErr::TableFull) => { full_cnt = full_cnt + 1; }, Err(_) => { return 3; },
+        }
+        i = i + 1;
+    }
+    if full_cnt != spoof_extra { return 6; }
+    let ev_rc = _t7_gcra_evict(seed);
+    if ev_rc != 0 { return ev_rc; }
+    if _t7_breaker_stale(seed) == 0 { 0 } else { 7 }
+}
+
+fn _t8_check_snap_tail(b1: borrow Bytes, wf_id: borrow Bytes, kind_id: Int, want_oid: Int, want_amt: Int): Int {
+    let meta = WfSnapMeta {
+        gen: 1, partition: 2, resume_seq: 10, input_chk: widen(crc32c(wf_id, 0, 16)), cfg_digest: wf_kind_cfg_digest(kind_id),
+        rule_digest: 1, nrec: 0, schema_ver: 1, flags: 0, wal_resume_offset: 11,
+    };
+    let z = bytes_new(0);
+    let snap = match wf_snap_encode(meta, b1, z, z, z, z) { Ok(s) => s, Err(_) => { return 5; } };
+    let tail_pl = encode_state_v1(StateV1 { order_id: want_oid, amount_cents: want_amt });
+    let tail = match wfj1_encode(Wfj1Record {
+        record_kind: WFJ_ACTIVITY_COMPLETED, schema_ver: 1, flags: 0,
+        workflow_id: bd_sub(wf_id, 0, 16), seq_no: 11, logical_ts_ms: 2000, payload: tail_pl,
+    }) { Ok(t) => t, Err(_) => { return 6; } };
+    let up = match wf_upcast_snapshot_and_tail(snap, tail, wf_id, kind_id, 3) { Ok(u) => u, Err(_) => { return 9; } };
+    let d3 = match decode_state_v3(up) { Ok(v) => v, Err(_) => { return 8; } };
+    if d3.order_id == want_oid && d3.amount_cents == want_amt { 0 } else { 7 }
+}
+
+/// core: id=std.workflow.wf_chaos_trace8 cost=On alloc=bounded syscalls=0 hot=none tune=T8 v1->v2->v3 CMSNAP01 slot 6 invariant and SchemaGap fail-closed
+pub fn wf_chaos_trace8(seed: Int): Int {
+    let wf_id = wf_id_make(8000 + seed, 9000 + seed);
+    let s1 = StateV1 { order_id: 500 + seed, amount_cents: 12999 }; let b1 = encode_state_v1(s1);
+    let b3 = match decode_versioned_state(b1, 1, 3) { Ok(b) => b, Err(_) => { return 1; } };
+    let v3 = match decode_state_v3(b3) { Ok(v) => v, Err(_) => { return 2; } };
+    if v3.order_id != s1.order_id || v3.amount_cents != s1.amount_cents { return 3; }
+    if decode_versioned_state(b1, 1, 4) != Err(WfErr::SchemaGap) { return 4; }
+    if decode_versioned_state(b1, 99, 3) != Err(WfErr::SchemaGap) { return 4; }
+    if decode_versioned_state(b1, 0, 3) != Err(WfErr::MalformedEvent) { return 4; }
+    _t8_check_snap_tail(b1, wf_id, 42, s1.order_id, s1.amount_cents)
+}
+
+fn _t9_mailbox_burst(wf_id: borrow Bytes, sig_id: borrow Bytes): Bool with Suspend {
+    let mb = wf_signal_mailbox_new(); var ok_s = 0; var ov_s = 0; var m = 0;
+    while m < 260 {
+        let rep: Channel[Bytes] = channel(1, Block);
+        let env = mesh_env_make(1, m, bd_sub(wf_id, 0, 16), bd_sub(sig_id, 0, 16), bytes_new(0), rep);
+        match wf_signal_enqueue(mb, env) { Ok(_) => { ok_s = ok_s + 1; }, Err(WfErr::Overloaded) => { ov_s = ov_s + 1; }, Err(_) => { return false; } }
+        m = m + 1;
+    }
+    var dr = 0;
+    while dr < ok_s { discard try_recv(mb); dr = dr + 1; }
+    ok_s == 256 && ov_s == 4 && wf_http_status(WfErr::Overloaded) == 503
+}
+
+fn _t9_run_race_order(eng: var WfEngine, dedup: var Bytes, jbuf: var Bytes, sig_id: borrow Bytes, pii: Classified[Str], timer_first: Bool): Int {
+    if timer_first {
+        if wf_engine_on_timer_fired(eng, jbuf, 7, 300000) is Err(_) { return 3; }
+        if wf_engine_deliver_signal(eng, dedup, jbuf, sig_id, pii, 300000) is Err(_) { return 3; }
+        return if eng.phase == WF_PHASE_TIMED_OUT { 0 } else { 3 };
+    }
+    if wf_engine_deliver_signal(eng, dedup, jbuf, sig_id, pii, 300000) is Err(_) { return 4; }
+    if wf_engine_on_timer_fired(eng, jbuf, 7, 300000) is Err(_) { return 4; }
+    if eng.phase == WF_PHASE_SETTLED { 0 } else { 4 }
+}
+
+/// core: id=std.workflow.wf_chaos_trace9 cost=On alloc=bounded syscalls=0 hot=none tune=T9 TimerFired vs 10x duplicate webhooks and 256-mailbox burst
+pub fn wf_chaos_trace9(seed: Int): Int with Suspend {
+    let wf_id = wf_id_make(9000 + seed, 10000 + seed);
+    var eng = match wf_engine_new(1, 5, 1, wf_id, classify("payer-4111-1111")) { Ok(e) => e, Err(_) => { return 1; } };
+    eng.phase = WF_PHASE_AWAITING; var dedup = wf_dedup_new(); var jbuf = bytes_with_cap(512);
+    let sig_id = wf_id_make(777, 9821); let pii = classify("cardholder@example.test");
+    if len(wf_redact_pii(pii)) < 4 { return 2; }
+    let r_rc = _t9_run_race_order(eng, dedup, jbuf, sig_id, pii, (seed & 1) == 0);
+    if r_rc != 0 { return r_rc; }
+    var r = 0;
+    while r < 9 { if wf_engine_deliver_signal(eng, dedup, jbuf, sig_id, pii, 300001 + r) != Err(WfErr::DuplicateSignal) { return 5; } r = r + 1; }
+    if !_t9_mailbox_burst(wf_id, sig_id) { return 6; }
+    let snap = match wf_checkpoint(eng, dedup) { Ok(s) => s, Err(_) => { return 7; } };
+    var dedup2 = wf_dedup_new();
+    var rec_e = match wf_recover(snap, bytes_new(0), wf_id, 5, dedup2, 300100) { Ok(e) => e, Err(_) => { return 8; } };
+    if wf_engine_deliver_signal(rec_e, dedup2, jbuf, sig_id, pii, 300200) == Err(WfErr::DuplicateSignal) { 0 } else { 9 }
+}
+
+fn _t10_verify_cancels(wire: borrow Bytes, expected_cnt: Int, expected_epoch: Int): Bool {
+    var pos = 0; var cnt = 0; let n = bytes_len(wire);
+    while pos < n {
+        match camf_decode(wire, pos) { Ok(f) => { if f.kind != CAMF_KIND_CANCEL || f.slot_epoch != expected_epoch { return false; } }, Err(_) => { return false; } }
+        pos = match camf_frame_next(wire, pos) { Ok(nx) => nx, Err(_) => { return false; } };
+        cnt = cnt + 1;
+    }
+    cnt == expected_cnt
+}
+
+fn _t10_check_child_liveness(c3: borrow Bytes): Int {
+    var ctw = match tw_new(8, 4000) { Ok(t) => t, Err(_) => { return 10; } };
+    var cj = bytes_with_cap(128); var cf = bytes_with_cap(32);
+    let lr = TwArmReq { timer_id: 99, seq_no: 1, delay_ms: 5000, now_mono_ms: 4000, wall_now_ms: 4000, schema_ver: 1 };
+    if tw_journal_and_arm(ctw, cj, c3, lr) is Err(_) { return 11; }
+    if tw_advance_and_journal(ctw, cj, c3, 2, 9000, cf) == Ok(1) { 0 } else { 11 }
+}
+
+/// core: id=std.workflow.wf_chaos_trace10 cost=On alloc=bounded syscalls=0 hot=none tune=T10 parent plus 3 children SIGTERM drain and SIGKILL orphan cleanup
+pub fn wf_chaos_trace10(seed: Int): Int {
+    let wf_p = wf_id_make(10000 + seed, 11000 + seed);
+    var p = match wf_engine_new(1, 9, 1, wf_p, classify("parent-0001")) { Ok(e) => e, Err(_) => { return 1; } };
+    var dir = mesh_dir_new(1);
+    if wf_engine_claim_grant(p, dir, 9, lease_valid_until(1000, lease_config_default())) is Err(_) { return 2; }
+    var jbuf = bytes_with_cap(512); var ask_wire = bytes_with_cap(256);
+    if wf_spawn_child(p, jbuf, 1, 1010, ask_wire) is Err(_) || wf_spawn_child(p, jbuf, 2, 1020, ask_wire) is Err(_) { return 3; }
+    let c3 = match wf_spawn_child(p, jbuf, 3, 1030, ask_wire) { Ok(c) => c, Err(_) => { return 4; } };
+    var dedup = wf_dedup_new(); var can_a = bytes_with_cap(256);
+    let snap = match wf_drain_sigterm(p, dir, dedup, true, 25000, can_a) { Ok(s) => s, Err(_) => { return 5; } };
+    if !_t10_verify_cancels(can_a, 3, 9) || wf_engine_check_fence(p, dir, 9, 1500) != Err(WfErr::Fenced) { return 6; }
+    var dedup2 = wf_dedup_new();
+    var p2 = match wf_recover(snap, bytes_new(0), wf_p, 9, dedup2, 4000) { Ok(e) => e, Err(_) => { return 7; } };
+    var dir2 = mesh_dir_new(2);
+    if p2.phase != WF_PHASE_CANCELLING { return 8; }
+    if wf_engine_claim_grant(p2, dir2, 10, lease_valid_until(4000, lease_config_default())) is Err(_) { return 8; }
+    var can_b = bytes_with_cap(256);
+    if wf_cancel_children(p2, can_b) != Ok(3) || !_t10_verify_cancels(can_b, 3, 10) { return 9; }
+    _t10_check_child_liveness(c3)
+}
+
+fn _chaos_run_one_seed(s: Int): Int with Clock, Suspend, Spawn {
+    let r1 = wf_chaos_trace1(s) + wf_chaos_trace2(s) * 100 + wf_chaos_trace3(s) * 10000;
+    if r1 != 0 { return r1; }
+    let r2 = wf_chaos_trace4(s) + wf_chaos_trace5(s) * 100 + wf_chaos_trace6(s) * 10000;
+    if r2 != 0 { return r2; }
+    let r3 = wf_chaos_trace7(s) + wf_chaos_trace8(s) * 100 + wf_chaos_trace9(s) * 10000 + wf_chaos_trace10(s) * 1000000;
+    r3
+}
+
+/// core: id=std.workflow.wf_chaos_run_all_200 cost=On alloc=bounded syscalls=0 hot=none tune=runs all 10 adversarial traces across num_seeds
+pub fn wf_chaos_run_all_200(num_seeds: Int): Int with Clock, Suspend, Spawn {
+    var s = 0;
+    while s < num_seeds {
+        let rc = _chaos_run_one_seed(s);
+        if rc != 0 { return rc; }
+        s = s + 1;
+    }
+    0
+}
+
+test "all 10 chaos traces pass across seeded permutations" {
+    check wf_chaos_run_all_200(4) == 0;
+}

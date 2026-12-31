@@ -1,0 +1,100 @@
+// RT3-04 (B-2304): `kn_fetch` and `kn_produce` poison connection state `st` slot 4 ONLY on `-3`,
+// leaving `st` usable after a mid-body read deadline (`-2`). Subsequent calls on `(c, st)` parse
+// unread trailing payload bytes of Response 1 as the length-prefixed broker header of Response 2.
+import std.data;
+import std.io;
+import std.kafka;
+import std.kafkanet;
+
+fn build_forged_fetch_v4(corr: Int, hw: Int): Bytes {
+    // 4-byte frame length (49) + 49-byte Fetch v4 response body for topic "t", partition 0.
+    var f = bytes_with_cap(53);
+    bytes_push_be(f, 4, 49);   // frame size = 49
+    bytes_push_be(f, 4, corr); // correlation id = 2
+    bytes_push_be(f, 4, 0);    // throttle_time_ms = 0
+    bytes_push_be(f, 4, 1);    // topics count = 1
+    bytes_push_be(f, 2, 1);    // topic name len = 1
+    bytes_push_be(f, 1, 116);  // 't'
+    bytes_push_be(f, 4, 1);    // partitions count = 1
+    bytes_push_be(f, 4, 0);    // partition = 0
+    bytes_push_be(f, 2, 0);    // error_code = 0
+    bytes_push_be(f, 8, hw);   // high_watermark = 777
+    bytes_push_be(f, 8, hw);   // last_stable_offset = 777
+    bytes_push_be(f, 4, 0);    // aborted_transactions count = 0
+    bytes_push_be(f, 4, 0);    // record_set size = 0
+    f
+}
+
+fn client_worker(port: Int): Int with Net, Suspend, Clock {
+    match kn_connect("127.0.0.1", port) {
+        Ok(c) => {
+            var st = kn_state_new();
+            var out = bytes_new(0);
+            let topic = bytes_from_str("t");
+
+            // Call 1: times out after 100 ms mid-frame -> returns -2 and poisons st slot 4.
+            let rc1 = kn_fetch(c, st, topic, 0, 0, 65536, 100, out);
+            let slot4_after_timeout = bytes_get_be(st, 32, 8);
+
+            // Call 2: retry on same (c, st). Must fail closed with -7 without reading unread socket bytes.
+            let rc2 = kn_fetch(c, st, topic, 0, 0, 65536, 2000, out);
+            let last_hw = kn_last_hw(st);
+
+            discard c.close();
+            print("rc1", rc1, "slot4_poisoned", slot4_after_timeout, "rc2", rc2, "last_hw", last_hw);
+            if rc1 == (0 - 2) && slot4_after_timeout == 1 && rc2 == (0 - 7) && last_hw == (0 - 1) {
+                1
+            } else {
+                0
+            }
+        },
+        Err(_) => 0 - 1,
+    }
+}
+
+pub fn main() with Net, Suspend, Spawn, Clock {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) {
+                Ok(p) => p,
+                Err(_) => 0 - 1,
+            };
+            let cli = spawn client_worker(port);
+            match tcp_accept(l) {
+                Ok(a) => {
+                    var req1 = bytes_new(512);
+                    discard tcp_read(a, req1, 0, 512);
+
+                    // Send 4-byte frame size = 69 (16 prefix bytes + 53 remaining payload bytes),
+                    // but transmit ONLY 16 body bytes now so kn_fetch #1 hits its 100 ms deadline (-2).
+                    var head1 = bytes_with_cap(20);
+                    bytes_push_be(head1, 4, 69);
+                    bytes_push_be(head1, 4, 1);
+                    bytes_push_be(head1, 8, 0);
+                    bytes_push_be(head1, 4, 0);
+                    discard tcp_write(a, head1, 0, bytes_len(head1));
+
+                    // Wait for client's retry request #2, then flush remaining 53 bytes of Response #1!
+                    var req2 = bytes_new(512);
+                    let r2 = match tcp_read(a, req2, 0, 512) {
+                        Ok(n) => n,
+                        Err(_) => 0 - 1,
+                    };
+                    if r2 > 0 {
+                        let tail1 = build_forged_fetch_v4(2, 777);
+                        discard tcp_write(a, tail1, 0, bytes_len(tail1));
+                    }
+                    discard a.close();
+                },
+                Err(_) => {},
+            }
+            let ok = cli.join();
+            discard l.close();
+            print("RT3_04_CONFIRMED", ok == 1);
+            if ok != 1 {
+                exit(1);
+            }
+        },
+        Err(_) => { exit(1); },
+    }
+}

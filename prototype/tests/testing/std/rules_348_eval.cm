@@ -1,0 +1,305 @@
+// Lane 348, checks C1 and C2 (the hand-worked parts): evaluation rows worked out on paper from the note, the
+// saturation rule, the arguments of rl_parse, accessors, and the fail-closed behaviour on bytes that are not a table. The
+// bulk comparison with the Python reference (2,000 generated sets) is prototype/tests/rules_348.rs, test parse_eval.
+import std.stream;
+import std.rules;
+
+fn parse_str(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var t = bytes_new(0);
+    let r = rl_parse(b, 0, bytes_len(b), t);
+    if r != 0 {
+        print("parse failed", rl_err_code(r), rl_err_line(r), rl_err_text(rl_err_code(r)));
+    }
+    t
+}
+
+fn err_of(s: Str): Int {
+    let b = bytes_from_str(s);
+    var t = bytes_new(0);
+    rl_err_code(rl_parse(b, 0, bytes_len(b), t))
+}
+
+fn baseline(): Bytes {
+    parse_str("ruleset version=1 name=baseline threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n")
+}
+
+fn plus(): Bytes {
+    parse_str("ruleset version=2 name=plus threshold=80 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nrule night weight=30 when since < 3600000 and amount >= 1000\nend\n")
+}
+
+fn feat(a: Int, w: Int, ws: Int, p: Int, ps: Int): SeFeat {
+    SeFeat { amount: a, wcount: w, wsum: ws, pcount: p, psum: ps, since_a: 0, since_s: 0 }
+}
+
+test "the baseline set decides like the fixed rules of lane 301 on nine hand-worked rows" {
+    let t = baseline();
+    check rl_count(t) == 2;
+    check rl_threshold(t) == 50;
+    check rl_cooldown(t) == 60000;
+    check rl_version(t) == 1;
+    check rl_valid(t);
+    var o = rl_eval(t, feat(5000, 5, 25000, 0, 0), 100000);
+    check o.score == 60 && o.mask == 1 && o.alert && o.ovf == 0;
+    o = rl_eval(t, feat(5000, 5, 25000, 0, 0), 59999);
+    check o.score == 60 && o.mask == 1 && !o.alert;
+    o = rl_eval(t, feat(5000, 5, 25000, 0, 0), 60000);
+    check o.alert;
+    o = rl_eval(t, feat(30000, 1, 30000, 5, 50000), 100000);
+    check o.score == 0 && o.mask == 0 && !o.alert;
+    o = rl_eval(t, feat(30000, 1, 30000, 5, 20000), 100000);
+    check o.score == 50 && o.mask == 2 && o.alert;
+    o = rl_eval(t, feat(30000, 5, 30000, 5, 20000), 100000);
+    check o.score == 110 && o.mask == 3 && o.alert;
+    o = rl_eval(t, feat(19999, 5, 30000, 5, 1000), 100000);
+    check o.score == 60 && o.mask == 1;
+    // a negative since (an event older than the last alert) never alerts
+    o = rl_eval(t, feat(5000, 5, 25000, 0, 0), -1);
+    check o.score == 60 && !o.alert;
+    // amount * pcount > 5 * psum is strict
+    o = rl_eval(t, feat(20000, 1, 0, 5, 20000), 100000);
+    check o.score == 0;
+    o = rl_eval(t, feat(20000, 1, 0, 5, 19999), 100000);
+    check o.score == 50;
+}
+
+test "a second text that adds a rule and raises the threshold changes the alerts as predicted (three rows)" {
+    let a = baseline();
+    let b = plus();
+    check rl_count(b) == 3;
+    check rl_digest(a) != rl_digest(b);
+    // row 1: velocity 60 + night 30 = 90 >= 80: alerts, mask bits 0 and 2
+    var o = rl_eval(b, feat(5000, 5, 25000, 0, 0), 100000);
+    check o.score == 90 && o.mask == 5 && o.alert;
+    // row 2: outlier 50 + night 30 = 80 >= 80: alerts, mask bits 1 and 2
+    o = rl_eval(b, feat(30000, 1, 30000, 5, 20000), 100000);
+    check o.score == 80 && o.mask == 6 && o.alert;
+    // row 3: since is 4,000,000, so the night rule is off and 50 < 80: no alert (the baseline alerts)
+    o = rl_eval(b, feat(30000, 1, 30000, 5, 20000), 4000000);
+    check o.score == 50 && o.mask == 2 && !o.alert;
+    o = rl_eval(a, feat(30000, 1, 30000, 5, 20000), 4000000);
+    check o.score == 50 && o.alert;
+}
+
+test "every operator and every term shape, with negative features" {
+    var rows = 0;
+    var bad = 0;
+    // (text of the condition, feature row, since, expected 1 true / 0 false)
+    let ops = parse_str("ruleset version=1 name=t threshold=1 cooldown_ms=0\nrule lt weight=1 when amount < 10\nrule le weight=2 when amount <= 10\nrule gt weight=4 when amount > 10\nrule ge weight=8 when amount >= 10\nrule eq weight=16 when amount == 10\nrule ne weight=32 when amount != 10\nend\n");
+    check rl_count(ops) == 6;
+    // amount 9: lt le ne = 1 + 2 + 32
+    if rl_eval(ops, feat(9, 0, 0, 0, 0), 0).score != 35 { bad = bad + 1; }
+    // amount 10: le ge eq = 2 + 8 + 16
+    if rl_eval(ops, feat(10, 0, 0, 0, 0), 0).score != 26 { bad = bad + 1; }
+    // amount 11: gt ge ne = 4 + 8 + 32
+    if rl_eval(ops, feat(11, 0, 0, 0, 0), 0).score != 44 { bad = bad + 1; }
+    rows = 3;
+    check err_of("ruleset version=1 name=t threshold=1 cooldown_ms=0\nrule d weight=8 when since * 2 < amount\nend\n") == 14;
+    check err_of("ruleset version=1 name=t threshold=1 cooldown_ms=0\nrule d weight=8 when 2 * 3 < amount\nend\n") == 14;
+    let ok = parse_str("ruleset version=1 name=t threshold=1 cooldown_ms=0\nrule a weight=1 when 3 * wcount == psum\nrule b weight=2 when wcount * pcount == wsum\nrule c weight=4 when 7 == 7\nrule d weight=8 when 2 * since < amount\nrule e weight=16 when since < 0\nend\n");
+    check rl_count(ok) == 5;
+    // wcount 2, psum 6, pcount 3, wsum 6, since -4, amount 0: a b c d(-8 < 0) e(-4 < 0) all hold = 31
+    var o = rl_eval(ok, feat(0, 2, 6, 3, 6), -4);
+    check o.score == 31;
+    check o.mask == 31;
+    // since 5: d (10 < 0) and e fail; a b c hold = 7
+    o = rl_eval(ok, feat(0, 2, 6, 3, 6), 5);
+    check o.score == 7;
+    print("operator rows", rows + 2, "wrong", bad);
+    check bad == 0;
+}
+
+test "products saturate at 2^62: the condition is false and counted, nothing stops the program" {
+    let t = parse_str("ruleset version=1 name=t threshold=1 cooldown_ms=0\nrule eq weight=1 when amount * pcount == psum\nrule ne weight=2 when amount * pcount != psum\nrule big weight=4 when 5 * psum > amount\nend\n");
+    check rl_count(t) == 3;
+    // 2^31 * 2^31 == 2^62: exactly the limit, no overflow
+    var o = rl_eval(t, feat(2147483648, 0, 0, 2147483648, 4611686018427387904), 0);
+    check o.ovf == 1;
+    check o.mask == 1;
+    // 5 * 2^62 overflows: the third rule is false and counted; the first holds
+    check o.score == 1;
+    // 2^31 * (2^31 + 1) > 2^62: both amount * pcount conditions overflow (false for == and for !=), plus 5 * psum
+    o = rl_eval(t, feat(2147483648, 0, 0, 2147483649, 4611686018427387904), 0);
+    check o.ovf == 3;
+    check o.score == 0;
+    // small values: no overflow, == fails, != holds, 5 * psum > amount holds
+    o = rl_eval(t, feat(2, 0, 0, 3, 7), 0);
+    check o.ovf == 0;
+    check o.score == 6;
+    check o.mask == 6;
+    // a feature above 2^62 is clamped before it is multiplied
+    o = rl_eval(t, feat(9223372036854775807, 0, 0, 2, 0), 0);
+    check o.ovf == 2;
+    // 2^62 - 1 and 2^61 as inputs
+    o = rl_eval(t, feat(4611686018427387903, 0, 0, 4611686018427387903, 4611686018427387903), 0);
+    check o.ovf == 3;
+    o = rl_eval(t, feat(0, 0, 0, 0, 0), 0);
+    check o.ovf == 0;
+}
+
+test "rl_parse arguments: an offset inside a buffer, a short length, bad arguments, a non-empty out" {
+    let text = "ruleset version=4 name=t threshold=5 cooldown_ms=7\nrule a weight=3 when wcount >= 1\nend\n";
+    let tb = bytes_from_str(text);
+    var buf = bytes_new(0);
+    bytes_push_copy(buf, bytes_from_str("XYZ\n"), 0, 4);
+    bytes_push_copy(buf, tb, 0, bytes_len(tb));
+    let junk = bytes_from_str("trailing garbage that is not part of the text");
+    bytes_push_copy(buf, junk, 0, bytes_len(junk));
+    var t = bytes_new(0);
+    let r = rl_parse(buf, 4, bytes_len(tb), t);
+    check r == 0;
+    check rl_version(t) == 4;
+    check rl_digest(t) == rl_digest(parse_str(text));
+    // too short: the text is cut before `end`: missing end on the line after the last one
+    var t2 = bytes_new(0);
+    let r2 = rl_parse(buf, 4, bytes_len(tb) - 4, t2);
+    check rl_err_code(r2) == 10;
+    check rl_err_line(r2) == 3;
+    check bytes_len(t2) == 0;
+    // bad arguments: code 13, line 0, nothing written
+    var t3 = bytes_new(0);
+    check rl_err_code(rl_parse(buf, -1, 5, t3)) == 13;
+    check rl_err_code(rl_parse(buf, 0, -1, t3)) == 13;
+    check rl_err_code(rl_parse(buf, 0, bytes_len(buf) + 1, t3)) == 13;
+    check rl_err_code(rl_parse(buf, bytes_len(buf), 1, t3)) == 13;
+    check rl_err_code(rl_parse(buf, 9223372036854775807, 1, t3)) == 13;
+    check rl_err_line(rl_parse(buf, -1, 5, t3)) == 0;
+    check bytes_len(t3) == 0;
+    // an out that is not empty is a bad argument and is left as it was
+    var full = bytes_new(3);
+    check rl_err_code(rl_parse(buf, 4, bytes_len(tb), full)) == 13;
+    check bytes_len(full) == 3;
+    // an empty range inside the buffer is an empty text: syntax error (14) on line 1
+    var t4 = bytes_new(0);
+    let r4 = rl_parse(buf, 4, 0, t4);
+    check rl_err_code(r4) == 14;
+    check rl_err_line(r4) == 1;
+    // error texts exist for every code
+    for c in 1..15 {
+        check bytes_len(bytes_from_str(rl_err_text(c))) > 0;
+    }
+    check rl_err_code(0) == 0;
+    check rl_err_line(0) == 0;
+}
+
+test "bytes that are not a table: accessors answer neutral values, rl_eval and rl_w_text do not stop" {
+    let none = bytes_new(0);
+    let zeros = bytes_new(200);
+    let good = baseline();
+    var cut = bytes_new(0);
+    bytes_push_copy(cut, good, 0, bytes_len(good) - 1);
+    var more = bytes_new(0);
+    bytes_push_copy(more, good, 0, bytes_len(good));
+    bytes_push_be(more, 1, 0);
+    var bad_magic = bytes_new(0);
+    bytes_push_copy(bad_magic, good, 0, bytes_len(good));
+    bytes_put_be(bad_magic, 7, 1, 2);
+    var many = bytes_new(0);
+    bytes_push_copy(many, good, 0, bytes_len(good));
+    bytes_put_be(many, 39, 1, 33);
+    var wide = bytes_new(0);
+    bytes_push_copy(wide, good, 0, bytes_len(good));
+    bytes_put_be(wide, 64 + 8 + 7, 1, 5);
+    var n = 0;
+    var bad = 0;
+    for i in 0..6 {
+        var t = bytes_new(0);
+        if i == 1 { bytes_push_copy(t, zeros, 0, 200); }
+        if i == 2 { bytes_push_copy(t, cut, 0, bytes_len(cut)); }
+        if i == 3 { bytes_push_copy(t, more, 0, bytes_len(more)); }
+        if i == 4 { bytes_push_copy(t, bad_magic, 0, bytes_len(bad_magic)); }
+        if i == 5 { bytes_push_copy(t, many, 0, bytes_len(many)); }
+        n = n + 1;
+        if rl_valid(t) { bad = bad + 1; }
+        if rl_count(t) != 0 || rl_version(t) != 0 || rl_threshold(t) != 0 || rl_cooldown(t) != 0 { bad = bad + 1; }
+        let o = rl_eval(t, feat(5000, 5, 25000, 0, 0), 100000);
+        if o.score != 0 || o.mask != 0 || o.alert || o.ovf != 0 { bad = bad + 1; }
+        var w = bytes_new(0);
+        rl_w_text(w, t);
+        if bytes_len(w) != 0 { bad = bad + 1; }
+    }
+    // a table with a rule that claims five conditions: structurally invalid; the evaluation still answers
+    check !rl_valid(wide);
+    discard rl_eval(wide, feat(5000, 5, 25000, 0, 0), 100000);
+    print("not a table", n, "wrong", bad);
+    check bad == 0;
+    check !rl_valid(none);
+    check rl_valid(good);
+}
+
+test "rl_w_text prints a text that parses to the same table" {
+    let t = plus();
+    var w = bytes_new(0);
+    rl_w_text(w, t);
+    var t2 = bytes_new(0);
+    check rl_parse(w, 0, bytes_len(w), t2) == 0;
+    check t2 == t;
+    check rl_digest(t2) == rl_digest(t);
+    check bytes_get_be(w, bytes_len(w) - 1, 1) == 10;
+    // the printed text starts with the header
+    let head = bytes_from_str("ruleset version=2 name=set threshold=80 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\n");
+    check bytes_eq(w, 0, head, 0, bytes_len(head));
+}
+
+test "the digest changes with the version, a weight, a rule order and a threshold" {
+    let a = parse_str("ruleset version=1 name=t threshold=10 cooldown_ms=0\nrule x weight=5 when amount > 1\nrule y weight=6 when amount > 2\nend\n");
+    let ver = parse_str("ruleset version=2 name=t threshold=10 cooldown_ms=0\nrule x weight=5 when amount > 1\nrule y weight=6 when amount > 2\nend\n");
+    let wt = parse_str("ruleset version=1 name=t threshold=10 cooldown_ms=0\nrule x weight=7 when amount > 1\nrule y weight=6 when amount > 2\nend\n");
+    let ord = parse_str("ruleset version=1 name=t threshold=10 cooldown_ms=0\nrule y weight=6 when amount > 2\nrule x weight=5 when amount > 1\nend\n");
+    let thr = parse_str("ruleset version=1 name=t threshold=11 cooldown_ms=0\nrule x weight=5 when amount > 1\nrule y weight=6 when amount > 2\nend\n");
+    let same = parse_str("RULESET version=1 name=zz threshold=10 cooldown_ms=0 # same table\n\nrule x weight=5 when amount>1\r\nrule y weight=6 when amount > 2\nEnd\n");
+    check rl_digest(a) != rl_digest(ver);
+    check rl_digest(a) != rl_digest(wt);
+    check rl_digest(a) != rl_digest(ord);
+    check rl_digest(a) != rl_digest(thr);
+    check rl_digest(a) == rl_digest(same);
+    check a == same;
+    check rl_digest(a) >= 0;
+    check rl_digest(a) < 4294967296;
+}
+
+test "the canonical table of the spec's one-rule example, byte by byte" {
+    let t = parse_str("ruleset version=7 name=x threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\nend\n");
+    check bytes_len(t) == 336;
+    check bytes_get_be(t, 0, 8) == 1380733697;
+    check bytes_get_be(t, 4, 4) == 1380733697 % 4294967296;
+    check bytes_get_be(t, 8, 8) == 7;
+    check bytes_get_be(t, 16, 8) == 50;
+    check bytes_get_be(t, 24, 8) == 60000;
+    check bytes_get_be(t, 32, 8) == 1;
+    check bytes_get_be(t, 40, 8) == 0;
+    // rule 0 at 64: weight, condition count, name length
+    check bytes_get_be(t, 64, 8) == 60;
+    check bytes_get_be(t, 72, 8) == 1;
+    check bytes_get_be(t, 80, 8) == 8;
+    // condition 0 at 88: operator >= (4), left term kind 1 (feature) 1 (wcount) 0, right term kind 0 (integer) 5 0
+    check bytes_get_be(t, 88, 8) == 4;
+    check bytes_get_be(t, 96, 8) == 1;
+    check bytes_get_be(t, 104, 8) == 1;
+    check bytes_get_be(t, 112, 8) == 0;
+    check bytes_get_be(t, 120, 8) == 0;
+    check bytes_get_be(t, 128, 8) == 5;
+    check bytes_get_be(t, 136, 8) == 0;
+    // conditions 1 to 3 are zero; the name is at 64 + 248, padded with zeros to 24 bytes
+    check bytes_get_be(t, 144, 8) == 0;
+    check bytes_eq(t, 312, bytes_from_str("velocity"), 0, 8);
+    check bytes_get_be(t, 320, 8) == 0;
+    check rl_digest(t) == 2614161924;
+}
+
+test "a table that repeats a rule name is not valid, and prints nothing" {
+    let t = parse_str("ruleset version=1 name=t threshold=5 cooldown_ms=0\nrule aa weight=1 when amount > 0\nrule bb weight=2 when amount > 1\nend\n");
+    check rl_valid(t);
+    var forged = bytes_new(0);
+    bytes_push_copy(forged, t, 0, bytes_len(t));
+    // rule 1 starts at 64 + 272; its name is at +248: make it "aa" like rule 0
+    check bytes_eq(forged, 64 + 248, bytes_from_str("aa"), 0, 2);
+    bytes_put_be(forged, 64 + 272 + 248, 1, 97);
+    bytes_put_be(forged, 64 + 272 + 249, 1, 97);
+    check !rl_valid(forged);
+    var w = bytes_new(0);
+    rl_w_text(w, forged);
+    check bytes_len(w) == 0;
+    // the evaluation still answers without stopping
+    check rl_eval(forged, feat(5, 0, 0, 0, 0), 0).score == 3;
+}

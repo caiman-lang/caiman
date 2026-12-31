@@ -1,0 +1,383 @@
+// std/workflow/saga.cm: LIFO saga compensation stack, overflow-safe backoff, and poison-pill DLQ with CAIMAUD1 audit (B-2482).
+import std.data;
+import std.audit;
+import std.classified;
+import sha256_pure;
+import core;
+import journal;
+
+static SAGA_DEFAULT_MAX_ATTEMPTS: Int = 8;
+static SAGA_BACKOFF_CAP_MS: Int = 60000;
+static SAGA_REASON_POISON_PILL: Int = 4012;
+static _SAGA_ENT_HDR: Int = 52;
+static _SAGA_FLAG_UNWIND: Int = 1;
+static _SAGA_FLAG_POISON: Int = 2;
+
+unique type CompensationEntry {
+    step_seq: Int, handler_id: Int, idem_key: IdempotencyKey, payload: Bytes, attempts: Int, max_attempts: Int,
+}
+struct SagaPushReq {
+    step_seq: Int, handler_id: Int, max_attempts: Int, seq_no: Int, logical_ts_ms: Int, schema_ver: Int,
+}
+struct SagaFailReq { seq_no: Int, logical_ts_ms: Int, err_code: Int, retryable: Bool, schema_ver: Int }
+enum CompOutcome { Applied(Int), RetryAfterMs(Int), Poisoned(WfErr) }
+unique type SagaStack { slab: Bytes, offsets: Bytes, depth: Int, unwinding: Bool, poisoned: Bool, audit_seg: Bytes }
+
+/// core: id=std.workflow.saga_stack_new cost=O1 alloc=yes syscalls=0 hot=none tune=preallocates LIFO slab
+pub fn saga_stack_new(): SagaStack {
+    SagaStack {
+        slab: bytes_with_cap(256), offsets: bytes_with_cap(64),
+        depth: 0, unwinding: false, poisoned: false, audit_seg: bytes_new(0),
+    }
+}
+
+/// core: id=std.workflow.saga_depth cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn saga_depth(s: borrow SagaStack): Int { s.depth }
+
+/// core: id=std.workflow.saga_is_unwinding cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn saga_is_unwinding(s: borrow SagaStack): Bool { s.unwinding }
+
+/// core: id=std.workflow.saga_is_poisoned cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn saga_is_poisoned(s: borrow SagaStack): Bool { s.poisoned }
+
+/// core: id=std.workflow.saga_audit_bytes cost=On alloc=yes syscalls=0 hot=none tune=copies audit segment
+pub fn saga_audit_bytes(s: borrow SagaStack): Bytes {
+    let n = bytes_len(s.audit_seg);
+    if n <= 0 { bytes_new(0) } else { bd_sub(s.audit_seg, 0, n) }
+}
+
+/// core: id=std.workflow.saga_start_unwind cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn saga_start_unwind(s: var SagaStack) { if !s.poisoned { s.unwinding = true; } }
+
+/// core: id=std.workflow.saga_backoff_ms cost=O1 alloc=no syscalls=0 hot=none tune=overflow-safe capped backoff
+pub fn saga_backoff_ms(wf_id: borrow Bytes, step_seq: Int, attempts: Int): Int {
+    let sh = if attempts < 0 { 0 } else if attempts > 9 { 9 } else { attempts };
+    let base = 100 << sh;
+    let capped = if base > SAGA_BACKOFF_CAP_MS { SAGA_BACKOFF_CAP_MS } else { base };
+    let h = widen(crc32c(wf_id, 0, bytes_len(wf_id))) ^ ((step_seq & 65535) * 2654435761) ^ ((attempts & 255) * 40503);
+    capped + ((h & 2147483647) % 100)
+}
+
+fn _saga_append_entry(s: var SagaStack, step_seq: Int, handler_id: Int, max_att: Int, idem_b: borrow Bytes, payload: borrow Bytes) {
+    let off = bytes_len(s.slab);
+    let plen = bytes_len(payload);
+    let olen = bytes_len(s.offsets);
+    var noff = bytes_with_cap(olen + 8);
+    if olen > 0 { bytes_push_copy(noff, s.offsets, 0, olen); }
+    bytes_push_be(noff, 8, off);
+    var nslab = bytes_with_cap(off + _SAGA_ENT_HDR + plen);
+    if off > 0 { bytes_push_copy(nslab, s.slab, 0, off); }
+    bytes_push_be(nslab, 8, step_seq);
+    bytes_push_be(nslab, 4, handler_id);
+    bytes_push_be(nslab, 2, 0);
+    bytes_push_be(nslab, 2, max_att);
+    bytes_push_copy(nslab, idem_b, 0, 32);
+    bytes_push_be(nslab, 4, plen);
+    if plen > 0 { bytes_push_copy(nslab, payload, 0, plen); }
+    s.offsets = noff; s.slab = nslab; s.depth = s.depth + 1;
+}
+
+fn _saga_top_off(s: borrow SagaStack): Int { bytes_get_be(s.offsets, (s.depth - 1) * 8, 8) }
+
+fn _saga_pop_top(s: var SagaStack) {
+    let off = _saga_top_off(s);
+    s.slab = if off > 0 { bd_sub(s.slab, 0, off) } else { bytes_new(0) };
+    let nolen = (s.depth - 1) * 8;
+    s.offsets = if nolen > 0 { bd_sub(s.offsets, 0, nolen) } else { bytes_new(0) };
+    s.depth = s.depth - 1;
+}
+
+fn _saga_set_top_attempts(s: var SagaStack, off: Int, att: Int) {
+    let n = bytes_len(s.slab);
+    var nslab = bytes_with_cap(n);
+    bytes_push_copy(nslab, s.slab, 0, n);
+    bytes_put_be(nslab, off + 12, 2, att);
+    s.slab = nslab;
+}
+
+fn _saga_clear_active(s: var SagaStack) {
+    s.slab = bytes_new(0); s.offsets = bytes_new(0); s.depth = 0;
+}
+
+/// core: id=std.workflow.saga_push_and_journal cost=On alloc=bounded syscalls=0 hot=none tune=journals CompPushed before stack push
+pub fn saga_push_and_journal(
+    s: var SagaStack, jbuf: var Bytes, wf_id: borrow Bytes, req: borrow SagaPushReq, payload: borrow Bytes
+): Result[WfErr, IdempotencyKey] {
+    if s.poisoned { return Err(WfErr::Poisoned); }
+    if bytes_len(wf_id) != 16 || req.step_seq < 0 || req.max_attempts > 65535 { return Err(WfErr::MalformedEvent); }
+    let max_att = if req.max_attempts <= 0 { SAGA_DEFAULT_MAX_ATTEMPTS } else { req.max_attempts };
+    let key = wf_derive_comp_idem_key(wf_id, req.step_seq)?;
+    let kb = wf_idem_bytes(key);
+    let plen = bytes_len(payload);
+    var pl = bytes_with_cap(_SAGA_ENT_HDR + plen);
+    bytes_push_be(pl, 8, req.step_seq); bytes_push_be(pl, 4, req.handler_id);
+    bytes_push_be(pl, 2, 0); bytes_push_be(pl, 2, max_att);
+    bytes_push_copy(pl, kb, 0, 32); bytes_push_be(pl, 4, plen);
+    if plen > 0 { bytes_push_copy(pl, payload, 0, plen); }
+    let rec = Wfj1Record {
+        record_kind: WFJ_COMP_PUSHED, schema_ver: req.schema_ver, flags: 0,
+        workflow_id: bd_sub(wf_id, 0, 16), seq_no: req.seq_no, logical_ts_ms: req.logical_ts_ms, payload: pl,
+    };
+    wfj1_encode_into(jbuf, rec)?;
+    _saga_append_entry(s, req.step_seq, req.handler_id, max_att, kb, payload);
+    Ok(key)
+}
+
+/// core: id=std.workflow.saga_peek_step cost=On alloc=yes syscalls=0 hot=none tune=reads LIFO top entry
+pub fn saga_peek_step(s: borrow SagaStack): Option[CompensationEntry] {
+    if s.poisoned || s.depth <= 0 { return None; }
+    let off = _saga_top_off(s);
+    let plen = bytes_get_be(s.slab, off + 48, 4);
+    let pl = if plen > 0 { bd_sub(s.slab, off + _SAGA_ENT_HDR, plen) } else { bytes_new(0) };
+    Some(CompensationEntry {
+        step_seq: bytes_get_be(s.slab, off, 8), handler_id: bytes_get_be(s.slab, off + 8, 4),
+        idem_key: IdempotencyKey { digest: bd_sub(s.slab, off + 16, 32) }, payload: pl,
+        attempts: bytes_get_be(s.slab, off + 12, 2), max_attempts: bytes_get_be(s.slab, off + 14, 2),
+    })
+}
+
+/// core: id=std.workflow.saga_record_applied cost=On alloc=bounded syscalls=0 hot=none tune=journals CompApplied before popping
+pub fn saga_record_applied(
+    s: var SagaStack, jbuf: var Bytes, wf_id: borrow Bytes, seq_no: Int, logical_ts_ms: Int
+): Result[WfErr, Int] {
+    if s.poisoned { return Err(WfErr::Poisoned); }
+    if s.depth <= 0 || bytes_len(wf_id) != 16 { return Err(WfErr::MalformedEvent); }
+    let off = _saga_top_off(s);
+    let step_seq = bytes_get_be(s.slab, off, 8);
+    let att = bytes_get_be(s.slab, off + 12, 2);
+    var pl = bytes_with_cap(44);
+    bytes_push_be(pl, 8, step_seq);
+    bytes_push_copy(pl, s.slab, off + 16, 32);
+    bytes_push_be(pl, 4, att);
+    let rec = Wfj1Record {
+        record_kind: WFJ_COMP_APPLIED, schema_ver: 1, flags: 0,
+        workflow_id: bd_sub(wf_id, 0, 16), seq_no: seq_no, logical_ts_ms: logical_ts_ms, payload: pl,
+    };
+    wfj1_encode_into(jbuf, rec)?;
+    _saga_pop_top(s);
+    Ok(step_seq)
+}
+
+fn _saga_feed_audit_frame(st: var Bytes, open: var Bytes, seg: borrow Bytes, boff: Int, flen: Int): Int {
+    let inp = au_feed_input(st, seg, boff, flen);
+    let dig = if bytes_len(inp) > 0 { wf_sha256(inp) } else { bytes_new(0) };
+    if au_feed_w(st, open, seg, boff, flen, dig) != 0 { return -1; }
+    if au_rec_kind(seg, boff) != AU_KIND_ENTRY { return 0; }
+    match au_decode_w(seg, boff, flen, 32) {
+        Ok(ent) => if ent.action is AuAction::Outcome { 1 } else { 0 },
+        Err(_) => -1,
+    }
+}
+
+/// core: id=std.workflow.saga_verify_poison_audit cost=On alloc=bounded syscalls=0 hot=none tune=verifies SHA-256 CAIMAUD1 segment
+pub fn saga_verify_poison_audit(seg: borrow Bytes): Bool {
+    let end = bytes_len(seg);
+    if end < 16 { return false; }
+    var st = au_vs_new(false);
+    var open = au_open_new();
+    var pos = 0;
+    var outcomes = 0;
+    while pos < end {
+        let flen = au_frame_len(seg, pos, end);
+        if flen < 0 { return false; }
+        let boff = pos + AU_FRAME_HDR;
+        let rc = _saga_feed_audit_frame(st, open, seg, boff, flen);
+        if rc < 0 { return false; }
+        outcomes = outcomes + rc;
+        pos = boff + flen;
+    }
+    if au_finish(st) != 0 || au_status(st) != 0 { return false; }
+    au_entries(st) == 2 && au_outcomes(st) == 1 && au_in_doubt(open) == 0 && outcomes == 1
+}
+
+/// core: id=std.workflow.saga_emit_poison_audit cost=On alloc=yes syscalls=0 hot=none tune=emits and verifies CAIMAUD1 record
+pub fn saga_emit_poison_audit(
+    wf_id: borrow Bytes, step_seq: Int, handler_id: Int, attempts: Int, err_code: Int, logical_ts_ms: Int
+): Result[WfErr, Bytes] {
+    let z32 = au_hash32(0);
+    let hpart = au_header_part_w(AU_ALGO_SHA256, 1, z32, 1);
+    let hdr = au_frame(au_header_seal(hpart, wf_sha256(au_digest_input(z32, hpart))));
+    let wfh = bytes_hash64(wf_id, 0, bytes_len(wf_id));
+    let ie = AuEntry {
+        seq: 1, time_utc: logical_ts_ms, principal: handler_id, action: AuAction::Intent,
+        object: wfh, link: 9, outcome: 0, reason: SAGA_REASON_POISON_PILL, input_digest: step_seq,
+    };
+    let ib = au_entry_body_w(ie, bytes_from_str("wf:comp_poison_intent"));
+    let idig = wf_sha256(au_digest_input(z32, ib));
+    let irec = au_frame(au_entry_seal(ib, z32, idig));
+    let oe = AuEntry {
+        seq: 2, time_utc: logical_ts_ms, principal: attempts, action: AuAction::Outcome,
+        object: wfh, link: 1, outcome: err_code, reason: SAGA_REASON_POISON_PILL, input_digest: step_seq,
+    };
+    let ob = au_entry_body_w(oe, bytes_from_str("wf:comp_poison_dlq"));
+    let orec = au_frame(au_entry_seal(ob, idig, wf_sha256(au_digest_input(idig, ob))));
+    var seg = bytes_with_cap(bytes_len(hdr) + bytes_len(irec) + bytes_len(orec));
+    bytes_push_copy(seg, hdr, 0, bytes_len(hdr));
+    bytes_push_copy(seg, irec, 0, bytes_len(irec));
+    bytes_push_copy(seg, orec, 0, bytes_len(orec));
+    if !saga_verify_poison_audit(seg) { return Err(WfErr::AuditFailed); }
+    Ok(seg)
+}
+
+/// core: id=std.workflow.saga_record_failure cost=On alloc=bounded syscalls=0 hot=none tune=quarantines poison pills with CAIMAUD1
+pub fn saga_record_failure(s: var SagaStack, jbuf: var Bytes, wf_id: borrow Bytes, req: borrow SagaFailReq): Result[WfErr, CompOutcome] {
+    if s.poisoned { return Err(WfErr::Poisoned); }
+    if s.depth <= 0 || bytes_len(wf_id) != 16 { return Err(WfErr::MalformedEvent); }
+    let off = _saga_top_off(s);
+    let step_seq = bytes_get_be(s.slab, off, 8);
+    let hid = bytes_get_be(s.slab, off + 8, 4);
+    let att = bytes_get_be(s.slab, off + 12, 2) + 1;
+    let max_att = bytes_get_be(s.slab, off + 14, 2);
+    _saga_set_top_attempts(s, off, att);
+    if !req.retryable || att >= max_att {
+        let seg = saga_emit_poison_audit(wf_id, step_seq, hid, att, req.err_code, req.logical_ts_ms)?;
+        var pl = bytes_with_cap(24);
+        bytes_push_be(pl, 8, step_seq); bytes_push_be(pl, 4, hid);
+        bytes_push_be(pl, 4, att); bytes_push_be(pl, 4, req.err_code);
+        bytes_push_be(pl, 4, widen(crc32c(seg, 0, bytes_len(seg))));
+        let rec = Wfj1Record {
+            record_kind: WFJ_COMP_POISON_PILL, schema_ver: req.schema_ver, flags: 0,
+            workflow_id: bd_sub(wf_id, 0, 16), seq_no: req.seq_no, logical_ts_ms: req.logical_ts_ms, payload: pl,
+        };
+        wfj1_encode_into(jbuf, rec)?;
+        s.audit_seg = seg; s.poisoned = true; s.unwinding = false; _saga_clear_active(s);
+        return Ok(CompOutcome::Poisoned(WfErr::PoisonPillLimit));
+    }
+    Ok(CompOutcome::RetryAfterMs(saga_backoff_ms(wf_id, step_seq, att)))
+}
+
+/// core: id=std.workflow.saga_encode_state cost=On alloc=yes syscalls=0 hot=none tune=serializes LIFO slab and audit state
+pub fn saga_encode_state(s: borrow SagaStack): Bytes {
+    let slen = bytes_len(s.slab);
+    let alen = bytes_len(s.audit_seg);
+    let fl = (if s.unwinding { _SAGA_FLAG_UNWIND } else { 0 }) | (if s.poisoned { _SAGA_FLAG_POISON } else { 0 });
+    var out = bytes_with_cap(16 + slen + alen);
+    bytes_push_be(out, 4, s.depth); bytes_push_be(out, 4, fl); bytes_push_be(out, 4, slen);
+    if slen > 0 { bytes_push_copy(out, s.slab, 0, slen); }
+    bytes_push_be(out, 4, alen);
+    if alen > 0 { bytes_push_copy(out, s.audit_seg, 0, alen); }
+    out
+}
+
+fn _saga_scan_offsets(buf: borrow Bytes, depth: Int, slen: Int): Result[WfErr, Bytes] {
+    var offsets = bytes_with_cap(depth * 8);
+    var p = 0; var i = 0;
+    while i < depth {
+        if p + _SAGA_ENT_HDR > slen { return Err(WfErr::Corrupt); }
+        let plen = bytes_get_be(buf, 12 + p + 48, 4);
+        if plen < 0 || p + _SAGA_ENT_HDR + plen > slen { return Err(WfErr::Corrupt); }
+        bytes_push_be(offsets, 8, p);
+        p = p + _SAGA_ENT_HDR + plen;
+        i = i + 1;
+    }
+    if p != slen { return Err(WfErr::Corrupt); }
+    Ok(offsets)
+}
+
+/// core: id=std.workflow.saga_decode_state cost=On alloc=yes syscalls=0 hot=none tune=validates and rebuilds LIFO offsets
+pub fn saga_decode_state(buf: borrow Bytes): Result[WfErr, SagaStack] {
+    let n = bytes_len(buf);
+    if n < 16 { return Err(WfErr::Corrupt); }
+    let depth = bytes_get_be(buf, 0, 4);
+    let fl = bytes_get_be(buf, 4, 4);
+    let slen = bytes_get_be(buf, 8, 4);
+    if depth < 0 || slen < 0 || 16 + slen > n || depth > slen / _SAGA_ENT_HDR { return Err(WfErr::Corrupt); }
+    let alen = bytes_get_be(buf, 12 + slen, 4);
+    if alen < 0 || 16 + slen + alen != n { return Err(WfErr::Corrupt); }
+    let offsets = _saga_scan_offsets(buf, depth, slen)?;
+    let slab = if slen > 0 { bd_sub(buf, 12, slen) } else { bytes_new(0) };
+    let aseg = if alen > 0 { bd_sub(buf, 16 + slen, alen) } else { bytes_new(0) };
+    Ok(SagaStack {
+        slab: slab, offsets: offsets, depth: depth,
+        unwinding: (fl & _SAGA_FLAG_UNWIND) != 0, poisoned: (fl & _SAGA_FLAG_POISON) != 0, audit_seg: aseg,
+    })
+}
+
+fn _saga_apply_journal_rec(s: var SagaStack, rec: borrow Wfj1Record): Result[WfErr, Unit] {
+    if rec.record_kind == WFJ_COMP_PUSHED {
+        let pl = bytes_len(rec.payload);
+        if pl < _SAGA_ENT_HDR { return Err(WfErr::Corrupt); }
+        let plen = bytes_get_be(rec.payload, 48, 4);
+        if _SAGA_ENT_HDR + plen != pl { return Err(WfErr::Corrupt); }
+        let body = if plen > 0 { bd_sub(rec.payload, _SAGA_ENT_HDR, plen) } else { bytes_new(0) };
+        _saga_append_entry(s, bytes_get_be(rec.payload, 0, 8), bytes_get_be(rec.payload, 8, 4), bytes_get_be(rec.payload, 14, 2), bd_sub(rec.payload, 16, 32), body);
+    } else if rec.record_kind == WFJ_COMP_APPLIED {
+        if bytes_len(rec.payload) < 44 || s.depth <= 0 { return Err(WfErr::Corrupt); }
+        let toff = _saga_top_off(s);
+        if bytes_get_be(s.slab, toff, 8) != bytes_get_be(rec.payload, 0, 8) { return Err(WfErr::Corrupt); }
+        _saga_pop_top(s);
+    } else if rec.record_kind == WFJ_COMP_POISON_PILL {
+        s.poisoned = true; s.unwinding = false; _saga_clear_active(s);
+    }
+    Ok({})
+}
+
+/// core: id=std.workflow.saga_replay_from_journal cost=On alloc=yes syscalls=0 hot=none tune=rebuilds remaining LIFO stack from WFJ1
+pub fn saga_replay_from_journal(jbuf: borrow Bytes, wf_id: borrow Bytes): Result[WfErr, SagaStack] {
+    if bytes_len(wf_id) != 16 { return Err(WfErr::MalformedEvent); }
+    var s = saga_stack_new();
+    var pos = 0; let n = bytes_len(jbuf);
+    while pos < n {
+        let dec = wfj1_decode_at(jbuf, pos)?;
+        if bytes_eq(dec.rec.workflow_id, 0, wf_id, 0, 16) { _saga_apply_journal_rec(s, dec.rec)?; }
+        pos = dec.next_off;
+    }
+    Ok(s)
+}
+
+test "saga LIFO push peek applied mid-crash replay and roundtrip" {
+    let wf_id = wf_id_make(101, 202);
+    var jbuf = bytes_with_cap(512);
+    var s = saga_stack_new();
+    let r1 = SagaPushReq { step_seq: 1, handler_id: 11, max_attempts: 8, seq_no: 1, logical_ts_ms: 1000, schema_ver: 1 };
+    let r2 = SagaPushReq { step_seq: 2, handler_id: 12, max_attempts: 8, seq_no: 2, logical_ts_ms: 1010, schema_ver: 1 };
+    let r3 = SagaPushReq { step_seq: 3, handler_id: 13, max_attempts: 8, seq_no: 3, logical_ts_ms: 1020, schema_ver: 1 };
+    check saga_push_and_journal(s, jbuf, wf_id, r1, bytes_from_str("u1")) is Ok(_);
+    check saga_push_and_journal(s, jbuf, wf_id, r2, bytes_from_str("u2")) is Ok(_);
+    check saga_push_and_journal(s, jbuf, wf_id, r3, bytes_from_str("u3")) is Ok(_);
+    saga_start_unwind(s);
+    check saga_depth(s) == 3 && saga_is_unwinding(s);
+    check saga_record_applied(s, jbuf, wf_id, 4, 1030) == Ok(3);
+    match saga_replay_from_journal(jbuf, wf_id) {
+        Ok(mut_s) => {
+            var rs = mut_s;
+            check saga_depth(rs) == 2;
+            match saga_peek_step(rs) { Some(e) => { check e.step_seq == 2 && e.handler_id == 12; }, None => { check false; } }
+            check saga_record_applied(rs, jbuf, wf_id, 5, 1040) == Ok(2);
+            check saga_record_applied(rs, jbuf, wf_id, 6, 1050) == Ok(1);
+            check saga_depth(rs) == 0;
+        },
+        Err(_) => { check false; },
+    }
+    match saga_decode_state(saga_encode_state(s)) {
+        Ok(ds) => { check saga_depth(ds) == 2 && saga_is_unwinding(ds); },
+        Err(_) => { check false; },
+    }
+}
+
+test "saga poison-pill quarantine at 8 attempts emits verified CAIMAUD1 and blocks spin" {
+    let wf_id = wf_id_make(7, 99);
+    var jbuf = bytes_with_cap(512);
+    var s = saga_stack_new();
+    let p = SagaPushReq { step_seq: 2, handler_id: 22, max_attempts: SAGA_DEFAULT_MAX_ATTEMPTS, seq_no: 1, logical_ts_ms: 500, schema_ver: 1 };
+    check saga_push_and_journal(s, jbuf, wf_id, p, bytes_from_str("undo-2")) is Ok(_);
+    var a = 1;
+    while a <= 7 {
+        let fr = SagaFailReq { seq_no: a + 1, logical_ts_ms: 500 + a * 100, err_code: 503, retryable: true, schema_ver: 1 };
+        match saga_record_failure(s, jbuf, wf_id, fr) {
+            Ok(CompOutcome::RetryAfterMs(ms)) => { check ms >= 100 && ms <= SAGA_BACKOFF_CAP_MS + 99; },
+            _ => { check false; },
+        }
+        a = a + 1;
+    }
+    let fr8 = SagaFailReq { seq_no: 9, logical_ts_ms: 2000, err_code: 503, retryable: true, schema_ver: 1 };
+    check saga_record_failure(s, jbuf, wf_id, fr8) is Ok(CompOutcome::Poisoned(_));
+    check saga_is_poisoned(s) && saga_depth(s) == 0 && saga_verify_poison_audit(saga_audit_bytes(s));
+    let fr9 = SagaFailReq { seq_no: 10, logical_ts_ms: 2100, err_code: 503, retryable: true, schema_ver: 1 };
+    check saga_record_failure(s, jbuf, wf_id, fr9) is Err(WfErr::Poisoned);
+    check saga_backoff_ms(wf_id, 2, 50) <= SAGA_BACKOFF_CAP_MS + 99;
+    // 16-byte depth bomb must fail closed with Corrupt without allocating
+    var bomb = bytes_new(16);
+    bytes_put_be(bomb, 0, 4, 2147483647);
+    check saga_decode_state(bomb) is Err(Corrupt);
+}

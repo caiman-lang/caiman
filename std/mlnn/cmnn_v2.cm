@@ -1,0 +1,425 @@
+import std.num;
+import layers;
+import transformer;
+import export;
+import ranker64;
+
+unique type MlnnBundleV2 { enc: MlnnBiEncoder, ranker: MlnnResRanker64, act: MlnnAct }
+
+fn _v2_f64_to_f32(x: Float): Option[Int] {
+    let b = float_bits(x); let sign = if b < 0 { 1 } else { 0 };
+    let mag = b & 9223372036854775807; let exp64 = mag >> 52; let mant64 = mag & 4503599627370495;
+    let s32 = sign << 31;
+    if exp64 == 2047 { return None; }
+    if mag == 0 || exp64 == 0 { return Some(s32); }
+    var exp32 = exp64 - 896;
+    if exp32 >= 255 { return None; }
+    if exp32 > 0 {
+        var m32 = mant64 >> 29; let rem = mant64 & 536870911;
+        if rem > 268435456 || (rem == 268435456 && (m32 & 1) == 1) {
+            m32 = m32 + 1; if m32 == 8388608 { m32 = 0; exp32 = exp32 + 1; }
+        }
+        if exp32 >= 255 { return None; }
+        return Some(s32 | (exp32 << 23) | m32);
+    }
+    let shift = 1 - exp32; if shift > 24 { return Some(s32); }
+    let tot = 29 + shift; let sig = 4503599627370496 | mant64;
+    var m32 = sig >> tot; let rem = sig & ((1 << tot) - 1); let half = 1 << (tot - 1);
+    if rem > half || (rem == half && (m32 & 1) == 1) { m32 = m32 + 1; }
+    Some(s32 | m32)
+}
+
+fn _v2_f32_to_f64(bits: Int): Option[Float] {
+    let u = bits & 4294967295; let sign64 = if ((u >> 31) & 1) != 0 { -9223372036854775807 - 1 } else { 0 };
+    let exp32 = (u >> 23) & 255; let mant32 = u & 8388607;
+    if exp32 == 255 { return None; }
+    if exp32 == 0 && mant32 == 0 { return Some(float_from_bits(sign64)); }
+    if exp32 == 0 {
+        var m = mant32; var exp64 = 897;
+        while (m & 8388608) == 0 { m = m << 1; exp64 = exp64 - 1; }
+        return Some(float_from_bits(sign64 | (exp64 << 52) | ((m & 8388607) << 29)));
+    }
+    Some(float_from_bits(sign64 | ((exp32 + 896) << 52) | (mant32 << 29)))
+}
+
+fn _v2_push_iv(dst: var Bytes, v: borrow Vec[Int], is16: Bool) {
+    var i = 0; while i < vec_len(v) {
+        if is16 {
+            var x = v[i]; if x < -32768 { x = -32768; } if x > 32767 { x = 32767; }
+            bytes_push_be(dst, 2, x & 65535);
+        } else { bytes_push_be(dst, 4, v[i] & 4294967295); }
+        i = i + 1;
+    }
+}
+
+fn _v2_push_f32v(dst: var Bytes, v: borrow Vec[Float]): Bool {
+    var i = 0; while i < vec_len(v) {
+        match _v2_f64_to_f32(v[i]) { Some(u) => bytes_push_be(dst, 4, u), None => { return false; } }
+        i = i + 1;
+    }
+    true
+}
+
+fn _v2_read_iv(src: borrow Bytes, off: Int, len: Int, is16: Bool): Vec[Int] {
+    var v = vec_fill(len, 0); var i = 0;
+    while i < len {
+        v[i] = if is16 { widen(bytes_get_i16(src, off + i * 2)) } else { widen(bytes_get_i32(src, off + i * 4)) };
+        i = i + 1;
+    }
+    v
+}
+
+fn _v2_read_f32v(src: borrow Bytes, off: Int, len: Int): Option[Vec[Float]] {
+    var v = vec_fill(len, 0.0); var i = 0;
+    while i < len {
+        match _v2_f32_to_f64(bytes_get_be(src, off + i * 4, 4)) {
+            Some(f) => { v[i] = f; }, None => { return None; },
+        }
+        i = i + 1;
+    }
+    Some(v)
+}
+
+fn _v2_slice_f(src: borrow Vec[Float], off: Int, len: Int): Vec[Float] {
+    var out = vec_fill(len, 0.0); var i = 0;
+    while i < len { out[i] = src[off + i]; i = i + 1; } out
+}
+
+fn _v2_push_body(out: var Bytes, enc: borrow MlnnBiEncoder, r: borrow MlnnResRanker64): Bool {
+    _v2_push_iv(out, enc.cnn.char_emb, true); _v2_push_iv(out, enc.cnn.conv3_w, true);
+    _v2_push_iv(out, enc.cnn.conv4_w, true); _v2_push_iv(out, enc.cnn.conv5_w, true);
+    _v2_push_iv(out, enc.cnn.conv_b, false);
+    _v2_push_iv(out, enc.wq, true); _v2_push_iv(out, enc.wk, true);
+    _v2_push_iv(out, enc.wv, true); _v2_push_iv(out, enc.wo, true);
+    _v2_push_iv(out, enc.ffn_w1, true); _v2_push_iv(out, enc.ffn_b1, false);
+    _v2_push_iv(out, enc.ffn_w2, true); _v2_push_iv(out, enc.ffn_b2, false);
+    _v2_push_f32v(out, enc.ln1_g) && _v2_push_f32v(out, enc.ln1_b)
+        && _v2_push_f32v(out, enc.ln2_g) && _v2_push_f32v(out, enc.ln2_b)
+        && _v2_push_f32v(out, enc.attn_pool_w)
+        && _v2_push_f32v(out, r.w0) && _v2_push_f32v(out, r.b0)
+        && _v2_push_f32v(out, r.ln0_g) && _v2_push_f32v(out, r.ln0_b)
+        && _v2_push_f32v(out, r.ln1_g) && _v2_push_f32v(out, r.ln1_b)
+        && _v2_push_f32v(out, r.w1) && _v2_push_f32v(out, r.b1)
+        && _v2_push_f32v(out, r.ln2_g) && _v2_push_f32v(out, r.ln2_b)
+        && _v2_push_f32v(out, r.w2) && _v2_push_f32v(out, r.b2)
+        && _v2_push_f32v(out, r.ln3_g) && _v2_push_f32v(out, r.ln3_b)
+        && _v2_push_f32v(out, r.w3) && _v2_push_f32v(out, r.b3)
+        && _v2_push_f32v(out, r.w_deep_out) && _v2_push_f32v(out, [r.b_deep_out])
+        && _v2_push_f32v(out, r.w_wide) && _v2_push_f32v(out, [r.b_wide, r.null_logit, r.temp])
+}
+
+/// Serializes encoder + 64-feature ResRanker64 (0 DAE bytes) into < 64 KB `CMNN` v2 sealed with SHA-256.
+pub fn mlnn_export_cmodel_v2(enc: borrow MlnnBiEncoder, ranker: borrow MlnnResRanker64): Result[MlnnError, Bytes] {
+    if !mlnn_tr_shape_ok(enc) || !mlnn_ranker64_shape_ok(ranker) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(enc) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_fin_ok(enc) || !mlnn_ranker64_fin_ok(ranker) { return Err(MlnnError::NonFinite); }
+    if ranker.temp <= 0.0 || _v2_f64_to_f32(ranker.temp) == Some(0) { return Err(MlnnError::InvalidParam); }
+    var out = bytes_with_cap(65536);
+    bytes_push_copy(out, bytes_from_str("CMNN"), 0, 4);
+    bytes_push_be(out, 4, 2); bytes_push_be(out, 4, ranker.d_feat); bytes_push_be(out, 4, mlnn_act_to_tag(ranker.act));
+    if !_v2_push_body(out, enc, ranker) { return Err(MlnnError::NonFinite); }
+    if bytes_len(out) + 32 >= 65536 { return Err(MlnnError::SizeLimit); }
+    let digest = mlnn_sha256(out);
+    bytes_push_copy(out, digest, 0, 32);
+    Ok(out)
+}
+
+fn _v2_upgrade_v1(v1: MlnnBundle): MlnnBundleV2 {
+    let MlnnBundle { enc, ranker } = v1;
+    let MlnnResRanker { d_feat, w1, b1, w2, b2, w3, b3, w_deep_out, b_deep_out, w_wide, b_wide, null_logit, temp } = ranker;
+    let rk = MlnnResRanker64 {
+        d_feat: d_feat, act: MlnnAct::Gelu, w0: w1, b0: b1,
+        ln0_g: vec_fill(32, 1.0), ln0_b: vec_fill(32, 0.0),
+        ln1_g: vec_fill(32, 1.0), ln1_b: vec_fill(32, 0.0),
+        w1: vec_fill(1024, 0.0), b1: vec_fill(32, 0.0),
+        ln2_g: vec_fill(32, 1.0), ln2_b: vec_fill(32, 0.0),
+        w2: w2, b2: b2, ln3_g: vec_fill(16, 1.0), ln3_b: vec_fill(16, 0.0),
+        w3: w3, b3: b3, w_deep_out: w_deep_out, b_deep_out: b_deep_out,
+        w_wide: w_wide, b_wide: b_wide, null_logit: null_logit, temp: temp,
+    };
+    MlnnBundleV2 { enc: enc, ranker: rk, act: MlnnAct::Gelu }
+}
+
+fn _v2_load_enc(b: borrow Bytes, use_gelu: Bool): Option[MlnnBiEncoder] {
+    let ef = match _v2_read_f32v(b, 46720, 320) { Some(v) => v, None => { return None; } };
+    let cnn = MlnnCharCnn {
+        char_emb: _v2_read_iv(b, 16, 512, true), conv3_w: _v2_read_iv(b, 1040, 528, true),
+        conv4_w: _v2_read_iv(b, 2096, 672, true), conv5_w: _v2_read_iv(b, 3440, 840, true),
+        conv_b: _v2_read_iv(b, 5120, 64, false), use_gelu: use_gelu,
+    };
+    Some(MlnnBiEncoder {
+        cnn: cnn, ln1_g: _v2_slice_f(ef, 0, 64), ln1_b: _v2_slice_f(ef, 64, 64),
+        wq: _v2_read_iv(b, 5376, 4096, true), wk: _v2_read_iv(b, 13568, 4096, true),
+        wv: _v2_read_iv(b, 21760, 4096, true), wo: _v2_read_iv(b, 29952, 4096, true),
+        ln2_g: _v2_slice_f(ef, 128, 64), ln2_b: _v2_slice_f(ef, 192, 64),
+        ffn_w1: _v2_read_iv(b, 38144, 2048, true), ffn_b1: _v2_read_iv(b, 42240, 32, false),
+        ffn_w2: _v2_read_iv(b, 42368, 2048, true), ffn_b2: _v2_read_iv(b, 46464, 64, false),
+        attn_pool_w: _v2_slice_f(ef, 256, 64),
+    })
+}
+
+fn _v2_load_rk64(b: borrow Bytes, d: Int, act: MlnnAct): Option[MlnnResRanker64] {
+    let rf = match _v2_read_f32v(b, 48000, 33 * d + 2132) { Some(v) => v, None => { return None; } };
+    let d32 = 32 * d;
+    Some(MlnnResRanker64 {
+        d_feat: d, act: act,
+        w0: _v2_slice_f(rf, 0, d32), b0: _v2_slice_f(rf, d32, 32),
+        ln0_g: _v2_slice_f(rf, d32 + 32, 32), ln0_b: _v2_slice_f(rf, d32 + 64, 32),
+        ln1_g: _v2_slice_f(rf, d32 + 96, 32), ln1_b: _v2_slice_f(rf, d32 + 128, 32),
+        w1: _v2_slice_f(rf, d32 + 160, 1024), b1: _v2_slice_f(rf, d32 + 1184, 32),
+        ln2_g: _v2_slice_f(rf, d32 + 1216, 32), ln2_b: _v2_slice_f(rf, d32 + 1248, 32),
+        w2: _v2_slice_f(rf, d32 + 1280, 512), b2: _v2_slice_f(rf, d32 + 1792, 16),
+        ln3_g: _v2_slice_f(rf, d32 + 1808, 16), ln3_b: _v2_slice_f(rf, d32 + 1824, 16),
+        w3: _v2_slice_f(rf, d32 + 1840, 256), b3: _v2_slice_f(rf, d32 + 2096, 16),
+        w_deep_out: _v2_slice_f(rf, d32 + 2112, 16), b_deep_out: rf[d32 + 2128],
+        w_wide: _v2_slice_f(rf, d32 + 2129, d), b_wide: rf[d32 + 2129 + d],
+        null_logit: rf[d32 + 2130 + d], temp: rf[d32 + 2131 + d],
+    })
+}
+
+/// Loads `CMNN` v1 (upgraded to `MlnnBundleV2`, `Gelu`) or `CMNN` v2, enforcing `< 64 KB`, SHA-256, and finiteness.
+pub fn mlnn_load_cmodel_v2(blob: borrow Bytes): Result[MlnnError, MlnnBundleV2] {
+    let n = bytes_len(blob);
+    if n >= 65536 { return Err(MlnnError::SizeLimit); }
+    if n < 48 || !bytes_eq(blob, 0, bytes_from_str("CMNN"), 0, 4) { return Err(MlnnError::InvalidShape); }
+    let ver = bytes_get_be(blob, 4, 4);
+    if ver == 1 { return match mlnn_load_cmodel(blob) { Ok(v1) => Ok(_v2_upgrade_v1(v1)), Err(e) => Err(e) }; }
+    if ver != 2 { return Err(MlnnError::InvalidShape); }
+    let d = bytes_get_be(blob, 8, 4); let act_tag = bytes_get_be(blob, 12, 4);
+    if d < 1 || d > MLNN_MAX_FEAT_V2 { return Err(MlnnError::InvalidShape); }
+    let act = match mlnn_act_from_tag(act_tag) { Ok(a) => a, Err(e) => { return Err(e); } };
+    if n != 48000 + (33 * d + 2132) * 4 + 32 { return Err(MlnnError::InvalidShape); }
+    var body = bytes_new(n - 32);
+    bytes_copy(body, 0, blob, 0, n - 32);
+    let want = mlnn_sha256(body);
+    if !bytes_eq(blob, n - 32, want, 0, 32) { return Err(MlnnError::BadHash); }
+    let enc = match _v2_load_enc(body, act_tag == 0) { Some(e) => e, None => { return Err(MlnnError::NonFinite); } };
+    if !mlnn_tr_bounds_ok(enc) { return Err(MlnnError::InvalidParam); }
+    let rk = match _v2_load_rk64(body, d, act) { Some(r) => r, None => { return Err(MlnnError::NonFinite); } };
+    if rk.temp <= 0.0 { return Err(MlnnError::InvalidParam); }
+    Ok(MlnnBundleV2 { enc: enc, ranker: rk, act: act })
+}
+
+fn _v2_valid_ident(s: borrow Str): Bool {
+    let b = bytes_from_str(s); let n = bytes_len(b);
+    if n == 0 || n > 64 || bytes_eq_str(b, "main") { return false; }
+    if n >= 2 && bytes_eq(b, 0, bytes_from_str("__"), 0, 2) { return false; }
+    if n >= 3 && bytes_eq(b, 0, bytes_from_str("rt_"), 0, 3) { return false; }
+    if n >= 10 && bytes_eq(b, 0, bytes_from_str("cm_runtime"), 0, 10) { return false; }
+    let c0 = widen(bytes_get(b, 0));
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) { return false; }
+    var i = 1; while i < n {
+        let c = widen(bytes_get(b, i));
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _v2_ws(w: var Bytes, s: Str) { let b = bytes_from_str(s); bytes_push_copy(w, b, 0, bytes_len(b)); }
+fn _v2_wi(w: var Bytes, n: Int) {
+    if n == (-9223372036854775807 - 1) { _v2_ws(w, "(-9223372036854775807 - 1)"); return {}; }
+    let at = bytes_len(w); var i = 0; while i < 24 { bytes_push_be(w, 1, 0); i = i + 1; }
+    let end = bytes_put_text_int(w, at, n); bytes_truncate(w, end);
+}
+
+fn _v2_emit_p4(w: var Bytes, v: borrow Vec[Int], first: Bool): Bool {
+    var f = first; var i = 0; let n = vec_len(v);
+    while i < n {
+        let w0 = v[i] & 65535; let w1 = if i + 1 < n { v[i + 1] & 65535 } else { 0 };
+        let w2 = if i + 2 < n { v[i + 2] & 65535 } else { 0 }; let w3 = if i + 3 < n { v[i + 3] & 65535 } else { 0 };
+        if !f { _v2_ws(w, ","); if (i / 4) % 16 == 0 { _v2_ws(w, "\n     "); } }
+        f = false; _v2_wi(w, w0 | (w1 << 16) | (w2 << 32) | (w3 << 48)); i = i + 4;
+    }
+    f
+}
+
+fn _v2_emit_iv(w: var Bytes, v: borrow Vec[Int], first: Bool): Bool {
+    var f = first; var i = 0;
+    while i < vec_len(v) { if !f { _v2_ws(w, ","); } f = false; _v2_wi(w, v[i]); i = i + 1; } f
+}
+
+fn _v2_emit_fv(w: var Bytes, v: borrow Vec[Float], first: Bool): Bool {
+    var f = first; var i = 0;
+    while i < vec_len(v) {
+        if !f { _v2_ws(w, ","); if i % 8 == 0 { _v2_ws(w, "\n     "); } }
+        f = false; let bits = float_bits(v[i]);
+        if bits == 0 { _v2_ws(w, "0.0"); } else { _v2_ws(w, "float_from_bits("); _v2_wi(w, bits); _v2_ws(w, ")"); }
+        i = i + 1;
+    }
+    f
+}
+
+fn _v2_emit_enc_tbls(w: var Bytes, enc: borrow MlnnBiEncoder) {
+    _v2_ws(w, "fn _aot_iw0(): Vec[Int] {\n    [");
+    var f = _v2_emit_p4(w, enc.cnn.char_emb, true);
+    f = _v2_emit_p4(w, enc.cnn.conv3_w, f); f = _v2_emit_p4(w, enc.cnn.conv4_w, f); f = _v2_emit_p4(w, enc.cnn.conv5_w, f);
+    f = _v2_emit_iv(w, enc.cnn.conv_b, f); f = _v2_emit_iv(w, enc.ffn_b1, f); discard _v2_emit_iv(w, enc.ffn_b2, f);
+    _v2_ws(w, "]\n}\nfn _aot_wq(): Vec[Int] {\n    ["); discard _v2_emit_p4(w, enc.wq, true);
+    _v2_ws(w, "]\n}\nfn _aot_wk(): Vec[Int] {\n    ["); discard _v2_emit_p4(w, enc.wk, true);
+    _v2_ws(w, "]\n}\nfn _aot_wv(): Vec[Int] {\n    ["); discard _v2_emit_p4(w, enc.wv, true);
+    _v2_ws(w, "]\n}\nfn _aot_wo(): Vec[Int] {\n    ["); discard _v2_emit_p4(w, enc.wo, true);
+    _v2_ws(w, "]\n}\nfn _aot_fw12(): Vec[Int] {\n    [");
+    f = _v2_emit_p4(w, enc.ffn_w1, true); discard _v2_emit_p4(w, enc.ffn_w2, f);
+    _v2_ws(w, "]\n}\nfn _aot_fw(): Vec[Float] {\n    [");
+    f = _v2_emit_fv(w, enc.ln1_g, true); f = _v2_emit_fv(w, enc.ln1_b, f);
+    f = _v2_emit_fv(w, enc.ln2_g, f); f = _v2_emit_fv(w, enc.ln2_b, f); discard _v2_emit_fv(w, enc.attn_pool_w, f);
+    _v2_ws(w, "]\n}\n");
+}
+
+fn _v2_emit_rk_tbls(w: var Bytes, r: borrow MlnnResRanker64) {
+    _v2_ws(w, "fn _aot_rk_w0(): Vec[Float] {\n    ["); discard _v2_emit_fv(w, r.w0, true);
+    _v2_ws(w, "]\n}\nfn _aot_rk_w1(): Vec[Float] {\n    ["); discard _v2_emit_fv(w, r.w1, true);
+    _v2_ws(w, "]\n}\nfn _aot_rk_w23(): Vec[Float] {\n    [");
+    var f = _v2_emit_fv(w, r.w2, true); discard _v2_emit_fv(w, r.w3, f);
+    _v2_ws(w, "]\n}\nfn _aot_rk_aux(): Vec[Float] {\n    [");
+    f = _v2_emit_fv(w, r.b0, true); f = _v2_emit_fv(w, r.ln0_g, f); f = _v2_emit_fv(w, r.ln0_b, f);
+    f = _v2_emit_fv(w, r.ln1_g, f); f = _v2_emit_fv(w, r.ln1_b, f); f = _v2_emit_fv(w, r.b1, f);
+    f = _v2_emit_fv(w, r.ln2_g, f); f = _v2_emit_fv(w, r.ln2_b, f); f = _v2_emit_fv(w, r.b2, f);
+    f = _v2_emit_fv(w, r.ln3_g, f); f = _v2_emit_fv(w, r.ln3_b, f); f = _v2_emit_fv(w, r.b3, f);
+    f = _v2_emit_fv(w, r.w_deep_out, f); f = _v2_emit_fv(w, r.w_wide, f);
+    discard _v2_emit_fv(w, [r.b_deep_out, r.b_wide, r.null_logit, r.temp], f);
+    _v2_ws(w, "]\n}\n");
+}
+
+fn _v2_emit_rt_core(w: var Bytes) {
+    _v2_ws(w, "fn _aot_gelu(x: Float): Float { if x > 10.0 { return x; } if x < -10.0 { return 0.0; } let x3 = x * x * x; let inner = 0.7978845608028654 * (x + 0.044715 * x3); 0.5 * x * (1.0 + num_tanh(inner)) }\n");
+    _v2_ws(w, "fn _aot_act(x: Float): Float { if AOT_ACT == 0 { return _aot_gelu(x); } if AOT_ACT == 1 { return if x < 0.0 { x * 0.015625 } else { x }; } if x <= 0.0 { 0.0 } else { x } }\n");
+    _v2_ws(w, "fn _aot_act_cnn(r: Int): Float { if AOT_ACT == 0 { return _aot_gelu(float(r) / 8192.0); } if AOT_ACT == 1 { return float(if r < 0 { r >> 6 } else { r }) / 8192.0; } if r > 0 { float(r) / 8192.0 } else { 0.0 } }\n");
+    _v2_ws(w, "fn _aot_act_ffn(ac: Int): Int {\n    var hq = if AOT_ACT == 0 { let gv = _aot_gelu(float(ac) / 8192.0) * 64.0; if gv - gv != 0.0 { 0 } else if gv <= -256.0 { -256 } else if gv >= 256.0 { 256 } else { to_int(round(gv)) } } else if AOT_ACT == 1 { (if ac < 0 { ac >> 6 } else { ac }) >> 7 } else { if ac > 0 { ac >> 7 } else { 0 } };\n    if hq < -256 { hq = -256; } if hq > 256 { hq = 256; } hq\n}\n");
+    _v2_ws(w, "fn _aot_ln_n(fb: var Vec[Float], so: Int, doff: Int, fw: borrow Vec[Float], go: Int, dim: Int) {\n    let fd = float(dim); var mu = 0.0; var d = 0; while d < dim { mu = mu + fb[wrapping_add(so, d)]; d = wrapping_add(d, 1); } mu = mu / fd;\n    var vs = 0.0; d = 0; while d < dim { let df = fb[wrapping_add(so, d)] - mu; vs = vs + df * df; d = wrapping_add(d, 1); }\n    let inv = 1.0 / sqrt(vs / fd + 1e-5); d = 0; while d < dim { fb[wrapping_add(doff, d)] = ((fb[wrapping_add(so, d)] - mu) * inv) * fw[wrapping_add(go, d)] + fw[wrapping_add(wrapping_add(go, dim), d)]; d = wrapping_add(d, 1); }\n}\n");
+    _v2_ws(w, "fn _aot_qx(fb: borrow Vec[Float], so: Int, cols: Int, ib: var Vec[Int], xo: Int) {\n    var i = 0; while i < cols { let v = fb[wrapping_add(so, i)] * 64.0; ib[wrapping_add(xo, i)] = if v - v != 0.0 { 0 } else if v <= -256.0 { -256 } else if v >= 256.0 { 256 } else { to_int(round(v)) }; i = wrapping_add(i, 1); }\n}\n");
+    _v2_ws(w, "fn _aot_tok(src: borrow Bytes, ib: var Vec[Int]): Int {\n    let n = bytes_len(src); var nt = 0; var i = 0;\n    while i < n && nt < 12 {\n        while i < n { let c = widen(bytes_get(src, i)); if c != 32 && c != 9 && c != 10 && c != 13 { break; } i = wrapping_add(i, 1); }\n        if i >= n { break; } var len = 0;\n        while i < n { let c = widen(bytes_get(src, i)); if c == 32 || c == 9 || c == 10 || c == 13 { break; }\n            if len < 32 { let fc = if c >= 97 && c <= 122 { wrapping_sub(c, 32) } else { c }; ib[wrapping_add(nt << 5, len)] = (fc ^ (fc >> 6)) & 63; len = wrapping_add(len, 1); } i = wrapping_add(i, 1); }\n        ib[wrapping_add(384, nt)] = len; nt = wrapping_add(nt, 1); }\n    nt\n}\n");
+    _v2_ws(w, "fn _aot_cnn_bank(iw0: borrow Vec[Int], k: Int, len: Int, ib: var Vec[Int]) {\n    let nf = if k == 3 { 22 } else { 21 }; let co = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };\n    let wo = if k == 3 { 128 } else if k == 4 { 260 } else { 428 };\n    let c4 = k << 1; let span = if len >= k { wrapping_add(wrapping_sub(len, k), 1) } else { 1 }; var f = 0;\n    while f < nf { var best = 0; let fo = wrapping_add(wo, wrapping_mul(f, c4)); var p = 0;\n        while p < span { var acc = 0; let bo = wrapping_add(396, p << 3); var c = 0;\n            while c < c4 { let q0 = iw0[wrapping_add(fo, c)]; let q1 = iw0[wrapping_add(wrapping_add(fo, c), 1)]; let j = wrapping_add(bo, c << 2);\n                acc = wrapping_add(acc, wrapping_add(wrapping_add(wrapping_mul((q0 << 48) >> 48, ib[j]), wrapping_mul((q0 << 32) >> 48, ib[wrapping_add(j, 1)])), wrapping_add(wrapping_mul((q0 << 16) >> 48, ib[wrapping_add(j, 2)]), wrapping_mul(q0 >> 48, ib[wrapping_add(j, 3)]))));\n                acc = wrapping_add(acc, wrapping_add(wrapping_add(wrapping_mul((q1 << 48) >> 48, ib[wrapping_add(j, 4)]), wrapping_mul((q1 << 32) >> 48, ib[wrapping_add(j, 5)])), wrapping_add(wrapping_mul((q1 << 16) >> 48, ib[wrapping_add(j, 6)]), wrapping_mul(q1 >> 48, ib[wrapping_add(j, 7)])))); c = wrapping_add(c, 2); }\n            if p == 0 || acc > best { best = acc; } p = wrapping_add(p, 1); }\n        ib[wrapping_add(wrapping_add(652, co), f)] = best; f = wrapping_add(f, 1); }\n}\n");
+    _v2_ws(w, "fn _aot_fill_cbuf(ib: var Vec[Int], t: Int, len: Int, iw0: borrow Vec[Int]) {\n    var p = 0; while p < len {\n        let cid = ib[wrapping_add(t << 5, p)]; let p0 = iw0[cid << 1]; let p1 = iw0[wrapping_add(cid << 1, 1)]; let bo = wrapping_add(396, p << 3);\n        ib[bo] = (p0 << 48) >> 48; ib[wrapping_add(bo, 1)] = (p0 << 32) >> 48; ib[wrapping_add(bo, 2)] = (p0 << 16) >> 48; ib[wrapping_add(bo, 3)] = p0 >> 48;\n        ib[wrapping_add(bo, 4)] = (p1 << 48) >> 48; ib[wrapping_add(bo, 5)] = (p1 << 32) >> 48; ib[wrapping_add(bo, 6)] = (p1 << 16) >> 48; ib[wrapping_add(bo, 7)] = p1 >> 48; p = wrapping_add(p, 1); }\n    let ze = if len < 5 { 40 } else { len << 3 }; var z = len << 3; while z < ze { ib[wrapping_add(396, z)] = 0; z = wrapping_add(z, 1); }\n}\n");
+    _v2_ws(w, "fn _aot_attn(fb: var Vec[Float], qo: Int, ao: Int, po: Int, nt: Int) {\n    var h = 0; while h < 4 { let ho = h << 4; var qi = 0;\n        while qi < nt { var mx = -1e30; var kj = 0; let qb = wrapping_add(qo, wrapping_add(wrapping_mul(qi, 192), ho));\n            while kj < nt { var dot = 0.0; var d = 0; let kb = wrapping_add(qo, wrapping_add(wrapping_mul(kj, 192), wrapping_add(64, ho)));\n                while d < 16 { dot = dot + fb[wrapping_add(qb, d)] * fb[wrapping_add(kb, d)]; d = wrapping_add(d, 1); }\n                let s = dot * 0.25; fb[wrapping_add(po, kj)] = s; if s > mx { mx = s; } kj = wrapping_add(kj, 1); }\n            var den = 0.0; kj = 0; while kj < nt { let e = num_exp(fb[wrapping_add(po, kj)] - mx); fb[wrapping_add(po, kj)] = e; den = den + e; kj = wrapping_add(kj, 1); }\n            kj = 0; while kj < nt { fb[wrapping_add(po, kj)] = fb[wrapping_add(po, kj)] / den; kj = wrapping_add(kj, 1); }\n            var d = 0; let ab = wrapping_add(ao, wrapping_add(qi << 6, ho));\n            while d < 16 { var sm = 0.0; kj = 0; let vd = wrapping_add(128, wrapping_add(ho, d));\n                while kj < nt { sm = sm + fb[wrapping_add(po, kj)] * fb[wrapping_add(qo, wrapping_add(wrapping_mul(kj, 192), vd))]; kj = wrapping_add(kj, 1); }\n                fb[wrapping_add(ab, d)] = sm; d = wrapping_add(d, 1); }\n            qi = wrapping_add(qi, 1); } h = wrapping_add(h, 1); }\n}\n");
+}
+
+fn _v2_emit_rt_mv(w: var Bytes) {
+    _v2_ws(w, "fn _aot_mv4(w: borrow Vec[Int], wo: Int, ib: var Vec[Int], xo: Int, c4: Int, rows: Int) {\n");
+    _v2_ws(w, "    var r = 0; while r < rows { var a0 = 0; var a1 = 0; var a2 = 0; var a3 = 0; var c = 0;\n");
+    _v2_ws(w, "        let r0 = wrapping_add(wo, wrapping_mul(r, c4)); let r1 = wrapping_add(r0, c4); let r2 = wrapping_add(r1, c4); let r3 = wrapping_add(r2, c4);\n");
+    _v2_ws(w, "        while c < c4 { let j = wrapping_add(xo, c << 2); let x0 = ib[j]; let x1 = ib[wrapping_add(j, 1)]; let x2 = ib[wrapping_add(j, 2)]; let x3 = ib[wrapping_add(j, 3)];\n");
+    _v2_ws(w, "            let p0 = w[wrapping_add(r0, c)]; let p1 = w[wrapping_add(r1, c)]; let p2 = w[wrapping_add(r2, c)]; let p3 = w[wrapping_add(r3, c)];\n");
+    _v2_ws(w, "            a0 = wrapping_add(a0, wrapping_add(wrapping_add(wrapping_mul((p0 << 48) >> 48, x0), wrapping_mul((p0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p0 << 16) >> 48, x2), wrapping_mul(p0 >> 48, x3))));\n");
+    _v2_ws(w, "            a1 = wrapping_add(a1, wrapping_add(wrapping_add(wrapping_mul((p1 << 48) >> 48, x0), wrapping_mul((p1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p1 << 16) >> 48, x2), wrapping_mul(p1 >> 48, x3))));\n");
+    _v2_ws(w, "            a2 = wrapping_add(a2, wrapping_add(wrapping_add(wrapping_mul((p2 << 48) >> 48, x0), wrapping_mul((p2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p2 << 16) >> 48, x2), wrapping_mul(p2 >> 48, x3))));\n");
+    _v2_ws(w, "            a3 = wrapping_add(a3, wrapping_add(wrapping_add(wrapping_mul((p3 << 48) >> 48, x0), wrapping_mul((p3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((p3 << 16) >> 48, x2), wrapping_mul(p3 >> 48, x3)))); c = wrapping_add(c, 1); }\n");
+    _v2_ws(w, "        ib[wrapping_add(780, r)] = a0; ib[wrapping_add(781, r)] = a1; ib[wrapping_add(782, r)] = a2; ib[wrapping_add(783, r)] = a3; r = wrapping_add(r, 4); }\n}\n");
+    _v2_ws(w, "fn _aot_qkv2(wq: borrow Vec[Int], wk: borrow Vec[Int], wv: borrow Vec[Int], ib: borrow Vec[Int], fb: var Vec[Float], qb: Int) {\n");
+    _v2_ws(w, "    var r = 0; while r < 64 {\n        var q0 = 0; var q1 = 0; var q2 = 0; var q3 = 0; var k0 = 0; var k1 = 0; var k2 = 0; var k3 = 0; var v0 = 0; var v1 = 0; var v2 = 0; var v3 = 0;\n");
+    _v2_ws(w, "        let r0 = r << 4; let r1 = wrapping_add(r0, 16); let r2 = wrapping_add(r0, 32); let r3 = wrapping_add(r0, 48); var c = 0;\n");
+    _v2_ws(w, "        while c < 16 { let j = wrapping_add(716, c << 2); let x0 = ib[j]; let x1 = ib[wrapping_add(j, 1)]; let x2 = ib[wrapping_add(j, 2)]; let x3 = ib[wrapping_add(j, 3)];\n");
+    _v2_ws(w, "            let i0 = wrapping_add(r0, c); let i1 = wrapping_add(r1, c); let i2 = wrapping_add(r2, c); let i3 = wrapping_add(r3, c);\n");
+    _v2_ws(w, "            let pq0 = wq[i0]; let pq1 = wq[i1]; let pq2 = wq[i2]; let pq3 = wq[i3]; let pk0 = wk[i0]; let pk1 = wk[i1]; let pk2 = wk[i2]; let pk3 = wk[i3]; let pv0 = wv[i0]; let pv1 = wv[i1]; let pv2 = wv[i2]; let pv3 = wv[i3];\n");
+    _v2_ws(w, "            q0 = wrapping_add(q0, wrapping_add(wrapping_add(wrapping_mul((pq0 << 48) >> 48, x0), wrapping_mul((pq0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq0 << 16) >> 48, x2), wrapping_mul(pq0 >> 48, x3))));\n");
+    _v2_ws(w, "            q1 = wrapping_add(q1, wrapping_add(wrapping_add(wrapping_mul((pq1 << 48) >> 48, x0), wrapping_mul((pq1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq1 << 16) >> 48, x2), wrapping_mul(pq1 >> 48, x3))));\n");
+    _v2_ws(w, "            q2 = wrapping_add(q2, wrapping_add(wrapping_add(wrapping_mul((pq2 << 48) >> 48, x0), wrapping_mul((pq2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq2 << 16) >> 48, x2), wrapping_mul(pq2 >> 48, x3))));\n");
+    _v2_ws(w, "            q3 = wrapping_add(q3, wrapping_add(wrapping_add(wrapping_mul((pq3 << 48) >> 48, x0), wrapping_mul((pq3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pq3 << 16) >> 48, x2), wrapping_mul(pq3 >> 48, x3))));\n");
+    _v2_ws(w, "            k0 = wrapping_add(k0, wrapping_add(wrapping_add(wrapping_mul((pk0 << 48) >> 48, x0), wrapping_mul((pk0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk0 << 16) >> 48, x2), wrapping_mul(pk0 >> 48, x3))));\n");
+    _v2_ws(w, "            k1 = wrapping_add(k1, wrapping_add(wrapping_add(wrapping_mul((pk1 << 48) >> 48, x0), wrapping_mul((pk1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk1 << 16) >> 48, x2), wrapping_mul(pk1 >> 48, x3))));\n");
+    _v2_ws(w, "            k2 = wrapping_add(k2, wrapping_add(wrapping_add(wrapping_mul((pk2 << 48) >> 48, x0), wrapping_mul((pk2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk2 << 16) >> 48, x2), wrapping_mul(pk2 >> 48, x3))));\n");
+    _v2_ws(w, "            k3 = wrapping_add(k3, wrapping_add(wrapping_add(wrapping_mul((pk3 << 48) >> 48, x0), wrapping_mul((pk3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pk3 << 16) >> 48, x2), wrapping_mul(pk3 >> 48, x3))));\n");
+    _v2_ws(w, "            v0 = wrapping_add(v0, wrapping_add(wrapping_add(wrapping_mul((pv0 << 48) >> 48, x0), wrapping_mul((pv0 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv0 << 16) >> 48, x2), wrapping_mul(pv0 >> 48, x3))));\n");
+    _v2_ws(w, "            v1 = wrapping_add(v1, wrapping_add(wrapping_add(wrapping_mul((pv1 << 48) >> 48, x0), wrapping_mul((pv1 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv1 << 16) >> 48, x2), wrapping_mul(pv1 >> 48, x3))));\n");
+    _v2_ws(w, "            v2 = wrapping_add(v2, wrapping_add(wrapping_add(wrapping_mul((pv2 << 48) >> 48, x0), wrapping_mul((pv2 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv2 << 16) >> 48, x2), wrapping_mul(pv2 >> 48, x3))));\n");
+    _v2_ws(w, "            v3 = wrapping_add(v3, wrapping_add(wrapping_add(wrapping_mul((pv3 << 48) >> 48, x0), wrapping_mul((pv3 << 32) >> 48, x1)), wrapping_add(wrapping_mul((pv3 << 16) >> 48, x2), wrapping_mul(pv3 >> 48, x3)))); c = wrapping_add(c, 1); }\n");
+    _v2_ws(w, "        let qr = wrapping_add(qb, r); fb[qr] = float(q0) / 8192.0; fb[wrapping_add(qr, 1)] = float(q1) / 8192.0; fb[wrapping_add(qr, 2)] = float(q2) / 8192.0; fb[wrapping_add(qr, 3)] = float(q3) / 8192.0;\n");
+    _v2_ws(w, "        fb[wrapping_add(qr, 64)] = float(k0) / 8192.0; fb[wrapping_add(qr, 65)] = float(k1) / 8192.0; fb[wrapping_add(qr, 66)] = float(k2) / 8192.0; fb[wrapping_add(qr, 67)] = float(k3) / 8192.0;\n");
+    _v2_ws(w, "        fb[wrapping_add(qr, 128)] = float(v0) / 8192.0; fb[wrapping_add(qr, 129)] = float(v1) / 8192.0; fb[wrapping_add(qr, 130)] = float(v2) / 8192.0; fb[wrapping_add(qr, 131)] = float(v3) / 8192.0; r = wrapping_add(r, 4); }\n}\n");
+}
+
+fn _v2_emit_encode_fn(w: var Bytes, pkg: borrow Str) {
+    _v2_ws(w, "@export(symbol: \"" + pkg + "_encode_i8x64\")\npub fn " + pkg + "_encode_i8x64(tokens: borrow Bytes, out_i8x64: var Bytes): Int {\n");
+    _v2_ws(w, "    if bytes_len(out_i8x64) != 64 { return -2; }\n    var ib = vec_fill(844, 0); let nt = _aot_tok(tokens, ib); if nt == 0 { return -1; }\n");
+    _v2_ws(w, "    let iw0 = _aot_iw0(); let fw = _aot_fw(); let wq = _aot_wq(); let wk = _aot_wk(); let wv = _aot_wv(); let wo = _aot_wo(); let fw12 = _aot_fw12();\n");
+    _v2_ws(w, "    let o_lnb = nt * 64; let o_qkv = nt * 128; let o_pl = nt * 320; let o_pool = o_pl + 12;\n    var fb = vec_fill(o_pool + 64, 0.0); var t = 0;\n");
+    _v2_ws(w, "    while t < nt { let tl = ib[384 + t]; _aot_fill_cbuf(ib, t, tl, iw0); _aot_cnn_bank(iw0, 3, tl, ib); _aot_cnn_bank(iw0, 4, tl, ib); _aot_cnn_bank(iw0, 5, tl, ib);\n");
+    _v2_ws(w, "        var c = 0; while c < 64 { fb[t * 64 + c] = _aot_act_cnn(ib[652 + c] + iw0[638 + c]); c = c + 1; } t = t + 1; }\n");
+    _v2_ws(w, "    t = 0; while t < nt { _aot_ln_n(fb, t * 64, o_lnb + t * 64, fw, 0, 64); _aot_qx(fb, o_lnb + t * 64, 64, ib, 716); _aot_qkv2(wq, wk, wv, ib, fb, o_qkv + t * 192); t = t + 1; }\n");
+    _v2_ws(w, "    _aot_attn(fb, o_qkv, o_lnb, o_pl, nt); var mx = -1e30; t = 0;\n");
+    _v2_ws(w, "    while t < nt { _aot_qx(fb, o_lnb + t * 64, 64, ib, 716); _aot_mv4(wo, 0, ib, 716, 16, 64); var r = 0;\n");
+    _v2_ws(w, "        while r < 64 { fb[t * 64 + r] = float(ib[780 + r]) / 8192.0 + fb[t * 64 + r]; r = r + 1; }\n");
+    _v2_ws(w, "        _aot_ln_n(fb, t * 64, o_lnb + t * 64, fw, 128, 64); _aot_qx(fb, o_lnb + t * 64, 64, ib, 716); _aot_mv4(fw12, 0, ib, 716, 16, 32); r = 0;\n");
+    _v2_ws(w, "        while r < 32 { ib[652 + r] = _aot_act_ffn(ib[780 + r] + iw0[702 + r]); r = r + 1; }\n");
+    _v2_ws(w, "        _aot_mv4(fw12, 512, ib, 652, 8, 64); var pls = 0.0; r = 0;\n");
+    _v2_ws(w, "        while r < 64 { let v = fb[t * 64 + r] + float(ib[780 + r] + iw0[734 + r]) / 8192.0; fb[t * 64 + r] = v; pls = pls + v * fw[256 + r]; r = r + 1; }\n");
+    _v2_ws(w, "        fb[o_pl + t] = pls; if pls > mx { mx = pls; } t = t + 1; }\n");
+    _v2_ws(w, "    var den = 0.0; t = 0; while t < nt { let e = num_exp(fb[o_pl + t] - mx); fb[o_pl + t] = e; den = den + e; t = t + 1; }\n");
+    _v2_ws(w, "    t = 0; while t < nt { fb[o_pl + t] = fb[o_pl + t] / den; t = t + 1; } var n2 = 1e-12; var d = 0;\n");
+    _v2_ws(w, "    while d < 64 { var s = 0.0; t = 0; while t < nt { s = s + fb[o_pl + t] * fb[t * 64 + d]; t = t + 1; } fb[o_pool + d] = s; n2 = n2 + s * s; d = d + 1; }\n");
+    _v2_ws(w, "    let nm = sqrt(n2); d = 0; while d < 64 { let qv = 127.0 * (fb[o_pool + d] / nm);\n");
+    _v2_ws(w, "        let q = if qv - qv != 0.0 { 0 } else if qv <= -127.0 { -127 } else if qv >= 127.0 { 127 } else { to_int(round(qv)) };\n");
+    _v2_ws(w, "        bytes_put_be(out_i8x64, d, 1, q & 255); d = d + 1; }\n    0\n}\n");
+}
+
+fn _v2_emit_rank64_fn(w: var Bytes, pkg: borrow Str) {
+    _v2_ws(w, "@export(symbol: \"" + pkg + "_rank64_score\")\npub fn " + pkg + "_rank64_score(cands_be: borrow Bytes, n_cands: Int, d_feat: Int, out_probs_be: var Bytes): Int {\n");
+    _v2_ws(w, "    if n_cands < 1 || n_cands > 4096 || d_feat != AOT_DFEAT { return -1; }\n    if bytes_len(cands_be) != n_cands * d_feat * 8 || bytes_len(out_probs_be) < (n_cands + 1) * 8 { return -2; }\n");
+    _v2_ws(w, "    let w0 = _aot_rk_w0(); let w1 = _aot_rk_w1(); let w23 = _aot_rk_w23(); let ax = _aot_rk_aux(); let nl = ax[338 + d_feat]; let tmp = ax[339 + d_feat];\n");
+    _v2_ws(w, "    var rb = vec_fill(256 + n_cands + 1, 0.0); var mx = nl / tmp; if mx - mx != 0.0 { return -3; } var k = 0;\n");
+    _v2_ws(w, "    while k < n_cands {\n        var i = 0; while i < 32 { var s = ax[i]; var j = 0;\n");
+    _v2_ws(w, "            while j < d_feat { let x = float_from_bits(bytes_get_be(cands_be, (k * d_feat + j) * 8, 8));\n");
+    _v2_ws(w, "                if x - x != 0.0 { return -3; } s = s + w0[i * d_feat + j] * x; j = j + 1; } rb[i] = s; i = i + 1; }\n");
+    _v2_ws(w, "        _aot_ln_n(rb, 0, 32, ax, 32, 32); i = 0; while i < 32 { rb[64 + i] = _aot_act(rb[32 + i]); i = i + 1; }\n");
+    _v2_ws(w, "        _aot_ln_n(rb, 64, 96, ax, 96, 32); i = 0;\n        while i < 32 { var s = ax[160 + i]; var j = 0; while j < 32 { s = s + w1[i * 32 + j] * rb[96 + j]; j = j + 1; }\n");
+    _v2_ws(w, "            rb[128 + i] = _aot_act(s) + rb[64 + i]; i = i + 1; }\n");
+    _v2_ws(w, "        _aot_ln_n(rb, 128, 160, ax, 192, 32); i = 0;\n        while i < 16 { var s = ax[256 + i]; var j = 0; while j < 32 { s = s + w23[i * 32 + j] * rb[160 + j]; j = j + 1; }\n");
+    _v2_ws(w, "            rb[192 + i] = _aot_act(s) + 0.5 * (rb[128 + 2 * i] + rb[128 + 2 * i + 1]); i = i + 1; }\n");
+    _v2_ws(w, "        _aot_ln_n(rb, 192, 208, ax, 272, 16); var deep = ax[336 + d_feat]; i = 0;\n        while i < 16 { var s = ax[304 + i]; var j = 0; while j < 16 { s = s + w23[512 + i * 16 + j] * rb[208 + j]; j = j + 1; }\n");
+    _v2_ws(w, "            rb[224 + i] = _aot_act(s) + rb[192 + i]; deep = deep + ax[320 + i] * rb[224 + i]; i = i + 1; }\n");
+    _v2_ws(w, "        var wide = ax[337 + d_feat]; i = 0; while i < d_feat { wide = wide + ax[336 + i] * float_from_bits(bytes_get_be(cands_be, (k * d_feat + i) * 8, 8)); i = i + 1; }\n");
+    _v2_ws(w, "        let z = (deep + wide) / tmp; if z - z != 0.0 { return -3; } rb[256 + k] = z; if z > mx { mx = z; } k = k + 1; }\n");
+    _v2_ws(w, "    rb[256 + n_cands] = nl / tmp; var den = 0.0; k = 0;\n    while k <= n_cands { let df = rb[256 + k] - mx; if df - df != 0.0 { return -3; }\n");
+    _v2_ws(w, "        let e = num_exp(df); if e - e != 0.0 { return -3; } rb[256 + k] = e; den = den + e; k = k + 1; }\n");
+    _v2_ws(w, "    if den <= 0.0 || den - den != 0.0 { return -3; }\n    k = 0; while k <= n_cands { let p = rb[256 + k] / den; if p - p != 0.0 { return -3; } rb[256 + k] = p; k = k + 1; }\n");
+    _v2_ws(w, "    k = 0; while k <= n_cands { bytes_put_be(out_probs_be, k * 8, 8, float_bits(rb[256 + k])); k = k + 1; }\n    0\n}\n");
+}
+
+/// Emits standalone pure-Caiman `.cm` with embedded static weight tables and `@export` v2 entrypoints.
+pub fn mlnn_emit_aot_cm_v2(enc: borrow MlnnBiEncoder, ranker: borrow MlnnResRanker64, pkg_name: borrow Str): Result[MlnnError, Str] {
+    if !_v2_valid_ident(pkg_name) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_shape_ok(enc) || !mlnn_ranker64_shape_ok(ranker) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(enc) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_fin_ok(enc) || !mlnn_ranker64_fin_ok(ranker) { return Err(MlnnError::NonFinite); }
+    if ranker.temp <= 0.0 || _v2_f64_to_f32(ranker.temp) == Some(0) { return Err(MlnnError::InvalidParam); }
+    var w = bytes_with_cap(196608);
+    _v2_ws(w, "// @generated by std/mlnn/cmnn_v2.cm (zero DAE, bit-exact AOT v2 model)\nimport std.num;\n");
+    _v2_ws(w, "static AOT_ACT: Int = "); _v2_wi(w, mlnn_act_to_tag(ranker.act)); _v2_ws(w, ";\n");
+    _v2_ws(w, "static AOT_DFEAT: Int = "); _v2_wi(w, ranker.d_feat); _v2_ws(w, ";\n");
+    _v2_emit_enc_tbls(w, enc); _v2_emit_rk_tbls(w, ranker);
+    _v2_emit_rt_core(w); _v2_emit_rt_mv(w);
+    _v2_emit_encode_fn(w, pkg_name); _v2_emit_rank64_fn(w, pkg_name);
+    match str_from_bytes(w) { Ok(s) => Ok(s), Err(_) => Err(MlnnError::InvalidParam) }
+}
+
+test "cmnn_v2: f32 codec, < 64KB at d=64, tamper BadHash, v1 compat, aot_v2" {
+    check _v2_f64_to_f32(0.0) == Some(0) && _v2_f64_to_f32(1.0) == Some(0x3f800000) && _v2_f64_to_f32(-2.5) == Some(0xc0200000);
+    check _v2_f64_to_f32(0.0 / 0.0) is None && _v2_f64_to_f32(1.0e39) is None && _v2_f64_to_f32(3.4028235677973366e38) is None;
+    check _v2_f64_to_f32(3.4028234663852886e38) == Some(0x7f7fffff) && _v2_f32_to_f64(0x7f800000) is None && _v2_f32_to_f64(0x7fc00000) is None;
+    let sn = match _v2_f32_to_f64(1) { Some(f) => f, None => { check false; return {}; } };
+    let nz = match _v2_f32_to_f64(0x80000000) { Some(f) => f, None => { check false; return {}; } };
+    check _v2_f64_to_f32(sn) == Some(1) && _v2_f64_to_f32(nz) == Some(0x80000000);
+    let cnn = MlnnCharCnn { char_emb: vec_fill(512, 6), conv3_w: vec_fill(528, 4), conv4_w: vec_fill(672, 3), conv5_w: vec_fill(840, 2), conv_b: vec_fill(64, 0), use_gelu: true };
+    let enc = MlnnBiEncoder { cnn: cnn, ln1_g: vec_fill(64, 1.0), ln1_b: vec_fill(64, 0.0), wq: vec_fill(4096, 2), wk: vec_fill(4096, 2), wv: vec_fill(4096, 2), wo: vec_fill(4096, 2), ln2_g: vec_fill(64, 1.0), ln2_b: vec_fill(64, 0.0), ffn_w1: vec_fill(2048, 2), ffn_b1: vec_fill(32, 0), ffn_w2: vec_fill(2048, 2), ffn_b2: vec_fill(64, 0), attn_pool_w: vec_fill(64, 0.125) };
+    var rk64 = MlnnResRanker64 { d_feat: 64, act: MlnnAct::Relu, w0: vec_fill(2048, 0.05), b0: vec_fill(32, 0.0), ln0_g: vec_fill(32, 1.0), ln0_b: vec_fill(32, 0.0), ln1_g: vec_fill(32, 1.0), ln1_b: vec_fill(32, 0.0), w1: vec_fill(1024, 0.02), b1: vec_fill(32, 0.0), ln2_g: vec_fill(32, 1.0), ln2_b: vec_fill(32, 0.0), w2: vec_fill(512, 0.02), b2: vec_fill(16, 0.0), ln3_g: vec_fill(16, 1.0), ln3_b: vec_fill(16, 0.0), w3: vec_fill(256, 0.02), b3: vec_fill(16, 0.0), w_deep_out: vec_fill(16, 0.1), b_deep_out: 0.0, w_wide: vec_fill(64, 0.125), b_wide: 0.0, null_logit: -0.5, temp: 1.0 };
+    let blob = match mlnn_export_cmodel_v2(enc, rk64) { Ok(b) => b, Err(_) => { check false; return {}; } };
+    check bytes_len(blob) == 65008 && bytes_len(blob) < 65536;
+    let b2 = match mlnn_load_cmodel_v2(blob) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    check b2.ranker.d_feat == 64 && mlnn_act_to_tag(b2.act) == 2 && mlnn_act_to_tag(mlnn_ranker64_act(b2.ranker)) == 2;
+    var bad = bytes_new(0); bytes_push_copy(bad, blob, 0, bytes_len(blob));
+    bytes_put_be(bad, 20, 1, (widen(bytes_get(bad, 20)) ^ 1) & 255);
+    check mlnn_load_cmodel_v2(bad) is Err(BadHash) && mlnn_load_cmodel_v2(bytes_new(65536)) is Err(SizeLimit);
+    bytes_put_be(bad, 4, 4, 99); check mlnn_load_cmodel_v2(bad) is Err(InvalidShape);
+    bytes_put_be(bad, 4, 4, 2); bytes_put_be(bad, 12, 4, 3); check mlnn_load_cmodel_v2(bad) is Err(InvalidShape);
+    bytes_put_be(bad, 12, 4, 2); bytes_put_be(bad, 8, 4, 65); check mlnn_load_cmodel_v2(bad) is Err(InvalidShape);
+    let rkv1 = MlnnResRanker { d_feat: 4, w1: vec_fill(128, 0.1), b1: vec_fill(32, 0.0), w2: vec_fill(512, 0.05), b2: vec_fill(16, 0.0), w3: vec_fill(256, 0.05), b3: vec_fill(16, 0.0), w_deep_out: vec_fill(16, 0.1), b_deep_out: 0.0, w_wide: vec_fill(4, 0.2), b_wide: 0.0, null_logit: -0.5, temp: 1.0 };
+    let blob1 = match mlnn_export_cmodel(enc, rkv1) { Ok(b) => b, Err(_) => { check false; return {}; } };
+    let up = match mlnn_load_cmodel_v2(blob1) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    check up.ranker.d_feat == 4 && mlnn_act_to_tag(up.act) == 0 && up.ranker.w1[0] == 0.0;
+    check mlnn_emit_aot_cm_v2(enc, rk64, "main") is Err(InvalidParam) && mlnn_emit_aot_cm_v2(enc, rk64, "rt_x") is Err(InvalidParam) && mlnn_emit_aot_cm_v2(enc, rk64, "__bad") is Err(InvalidParam);
+    check mlnn_emit_aot_cm_v2(enc, rk64, "cm_runtime_x") is Err(InvalidParam) && mlnn_emit_aot_cm_v2(enc, rk64, "v2_pkg") is Ok(_);
+    rk64.temp = -1.0 / 0.0; check mlnn_export_cmodel_v2(enc, rk64) is Err(NonFinite) && mlnn_emit_aot_cm_v2(enc, rk64, "v2_pkg") is Err(NonFinite);
+    rk64.temp = 1.0e-308; check mlnn_export_cmodel_v2(enc, rk64) is Err(InvalidParam);
+    rk64.temp = 0.0; check mlnn_export_cmodel_v2(enc, rk64) is Err(InvalidParam) && mlnn_emit_aot_cm_v2(enc, rk64, "v2_pkg") is Err(InvalidParam);
+}

@@ -1,0 +1,940 @@
+// std/kms/kms.cm: Two-tier KEK/DEK envelope encryption, Stage-F2 memory protection,
+// synchronized bounded LRU DEK cache, Vault Transit & AWS KMS (SigV4), LocalHsmMock,
+// and pure-Caiman TestEnvelopeStore for GDPR Art. 17 crypto-shredding.
+import std.data;
+import std.io;
+import std.classified;
+import std.crypto.crypto;
+import std.crypto.paseto_kdf;
+import std.tls.tls;
+import kms_http;
+
+enum KmsError {
+    KeyShredded,
+    IntegrityFailed,
+    AuthFailed,
+    BackendUnavailable,
+    InvalidInput,
+    RateLimited,
+    InternalError
+}
+impl Error for KmsError { code: "E_KMS", retryable: false, personal: false }
+
+enum KmsBackend { LocalHsmMock, VaultTransit, AwsKms, GcpKms }
+enum KmsAlg { Aes256GcmHkdf, XChaCha20Poly1305 }
+
+@foreign(lib: Kms, reason: "wipes 32-byte plaintext DEK with OPENSSL_cleanse and frees handle", closes: cm_kms_dek_free)
+resource type Dek closes KmsError { }
+
+@foreign(lib: Kms, reason: "wipes cached DEK slots and credentials with OPENSSL_cleanse and frees client", closes: cm_kms_client_free)
+resource type KmsClient closes KmsError { }
+
+@foreign(lib: Kms, reason: "wipes KMS backend credential buffer with OPENSSL_cleanse and frees handle", closes: cm_kms_secret_free)
+resource type KmsSecret closes KmsError { }
+
+@foreign(lib: Kms, reason: "wipes decrypted plaintext buffer with OPENSSL_cleanse and frees handle", closes: cm_kms_pt_free)
+resource type PlaintextBytes closes KmsError { }
+
+// opaque in std/kms/caiman.toml (E0706 outside std/kms). Holds ZERO secrets!
+unique type KmsConfig {
+    backend: KmsBackend,
+    alg: KmsAlg,
+    endpoint_https: Str,
+    kek_id: Str,
+    region: Str,
+    access_key_id: Str,
+    ca_cert_path: Str,
+    cache_ttl_ms: Int,
+    cache_max_entries: Int,
+    _guard: Bytes,
+}
+
+// opaque in std/kms/caiman.toml (E0706 outside std/kms).
+unique type WrappedDek {
+    subject_key_id: Bytes,
+    kek_id_hash: Bytes,
+    alg: KmsAlg,
+    ciphertext: Bytes,
+}
+
+// opaque in std/kms/caiman.toml (E0706 outside std/kms).
+unique type EncryptedPii {
+    alg: KmsAlg,
+    subject_key_id: Bytes,
+    wire: Bytes,
+}
+
+// Pure-Caiman test-only non-cryptographic stand-in (zero Foreign effects; both engines).
+unique type TestEnvelopeStore {
+    subj_map: Bytes,
+    keys_slab: Bytes,
+    shred_flags: Bytes,
+    count: Int,
+    cap: Int,
+    nonce_seq: Int,
+}
+
+struct AwsSigV4Req {
+    access_key_id: Str,
+    region: Str,
+    service: Str,
+    amz_date: Str,
+    method: Str,
+    canonical_uri: Str,
+    canonical_query: Str,
+    canonical_headers: Str,
+    signed_headers: Str,
+}
+
+@foreign(lib: Kms, reason: "allocates cleanse-on-close KmsSecret", symbol: "cm_kms_secret_new")
+fn _kms_secret_new_raw(raw: borrow Bytes): Option[KmsSecret] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "allocates cleanse-on-close Dek", symbol: "cm_kms_dek_new")
+fn _kms_dek_new_raw(raw_dek: borrow Bytes, subj: borrow Bytes, kekh: borrow Bytes, alg_id: Int): Option[Dek] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "reads Dek alg id", symbol: "cm_kms_dek_alg")
+fn _kms_dek_alg_raw(d: borrow Dek): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "exports base64 of DEK into caller secret buffer", symbol: "cm_kms_dek_export_b64")
+fn _kms_dek_b64_raw(d: borrow Dek, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "returns PlaintextBytes length", symbol: "cm_kms_pt_len")
+fn _kms_pt_len_raw(pt: borrow PlaintextBytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "copies PlaintextBytes into caller buffer", symbol: "cm_kms_pt_copy_into")
+fn _kms_pt_copy_raw(pt: borrow PlaintextBytes, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "opens LocalHsmMock KmsClient", symbol: "cm_kms_client_new_mock")
+fn _kms_cli_mock_raw(alg_id: Int, ttl_ms: Int, max_ent: Int, meta: borrow Bytes): Option[KmsClient] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "opens authenticated KmsClient with KmsSecret", symbol: "cm_kms_client_new_authed")
+fn _kms_cli_auth_raw(backend: Int, alg_id: Int, ttl_ms: Int, max_ent: Int, meta: borrow Bytes, sec: borrow KmsSecret): Option[KmsClient] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "reads scalar client metadata", symbol: "cm_kms_client_info")
+fn _kms_cli_info_raw(c: borrow KmsClient, which: Int): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "reads client kek_id_hash", symbol: "cm_kms_client_kek_hash")
+fn _kms_cli_kekh_raw(c: borrow KmsClient, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "reads non-secret client string field", symbol: "cm_kms_client_get_str")
+fn _kms_cli_str_raw(c: borrow KmsClient, field: Int, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "formats Vault token header into caller secret buffer", symbol: "cm_kms_client_vault_hdr")
+fn _kms_cli_vault_hdr_raw(c: borrow KmsClient, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "generates and wraps 256-bit DEK in LocalHsmMock", symbol: "cm_kms_mock_generate_dek")
+fn _kms_mock_gen_raw(c: borrow KmsClient, subj: borrow Bytes, out_wrapped: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "unwraps DEK in LocalHsmMock with LRU cache", symbol: "cm_kms_mock_unwrap_dek")
+fn _kms_mock_unwrap_raw(c: borrow KmsClient, subj: borrow Bytes, wrapped: borrow Bytes, now_mono_ms: Int): Option[Dek] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "shreds subject wrap key and evicts cached DEKs", symbol: "cm_kms_mock_shred_subject")
+fn _kms_mock_shred_raw(c: borrow KmsClient, subj: borrow Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "looks up process-wide LRU DEK cache bound to wrapped ciphertext", symbol: "cm_kms_cache_lookup")
+fn _kms_cache_lookup_raw(c: borrow KmsClient, subj: borrow Bytes, wrapped: borrow Bytes, now_mono_ms: Int): Option[Dek] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "inserts unwrapped DEK bound to wrapped ciphertext into process-wide LRU cache", symbol: "cm_kms_cache_insert")
+fn _kms_cache_insert_raw(c: borrow KmsClient, d: borrow Dek, wrapped: borrow Bytes, now_mono_ms: Int): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "evicts and cleanses subject from process-wide LRU cache", symbol: "cm_kms_evict_subject")
+fn _kms_evict_subj_raw(subj: borrow Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "evicts and cleanses all cached DEKs", symbol: "cm_kms_evict_all")
+fn _kms_evict_all_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "installs async-signal-safe SIGTERM flag handler", symbol: "cm_kms_term_signal_install")
+fn _kms_term_install_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "restores previous SIGTERM handler", symbol: "cm_kms_term_signal_uninstall")
+fn _kms_term_uninstall_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "polls SIGTERM flag", symbol: "cm_kms_term_signal_poll")
+fn _kms_term_poll_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "raises SIGTERM for in-process drain test", symbol: "cm_kms_term_signal_raise")
+fn _kms_term_raise_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "clears term flag and cleanses all cached DEKs", symbol: "cm_kms_drain_on_term_signal")
+fn _kms_term_drain_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "seals plaintext into CMKMS1 AEAD + commit_tag wire frame", symbol: "cm_kms_seal_raw")
+fn _kms_seal_raw(d: borrow Dek, ctx_aad: borrow Bytes, pt: borrow Bytes, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "branchless verify and decrypt CMKMS1 into caller buffer", symbol: "cm_kms_open_into")
+fn _kms_open_into_raw(d: borrow Dek, wire: borrow Bytes, aad: borrow Bytes, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "branchless verify and decrypt CMKMS1 into Stage-F2 PlaintextBytes", symbol: "cm_kms_open_pt")
+fn _kms_open_pt_raw(d: borrow Dek, wire: borrow Bytes, aad: borrow Bytes): Option[PlaintextBytes] with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "computes AWS SigV4 Authorization header from KmsSecret", symbol: "cm_kms_aws_sigv4_sign")
+fn _kms_sigv4_raw(sec: borrow KmsSecret, creds_pack: borrow Bytes, req_pack: borrow Bytes, payload: borrow Bytes, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "computes AWS KMS SigV4 Authorization header from KmsClient", symbol: "cm_kms_client_aws_auth")
+fn _kms_cli_aws_auth_raw(c: borrow KmsClient, amz_date: borrow Str, host: borrow Str, target: borrow Str, payload: borrow Bytes, out: var Bytes): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "returns counted OPENSSL_cleanse invocations", symbol: "cm_kms_debug_cleanse_count")
+fn _kms_dbg_cleanse_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "returns live Stage-F2 KMS handle count", symbol: "cm_kms_debug_live_handles")
+fn _kms_dbg_live_raw(): Int with Foreign[Kms];
+
+@foreign(lib: Kms, reason: "returns active LRU cache entry count", symbol: "cm_kms_debug_cache_live")
+fn _kms_dbg_cache_raw(): Int with Foreign[Kms];
+
+fn _kms_alg_id(a: KmsAlg): Int {
+    match a { KmsAlg::Aes256GcmHkdf => 1, KmsAlg::XChaCha20Poly1305 => 2 }
+}
+
+fn _kms_id_alg(id: Int): Result[KmsError, KmsAlg] {
+    if id == 1 { Ok(KmsAlg::Aes256GcmHkdf) } else if id == 2 { Ok(KmsAlg::XChaCha20Poly1305) } else { Err(KmsError::InvalidInput) }
+}
+
+fn _kms_bid(b: KmsBackend): Int {
+    match b { KmsBackend::LocalHsmMock => 0, KmsBackend::VaultTransit => 1, KmsBackend::AwsKms => 2, KmsBackend::GcpKms => 3 }
+}
+
+fn _kms_err(code: Int): KmsError {
+    if code == 1 { KmsError::KeyShredded }
+    else if code == 2 { KmsError::IntegrityFailed }
+    else if code == 3 { KmsError::AuthFailed }
+    else if code == 4 { KmsError::BackendUnavailable }
+    else if code == 5 { KmsError::InvalidInput }
+    else if code == 6 { KmsError::RateLimited }
+    else { KmsError::InternalError }
+}
+
+fn _kms_pack_str(out: var Bytes, s: Str) {
+    let b = bytes_from_str(s);
+    bytes_push_be(out, 4, bytes_len(b));
+    bytes_push_copy(out, b, 0, bytes_len(b));
+}
+
+fn _kms_cli_str(c: borrow KmsClient, field: Int): Str with Foreign[Kms] {
+    var buf = bytes_new(4096);
+    let n = _kms_cli_str_raw(c, field, buf);
+    if n <= 0 { return ""; }
+    match str_from_bytes(bd_sub(buf, 0, n)) { Ok(s) => s, Err(_) => "" }
+}
+
+fn _kms_cli_kh(client: borrow KmsClient): Result[KmsError, Bytes] with Foreign[Kms] {
+    var kh = bytes_new(32);
+    if _kms_cli_kekh_raw(client, kh) != 32 { return Err(KmsError::InternalError); }
+    Ok(kh)
+}
+
+// ---------- Public Base64 & HTTPS POST helpers ----------
+
+pub fn kms_b64_encode(src: borrow Bytes): Bytes { _kms_b64_enc(src) }
+pub fn kms_b64_encode_secret(src: borrow Bytes): Option[Bytes] with Foreign[Crypto] { _kms_b64_enc_secret(src) }
+pub fn kms_b64_decode(src: borrow Bytes): Option[Bytes] { _kms_b64_dec(src) }
+pub fn kms_b64_decode_secret(src: borrow Bytes): Option[Bytes] with Foreign[Crypto] { _kms_b64_dec_secret(src) }
+
+pub fn kms_https_post_json(
+    url: Str,
+    ca_cert_path: Str,
+    extra_headers: borrow Bytes,
+    body: borrow Bytes,
+    timeout_ms: Int,
+    resp_out: var Bytes
+): Result[KmsError, Int] with Foreign[Kms], Foreign[Tls], Foreign[Crypto], Net, Clock, Suspend {
+    let st = _kms_post_json_code(url, ca_cert_path, extra_headers, body, timeout_ms, resp_out);
+    if st < 0 { return Err(_kms_err(0 - st)); }
+    Ok(st)
+}
+
+// ---------- Validated KmsConfig & Client Constructors ----------
+
+pub fn kms_config_local_mock(kek_id: Str, alg: KmsAlg): Result[KmsError, KmsConfig] {
+    if len(kek_id) == 0 || len(kek_id) > 1024 { return Err(KmsError::InvalidInput); }
+    Ok(KmsConfig {
+        backend: KmsBackend::LocalHsmMock, alg: alg, endpoint_https: "mock://local",
+        kek_id: kek_id, region: "", access_key_id: "", ca_cert_path: "",
+        cache_ttl_ms: 0, cache_max_entries: 0, _guard: bytes_new(0),
+    })
+}
+
+pub fn kms_config_vault(endpoint_https: Str, transit_kek_name: Str, alg: KmsAlg): Result[KmsError, KmsConfig] {
+    let u = _kms_parse_url(endpoint_https);
+    if !u.ok || len(transit_kek_name) == 0 || len(transit_kek_name) > 256 { return Err(KmsError::InvalidInput); }
+    Ok(KmsConfig {
+        backend: KmsBackend::VaultTransit, alg: alg, endpoint_https: endpoint_https,
+        kek_id: transit_kek_name, region: "", access_key_id: "", ca_cert_path: "",
+        cache_ttl_ms: 0, cache_max_entries: 0, _guard: bytes_new(0),
+    })
+}
+
+pub fn kms_config_aws_endpoint(endpoint_https: Str, region: Str, kms_key_arn: Str, access_key_id: Str, alg: KmsAlg): Result[KmsError, KmsConfig] {
+    let u = _kms_parse_url(endpoint_https);
+    if !u.ok || len(region) == 0 || len(kms_key_arn) == 0 || len(access_key_id) == 0 { return Err(KmsError::InvalidInput); }
+    Ok(KmsConfig {
+        backend: KmsBackend::AwsKms, alg: alg, endpoint_https: endpoint_https,
+        kek_id: kms_key_arn, region: region, access_key_id: access_key_id, ca_cert_path: "",
+        cache_ttl_ms: 0, cache_max_entries: 0, _guard: bytes_new(0),
+    })
+}
+
+pub fn kms_config_aws(region: Str, kms_key_arn: Str, access_key_id: Str, alg: KmsAlg): Result[KmsError, KmsConfig] {
+    kms_config_aws_endpoint("https://kms." + region + ".amazonaws.com", region, kms_key_arn, access_key_id, alg)
+}
+
+pub fn kms_config_with_cache(cfg: KmsConfig, ttl_ms: Int, max_entries: Int): Result[KmsError, KmsConfig] {
+    if ttl_ms < 0 || ttl_ms > 86400000 { return Err(KmsError::InvalidInput); }
+    if ttl_ms > 0 && (max_entries < 1 || max_entries > 512) { return Err(KmsError::InvalidInput); }
+    let KmsConfig { backend, alg, endpoint_https, kek_id, region, access_key_id, ca_cert_path, cache_ttl_ms, cache_max_entries, _guard } = cfg;
+    discard cache_ttl_ms;
+    discard cache_max_entries;
+    Ok(KmsConfig {
+        backend: backend, alg: alg, endpoint_https: endpoint_https, kek_id: kek_id,
+        region: region, access_key_id: access_key_id, ca_cert_path: ca_cert_path,
+        cache_ttl_ms: ttl_ms, cache_max_entries: if ttl_ms == 0 { 0 } else { max_entries }, _guard: _guard,
+    })
+}
+
+pub fn kms_config_with_tls_ca(cfg: KmsConfig, new_ca_path: Str): Result[KmsError, KmsConfig] {
+    if len(new_ca_path) > 2048 { return Err(KmsError::InvalidInput); }
+    let KmsConfig { backend, alg, endpoint_https, kek_id, region, access_key_id, ca_cert_path, cache_ttl_ms, cache_max_entries, _guard } = cfg;
+    discard ca_cert_path;
+    Ok(KmsConfig {
+        backend: backend, alg: alg, endpoint_https: endpoint_https, kek_id: kek_id,
+        region: region, access_key_id: access_key_id, ca_cert_path: new_ca_path,
+        cache_ttl_ms: cache_ttl_ms, cache_max_entries: cache_max_entries, _guard: _guard,
+    })
+}
+
+pub fn kms_secret_from_bytes(raw: var Bytes): Result[KmsError, KmsSecret] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    let n = bytes_len(raw);
+    if n < 1 || n > 8192 {
+        wipe(raw);
+        return Err(KmsError::InvalidInput);
+    }
+    let res = _kms_secret_new_raw(raw);
+    wipe(raw);
+    match res { Some(s) => Ok(s), None => Err(KmsError::InternalError) }
+}
+
+fn _kms_pack_meta(cfg: borrow KmsConfig): Bytes {
+    var m = bytes_with_cap(256);
+    _kms_pack_str(m, cfg.endpoint_https);
+    _kms_pack_str(m, cfg.kek_id);
+    _kms_pack_str(m, cfg.region);
+    _kms_pack_str(m, cfg.access_key_id);
+    _kms_pack_str(m, cfg.ca_cert_path);
+    m
+}
+
+pub fn kms_client_open_mock(cfg: borrow KmsConfig): Result[KmsError, KmsClient] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    if _kms_bid(cfg.backend) != 0 { return Err(KmsError::InvalidInput); }
+    let meta = _kms_pack_meta(cfg);
+    match _kms_cli_mock_raw(_kms_alg_id(cfg.alg), cfg.cache_ttl_ms, cfg.cache_max_entries, meta) {
+        Some(c) => Ok(c), None => Err(KmsError::InternalError),
+    }
+}
+
+pub fn kms_client_open_authed(cfg: borrow KmsConfig, auth_secret: borrow KmsSecret): Result[KmsError, KmsClient] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    let bid = _kms_bid(cfg.backend);
+    if bid == 0 { return Err(KmsError::InvalidInput); }
+    let meta = _kms_pack_meta(cfg);
+    match _kms_cli_auth_raw(bid, _kms_alg_id(cfg.alg), cfg.cache_ttl_ms, cfg.cache_max_entries, meta, auth_secret) {
+        Some(c) => Ok(c), None => Err(KmsError::InternalError),
+    }
+}
+
+// ---------- WrappedDek, Dek & EncryptedPii ----------
+
+pub fn kms_wrapped_dek_new(subject_key_id: borrow Bytes, kek_id_hash: borrow Bytes, alg: KmsAlg, ciphertext: borrow Bytes): Result[KmsError, WrappedDek] {
+    if bytes_len(subject_key_id) != 32 || bytes_len(kek_id_hash) != 32 || bytes_len(ciphertext) < 1 || bytes_len(ciphertext) > 65536 {
+        return Err(KmsError::InvalidInput);
+    }
+    Ok(WrappedDek {
+        subject_key_id: bd_sub(subject_key_id, 0, 32),
+        kek_id_hash: bd_sub(kek_id_hash, 0, 32),
+        alg: alg,
+        ciphertext: bd_sub(ciphertext, 0, bytes_len(ciphertext)),
+    })
+}
+
+pub fn kms_wrapped_dek_subject_id(w: borrow WrappedDek): Bytes { bd_sub(w.subject_key_id, 0, 32) }
+pub fn kms_wrapped_dek_kek_hash(w: borrow WrappedDek): Bytes { bd_sub(w.kek_id_hash, 0, 32) }
+pub fn kms_wrapped_dek_alg(w: borrow WrappedDek): KmsAlg { w.alg }
+pub fn kms_wrapped_dek_ciphertext(w: borrow WrappedDek): Bytes { bd_sub(w.ciphertext, 0, bytes_len(w.ciphertext)) }
+
+pub fn kms_wrapped_dek_encode(w: borrow WrappedDek): Bytes {
+    let cl = bytes_len(w.ciphertext);
+    var out = bytes_with_cap(76 + cl);
+    bytes_push_copy(out, bytes_from_str("CMWDK1"), 0, 6);
+    bytes_push_be(out, 1, 1);
+    bytes_push_be(out, 1, _kms_alg_id(w.alg));
+    bytes_push_copy(out, w.subject_key_id, 0, 32);
+    bytes_push_copy(out, w.kek_id_hash, 0, 32);
+    bytes_push_be(out, 4, cl);
+    bytes_push_copy(out, w.ciphertext, 0, cl);
+    out
+}
+
+pub fn kms_wrapped_dek_decode(raw: borrow Bytes): Result[KmsError, WrappedDek] {
+    let n = bytes_len(raw);
+    if n < 77 || !bytes_eq(raw, 0, bytes_from_str("CMWDK1"), 0, 6) || widen(bytes_get(raw, 6)) != 1 {
+        return Err(KmsError::InvalidInput);
+    }
+    let alg = _kms_id_alg(widen(bytes_get(raw, 7)))?;
+    let cl = bytes_get_be(raw, 72, 4);
+    if cl < 1 || cl > 65536 || 76 + cl != n { return Err(KmsError::InvalidInput); }
+    Ok(WrappedDek {
+        subject_key_id: bd_sub(raw, 8, 32), kek_id_hash: bd_sub(raw, 40, 32),
+        alg: alg, ciphertext: bd_sub(raw, 76, cl),
+    })
+}
+
+pub fn kms_dek_from_bytes(raw_dek: var Bytes, subject_key_id: borrow Bytes, kek_id_hash: borrow Bytes, alg: KmsAlg): Result[KmsError, Dek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    if bytes_len(raw_dek) != 32 || bytes_len(subject_key_id) != 32 || bytes_len(kek_id_hash) != 32 {
+        wipe(raw_dek);
+        return Err(KmsError::InvalidInput);
+    }
+    let res = _kms_dek_new_raw(raw_dek, subject_key_id, kek_id_hash, _kms_alg_id(alg));
+    wipe(raw_dek);
+    match res { Some(d) => Ok(d), None => Err(KmsError::InternalError) }
+}
+
+pub fn kms_dek_export_b64_into(dek: borrow Dek, out_b64: var Bytes): Result[KmsError, Int] with Foreign[Kms], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    if bytes_cap(out_b64) < 44 { return Err(KmsError::InvalidInput); }
+    bytes_clear(out_b64);
+    while bytes_len(out_b64) + 8 <= 44 { bytes_push_be(out_b64, 8, 0); }
+    while bytes_len(out_b64) < 44 { bytes_push_be(out_b64, 1, 0); }
+    if _kms_dek_b64_raw(dek, out_b64) != 44 {
+        bytes_truncate(out_b64, 0);
+        return Err(KmsError::InternalError);
+    }
+    bytes_truncate(out_b64, 44);
+    Ok(44)
+}
+
+pub fn kms_envelope_key_id(env: borrow EncryptedPii): Bytes { bd_sub(env.subject_key_id, 0, 32) }
+pub fn kms_envelope_encode(env: borrow EncryptedPii): Bytes { bd_sub(env.wire, 0, bytes_len(env.wire)) }
+
+pub fn kms_envelope_decode(raw: borrow Bytes): Result[KmsError, EncryptedPii] {
+    let n = bytes_len(raw);
+    if n < 148 || !bytes_eq(raw, 0, bytes_from_str("CMKMS1"), 0, 6) || widen(bytes_get(raw, 6)) != 1 {
+        return Err(KmsError::InvalidInput);
+    }
+    let aid = widen(bytes_get(raw, 7));
+    let alg = _kms_id_alg(aid)?;
+    let overhead = if aid == 1 { 156 } else { 148 };
+    let ctlen_off = if aid == 1 { 136 } else { 128 };
+    if n < overhead { return Err(KmsError::InvalidInput); }
+    let ct_len = bytes_get_be(raw, ctlen_off, 4);
+    if ct_len < 0 || ct_len > 1048576 || overhead + ct_len != n { return Err(KmsError::InvalidInput); }
+    Ok(EncryptedPii { alg: alg, subject_key_id: bd_sub(raw, 8, 32), wire: bd_sub(raw, 0, n) })
+}
+
+pub fn kms_aad_for(env: borrow EncryptedPii, context_aad: borrow Bytes): Bytes {
+    let hdr_len = if _kms_alg_id(env.alg) == 1 { 104 } else { 96 };
+    let cn = bytes_len(context_aad);
+    var out = bytes_with_cap(hdr_len + cn);
+    bytes_push_copy(out, env.wire, 0, hdr_len);
+    if cn > 0 { bytes_push_copy(out, context_aad, 0, cn); }
+    out
+}
+
+pub fn kms_seal_pii(dek: borrow Dek, context_aad: borrow Bytes, pt: borrow Bytes): Result[KmsError, EncryptedPii] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    let ptn = bytes_len(pt);
+    if ptn > 1048576 || bytes_len(context_aad) > 65536 { return Err(KmsError::InvalidInput); }
+    let aid = _kms_dek_alg_raw(dek);
+    let alg = _kms_id_alg(aid)?;
+    let overhead = if aid == 1 { 156 } else { 148 };
+    var wire = bytes_new(overhead + ptn);
+    let n = _kms_seal_raw(dek, context_aad, pt, wire);
+    if n != overhead + ptn {
+        wipe(wire);
+        return Err(if n == -1 { KmsError::InvalidInput } else { KmsError::InternalError });
+    }
+    Ok(EncryptedPii { alg: alg, subject_key_id: bd_sub(wire, 8, 32), wire: wire })
+}
+
+fn _kms_ct_len(env: borrow EncryptedPii): Int {
+    let off = if _kms_alg_id(env.alg) == 1 { 136 } else { 128 };
+    bytes_get_be(env.wire, off, 4)
+}
+
+pub fn kms_open_pii_into(dek: borrow Dek, env: borrow EncryptedPii, aad: borrow Bytes, out: var Bytes): Result[KmsError, Int] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    let ct_len = _kms_ct_len(env);
+    if ct_len < 0 || ct_len > 1048576 { return Err(KmsError::InvalidInput); }
+    if bytes_len(out) < ct_len {
+        if bytes_cap(out) < ct_len { return Err(KmsError::InvalidInput); }
+        bytes_clear(out);
+        while bytes_len(out) + 8 <= ct_len { bytes_push_be(out, 8, 0); }
+        while bytes_len(out) < ct_len { bytes_push_be(out, 1, 0); }
+    }
+    let r = _kms_open_into_raw(dek, env.wire, aad, out);
+    if r < 0 {
+        wipe(out);
+        bytes_truncate(out, 0);
+        return Err(if r == -2 { KmsError::IntegrityFailed } else { KmsError::InvalidInput });
+    }
+    bytes_truncate(out, r);
+    Ok(r)
+}
+
+pub fn kms_open_pii_bytes(dek: borrow Dek, env: borrow EncryptedPii, aad: borrow Bytes): Result[KmsError, PlaintextBytes] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    match _kms_open_pt_raw(dek, env.wire, aad) { Some(pt) => Ok(pt), None => Err(KmsError::IntegrityFailed) }
+}
+
+pub fn kms_pt_len(pt: borrow PlaintextBytes): Int with Foreign[Kms] { _kms_pt_len_raw(pt) }
+
+pub fn kms_pt_copy_into(pt: borrow PlaintextBytes, out: var Bytes): Result[KmsError, Int] with Foreign[Kms] {
+    let n = _kms_pt_len_raw(pt);
+    if n < 0 { return Err(KmsError::InvalidInput); }
+    if n == 0 { bytes_truncate(out, 0); return Ok(0); }
+    if bytes_cap(out) < n { return Err(KmsError::InvalidInput); }
+    bytes_clear(out);
+    while bytes_len(out) + 8 <= n { bytes_push_be(out, 8, 0); }
+    while bytes_len(out) < n { bytes_push_be(out, 1, 0); }
+    let r = _kms_pt_copy_raw(pt, out);
+    if r != n { return Err(KmsError::InvalidInput); }
+    Ok(r)
+}
+
+pub fn kms_open_pii_str(dek: borrow Dek, env: borrow EncryptedPii, aad: borrow Bytes): Result[KmsError, Classified[Str]] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    let ct_len = _kms_ct_len(env);
+    if ct_len < 0 || ct_len > 1048576 { return Err(KmsError::InvalidInput); }
+    if ct_len == 0 {
+        var empty = bytes_new(0);
+        if _kms_open_into_raw(dek, env.wire, aad, empty) != 0 { return Err(KmsError::IntegrityFailed); }
+        return Ok(classify(""));
+    }
+    var pt_buf = match secret_new(ct_len) { Ok(b) => b, Err(_) => { return Err(KmsError::InvalidInput); } };
+    match kms_open_pii_into(dek, env, aad, pt_buf) {
+        Ok(_) => {
+            let sr = str_from_bytes(pt_buf);
+            wipe(pt_buf);
+            match sr { Ok(s) => Ok(classify(s)), Err(_) => Err(KmsError::IntegrityFailed) }
+        },
+        Err(e) => { wipe(pt_buf); Err(e) },
+    }
+}
+
+// ---------- Vault Transit & AWS KMS Remote Operations ----------
+
+fn _kms_vault_hdrs(client: borrow KmsClient): Result[KmsError, Bytes] with Foreign[Kms], Foreign[Crypto] {
+    var h = match secret_new(8300) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    var tok = match secret_new(8224) { Ok(b) => b, Err(_) => { wipe(h); return Err(KmsError::InternalError); } };
+    while bytes_len(tok) < 8224 { bytes_push_be(tok, 8, 0); }
+    let n = _kms_cli_vault_hdr_raw(client, tok);
+    if n <= 0 || n > 8224 { wipe(tok); wipe(h); return Err(KmsError::AuthFailed); }
+    bytes_truncate(tok, n);
+    discard secret_append(h, bytes_from_str("Content-Type: application/json\r\n"));
+    discard secret_append(h, tok);
+    wipe(tok);
+    Ok(h)
+}
+
+fn _kms_vault_enc_b64(client: borrow KmsClient, pt_b64: borrow Bytes, subj: borrow Bytes): Result[KmsError, WrappedDek] with Foreign[Kms], Foreign[Crypto], Foreign[Tls], Net, Clock, Suspend {
+    let ep = _kms_cli_str(client, 0);
+    let kek = _kms_cli_str(client, 1);
+    let ca = _kms_cli_str(client, 4);
+    let alg = _kms_id_alg(_kms_cli_info_raw(client, 1))?;
+    let kh = _kms_cli_kh(client)?;
+    let sb64 = _kms_b64_enc(subj);
+    var hdrs = _kms_vault_hdrs(client)?;
+    var body = match secret_new(128 + bytes_len(pt_b64) + bytes_len(sb64)) {
+        Ok(b) => b, Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    discard secret_append(body, bytes_from_str("{\"plaintext\":\""));
+    discard secret_append(body, pt_b64);
+    discard secret_append(body, bytes_from_str("\",\"context\":\""));
+    discard secret_append(body, sb64);
+    discard secret_append(body, bytes_from_str("\"}"));
+    var resp = match secret_new(65536) {
+        Ok(b) => b, Err(_) => { wipe(hdrs); wipe(body); return Err(KmsError::InternalError); },
+    };
+    let st = kms_https_post_json(ep + "/v1/transit/encrypt/" + kek, ca, hdrs, body, 10000, resp);
+    wipe(hdrs);
+    wipe(body);
+    let code = match st { Ok(c) => c, Err(e) => { wipe(resp); return Err(e); } };
+    if code != 200 { let e = _kms_err(_kms_http_err_code(code, resp)); wipe(resp); return Err(e); }
+    let ct_opt = _kms_json_nested_secret_str(resp, "data", "ciphertext");
+    wipe(resp);
+    match ct_opt {
+        Some(ct) => {
+            var ctb = ct;
+            let res = kms_wrapped_dek_new(subj, kh, alg, ctb);
+            wipe(ctb);
+            res
+        },
+        None => Err(KmsError::BackendUnavailable),
+    }
+}
+
+fn _kms_vault_unwrap(client: borrow KmsClient, w: borrow WrappedDek, now_ms: Int): Result[KmsError, Dek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Tls], Net, Clock, Suspend {
+    let ep = _kms_cli_str(client, 0);
+    let kek = _kms_cli_str(client, 1);
+    let ca = _kms_cli_str(client, 4);
+    let alg = _kms_id_alg(_kms_cli_info_raw(client, 1))?;
+    let kh = _kms_cli_kh(client)?;
+    let sb64 = _kms_b64_enc(w.subject_key_id);
+    var hdrs = _kms_vault_hdrs(client)?;
+    var body = bytes_with_cap(128 + bytes_len(w.ciphertext) + bytes_len(sb64));
+    io_w_text(body, "{\"ciphertext\":\""); io_w_bytes(body, w.ciphertext);
+    io_w_text(body, "\",\"context\":\""); io_w_bytes(body, sb64); io_w_text(body, "\"}");
+    var resp = match secret_new(65536) {
+        Ok(b) => b, Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    let st = kms_https_post_json(ep + "/v1/transit/decrypt/" + kek, ca, hdrs, body, 10000, resp);
+    wipe(hdrs);
+    let code = match st { Ok(c) => c, Err(e) => { wipe(resp); return Err(e); } };
+    if code != 200 { let e = _kms_err(_kms_http_err_code(code, resp)); wipe(resp); return Err(e); }
+    let pt_opt = _kms_json_nested_secret_str(resp, "data", "plaintext");
+    wipe(resp);
+    var pt_b64 = match pt_opt { Some(b) => b, None => { return Err(KmsError::IntegrityFailed); } };
+    let dec = _kms_b64_dec_secret(pt_b64);
+    wipe(pt_b64);
+    var raw = match dec { Some(b) => b, None => { return Err(KmsError::IntegrityFailed); } };
+    let dek = kms_dek_from_bytes(raw, w.subject_key_id, kh, alg)?;
+    discard _kms_cache_insert_raw(client, dek, w.ciphertext, now_ms);
+    Ok(dek)
+}
+
+fn _kms_aws_hdrs(client: borrow KmsClient, target: Str, payload: borrow Bytes): Result[KmsError, Bytes] with Foreign[Kms], Foreign[Crypto], Clock {
+    let u = _kms_parse_url(_kms_cli_str(client, 0));
+    if !u.ok { return Err(KmsError::InvalidInput); }
+    let dt = _kms_amz_date_str(wall_clock_ms());
+    var ab = match secret_new(1024) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    while bytes_len(ab) < 1024 { bytes_push_be(ab, 8, 0); }
+    let an = _kms_cli_aws_auth_raw(client, dt, u.host_hdr, target, payload, ab);
+    if an <= 0 || an > 1024 { wipe(ab); return Err(KmsError::AuthFailed); }
+    bytes_truncate(ab, an);
+    var hdrs = match secret_new(256 + len(target) + an) {
+        Ok(b) => b, Err(_) => { wipe(ab); return Err(KmsError::InternalError); },
+    };
+    discard secret_append(hdrs, bytes_from_str("Content-Type: application/x-amz-json-1.1\r\nX-Amz-Date: " + dt + "\r\nX-Amz-Target: " + target + "\r\nAuthorization: "));
+    discard secret_append(hdrs, ab);
+    discard secret_append(hdrs, bytes_from_str("\r\n"));
+    wipe(ab);
+    Ok(hdrs)
+}
+
+fn _kms_aws_post_ct(client: borrow KmsClient, target: Str, body: borrow Bytes, subj: borrow Bytes): Result[KmsError, WrappedDek] with Foreign[Kms], Foreign[Crypto], Foreign[Tls], Net, Clock, Suspend {
+    let ep = _kms_cli_str(client, 0);
+    let ca = _kms_cli_str(client, 4);
+    let alg = _kms_id_alg(_kms_cli_info_raw(client, 1))?;
+    let kh = _kms_cli_kh(client)?;
+    var hdrs = _kms_aws_hdrs(client, target, body)?;
+    var resp = match secret_new(65536) {
+        Ok(b) => b, Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    let st = kms_https_post_json(ep, ca, hdrs, body, 10000, resp);
+    wipe(hdrs);
+    let code = match st { Ok(c) => c, Err(e) => { wipe(resp); return Err(e); } };
+    if code != 200 { let e = _kms_err(_kms_http_err_code(code, resp)); wipe(resp); return Err(e); }
+    let blob_opt = _kms_json_secret_str(resp, "CiphertextBlob");
+    wipe(resp);
+    var b64 = match blob_opt { Some(b) => b, None => { return Err(KmsError::BackendUnavailable); } };
+    let ct_opt = _kms_b64_dec(b64);
+    wipe(b64);
+    let ct = match ct_opt { Some(b) => b, None => { return Err(KmsError::BackendUnavailable); } };
+    kms_wrapped_dek_new(subj, kh, alg, ct)
+}
+
+fn _kms_aws_unwrap(client: borrow KmsClient, w: borrow WrappedDek, now_ms: Int): Result[KmsError, Dek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Tls], Net, Clock, Suspend {
+    let ep = _kms_cli_str(client, 0);
+    let kek = _kms_cli_str(client, 1);
+    let ca = _kms_cli_str(client, 4);
+    let alg = _kms_id_alg(_kms_cli_info_raw(client, 1))?;
+    let kh = _kms_cli_kh(client)?;
+    let b64 = _kms_b64_enc(w.ciphertext);
+    var body = bytes_with_cap(160 + len(kek) + bytes_len(b64));
+    io_w_text(body, "{\"KeyId\":\""); io_w_text(body, kek);
+    io_w_text(body, "\",\"CiphertextBlob\":\""); io_w_bytes(body, b64);
+    io_w_text(body, "\",\"EncryptionContext\":{\"subject_key_id\":\"");
+    io_w_text(body, _kms_hex_str(w.subject_key_id)); io_w_text(body, "\"}}");
+    var hdrs = _kms_aws_hdrs(client, "TrentService.Decrypt", body)?;
+    var resp = match secret_new(65536) {
+        Ok(b) => b, Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    let st = kms_https_post_json(ep, ca, hdrs, body, 10000, resp);
+    wipe(hdrs);
+    let code = match st { Ok(c) => c, Err(e) => { wipe(resp); return Err(e); } };
+    if code != 200 { let e = _kms_err(_kms_http_err_code(code, resp)); wipe(resp); return Err(e); }
+    let pt_opt = _kms_json_secret_str(resp, "Plaintext");
+    wipe(resp);
+    var pt_b64 = match pt_opt { Some(b) => b, None => { return Err(KmsError::IntegrityFailed); } };
+    let dec = _kms_b64_dec_secret(pt_b64);
+    wipe(pt_b64);
+    var raw = match dec { Some(b) => b, None => { return Err(KmsError::IntegrityFailed); } };
+    let dek = kms_dek_from_bytes(raw, w.subject_key_id, kh, alg)?;
+    discard _kms_cache_insert_raw(client, dek, w.ciphertext, now_ms);
+    Ok(dek)
+}
+
+pub fn kms_generate_dek(client: borrow KmsClient, subject_key_id: borrow Bytes): Result[KmsError, WrappedDek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Tls], Net, Clock, Suspend {
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let bid = _kms_cli_info_raw(client, 0);
+    if bid == 0 {
+        let alg = _kms_id_alg(_kms_cli_info_raw(client, 1))?;
+        let kh = _kms_cli_kh(client)?;
+        var wbuf = bytes_new(60);
+        if _kms_mock_gen_raw(client, subject_key_id, wbuf) != 60 {
+            return Err(_kms_err(_kms_cli_info_raw(client, 3)));
+        }
+        return kms_wrapped_dek_new(subject_key_id, kh, alg, wbuf);
+    }
+    if bid == 1 {
+        var raw = match random_bytes(32) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+        let b64_opt = _kms_b64_enc_secret(raw);
+        wipe(raw);
+        var b64 = match b64_opt { Some(b) => b, None => { return Err(KmsError::InternalError); } };
+        let r = _kms_vault_enc_b64(client, b64, subject_key_id);
+        wipe(b64);
+        return r;
+    }
+    if bid == 2 {
+        let kek = _kms_cli_str(client, 1);
+        let body = bytes_from_str("{\"KeyId\":\"" + kek + "\",\"KeySpec\":\"AES_256\",\"EncryptionContext\":{\"subject_key_id\":\"" + _kms_hex_str(subject_key_id) + "\"}}");
+        return _kms_aws_post_ct(client, "TrentService.GenerateDataKey", body, subject_key_id);
+    }
+    Err(KmsError::InvalidInput)
+}
+
+pub fn kms_wrap_dek(client: borrow KmsClient, dek: borrow Dek, subject_key_id: borrow Bytes): Result[KmsError, WrappedDek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Tls], Net, Clock, Suspend {
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let bid = _kms_cli_info_raw(client, 0);
+    var b64 = match secret_new(44) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    match kms_dek_export_b64_into(dek, b64) { Ok(_) => {}, Err(e) => { wipe(b64); return Err(e); } }
+    if bid == 1 {
+        let r = _kms_vault_enc_b64(client, b64, subject_key_id);
+        wipe(b64);
+        return r;
+    }
+    if bid == 2 {
+        let kek = _kms_cli_str(client, 1);
+        let shex = _kms_hex_str(subject_key_id);
+        var body = match secret_new(160 + len(kek) + len(shex) + 44) {
+            Ok(b) => b, Err(_) => { wipe(b64); return Err(KmsError::InternalError); },
+        };
+        discard secret_append(body, bytes_from_str("{\"KeyId\":\"" + kek + "\",\"Plaintext\":\""));
+        discard secret_append(body, b64);
+        discard secret_append(body, bytes_from_str("\",\"EncryptionContext\":{\"subject_key_id\":\"" + shex + "\"}}"));
+        wipe(b64);
+        let r = _kms_aws_post_ct(client, "TrentService.Encrypt", body, subject_key_id);
+        wipe(body);
+        return r;
+    }
+    wipe(b64);
+    Err(KmsError::InvalidInput)
+}
+
+pub fn kms_unwrap_dek(client: borrow KmsClient, wrapped: borrow WrappedDek, expected_subject_key_id: borrow Bytes, now_mono_ms: Int): Result[KmsError, Dek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Tls], Net, Clock, Suspend {
+    discard crypto_ext_ready();
+    if bytes_len(expected_subject_key_id) != 32 || now_mono_ms < 0 { return Err(KmsError::InvalidInput); }
+    if !ct_equal(wrapped.subject_key_id, expected_subject_key_id) { return Err(KmsError::IntegrityFailed); }
+    let kh = _kms_cli_kh(client)?;
+    if !ct_equal(wrapped.kek_id_hash, kh) || _kms_alg_id(wrapped.alg) != _kms_cli_info_raw(client, 1) {
+        return Err(KmsError::IntegrityFailed);
+    }
+    let bid = _kms_cli_info_raw(client, 0);
+    if bid == 0 {
+        match _kms_mock_unwrap_raw(client, expected_subject_key_id, wrapped.ciphertext, now_mono_ms) {
+            Some(d) => { return Ok(d); },
+            None => { return Err(_kms_err(_kms_cli_info_raw(client, 3))); },
+        }
+    }
+    match _kms_cache_lookup_raw(client, expected_subject_key_id, wrapped.ciphertext, now_mono_ms) {
+        Some(d) => { return Ok(d); },
+        None => {},
+    }
+    if bid == 1 { return _kms_vault_unwrap(client, wrapped, now_mono_ms); }
+    if bid == 2 { return _kms_aws_unwrap(client, wrapped, now_mono_ms); }
+    Err(KmsError::InvalidInput)
+}
+
+pub fn kms_shred_subject(client: borrow KmsClient, subject_key_id: borrow Bytes): Result[KmsError, Unit] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Tls], Net, Clock, Suspend {
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let bid = _kms_cli_info_raw(client, 0);
+    if bid == 0 { discard _kms_mock_shred_raw(client, subject_key_id); return Ok({}); }
+    discard kms_evict_subject(subject_key_id);
+    let ep = _kms_cli_str(client, 0);
+    let kek = _kms_cli_str(client, 1);
+    let ca = _kms_cli_str(client, 4);
+    var resp = match secret_new(65536) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    if bid == 1 {
+        var hdrs = match _kms_vault_hdrs(client) { Ok(h) => h, Err(e) => { wipe(resp); return Err(e); } };
+        let sb64 = _kms_b64_enc(subject_key_id);
+        var body = bytes_with_cap(64 + bytes_len(sb64));
+        io_w_text(body, "{\"subject_key_id\":\""); io_w_bytes(body, sb64); io_w_text(body, "\"}");
+        let st = kms_https_post_json(ep + "/v1/transit/keys/" + kek + "/shred", ca, hdrs, body, 10000, resp);
+        wipe(hdrs);
+        let code = match st { Ok(c) => c, Err(e) => { wipe(resp); return Err(e); } };
+        let ok = code == 200 || code == 204;
+        let e = _kms_err(_kms_http_err_code(code, resp));
+        wipe(resp);
+        return if ok { Ok({}) } else { Err(e) };
+    }
+    if bid == 2 {
+        let body = bytes_from_str("{\"KeyId\":\"" + kek + "\",\"EncryptionContext\":{\"subject_key_id\":\"" + _kms_hex_str(subject_key_id) + "\"}}");
+        var hdrs = match _kms_aws_hdrs(client, "TrentService.ScheduleKeyDeletion", body) { Ok(h) => h, Err(e) => { wipe(resp); return Err(e); } };
+        let st = kms_https_post_json(ep, ca, hdrs, body, 10000, resp);
+        wipe(hdrs);
+        let code = match st { Ok(c) => c, Err(e) => { wipe(resp); return Err(e); } };
+        let e = _kms_err(_kms_http_err_code(code, resp));
+        wipe(resp);
+        return if code == 200 { Ok({}) } else { Err(e) };
+    }
+    wipe(resp);
+    Err(KmsError::InvalidInput)
+}
+
+// ---------- Cache Eviction, SIGTERM Drain, SigV4 & Debug ----------
+
+pub fn kms_evict_subject(subject_key_id: borrow Bytes): Int with Foreign[Kms] { _kms_evict_subj_raw(subject_key_id) }
+pub fn kms_evict_all_cached(): Int with Foreign[Kms] { _kms_evict_all_raw() }
+pub fn kms_drain_on_term_signal(): Int with Foreign[Kms] { _kms_term_drain_raw() }
+pub fn kms_term_signal(): Bool with Foreign[Kms] { _kms_term_poll_raw() != 0 }
+pub fn kms_term_signal_install(): Int with Foreign[Kms] { _kms_term_install_raw() }
+pub fn kms_term_signal_uninstall(): Int with Foreign[Kms] { _kms_term_uninstall_raw() }
+pub fn kms_term_signal_raise(): Int with Foreign[Kms] { _kms_term_raise_raw() }
+pub fn kms_debug_cleanse_count(): Int with Foreign[Kms] { _kms_dbg_cleanse_raw() }
+pub fn kms_debug_live_handles(): Int with Foreign[Kms] { _kms_dbg_live_raw() }
+pub fn kms_debug_cache_live(): Int with Foreign[Kms] { _kms_dbg_cache_raw() }
+
+pub fn kms_aws_sigv4_sign(secret: borrow KmsSecret, req: borrow AwsSigV4Req, payload: borrow Bytes): Result[KmsError, Str] with Foreign[Kms], Foreign[CryptoExt] {
+    discard crypto_ext_ready();
+    var cpack = bytes_with_cap(128);
+    _kms_pack_str(cpack, req.access_key_id); _kms_pack_str(cpack, req.region);
+    _kms_pack_str(cpack, req.service); _kms_pack_str(cpack, req.amz_date);
+    var rpack = bytes_with_cap(512);
+    _kms_pack_str(rpack, req.method); _kms_pack_str(rpack, req.canonical_uri);
+    _kms_pack_str(rpack, req.canonical_query); _kms_pack_str(rpack, req.canonical_headers);
+    _kms_pack_str(rpack, req.signed_headers);
+    var out = bytes_new(1024);
+    let n = _kms_sigv4_raw(secret, cpack, rpack, payload, out);
+    if n <= 0 { return Err(KmsError::InvalidInput); }
+    match str_from_bytes(bd_sub(out, 0, n)) { Ok(s) => Ok(s), Err(_) => Err(KmsError::InternalError) }
+}
+
+// ---------- Pure-Caiman TestEnvelopeStore (Zero Foreign effects; Interpreter + C parity) ----------
+
+pub fn test_kms_store_new(): TestEnvelopeStore {
+    TestEnvelopeStore {
+        subj_map: hk_new(64, 0), keys_slab: bytes_with_cap(2048),
+        shred_flags: bytes_with_cap(64), count: 0, cap: 64, nonce_seq: 1,
+    }
+}
+
+fn _tkms_find(store: borrow TestEnvelopeStore, subj: borrow Bytes): Int {
+    if bytes_len(subj) != 32 { return -1; }
+    match hk_get(store.subj_map, subj) { Some(slot) => slot, None => -1 }
+}
+
+fn _tkms_ensure(store: var TestEnvelopeStore, subj: borrow Bytes): Int {
+    let ex = _tkms_find(store, subj);
+    if ex >= 0 { return ex; }
+    var sm = bd_sub(store.subj_map, 0, bytes_len(store.subj_map));
+    var ks = bd_sub(store.keys_slab, 0, bytes_len(store.keys_slab));
+    var sf = bd_sub(store.shred_flags, 0, bytes_len(store.shred_flags));
+    var ncap = store.cap;
+    let slot = store.count;
+    if slot >= ncap {
+        ncap = ncap * 2 + 64;
+        sm = hk_grown(sm, ncap);
+    }
+    var k = bytes_new(32);
+    var w = 0;
+    while w < 8 {
+        let c = widen(crc32c_update(crc32c(subj, 0, 32), bytes_from_str("TKMS" + int_str(w)), 0, 5));
+        bytes_put_be(k, w * 4, 4, c ^ (slot + 1) * 2654435761);
+        w = w + 1;
+    }
+    bytes_push_copy(ks, k, 0, 32);
+    bytes_push_be(sf, 1, 0);
+    discard hk_put(sm, subj, slot);
+    store.subj_map = sm;
+    store.keys_slab = ks;
+    store.shred_flags = sf;
+    store.count = slot + 1;
+    store.cap = ncap;
+    slot
+}
+
+pub fn test_kms_is_shredded(store: borrow TestEnvelopeStore, subject_key_id: borrow Bytes): Bool {
+    let slot = _tkms_find(store, subject_key_id);
+    if slot < 0 { return false; }
+    widen(bytes_get(store.shred_flags, slot)) != 0
+}
+
+pub fn test_kms_shred_subject(store: var TestEnvelopeStore, subject_key_id: borrow Bytes): Result[KmsError, Unit] {
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let slot = _tkms_ensure(store, subject_key_id);
+    var ks = bd_sub(store.keys_slab, 0, bytes_len(store.keys_slab));
+    var sf = bd_sub(store.shred_flags, 0, bytes_len(store.shred_flags));
+    var i = 0;
+    while i < 32 { bytes_put_be(ks, slot * 32 + i, 1, 0); i = i + 1; }
+    bytes_put_be(sf, slot, 1, 1);
+    store.keys_slab = ks;
+    store.shred_flags = sf;
+    Ok({})
+}
+
+pub fn test_kms_seal(store: var TestEnvelopeStore, subject_key_id: borrow Bytes, context_aad: borrow Bytes, pt: borrow Bytes): Result[KmsError, Bytes] {
+    let ptn = bytes_len(pt);
+    if bytes_len(subject_key_id) != 32 || ptn > 1048576 { return Err(KmsError::InvalidInput); }
+    let slot = _tkms_ensure(store, subject_key_id);
+    if widen(bytes_get(store.shred_flags, slot)) != 0 { return Err(KmsError::KeyShredded); }
+    let seq = store.nonce_seq;
+    store.nonce_seq = seq + 1;
+    var salt = bytes_new(32);
+    var i = 0;
+    while i < 8 {
+        bytes_put_be(salt, i * 4, 4, widen(crc32c(subject_key_id, 0, 32)) ^ (seq * 1000003 + i * 97));
+        i = i + 1;
+    }
+    var hdr = bytes_with_cap(104);
+    bytes_push_copy(hdr, bytes_from_str("CMKMS1"), 0, 6);
+    bytes_push_be(hdr, 1, 1); bytes_push_be(hdr, 1, 1);
+    bytes_push_copy(hdr, subject_key_id, 0, 32);
+    bytes_push_copy(hdr, bytes_new(32), 0, 32);
+    bytes_push_copy(hdr, salt, 0, 32);
+    var aad = bytes_with_cap(104 + bytes_len(context_aad));
+    bytes_push_copy(aad, hdr, 0, 104);
+    bytes_push_copy(aad, context_aad, 0, bytes_len(context_aad));
+    let commit = _tkms_tag32(store.keys_slab, slot * 32, aad, bytes_new(0), "CMT");
+    let ct = _tkms_xor_stream(store.keys_slab, slot * 32, salt, pt);
+    let atag = _tkms_tag32(store.keys_slab, slot * 32, aad, ct, "AEAD");
+    var out = bytes_with_cap(156 + ptn);
+    bytes_push_copy(out, hdr, 0, 104); bytes_push_copy(out, commit, 0, 32);
+    bytes_push_be(out, 4, ptn); bytes_push_copy(out, ct, 0, ptn); bytes_push_copy(out, atag, 0, 16);
+    Ok(out)
+}
+
+pub fn test_kms_open(store: borrow TestEnvelopeStore, env_bytes: borrow Bytes, context_aad: borrow Bytes): Result[KmsError, Bytes] {
+    let wn = bytes_len(env_bytes);
+    if wn < 156 || !bytes_eq(env_bytes, 0, bytes_from_str("CMKMS1"), 0, 6) { return Err(KmsError::InvalidInput); }
+    if widen(bytes_get(env_bytes, 6)) != 1 || widen(bytes_get(env_bytes, 7)) != 1 { return Err(KmsError::InvalidInput); }
+    let ct_len = bytes_get_be(env_bytes, 136, 4);
+    if ct_len < 0 || ct_len > 1048576 || 156 + ct_len != wn { return Err(KmsError::InvalidInput); }
+    let slot = _tkms_find(store, bd_sub(env_bytes, 8, 32));
+    if slot < 0 { return Err(KmsError::IntegrityFailed); }
+    if widen(bytes_get(store.shred_flags, slot)) != 0 { return Err(KmsError::KeyShredded); }
+    let salt = bd_sub(env_bytes, 72, 32);
+    var aad = bytes_with_cap(104 + bytes_len(context_aad));
+    bytes_push_copy(aad, env_bytes, 0, 104);
+    bytes_push_copy(aad, context_aad, 0, bytes_len(context_aad));
+    let ct = bd_sub(env_bytes, 140, ct_len);
+    let exp_c = _tkms_tag32(store.keys_slab, slot * 32, aad, bytes_new(0), "CMT");
+    let exp_t = _tkms_tag32(store.keys_slab, slot * 32, aad, ct, "AEAD");
+    if !bytes_eq(env_bytes, 104, exp_c, 0, 32) || !bytes_eq(env_bytes, 140 + ct_len, exp_t, 0, 16) {
+        return Err(KmsError::IntegrityFailed);
+    }
+    Ok(_tkms_xor_stream(store.keys_slab, slot * 32, salt, ct))
+}

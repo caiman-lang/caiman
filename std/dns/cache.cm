@@ -1,0 +1,312 @@
+// std/dns/cache.cm: Bounded 1,024-entry opaque DNS cache with TTL clamping (1..300 s),
+// 5 s negative caching, deterministic FIFO eviction, and injectable now_ms (--engine both).
+import std.data;
+import dns_types;
+
+static DNS_CACHE_MAX_ENTRIES: Int = 1024;
+static DNS_CACHE_MIN_TTL_S: Int = 1;
+static DNS_CACHE_MAX_TTL_S: Int = 300;
+static DNS_CACHE_NEG_TTL_MS: Int = 5000;
+
+enum DnsCacheKind {
+    Miss,
+    Hit,
+    NegHit,
+}
+
+unique type DnsCacheHit {
+    kind: DnsCacheKind,
+    values: Vec[Str],
+    ttl_left_ms: Int,
+}
+
+unique type DnsCache {
+    count: Int,
+    next_seq: Int,
+    qtypes: Vec[Int],
+    expires_ms: Vec[Int],
+    seqs: Vec[Int],
+    kinds: Vec[Int],
+    names: Vec[Str],
+    payloads: Vec[Str],
+}
+
+fn _dc_pack_vals(vals: borrow Vec[Str]): Str {
+    let n = vec_len(vals);
+    if n <= 0 { return ""; }
+    var out = bytes_with_cap(n * 32);
+    var i = 0;
+    while i < n {
+        let b = bytes_from_str(vals[i]);
+        let pfx = bytes_from_str(int_str(bytes_len(b)) + ":");
+        bytes_push_copy(out, pfx, 0, bytes_len(pfx));
+        if bytes_len(b) > 0 { bytes_push_copy(out, b, 0, bytes_len(b)); }
+        i = i + 1;
+    }
+    match str_from_bytes(out) { Ok(s) => s, Err(_) => "" }
+}
+
+fn _dc_unpack_vals(s: borrow Str): Vec[Str] {
+    var out: Vec[Str] = [];
+    let raw = bytes_from_str(s);
+    let n = bytes_len(raw);
+    var pos = 0;
+    while pos < n {
+        let colon = bd_find_byte(raw, pos, 58);
+        if colon <= pos { break; }
+        let elen = match tx_parse_int(raw, pos, colon - pos) { Some(v) => v, None => -1 };
+        if elen < 0 || colon + 1 + elen > n { break; }
+        match str_from_bytes(bd_sub(raw, colon + 1, elen)) {
+            Ok(val) => { vec_push(out, val); },
+            Err(_) => { break; },
+        }
+        pos = colon + 1 + elen;
+    }
+    out
+}
+
+/// Creates a new bounded 1,024-entry `DnsCache`.
+pub fn dns_cache_new(): DnsCache {
+    var qtypes: Vec[Int] = [];
+    var expires_ms: Vec[Int] = [];
+    var seqs: Vec[Int] = [];
+    var kinds: Vec[Int] = [];
+    var names: Vec[Str] = [];
+    var payloads: Vec[Str] = [];
+    var i = 0;
+    while i < DNS_CACHE_MAX_ENTRIES {
+        vec_push(qtypes, 0);
+        vec_push(expires_ms, 0);
+        vec_push(seqs, 0);
+        vec_push(kinds, 0);
+        vec_push(names, "");
+        vec_push(payloads, "");
+        i = i + 1;
+    }
+    DnsCache {
+        count: 0,
+        next_seq: 1,
+        qtypes: qtypes,
+        expires_ms: expires_ms,
+        seqs: seqs,
+        kinds: kinds,
+        names: names,
+        payloads: payloads,
+    }
+}
+
+/// Returns the number of occupied slots in `c` (bounded `<= 1,024`).
+pub fn dns_cache_len(c: borrow DnsCache): Int {
+    c.count
+}
+
+/// Returns the number of unexpired entries in `c` at `now_ms`.
+pub fn dns_cache_live_at(c: borrow DnsCache, now_ms: Int): Int {
+    var live = 0;
+    var i = 0;
+    while i < DNS_CACHE_MAX_ENTRIES {
+        if c.kinds[i] != 0 && now_ms < c.expires_ms[i] {
+            live = live + 1;
+        }
+        i = i + 1;
+    }
+    live
+}
+
+/// Clears all entries in `c`.
+pub fn dns_cache_clear(c: var DnsCache) {
+    var i = 0;
+    while i < DNS_CACHE_MAX_ENTRIES {
+        c.qtypes[i] = 0;
+        c.expires_ms[i] = 0;
+        c.seqs[i] = 0;
+        c.kinds[i] = 0;
+        c.names[i] = "";
+        c.payloads[i] = "";
+        i = i + 1;
+    }
+    c.count = 0;
+}
+
+fn _dc_find(c: borrow DnsCache, qtype: Int, norm: borrow Str): Int {
+    var i = 0;
+    while i < DNS_CACHE_MAX_ENTRIES {
+        if c.kinds[i] != 0 && c.qtypes[i] == qtype && c.names[i] == norm {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _dc_pick_slot(c: borrow DnsCache, now_ms: Int): Int {
+    var empty = -1;
+    var exp_slot = -1;
+    var exp_seq = 0;
+    var old_slot = 0;
+    var old_seq = 0;
+    var i = 0;
+    while i < DNS_CACHE_MAX_ENTRIES {
+        let k = c.kinds[i];
+        if k == 0 {
+            if empty < 0 { empty = i; }
+        } else {
+            let sq = c.seqs[i];
+            if now_ms >= c.expires_ms[i] && (exp_slot < 0 || sq < exp_seq) {
+                exp_slot = i;
+                exp_seq = sq;
+            }
+            if old_seq == 0 || sq < old_seq {
+                old_slot = i;
+                old_seq = sq;
+            }
+        }
+        i = i + 1;
+    }
+    if empty >= 0 { return empty; }
+    if exp_slot >= 0 { return exp_slot; }
+    old_slot
+}
+
+/// Looks up `(qtype, name)` at `now_ms`, returning `Hit`, `NegHit`, or `Miss`.
+pub fn dns_cache_get_at(c: borrow DnsCache, qtype: Int, name: borrow Str, now_ms: Int): DnsCacheHit {
+    let norm = dns_norm_name(name);
+    let slot = _dc_find(c, qtype, norm);
+    if slot < 0 || now_ms >= c.expires_ms[slot] {
+        let empty: Vec[Str] = [];
+        return DnsCacheHit { kind: DnsCacheKind::Miss, values: empty, ttl_left_ms: 0 };
+    }
+    let left = c.expires_ms[slot] - now_ms;
+    if c.kinds[slot] == 2 {
+        let empty: Vec[Str] = [];
+        return DnsCacheHit { kind: DnsCacheKind::NegHit, values: empty, ttl_left_ms: left };
+    }
+    DnsCacheHit { kind: DnsCacheKind::Hit, values: _dc_unpack_vals(c.payloads[slot]), ttl_left_ms: left }
+}
+
+/// Caches a negative result (`NxDomain` or empty answer) for `5,000 ms` from `now_ms`.
+pub fn dns_cache_put_neg_at(c: var DnsCache, qtype: Int, name: borrow Str, now_ms: Int) {
+    let norm = dns_norm_name(name);
+    let existing = _dc_find(c, qtype, norm);
+    let slot = if existing >= 0 { existing } else { _dc_pick_slot(c, now_ms) };
+    let was_empty = c.kinds[slot] == 0;
+    let seq = c.next_seq;
+    c.next_seq = seq + 1;
+    c.qtypes[slot] = qtype;
+    c.expires_ms[slot] = now_ms + DNS_CACHE_NEG_TTL_MS;
+    c.seqs[slot] = seq;
+    c.kinds[slot] = 2;
+    c.names[slot] = norm;
+    c.payloads[slot] = "";
+    if was_empty { c.count = c.count + 1; }
+}
+
+/// Caches positive records with TTL clamped to `1..300 s` (`1,000..300,000 ms`), or negative (`5,000 ms`) if empty.
+pub fn dns_cache_put_at(
+    c: var DnsCache,
+    qtype: Int,
+    name: borrow Str,
+    values: borrow Vec[Str],
+    ttl_s: Int,
+    now_ms: Int
+) {
+    if vec_len(values) == 0 {
+        dns_cache_put_neg_at(c, qtype, name, now_ms);
+        return {};
+    }
+    let norm = dns_norm_name(name);
+    let clamped_s = cv_clamp(ttl_s, DNS_CACHE_MIN_TTL_S, DNS_CACHE_MAX_TTL_S);
+    let existing = _dc_find(c, qtype, norm);
+    let slot = if existing >= 0 { existing } else { _dc_pick_slot(c, now_ms) };
+    let was_empty = c.kinds[slot] == 0;
+    let seq = c.next_seq;
+    c.next_seq = seq + 1;
+    c.qtypes[slot] = qtype;
+    c.expires_ms[slot] = now_ms + clamped_s * 1000;
+    c.seqs[slot] = seq;
+    c.kinds[slot] = 1;
+    c.names[slot] = norm;
+    c.payloads[slot] = _dc_pack_vals(values);
+    if was_empty { c.count = c.count + 1; }
+}
+
+/// Serializes and caches a `DnsSrvList` under `DNS_TYPE_SRV` with TTL clamped to `1..300 s`.
+pub fn dns_cache_put_srv_at(
+    c: var DnsCache,
+    name: borrow Str,
+    records: borrow DnsSrvList,
+    ttl_s: Int,
+    now_ms: Int
+) {
+    var lines: Vec[Str] = [];
+    let n = vec_len(records.meta);
+    var i = 0;
+    while i < n {
+        let m = records.meta[i];
+        let row = int_str(m.priority) + ":" + int_str(m.weight) + ":" + int_str(m.port) + ":" + records.targets[i];
+        vec_push(lines, row);
+        i = i + 1;
+    }
+    dns_cache_put_at(c, DNS_TYPE_SRV, name, lines, ttl_s, now_ms);
+}
+
+fn _dc_parse_srv_line(line: borrow Str): Option[SrvRecord] {
+    let b = bytes_from_str(line);
+    let n = bytes_len(b);
+    let c1 = bd_find_byte(b, 0, 58);
+    if c1 <= 0 { return None; }
+    let c2 = bd_find_byte(b, c1 + 1, 58);
+    if c2 <= c1 + 1 { return None; }
+    let c3 = bd_find_byte(b, c2 + 1, 58);
+    if c3 <= c2 + 1 { return None; }
+    let p = match tx_parse_int(b, 0, c1) { Some(v) => v, None => { return None; } };
+    let w = match tx_parse_int(b, c1 + 1, c2 - (c1 + 1)) { Some(v) => v, None => { return None; } };
+    let pt = match tx_parse_int(b, c2 + 1, c3 - (c2 + 1)) { Some(v) => v, None => { return None; } };
+    let tgt = match str_from_bytes(bd_sub(b, c3 + 1, n - (c3 + 1))) { Ok(s) => s, Err(_) => { return None; } };
+    Some(SrvRecord { priority: p, weight: w, port: pt, target: tgt })
+}
+
+/// Decodes cached `SRV` lines from `hit.values` into a `DnsSrvList`.
+pub fn dns_cache_decode_srv(values: borrow Vec[Str]): DnsSrvList {
+    var out = dns_srv_list_new();
+    let n = vec_len(values);
+    var i = 0;
+    while i < n {
+        match _dc_parse_srv_line(values[i]) {
+            Some(rec) => { dns_srv_list_push(out, rec); },
+            None => {},
+        }
+        i = i + 1;
+    }
+    out
+}
+
+test "dns_cache ttl clamp 1..300s negative 5s and 1024 eviction" {
+    var c = dns_cache_new();
+    let v1: Vec[Str] = ["10.0.0.1"];
+    dns_cache_put_at(c, DNS_TYPE_A, "Low.Example.", v1, 0, 1000);
+    let h1 = dns_cache_get_at(c, DNS_TYPE_A, "low.example", 1999);
+    check h1.kind is Hit && h1.ttl_left_ms == 1;
+    check dns_cache_get_at(c, DNS_TYPE_A, "low.example", 2000).kind is Miss;
+
+    dns_cache_put_at(c, DNS_TYPE_A, "high.example", v1, 99999, 1000);
+    let h2 = dns_cache_get_at(c, DNS_TYPE_A, "high.example", 1000);
+    check h2.kind is Hit && h2.ttl_left_ms == 300000;
+
+    dns_cache_put_neg_at(c, DNS_TYPE_A, "nx.example", 5000);
+    check dns_cache_get_at(c, DNS_TYPE_A, "nx.example", 9999).kind is NegHit;
+    check dns_cache_get_at(c, DNS_TYPE_A, "nx.example", 10000).kind is Miss;
+
+    var c2 = dns_cache_new();
+    var i = 0;
+    while i < 1026 {
+        dns_cache_put_at(c2, DNS_TYPE_A, "h" + int_str(i) + ".test", v1, 60, 1000);
+        i = i + 1;
+    }
+    check dns_cache_len(c2) == 1024;
+    check dns_cache_get_at(c2, DNS_TYPE_A, "h0.test", 1000).kind is Miss;
+    check dns_cache_get_at(c2, DNS_TYPE_A, "h1.test", 1000).kind is Miss;
+    check dns_cache_get_at(c2, DNS_TYPE_A, "h2.test", 1000).kind is Hit;
+    check dns_cache_get_at(c2, DNS_TYPE_A, "h1025.test", 1000).kind is Hit;
+}
+

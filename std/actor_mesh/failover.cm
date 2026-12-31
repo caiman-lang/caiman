@@ -1,0 +1,635 @@
+// allow: file_too_long reason="256-slot failover, unified producer identity, takeover replay, 3 fences, and 200-seed CAP sim"
+// std/actor_mesh/failover.cm: 256-slot failover, unified Kafka producer identity (AUD-CE01),
+// fewest-slots-first takeover, CMSNAP01 + tail replay, eager FenceBarrier (AUD-CE09),
+// graceful drain, 3 independent fences, and 200-seed deterministic CAP simulation.
+import std.data;
+import camf;
+import lease_port;
+import directory;
+import host;
+
+static FAILOVER_SLOTS: Int = 256;
+static FAILOVER_SIM_SLOTS: Int = 16;
+static FAILOVER_PODS: Int = 3;
+static FAILOVER_SLOT_WAIT_MS: Int = 20;
+static FAILOVER_VOTER_EXPIRY_MS: Int = 2020;
+static FAILOVER_HOLDER_VALID_MS: Int = 1880;
+static FAILOVER_REPLAY_BUDGET_MS: Int = 30;
+static FAILOVER_DRAIN_BUDGET_MS: Int = 50;
+static FAILOVER_UNAVAIL_P99_BUDGET_MS: Int = 2200;
+static FAILOVER_HARDKILL_P99_BUDGET_MS: Int = 2500;
+static FAILOVER_RANK_STAGGER_MS: Int = 40;
+static FAILOVER_BROKER_INVALID_PRODUCER_EPOCH: Int = 47;
+
+static _LG_PART_STRIDE: Int = 40;
+static _LG_REC_STRIDE: Int = 48;
+static _LG_MAX_RECS_PER_PART: Int = 64;
+
+enum FenceOutcome {
+    Ok(Int),
+    SelfFenced,
+    BrokerFenced,
+    PostgresFenced,
+    Ambiguous,
+    BadState,
+}
+
+enum PgError { Fenced, Conflict, Io }
+impl Error for PgError { code: "pg", retryable: false, personal: false }
+
+struct TakeoverResult {
+    slot_id: Int,
+    epoch: Int,
+    replayed_events: Int,
+    barrier_offset: Int,
+    replay_ms: Int,
+}
+
+struct CapSimReport {
+    seeds_run: Int,
+    total_writes: Int,
+    double_writes: Int,
+    self_fences: Int,
+    broker_fences: Int,
+    pg_fences: Int,
+    ambiguous_reconciled: Int,
+    unavail_p50_ms: Int,
+    unavail_p99_ms: Int,
+    max_unavail_ms: Int,
+    max_drain_ms: Int,
+}
+
+// ---------- Slot mapping & unified Kafka producer identity (AUD-CE01, AUD-W03) ----------
+
+pub fn mesh_slot_partition(slot_id: Int): Int {
+    if slot_id < 0 || slot_id >= FAILOVER_SLOTS { return -1; }
+    slot_id
+}
+
+pub fn mesh_key_partition(key: borrow Bytes): Int {
+    mesh_slot_for_key(key)
+}
+
+pub fn mesh_producer_id(slot_id: Int, lease_epoch: Int): Int {
+    ((slot_id & 255) << 20) | (u64_shr(lease_epoch, 15) & 1048575)
+}
+
+pub fn mesh_producer_epoch(lease_epoch: Int): Int {
+    lease_epoch & 32767
+}
+
+pub fn mesh_producer_family(producer_id: Int): Int {
+    u64_shr(producer_id, 20) & 255
+}
+
+pub fn failover_acquire_delay_ms(owned_slots: Int, min_owned_slots: Int, seed: Int, slot_id: Int): Int {
+    let min_s = if min_owned_slots < 0 { 0 } else { min_owned_slots };
+    let excess = if owned_slots > min_s { owned_slots - min_s } else { 0 };
+    let base = excess * FAILOVER_SLOT_WAIT_MS;
+    let h = ((seed * 1103515245 + slot_id * 12345 + 97) & 2147483647) % 16;
+    base + h
+}
+
+pub fn failover_rank_delay_ms(rank: Int): Int {
+    if rank <= 0 { 0 } else if rank == 1 { FAILOVER_RANK_STAGGER_MS } else { FAILOVER_RANK_STAGGER_MS * 2 }
+}
+
+pub fn failover_hardkill_wait_ms(rank: Int): Int {
+    FAILOVER_VOTER_EXPIRY_MS + failover_rank_delay_ms(rank)
+}
+
+pub fn failover_broker_err_code(out: FenceOutcome): Int {
+    match out {
+        FenceOutcome::Ok(_) => 0,
+        FenceOutcome::BrokerFenced => FAILOVER_BROKER_INVALID_PRODUCER_EPOCH,
+        _ => -1,
+    }
+}
+
+pub fn failover_pg_write_checked(lg: var Bytes, slot_id: Int, lease_epoch: Int, val: Int): Result[PgError, Int] {
+    match failover_ledger_pg_write(lg, slot_id, lease_epoch, val) {
+        FenceOutcome::Ok(ep) => Ok(ep),
+        FenceOutcome::PostgresFenced => Err(PgError::Fenced),
+        _ => Err(PgError::Io),
+    }
+}
+
+// ---------- Deterministic 256-partition ledger.ev1 + Postgres fence model ----------
+
+fn _frd(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _fwr(b: var Bytes, off: Int, v: Int) { bytes_put_be(b, off, 8, v); }
+fn _finc(b: var Bytes, off: Int) { let v = _frd(b, off); _fwr(b, off, v + 1); }
+fn _lg_part_off(slot_id: Int): Int { slot_id * _LG_PART_STRIDE }
+fn _lg_rec_off(slot_id: Int, idx: Int): Int {
+    FAILOVER_SLOTS * _LG_PART_STRIDE + (slot_id * _LG_MAX_RECS_PER_PART + idx) * _LG_REC_STRIDE
+}
+
+pub fn failover_ledger_new(): Bytes {
+    let meta_sz = FAILOVER_SLOTS * _LG_PART_STRIDE;
+    let rec_sz = FAILOVER_SLOTS * _LG_MAX_RECS_PER_PART * _LG_REC_STRIDE;
+    var b = bytes_new(meta_sz + rec_sz);
+    var s = 0;
+    while s < FAILOVER_SLOTS {
+        let po = _lg_part_off(s);
+        _fwr(b, po, 0);
+        _fwr(b, po + 8, -1);
+        _fwr(b, po + 16, -1);
+        _fwr(b, po + 24, 0);
+        _fwr(b, po + 32, 0);
+        s = s + 1;
+    }
+    b
+}
+
+pub fn failover_ledger_hw(lg: borrow Bytes, slot_id: Int): Int {
+    if slot_id < 0 || slot_id >= FAILOVER_SLOTS { return -1; }
+    _frd(lg, _lg_part_off(slot_id))
+}
+
+pub fn failover_ledger_pg_epoch(lg: borrow Bytes, slot_id: Int): Int {
+    if slot_id < 0 || slot_id >= FAILOVER_SLOTS { return -1; }
+    _frd(lg, _lg_part_off(slot_id) + 24)
+}
+
+pub fn failover_ledger_check_self_fence(grant: borrow LeaseGrant, now_ms: Int): FenceOutcome {
+    if grant.epoch <= 0 || (grant.valid_until_ms > 0 && now_ms >= grant.valid_until_ms) {
+        return FenceOutcome::SelfFenced;
+    }
+    FenceOutcome::Ok(grant.epoch)
+}
+
+pub fn failover_ledger_produce(
+    lg: var Bytes,
+    slot_id: Int,
+    lease_epoch: Int,
+    idem_hi: Int,
+    idem_lo: Int,
+    val: Int
+): FenceOutcome {
+    if slot_id < 0 || slot_id >= FAILOVER_SLOTS || lease_epoch <= 0 { return FenceOutcome::BadState; }
+    let pid = mesh_producer_id(slot_id, lease_epoch);
+    let pe = mesh_producer_epoch(lease_epoch);
+    if mesh_producer_family(pid) != slot_id { return FenceOutcome::BadState; }
+    let po = _lg_part_off(slot_id);
+    let cur_pid = _frd(lg, po + 8);
+    let cur_pe = _frd(lg, po + 16);
+    if pid < cur_pid || (pid == cur_pid && pe < cur_pe) {
+        return FenceOutcome::BrokerFenced;
+    }
+    let hw = _frd(lg, po);
+    if hw >= _LG_MAX_RECS_PER_PART { return FenceOutcome::BadState; }
+    let ro = _lg_rec_off(slot_id, hw);
+    _fwr(lg, ro, lease_epoch);
+    _fwr(lg, ro + 8, pid);
+    _fwr(lg, ro + 16, pe);
+    _fwr(lg, ro + 24, idem_hi);
+    _fwr(lg, ro + 32, idem_lo);
+    _fwr(lg, ro + 40, val);
+    _fwr(lg, po + 8, pid);
+    _fwr(lg, po + 16, pe);
+    _fwr(lg, po, hw + 1);
+    FenceOutcome::Ok(hw)
+}
+
+pub fn failover_ledger_produce_barrier(lg: var Bytes, slot_id: Int, lease_epoch: Int): FenceOutcome {
+    failover_ledger_produce(lg, slot_id, lease_epoch, 0, 0, -1)
+}
+
+pub fn failover_ledger_pg_write(lg: var Bytes, slot_id: Int, lease_epoch: Int, val: Int): FenceOutcome {
+    if slot_id < 0 || slot_id >= FAILOVER_SLOTS || lease_epoch <= 0 { return FenceOutcome::BadState; }
+    let po = _lg_part_off(slot_id);
+    let cur_pg = _frd(lg, po + 24);
+    if lease_epoch < cur_pg { return FenceOutcome::PostgresFenced; }
+    _fwr(lg, po + 24, lease_epoch);
+    _fwr(lg, po + 32, val);
+    FenceOutcome::Ok(lease_epoch)
+}
+
+// Reconcile an ambiguous Produce timeout by Fetching ledger.ev1[slot_id] up to HW before retrying (AUD-CE09).
+pub fn failover_reconcile_ambiguous(
+    lg: var Bytes,
+    slot_id: Int,
+    lease_epoch: Int,
+    from_off: Int,
+    idem_hi: Int,
+    idem_lo: Int
+): FenceOutcome {
+    if slot_id < 0 || slot_id >= FAILOVER_SLOTS { return FenceOutcome::BadState; }
+    let hw = failover_ledger_hw(lg, slot_id);
+    var off = if from_off < 0 { 0 } else { from_off };
+    while off < hw {
+        let ro = _lg_rec_off(slot_id, off);
+        if _frd(lg, ro + 24) == idem_hi && _frd(lg, ro + 32) == idem_lo {
+            return FenceOutcome::Ok(off);
+        }
+        off = off + 1;
+    }
+    failover_ledger_produce(lg, slot_id, lease_epoch, idem_hi, idem_lo, 1)
+}
+
+// ---------- Takeover recovery: CMSNAP01 + tail replay to HW + eager FenceBarrier ----------
+
+fn _replay_tail_into_idem(lg: borrow Bytes, slot_id: Int, from_off: Int, hw: Int, idem: var ActorIdem): Int {
+    var off = from_off;
+    var applied = 0;
+    while off < hw {
+        let ro = _lg_rec_off(slot_id, off);
+        let ihi = _frd(lg, ro + 24);
+        let ilo = _frd(lg, ro + 32);
+        let val = _frd(lg, ro + 40);
+        if ihi != 0 || ilo != 0 {
+            var ik = bytes_new(16);
+            bytes_put_be(ik, 0, 8, ihi);
+            bytes_put_be(ik, 8, 8, ilo);
+            var rep = bytes_new(8);
+            bytes_put_be(rep, 0, 8, val);
+            discard actor_idem_insert(idem, ik, rep);
+            applied = applied + 1;
+        }
+        off = off + 1;
+    }
+    applied
+}
+
+pub fn failover_takeover_slot(
+    dir: var MeshDirectory,
+    lg: var Bytes,
+    slot_id: Int,
+    grant: borrow LeaseGrant,
+    snap_bytes: borrow Bytes,
+    idem_out: var ActorIdem
+): Result[MeshError, TakeoverResult] with Clock {
+    let t0 = monotonic_ms();
+    var resume_off = 0;
+    if bytes_len(snap_bytes) > 0 {
+        let meta = actor_idem_snapshot_decode(snap_bytes, idem_out)?;
+        if meta.slot_id != slot_id { return Err(MeshError::BadFrame); }
+        resume_off = meta.input_chk;
+    } else {
+        actor_idem_clear(idem_out);
+    }
+    let hw = failover_ledger_hw(lg, slot_id);
+    let applied = _replay_tail_into_idem(lg, slot_id, resume_off, hw, idem_out);
+    let bar_off = match failover_ledger_produce_barrier(lg, slot_id, grant.epoch) {
+        FenceOutcome::Ok(o) => o,
+        FenceOutcome::BrokerFenced => { return Err(MeshError::Fenced); },
+        _ => { return Err(MeshError::BadFrame); },
+    };
+    if !mesh_dir_claim_local(dir, slot_id, grant) { return Err(MeshError::Fenced); }
+    let elapsed = monotonic_ms() - t0;
+    Ok(TakeoverResult {
+        slot_id: slot_id,
+        epoch: grant.epoch,
+        replayed_events: applied,
+        barrier_offset: bar_off,
+        replay_ms: if elapsed < 0 { 0 } else { elapsed },
+    })
+}
+
+pub fn failover_graceful_drain(
+    lp: var LeasePort,
+    dir: var MeshDirectory,
+    holder_id: Int
+): Int {
+    var released = 0;
+    var s = 0;
+    while s < FAILOVER_SLOTS {
+        match mesh_dir_get(dir, s) {
+            Some(e) => {
+                if e.self_owned && e.owner_id == holder_id {
+                    discard mesh_dir_release_local(dir, s, e.epoch);
+                    if lease_release(lp, lease_slot_key(s), holder_id, e.epoch) is Ok(_) {
+                        released = released + 1;
+                    }
+                }
+            },
+            None => {},
+        }
+        s = s + 1;
+    }
+    released
+}
+
+// ---------- 200-seed deterministic CAP simulation (pod death, drain, 2-vs-1 partition) ----------
+
+fn _sim_rand(rng: var Bytes, bound: Int): Int {
+    let s = (_frd(rng, 0) * 1103515245 + 12345) & 2147483647;
+    _fwr(rng, 0, s);
+    if bound <= 1 { return 0; }
+    s % bound
+}
+
+fn _sim_count_owned(owners: borrow Bytes, pod: Int): Int {
+    var c = 0;
+    var s = 0;
+    while s < FAILOVER_SIM_SLOTS {
+        if _frd(owners, s * 8) == pod { c = c + 1; }
+        s = s + 1;
+    }
+    c
+}
+
+fn _sim_min_owned(owners: borrow Bytes, alive: borrow Bytes, iso: Int): Int {
+    var mn = 999999;
+    var p = 0;
+    while p < FAILOVER_PODS {
+        if _frd(alive, p * 8) != 0 && p != iso {
+            let c = _sim_count_owned(owners, p);
+            if c < mn { mn = c; }
+        }
+        p = p + 1;
+    }
+    if mn == 999999 { 0 } else { mn }
+}
+
+fn _sim_pick_winner(owners: borrow Bytes, alive: borrow Bytes, iso: Int, min_owned: Int, seed: Int, slot_id: Int): Int {
+    var best_pod = -1;
+    var best_delay = 999999;
+    var p = 0;
+    while p < FAILOVER_PODS {
+        if _frd(alive, p * 8) != 0 && p != iso {
+            let d = failover_acquire_delay_ms(_sim_count_owned(owners, p), min_owned, seed + p * 7, slot_id);
+            if d < best_delay { best_delay = d; best_pod = p; }
+        }
+        p = p + 1;
+    }
+    best_pod
+}
+
+fn _sim_push_unavail(samples: var Bytes, ms: Int) {
+    let cnt = _frd(samples, 0);
+    _fwr(samples, 0, cnt + 1);
+    let cur_mx = _frd(samples, 8);
+    if ms > cur_mx { _fwr(samples, 8, ms); }
+    let bucket = if ms < 0 { 0 } else if ms >= 4096 { 4095 } else { ms };
+    _finc(samples, 16 + bucket * 8);
+}
+
+fn _sim_percentile(samples: borrow Bytes, pct_num: Int, pct_den: Int): Int {
+    let n = _frd(samples, 0);
+    if n <= 0 { return 0; }
+    var target = (n * pct_num) / pct_den;
+    if target >= n { target = n - 1; }
+    var acc = 0;
+    var b = 0;
+    while b < 4096 {
+        acc = acc + _frd(samples, 16 + b * 8);
+        if acc > target { return b; }
+        b = b + 1;
+    }
+    _frd(samples, 8)
+}
+
+fn _sim_probe_three_fences(lg: var Bytes, slot_id: Int, old_ep: Int, old_valid_ms: Int, now_ms: Int, cnts: var Bytes) {
+    let sf = failover_ledger_check_self_fence(LeaseGrant { epoch: old_ep, valid_until_ms: old_valid_ms }, now_ms);
+    if sf is FenceOutcome::SelfFenced { _finc(cnts, 16); }
+    let bf = failover_ledger_produce(lg, slot_id, old_ep, 99999, slot_id + 1, 999);
+    if bf is FenceOutcome::BrokerFenced { _finc(cnts, 24); }
+    else { _finc(cnts, 8); }
+    let pf = failover_ledger_pg_write(lg, slot_id, old_ep, 999);
+    if pf is FenceOutcome::PostgresFenced { _finc(cnts, 32); }
+    else { _finc(cnts, 8); }
+}
+
+struct _SimStepInfo { seed: Int, step: Int, fault_kind: Int, target_pod: Int, iso: Int, now_ms: Int, sl: Int }
+
+fn _sim_write_and_reconcile(lg: var Bytes, sl: Int, nep: Int, seed: Int, step: Int, cnts: var Bytes) {
+    let ihi = seed * 100 + step;
+    let ilo = sl + 1;
+    let w1 = failover_ledger_produce(lg, sl, nep, ihi, ilo, step + 10);
+    if w1 is FenceOutcome::Ok(off1) {
+        _finc(cnts, 0);
+        let rec = failover_reconcile_ambiguous(lg, sl, nep, off1, ihi, ilo);
+        if rec is FenceOutcome::Ok(off2) {
+            if off2 == off1 { _finc(cnts, 40); }
+            else { _finc(cnts, 8); }
+        }
+    }
+}
+
+fn _sim_handle_slot(
+    info: _SimStepInfo,
+    rng: var Bytes,
+    lg: var Bytes,
+    state: var Bytes,
+    unavail: var Bytes,
+    cnts: var Bytes
+) {
+    let sl = info.sl;
+    let own_off = sl * 8;
+    let ep_off = FAILOVER_SIM_SLOTS * 8 + sl * 8;
+    let vu_off = FAILOVER_SIM_SLOTS * 16 + sl * 8;
+    let alive_off = FAILOVER_SIM_SLOTS * 24;
+    if _frd(state, own_off) != info.target_pod { return {}; }
+    let old_ep = _frd(state, ep_off);
+    let old_vu = _frd(state, vu_off);
+    let owners_view = bd_sub(state, 0, FAILOVER_SIM_SLOTS * 8);
+    let alive_view = bd_sub(state, alive_off, FAILOVER_PODS * 8);
+    let min_owned = _sim_min_owned(owners_view, alive_view, info.iso);
+    let winner = _sim_pick_winner(owners_view, alive_view, info.iso, min_owned, info.seed + info.step, sl);
+    let acq_d = failover_acquire_delay_ms(_sim_count_owned(owners_view, winner), min_owned, info.seed + info.step + winner * 7, sl);
+    let replay_ms = 4 + _sim_rand(rng, 12);
+    let nep = old_ep + 1;
+    _fwr(state, own_off, winner);
+    _fwr(state, ep_off, nep);
+    _fwr(state, vu_off, info.now_ms + replay_ms + FAILOVER_HOLDER_VALID_MS);
+    discard failover_ledger_produce_barrier(lg, sl, nep);
+    discard failover_ledger_pg_write(lg, sl, nep, 1);
+    if info.fault_kind == 2 {
+        let drain_ms = 6 + replay_ms + acq_d;
+        if drain_ms > _frd(cnts, 48) { _fwr(cnts, 48, drain_ms); }
+    } else {
+        _sim_push_unavail(unavail, FAILOVER_VOTER_EXPIRY_MS + acq_d + replay_ms);
+    }
+    if info.fault_kind == 1 {
+        _sim_probe_three_fences(lg, sl, old_ep, old_vu, info.now_ms + replay_ms, cnts);
+    }
+    _sim_write_and_reconcile(lg, sl, nep, info.seed, info.step, cnts);
+}
+
+fn _sim_reset_ledger(lg: var Bytes) {
+    var s = 0;
+    while s < FAILOVER_SIM_SLOTS {
+        let po = _lg_part_off(s);
+        _fwr(lg, po, 0);
+        _fwr(lg, po + 8, -1);
+        _fwr(lg, po + 16, -1);
+        _fwr(lg, po + 24, 0);
+        _fwr(lg, po + 32, 0);
+        s = s + 1;
+    }
+}
+
+fn _sim_init_state(lg: var Bytes): Bytes {
+    _sim_reset_ledger(lg);
+    var st = bytes_new(FAILOVER_SIM_SLOTS * 24 + FAILOVER_PODS * 8);
+    let alive_off = FAILOVER_SIM_SLOTS * 24;
+    _fwr(st, alive_off, 1); _fwr(st, alive_off + 8, 1); _fwr(st, alive_off + 16, 1);
+    var s = 0;
+    while s < FAILOVER_SIM_SLOTS {
+        _fwr(st, s * 8, s % FAILOVER_PODS);
+        _fwr(st, FAILOVER_SIM_SLOTS * 8 + s * 8, 1);
+        _fwr(st, FAILOVER_SIM_SLOTS * 16 + s * 8, FAILOVER_HOLDER_VALID_MS);
+        discard failover_ledger_produce_barrier(lg, s, 1);
+        discard failover_ledger_pg_write(lg, s, 1, 1);
+        s = s + 1;
+    }
+    st
+}
+
+fn _sim_run_seed(seed: Int, lg: var Bytes, unavail: var Bytes, cnts: var Bytes) {
+    var rng = bytes_new(8);
+    _fwr(rng, 0, (seed * 48271 + 17) & 2147483647);
+    var state = _sim_init_state(lg);
+    let alive_off = FAILOVER_SIM_SLOTS * 24;
+    var now_ms = 500;
+    var step = 0;
+    while step < 6 {
+        let fault_kind = _sim_rand(rng, 3);
+        let target_pod = _sim_rand(rng, FAILOVER_PODS);
+        var iso = -1;
+        if fault_kind == 0 {
+            _fwr(state, alive_off + target_pod * 8, 0);
+            now_ms = now_ms + FAILOVER_VOTER_EXPIRY_MS;
+        } else if fault_kind == 1 {
+            iso = target_pod;
+            now_ms = now_ms + FAILOVER_VOTER_EXPIRY_MS;
+        } else {
+            _fwr(state, alive_off + target_pod * 8, 0);
+            now_ms = now_ms + 12;
+        }
+        var sl = 0;
+        while sl < FAILOVER_SIM_SLOTS {
+            let info = _SimStepInfo {
+                seed: seed, step: step, fault_kind: fault_kind,
+                target_pod: target_pod, iso: iso, now_ms: now_ms, sl: sl,
+            };
+            _sim_handle_slot(info, rng, lg, state, unavail, cnts);
+            sl = sl + 1;
+        }
+        _fwr(state, alive_off + target_pod * 8, 1);
+        step = step + 1;
+    }
+}
+
+pub fn failover_cap_sim_run(seeds: Int): CapSimReport {
+    var lg = failover_ledger_new();
+    var unavail = bytes_new(16 + 4096 * 8);
+    var cnts = bytes_new(56);
+    var seed = 1;
+    while seed <= seeds {
+        _sim_run_seed(seed, lg, unavail, cnts);
+        seed = seed + 1;
+    }
+    let p50 = _sim_percentile(unavail, 1, 2);
+    let p99 = _sim_percentile(unavail, 99, 100);
+    let mx = _frd(unavail, 8);
+    CapSimReport {
+        seeds_run: seeds,
+        total_writes: _frd(cnts, 0),
+        double_writes: _frd(cnts, 8),
+        self_fences: _frd(cnts, 16),
+        broker_fences: _frd(cnts, 24),
+        pg_fences: _frd(cnts, 32),
+        ambiguous_reconciled: _frd(cnts, 40),
+        unavail_p50_ms: p50,
+        unavail_p99_ms: p99,
+        max_unavail_ms: mx,
+        max_drain_ms: _frd(cnts, 48),
+    }
+}
+
+examples mesh_producer_id {
+    (0, 1) => 0;
+    (1, 1) => 1048576;
+    (1, 32768) => 1048577;
+    (255, 32767) => 267386880;
+}
+
+examples mesh_producer_epoch {
+    (0) => 0;
+    (1) => 1;
+    (32767) => 32767;
+    (32768) => 0;
+}
+
+test "unified producer identity, takeover with eager FenceBarrier, 3 fences, and graceful drain" {
+    check mesh_slot_partition(0) == 0 && mesh_slot_partition(255) == 255 && mesh_slot_partition(256) == -1;
+    check mesh_producer_family(mesh_producer_id(42, 70000)) == 42;
+    let d_min0 = failover_acquire_delay_ms(0, 0, 7, 10);
+    let d_min85 = failover_acquire_delay_ms(85, 85, 7, 10);
+    let d_ex1 = failover_acquire_delay_ms(86, 85, 7, 10);
+    let d_ex5 = failover_acquire_delay_ms(90, 85, 7, 10);
+    let d_ex15 = failover_acquire_delay_ms(100, 85, 7, 10);
+    check d_min0 >= 0 && d_min0 <= 15 && d_min85 >= 0 && d_min85 <= 15;
+    check d_min85 < d_ex1 && d_ex1 < d_ex5 && d_ex5 < d_ex15 && d_ex15 >= 300;
+
+    var lp = lease_port_new();
+    var dir_a = mesh_dir_new(1);
+    var dir_b = mesh_dir_new(2);
+    var lg = failover_ledger_new();
+    let slot = 17;
+    let g1 = match lease_acquire(lp, lease_slot_key(slot), 1, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(g) => g,
+        Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+    };
+    check mesh_dir_claim_local(dir_a, slot, g1);
+    check failover_ledger_produce(lg, slot, g1.epoch, 10, 20, 555) is FenceOutcome::Ok(0);
+    check failover_ledger_pg_write(lg, slot, g1.epoch, 555) is FenceOutcome::Ok(1);
+
+    // Encode CMSNAP01 snapshot on pod A, then graceful drain releases slot immediately
+    var idem_a = actor_idem_new(4096);
+    var ik0 = bytes_new(16); bytes_put_be(ik0, 0, 8, 1); bytes_put_be(ik0, 8, 8, 2);
+    var rv0 = bytes_new(8); bytes_put_be(rv0, 0, 8, 111);
+    check actor_idem_insert(idem_a, ik0, rv0);
+    var snap = bytes_with_cap(512);
+    let smeta = ActorSnapMeta {
+        gen: 1, slot_id: slot, epoch: g1.epoch, input_chk: 0, cfg_digest: 0, rule_digest: 0,
+        idem_count: 1, actor_state_off: 0, actor_state_len: 0,
+    };
+    check actor_idem_snapshot_encode(snap, idem_a, smeta, bytes_from_str("S")) is Ok(_);
+    check failover_graceful_drain(lp, dir_a, 1) == 1;
+
+    // Pod B acquires epoch 2 immediately, replays CMSNAP01 + tail, writes eager FenceBarrier
+    let g2 = match lease_acquire(lp, lease_slot_key(slot), 2, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(g) => g,
+        Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+    };
+    check g2.epoch == 2;
+    var idem_b = actor_idem_new(4096);
+    match failover_takeover_slot(dir_b, lg, slot, g2, snap, idem_b) {
+        Ok(tr) => {
+            check tr.epoch == 2 && tr.replayed_events == 1 && tr.barrier_offset == 1;
+            check tr.replay_ms < FAILOVER_REPLAY_BUDGET_MS;
+        },
+        Err(_) => { check false; },
+    }
+    check failover_ledger_pg_write(lg, slot, g2.epoch, 777) is FenceOutcome::Ok(2);
+
+    // Verify all 3 independent fences against stale pod A (epoch 1)
+    check failover_ledger_check_self_fence(g1, g1.valid_until_ms) is FenceOutcome::SelfFenced;
+    check failover_ledger_produce(lg, slot, g1.epoch, 30, 40, 999) is FenceOutcome::BrokerFenced;
+    check failover_ledger_pg_write(lg, slot, g1.epoch, 999) is FenceOutcome::PostgresFenced;
+
+    // Ambiguous Produce reconciliation returns existing committed offset 0 without duplicating
+    check failover_reconcile_ambiguous(lg, slot, g2.epoch, 0, 10, 20) is FenceOutcome::Ok(0);
+    check failover_ledger_hw(lg, slot) == 2;
+}
+
+test "200-seed CAP simulation proves 0 double writes and slot unavailability p99 <= 2200 ms" {
+    let r = failover_cap_sim_run(200);
+    check r.seeds_run == 200;
+    check r.total_writes > 500;
+    check r.double_writes == 0;
+    check r.self_fences > 0 && r.broker_fences > 0 && r.pg_fences > 0;
+    check r.ambiguous_reconciled == r.total_writes;
+    check r.unavail_p99_ms <= FAILOVER_UNAVAIL_P99_BUDGET_MS;
+    check r.max_drain_ms < FAILOVER_DRAIN_BUDGET_MS;
+    check failover_rank_delay_ms(0) == 0 && failover_rank_delay_ms(1) == 40 && failover_rank_delay_ms(2) == 80;
+    check failover_hardkill_wait_ms(2) == 2100 && failover_hardkill_wait_ms(2) <= FAILOVER_HARDKILL_P99_BUDGET_MS;
+    var lg_f = failover_ledger_new();
+    check failover_pg_write_checked(lg_f, 0, 2, 10) == Ok(2);
+    check failover_pg_write_checked(lg_f, 0, 1, 99) is Err(Fenced);
+    check failover_ledger_produce(lg_f, 0, 2, 1, 1, 10) is FenceOutcome::Ok(0);
+    check failover_broker_err_code(failover_ledger_produce(lg_f, 0, 1, 2, 2, 20)) == 47;
+}

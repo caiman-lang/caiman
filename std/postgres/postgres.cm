@@ -1,0 +1,755 @@
+// std/postgres/postgres.cm: Pure-Caiman PostgreSQL v3 connection, TLS upgrade (std/tls), SCRAM auth, and linear PgTx.
+// allow: file_too_long reason="PostgreSQL v3 client, TLS upgrade, and *_ctx entry points share _PgMeta and wire helpers"
+import std.data;
+import std.io;
+import std.ctx.ctx;
+import std.classified;
+import std.crypto.crypto;
+import std.tls.tls;
+import wire_v3;
+import scram;
+
+impl Convert[CtxErr, PgError] for CtxErr {
+    fn convert(self): PgError {
+        match self {
+            CtxErr::DeadlineExceeded => PgError::Timeout,
+            CtxErr::Canceled => PgError::Other(125),
+            _ => PgError::Connect,
+        }
+    }
+}
+
+struct _PgMeta { pid: Int, key: Int, tx_state: Int, in_tx: Bool, is_tls: Bool, closed: Bool, port: Int }
+
+resource type PgConn closes PgError {
+    conn: Conn,
+    meta: Channel[_PgMeta],
+    rx_ch: Channel[Bytes],
+    err_ch: Channel[Bytes],
+    host_bytes: Bytes,
+    on_unwind(self) deadline 5000 {
+        let PgConn { conn, meta, rx_ch, err_ch, host_bytes } = self;
+        let m = match try_recv(meta) {
+            Some(v) => v,
+            None => _PgMeta { pid: 0, key: 0, tx_state: 73, in_tx: false, is_tls: false, closed: true, port: 0 },
+        };
+        if !m.closed && !m.is_tls {
+            var msg = bytes_new(0);
+            if m.in_tx { discard pg_enc_query(msg, "ROLLBACK"); }
+            discard pg_enc_terminate(msg);
+            net_deadline(100); discard tcp_write(conn, msg, 0, bytes_len(msg)); net_deadline(0);
+        }
+        discard try_recv(rx_ch); discard try_recv(err_ch);
+        discard conn.close();
+    }
+}
+
+resource type PgTx closes PgError {
+    pg: PgConn,
+    committed: Channel[Bool],
+    on_unwind(self) deadline 5000 {
+        let PgTx { pg, committed } = self;
+        let ok = match try_recv(committed) { Some(v) => v, None => false };
+        let m = _pg_meta_read(pg);
+        if !ok && !m.closed && !m.is_tls {
+            var rb = bytes_new(0); discard pg_enc_query(rb, "ROLLBACK");
+            discard _pg_write_plain(pg, rb, 150, monotonic_ms());
+        }
+        discard pg_close(pg);
+    }
+}
+
+unique type _PgAuthCtx { user: Str, password: Classified[Str], nonce: Str, bare: Bytes, sasl_state: Int, allow_cleartext: Bool, authed: Bool }
+struct _PgQueryMeta { ncols: Int, nrows: Int, affected: Int, max_rows: Int, saw_err: Bool, err_out: PgError }
+
+fn _pg_meta_read(c: borrow PgConn): _PgMeta with Suspend {
+    let m = recv(c.meta); discard send(c.meta, m); m
+}
+
+fn _pg_meta_write(c: borrow PgConn, m: _PgMeta) with Suspend {
+    discard recv(c.meta); discard send(c.meta, m);
+}
+
+fn _pg_mark_closed(c: borrow PgConn) with Suspend {
+    let m = recv(c.meta);
+    discard send(c.meta, _PgMeta { pid: m.pid, key: m.key, tx_state: m.tx_state, in_tx: m.in_tx, is_tls: m.is_tls, closed: true, port: m.port });
+}
+
+fn _pg_rx_take(c: borrow PgConn): Bytes with Suspend {
+    match try_recv(c.rx_ch) { Some(b) => b, None => bytes_new(0) }
+}
+
+fn _pg_rx_put(c: borrow PgConn, b: Bytes) with Suspend {
+    discard try_recv(c.rx_ch); discard send(c.rx_ch, b);
+}
+
+fn _pg_left(t0: Int, total: Int): Int with Clock {
+    let left = total - (monotonic_ms() - t0);
+    if left > 86400000 { 86400000 } else { left }
+}
+
+fn _pg_io_err(e: IoError): PgError {
+    match e { IoError::TimedOut => PgError::Timeout, IoError::Closed => PgError::Closed, _ => PgError::Connect }
+}
+
+fn _pg_tls_err(e: TlsError): PgError {
+    match e {
+        TlsError::Timeout => PgError::Timeout, TlsError::Verify => PgError::Auth,
+        TlsError::Closed => PgError::Closed, TlsError::Truncated => PgError::Closed,
+        TlsError::Io => PgError::Connect, _ => PgError::Protocol,
+    }
+}
+
+fn _pg_cancel_best_effort(c: borrow PgConn) with Net, Suspend {
+    let m = _pg_meta_read(c);
+    if m.pid == 0 { return {}; }
+    let host = match str_from_bytes(c.host_bytes) { Ok(s) => s, Err(_) => { return {}; } };
+    net_deadline(500); let r = tcp_connect_to(host, m.port); net_deadline(0);
+    match r {
+        Ok(tmp) => {
+            var msg = bytes_with_cap(16); discard pg_enc_cancel_request(msg, m.pid, m.key);
+            net_deadline(500); discard tcp_write(tmp, msg, 0, 16); net_deadline(0);
+            discard tmp.close();
+        },
+        Err(_) => {},
+    }
+}
+
+pub fn pg_cancel(c: borrow PgConn): Result[PgError, Int] with Net, Suspend {
+    let m = _pg_meta_read(c);
+    if m.pid == 0 { return Err(PgError::Closed); }
+    _pg_cancel_best_effort(c); Ok(0)
+}
+
+fn _pg_write_plain(c: borrow PgConn, b: borrow Bytes, total_ms: Int, t0: Int): Result[PgError, Int] with Net, Suspend, Clock {
+    let n = bytes_len(b); var sent = 0;
+    while sent < n {
+        let left = _pg_left(t0, total_ms);
+        if left <= 0 { _pg_mark_closed(c); return Err(PgError::Timeout); }
+        net_deadline(left); let r = tcp_write(c.conn, b, sent, n - sent); net_deadline(0);
+        match r {
+            Ok(w) => { if w <= 0 { _pg_mark_closed(c); return Err(PgError::Closed); } sent = sent + w; },
+            Err(e) => {
+                let pe = _pg_io_err(e);
+                if pe is PgError::Timeout { _pg_cancel_best_effort(c); }
+                _pg_mark_closed(c); return Err(pe);
+            },
+        }
+    }
+    Ok(sent)
+}
+
+fn _pg_write_tls(c: borrow PgConn, tls: borrow TlsSession, b: borrow Bytes, total_ms: Int, t0: Int): Result[PgError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let n = bytes_len(b); var sent = 0;
+    while sent < n {
+        let left = _pg_left(t0, total_ms);
+        if left <= 0 { _pg_mark_closed(c); return Err(PgError::Timeout); }
+        match tls_send(c.conn, tls, b, sent, n - sent, left) {
+            Ok(w) => { if w <= 0 { _pg_mark_closed(c); return Err(PgError::Closed); } sent = sent + w; },
+            Err(e) => {
+                let pe = _pg_tls_err(e);
+                if pe is PgError::Timeout { _pg_cancel_best_effort(c); }
+                _pg_mark_closed(c); return Err(pe);
+            },
+        }
+    }
+    Ok(sent)
+}
+
+fn _pg_read_more_plain(c: borrow PgConn, total_ms: Int, t0: Int): Result[PgError, Int] with Net, Suspend, Clock {
+    let left = _pg_left(t0, total_ms);
+    if left <= 0 { _pg_cancel_best_effort(c); _pg_mark_closed(c); return Err(PgError::Timeout); }
+    var tmp = bytes_new(8192);
+    net_deadline(left); let r = tcp_read(c.conn, tmp, 0, 8192); net_deadline(0);
+    match r {
+        Ok(n) => {
+            if n == 0 { _pg_mark_closed(c); return Err(PgError::Closed); }
+            var cur = _pg_rx_take(c); bytes_push_copy(cur, tmp, 0, n); _pg_rx_put(c, cur); Ok(n)
+        },
+        Err(e) => { let pe = _pg_io_err(e); if pe is PgError::Timeout { _pg_cancel_best_effort(c); } _pg_mark_closed(c); Err(pe) },
+    }
+}
+
+fn _pg_read_more_tls(c: borrow PgConn, tls: borrow TlsSession, total_ms: Int, t0: Int): Result[PgError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let left = _pg_left(t0, total_ms);
+    if left <= 0 { _pg_cancel_best_effort(c); _pg_mark_closed(c); return Err(PgError::Timeout); }
+    var tmp = bytes_new(16384);
+    match tls_recv(c.conn, tls, tmp, left) {
+        Ok(n) => { var cur = _pg_rx_take(c); bytes_push_copy(cur, tmp, 0, n); _pg_rx_put(c, cur); Ok(n) },
+        Err(e) => { let pe = _pg_tls_err(e); if pe is PgError::Timeout { _pg_cancel_best_effort(c); } _pg_mark_closed(c); Err(pe) },
+    }
+}
+
+fn _pg_try_pop_frame(c: borrow PgConn, frame: var Bytes): Result[PgError, Int] with Suspend {
+    var cur = _pg_rx_take(c);
+    let sz = match pg_frame_peek(cur, 0, PG_MAX_FRAME_BYTES) {
+        Ok(s) => s,
+        Err(e) => { _pg_rx_put(c, cur); return Err(e); },
+    };
+    if sz > 0 {
+        bytes_clear(frame); bytes_push_copy(frame, cur, 0, sz);
+        let rem = bytes_len(cur) - sz;
+        if rem > 0 {
+            var rest = bytes_new(rem); bytes_copy(rest, 0, cur, sz, rem);
+            _pg_rx_put(c, rest);
+            return Ok(sz);
+        }
+        bytes_clear(cur);
+    }
+    _pg_rx_put(c, cur);
+    Ok(sz)
+}
+
+fn _pg_next_frame_plain(c: borrow PgConn, frame: var Bytes, total_ms: Int, t0: Int): Result[PgError, PgFrameHead] with Net, Suspend, Clock {
+    while true {
+        let sz = _pg_try_pop_frame(c, frame)?;
+        if sz > 0 { return Ok(PgFrameHead { tag: widen(bytes_get(frame, 0)), body_off: 5, body_len: sz - 5, next_pos: sz }); }
+        discard _pg_read_more_plain(c, total_ms, t0)?;
+    }
+    Err(PgError::Protocol)
+}
+
+fn _pg_next_frame_tls(c: borrow PgConn, tls: borrow TlsSession, frame: var Bytes, total_ms: Int, t0: Int): Result[PgError, PgFrameHead] with Foreign[Tls], Net, Suspend, Clock {
+    while true {
+        let sz = _pg_try_pop_frame(c, frame)?;
+        if sz > 0 { return Ok(PgFrameHead { tag: widen(bytes_get(frame, 0)), body_off: 5, body_len: sz - 5, next_pos: sz }); }
+        discard _pg_read_more_tls(c, tls, total_ms, t0)?;
+    }
+    Err(PgError::Protocol)
+}
+
+fn _pg_save_error(c: borrow PgConn, frame: borrow Bytes, hd: PgFrameHead): PgError with Suspend {
+    match pg_decode_err_fields(frame, hd.body_off, hd.body_len) {
+        Ok(ef) => {
+            var msg = bytes_new(ef.msg_len);
+            if ef.msg_len > 0 { bytes_copy(msg, 0, frame, ef.msg_off, ef.msg_len); }
+            discard try_recv(c.err_ch); discard send(c.err_ch, msg);
+            if ef.code_len == 5 {
+                var code = bytes_new(5); bytes_copy(code, 0, frame, ef.code_off, 5);
+                pg_error_from_sqlstate(code)
+            } else { PgError::Protocol }
+        },
+        Err(e) => e,
+    }
+}
+
+fn _pg_reveal_pw(password: borrow Classified[Str]): Result[PgError, Bytes] with Foreign[Crypto], Suspend {
+    let ch = channel(1, Block);
+    let raw = match cls_reveal_str(password, ch, 0, 1, 0, 1) { Ok(s) => s, Err(_) => { return Err(PgError::Auth); } };
+    discard try_recv(ch);
+    let rb = bytes_from_str(raw);
+    var sec = match secret_new(bytes_len(rb) + 1) { Ok(b) => b, Err(_) => { return Err(PgError::Auth); } };
+    discard secret_append(sec, rb);
+    Ok(sec)
+}
+
+fn _pg_handle_auth(frame: borrow Bytes, hd: PgFrameHead, ctx: var _PgAuthCtx, ssig: var Bytes, reply_out: var Bytes): Result[PgError, Bool] with Foreign[Crypto], Suspend {
+    bytes_clear(reply_out);
+    let ai = pg_decode_auth(frame, hd.body_off, hd.body_len)?;
+    if ai.kind == 0 {
+        if ctx.sasl_state != 0 && ctx.sasl_state != 3 { return Err(PgError::Auth); }
+        ctx.authed = true; return Ok(false);
+    }
+    if ai.kind == 3 {
+        if !ctx.allow_cleartext || ctx.sasl_state != 0 { return Err(PgError::Auth); }
+        var pw = _pg_reveal_pw(ctx.password)?; bytes_push_be(pw, 1, 0);
+        let r = pg_enc_password(reply_out, pw); wipe(pw); discard r?; return Ok(true);
+    }
+    if ai.kind == 10 {
+        if ctx.sasl_state != 0 || !scram_has_mech(frame, ai.data_off, ai.data_len) { return Err(PgError::Auth); }
+        ctx.sasl_state = 1;
+        let cf = scram_client_first(ctx.user, ctx.nonce)?;
+        discard pg_enc_sasl_initial(reply_out, "SCRAM-SHA-256", cf)?; return Ok(true);
+    }
+    if ai.kind == 11 {
+        if ctx.sasl_state != 1 { return Err(PgError::Auth); }
+        ctx.sasl_state = 2;
+        var sf = bytes_new(ai.data_len); bytes_copy(sf, 0, frame, ai.data_off, ai.data_len);
+        var pw = _pg_reveal_pw(ctx.password)?;
+        let res = scram_client_final(pw, ctx.bare, sf, ctx.nonce); wipe(pw);
+        let r = res?; bytes_clear(ssig);
+        bytes_push_copy(ssig, r.server_sig, 0, bytes_len(r.server_sig));
+        discard pg_enc_sasl_response(reply_out, r.client_final)?; return Ok(true);
+    }
+    if ai.kind == 12 {
+        if ctx.sasl_state != 2 { return Err(PgError::Auth); }
+        var msg = bytes_new(ai.data_len); bytes_copy(msg, 0, frame, ai.data_off, ai.data_len);
+        discard scram_verify_server_final(msg, ssig)?;
+        ctx.sasl_state = 3; return Ok(false);
+    }
+    Err(PgError::Auth)
+}
+
+fn _pg_new_auth_ctx(user: Str, password: Classified[Str], allow_cleartext: Bool): Result[PgError, _PgAuthCtx] with Foreign[Crypto] {
+    let nonce = scram_random_nonce()?; let bare = scram_client_first_bare(user, nonce)?;
+    Ok(_PgAuthCtx { user: user, password: password, nonce: nonce, bare: bare, sasl_state: 0, allow_cleartext: allow_cleartext, authed: false })
+}
+
+fn _pg_startup_step(c: borrow PgConn, frame: borrow Bytes, hd: PgFrameHead, ctx: var _PgAuthCtx, ssig: var Bytes, reply: var Bytes): Result[PgError, Int] with Foreign[Crypto], Suspend {
+    if hd.tag == 82 {
+        return if _pg_handle_auth(frame, hd, ctx, ssig, reply)? { Ok(1) } else { Ok(0) };
+    }
+    if hd.tag == 75 {
+        let m = _pg_meta_read(c);
+        let pid = pg_decode_backend_key(frame, hd.body_off, hd.body_len)?;
+        let key = pg_decode_backend_secret(frame, hd.body_off, hd.body_len)?;
+        _pg_meta_write(c, _PgMeta { pid: pid, key: key, tx_state: m.tx_state, in_tx: m.in_tx, is_tls: m.is_tls, closed: m.closed, port: m.port });
+        return Ok(0);
+    }
+    if hd.tag == 90 {
+        let st = pg_decode_ready(frame, hd.body_off, hd.body_len)?;
+        let m = _pg_meta_read(c);
+        _pg_meta_write(c, _PgMeta { pid: m.pid, key: m.key, tx_state: st, in_tx: m.in_tx, is_tls: m.is_tls, closed: m.closed, port: m.port });
+        return if ctx.authed && (ctx.sasl_state == 0 || ctx.sasl_state == 3) { Ok(2) } else { Err(PgError::Auth) };
+    }
+    if hd.tag == 69 { return Err(_pg_save_error(c, frame, hd)); }
+    Ok(0)
+}
+
+pub fn pg_startup_plain(c: borrow PgConn, user: Str, db: Str, password: Classified[Str], deadline_ms: Int): Result[PgError, Int] with Foreign[Crypto], Net, Suspend, Clock {
+    let t0 = monotonic_ms(); var msg = bytes_with_cap(128);
+    discard pg_enc_startup(msg, user, db)?; discard _pg_write_plain(c, msg, deadline_ms, t0)?;
+    var ctx = _pg_new_auth_ctx(user, password, false)?;
+    var ssig = bytes_with_cap(32); var frame = bytes_with_cap(256); var reply = bytes_with_cap(256);
+    while true {
+        let hd = _pg_next_frame_plain(c, frame, deadline_ms, t0)?;
+        let step = _pg_startup_step(c, frame, hd, ctx, ssig, reply)?;
+        if step == 1 { discard _pg_write_plain(c, reply, deadline_ms, t0)?; }
+        else if step == 2 { return Ok(0); }
+    }
+    Err(PgError::Protocol)
+}
+
+pub fn pg_open_tcp(host: Str, port: Int, deadline_ms: Int): Result[PgError, PgConn] with Net, Suspend, Clock {
+    if deadline_ms <= 0 { return Err(PgError::Timeout); }
+    net_deadline(deadline_ms); let r = tcp_connect_to(host, port); net_deadline(0);
+    match r {
+        Ok(conn) => {
+            let meta = channel(1, Block);
+            discard send(meta, _PgMeta { pid: 0, key: 0, tx_state: 73, in_tx: false, is_tls: false, closed: false, port: port });
+            let rx_ch = channel(1, Block); discard send(rx_ch, bytes_new(0));
+            let err_ch = channel(1, Block); discard send(err_ch, bytes_new(0));
+            Ok(PgConn { conn: conn, meta: meta, rx_ch: rx_ch, err_ch: err_ch, host_bytes: bytes_from_str(host) })
+        },
+        Err(e) => Err(_pg_io_err(e)),
+    }
+}
+
+pub fn pg_close(own c: PgConn): Result[PgError, Unit] with Net, Suspend {
+    let m = _pg_meta_read(c);
+    if !m.closed && !m.is_tls {
+        var msg = bytes_new(0); discard pg_enc_terminate(msg);
+        net_deadline(100); discard tcp_write(c.conn, msg, 0, bytes_len(msg)); net_deadline(0);
+    }
+    _pg_mark_closed(c);
+    let PgConn { conn, meta, rx_ch, err_ch, host_bytes } = c;
+    discard try_recv(meta); discard try_recv(rx_ch); discard try_recv(err_ch);
+    match conn.close() { Ok(_) => Ok({}), Err(e) => Err(_pg_io_err(e)) }
+}
+
+pub fn pg_close_tls(own c: PgConn, tls: borrow TlsSession): Result[PgError, Unit] with Foreign[Tls], Net, Suspend, Clock {
+    let m = _pg_meta_read(c);
+    if !m.closed && m.is_tls {
+        var msg = bytes_new(0); discard pg_enc_terminate(msg);
+        discard tls_send(c.conn, tls, msg, 0, bytes_len(msg), 200);
+        discard tls_shutdown_send(c.conn, tls, 200);
+    }
+    _pg_mark_closed(c);
+    let PgConn { conn, meta, rx_ch, err_ch, host_bytes } = c;
+    discard try_recv(meta); discard try_recv(rx_ch); discard try_recv(err_ch);
+    match conn.close() { Ok(_) => Ok({}), Err(e) => Err(_pg_io_err(e)) }
+}
+
+pub fn pg_connect(host: Str, port: Int, user: Str, db: Str, password: Classified[Str], deadline_ms: Int): Result[PgError, PgConn] with Foreign[Crypto], Net, Suspend, Clock {
+    let pg = pg_open_tcp(host, port, deadline_ms)?;
+    match pg_startup_plain(pg, user, db, password, deadline_ms) { Ok(_) => Ok(pg), Err(e) => { discard pg_close(pg); Err(e) } }
+}
+
+pub fn pg_ssl_request(c: borrow PgConn, deadline_ms: Int): Result[PgError, Bool] with Net, Suspend, Clock {
+    if _pg_meta_read(c).closed { return Err(PgError::Closed); }
+    let t0 = monotonic_ms(); var req = bytes_with_cap(8); discard pg_enc_ssl_request(req);
+    discard _pg_write_plain(c, req, deadline_ms, t0)?;
+    let left = _pg_left(t0, deadline_ms);
+    if left <= 0 { return Err(PgError::Timeout); }
+    var ans = bytes_new(1);
+    net_deadline(left); let r = tcp_read(c.conn, ans, 0, 1); net_deadline(0);
+    match r {
+        Ok(n) => {
+            if n != 1 { return Err(PgError::Closed); }
+            let ch = widen(bytes_get(ans, 0));
+            if ch == 83 { Ok(true) } else if ch == 78 { Ok(false) } else { Err(PgError::Protocol) }
+        },
+        Err(e) => Err(_pg_io_err(e)),
+    }
+}
+
+pub fn pg_tls_connect(c: borrow PgConn, tls: borrow TlsSession, deadline_ms: Int): Result[PgError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let m = _pg_meta_read(c);
+    if m.closed { return Err(PgError::Closed); }
+    match tls_connect(c.conn, tls, deadline_ms) {
+        Ok(v) => {
+            _pg_meta_write(c, _PgMeta { pid: m.pid, key: m.key, tx_state: m.tx_state, in_tx: m.in_tx, is_tls: true, closed: false, port: m.port });
+            Ok(v)
+        },
+        Err(e) => { _pg_mark_closed(c); Err(_pg_tls_err(e)) },
+    }
+}
+
+pub fn pg_startup_tls(c: borrow PgConn, tls: borrow TlsSession, user: Str, db: Str, password: Classified[Str], deadline_ms: Int): Result[PgError, Int] with Foreign[Crypto], Foreign[Tls], Net, Suspend, Clock {
+    if _pg_meta_read(c).closed { return Err(PgError::Closed); }
+    let t0 = monotonic_ms(); var msg = bytes_with_cap(128);
+    discard pg_enc_startup(msg, user, db)?; discard _pg_write_tls(c, tls, msg, deadline_ms, t0)?;
+    var ctx = _pg_new_auth_ctx(user, password, true)?;
+    var ssig = bytes_with_cap(32); var frame = bytes_with_cap(256); var reply = bytes_with_cap(256);
+    while true {
+        let hd = _pg_next_frame_tls(c, tls, frame, deadline_ms, t0)?;
+        let step = _pg_startup_step(c, frame, hd, ctx, ssig, reply)?;
+        if step == 1 { discard _pg_write_tls(c, tls, reply, deadline_ms, t0)?; }
+        else if step == 2 { return Ok(0); }
+    }
+    Err(PgError::Protocol)
+}
+
+fn _pg_build_ext_query(sql: borrow Str, params: borrow Bytes): Result[PgError, Bytes] {
+    let n = pg_params_count(params);
+    if n < 0 { return Err(PgError::Protocol); }
+    discard sql_prepare_checked(sql, n)?;
+    var out = bytes_with_cap(128 + len(sql) + bytes_len(params));
+    discard pg_enc_parse(out, "", sql, n)?; discard pg_enc_bind(out, "", "", params)?;
+    discard pg_enc_describe(out, 80, "")?; discard pg_enc_execute(out, "", 0)?; discard pg_enc_sync(out);
+    Ok(out)
+}
+
+fn _pg_acc_err(m: var _PgQueryMeta, e: PgError) { if !m.saw_err { m.saw_err = true; m.err_out = e; } }
+
+fn _pg_process_row(frame: borrow Bytes, hd: PgFrameHead, m: var _PgQueryMeta, data: var Bytes, row_offs: var Bytes) {
+    if m.nrows >= m.max_rows { _pg_acc_err(m, PgError::TooManyRows); return {}; }
+    match pg_rows_push_into(data, row_offs, frame, hd.body_off, hd.body_len) {
+        Ok(nc) => {
+            if m.ncols > 0 && nc != m.ncols { _pg_acc_err(m, PgError::Protocol); }
+            else { if m.ncols == 0 { m.ncols = nc; } m.nrows = m.nrows + 1; }
+        },
+        Err(e) => _pg_acc_err(m, e),
+    }
+}
+
+fn _pg_process_frame(c: borrow PgConn, frame: borrow Bytes, hd: PgFrameHead, m: var _PgQueryMeta, data: var Bytes, row_offs: var Bytes): Bool with Suspend {
+    if hd.tag == 68 { _pg_process_row(frame, hd, m, data, row_offs); return false; }
+    if hd.tag == 67 {
+        match pg_decode_cmd_affected(frame, hd.body_off, hd.body_len) { Ok(a) => { m.affected = a; }, Err(e) => _pg_acc_err(m, e) }
+        return false;
+    }
+    if hd.tag == 69 { _pg_acc_err(m, _pg_save_error(c, frame, hd)); return false; }
+    if hd.tag == 90 {
+        match pg_decode_ready(frame, hd.body_off, hd.body_len) {
+            Ok(st) => {
+                let cm = _pg_meta_read(c);
+                _pg_meta_write(c, _PgMeta { pid: cm.pid, key: cm.key, tx_state: st, in_tx: st == 84 || st == 69, is_tls: cm.is_tls, closed: cm.closed, port: cm.port });
+            },
+            Err(e) => _pg_acc_err(m, e),
+        }
+        return true;
+    }
+    false
+}
+
+pub fn pg_query_params(c: borrow PgConn, sql: borrow Str, params: borrow Bytes, max_rows: Int, deadline_ms: Int): Result[PgError, PgRows] with Net, Suspend, Clock {
+    if _pg_meta_read(c).closed { return Err(PgError::Closed); }
+    if max_rows < 0 { return Err(PgError::Limit); }
+    let t0 = monotonic_ms(); let req = _pg_build_ext_query(sql, params)?;
+    discard _pg_write_plain(c, req, deadline_ms, t0)?;
+    var m = _PgQueryMeta { ncols: 0, nrows: 0, affected: 0, max_rows: max_rows, saw_err: false, err_out: PgError::Protocol };
+    var col_names = bytes_new(0); var data = bytes_with_cap(128); var row_offs = bytes_with_cap(32); var frame = bytes_with_cap(256);
+    while true {
+        let hd = _pg_next_frame_plain(c, frame, deadline_ms, t0)?;
+        if hd.tag == 84 {
+            match pg_decode_row_desc_names(frame, hd.body_off, hd.body_len, col_names) { Ok(nc) => { m.ncols = nc; }, Err(e) => _pg_acc_err(m, e) }
+        } else if _pg_process_frame(c, frame, hd, m, data, row_offs) {
+            return if m.saw_err { Err(m.err_out) } else { Ok(pg_rows_finish(m.ncols, m.nrows, m.affected, col_names, data, row_offs)) };
+        }
+    }
+    Err(PgError::Protocol)
+}
+
+pub fn pg_exec_params(c: borrow PgConn, sql: borrow Str, params: borrow Bytes, deadline_ms: Int): Result[PgError, Int] with Net, Suspend, Clock {
+    let rows = pg_query_params(c, sql, params, PG_DEFAULT_MAX_ROWS, deadline_ms)?; Ok(pg_rows_affected(rows))
+}
+
+pub fn pg_query_params_tls(c: borrow PgConn, tls: borrow TlsSession, sql: borrow Str, params: borrow Bytes, max_rows: Int, deadline_ms: Int): Result[PgError, PgRows] with Foreign[Tls], Net, Suspend, Clock {
+    if _pg_meta_read(c).closed { return Err(PgError::Closed); }
+    if max_rows < 0 { return Err(PgError::Limit); }
+    let t0 = monotonic_ms(); let req = _pg_build_ext_query(sql, params)?;
+    discard _pg_write_tls(c, tls, req, deadline_ms, t0)?;
+    var m = _PgQueryMeta { ncols: 0, nrows: 0, affected: 0, max_rows: max_rows, saw_err: false, err_out: PgError::Protocol };
+    var col_names = bytes_new(0); var data = bytes_with_cap(128); var row_offs = bytes_with_cap(32); var frame = bytes_with_cap(256);
+    while true {
+        let hd = _pg_next_frame_tls(c, tls, frame, deadline_ms, t0)?;
+        if hd.tag == 84 {
+            match pg_decode_row_desc_names(frame, hd.body_off, hd.body_len, col_names) { Ok(nc) => { m.ncols = nc; }, Err(e) => _pg_acc_err(m, e) }
+        } else if _pg_process_frame(c, frame, hd, m, data, row_offs) {
+            return if m.saw_err { Err(m.err_out) } else { Ok(pg_rows_finish(m.ncols, m.nrows, m.affected, col_names, data, row_offs)) };
+        }
+    }
+    Err(PgError::Protocol)
+}
+
+pub fn pg_exec_params_tls(c: borrow PgConn, tls: borrow TlsSession, sql: borrow Str, params: borrow Bytes, deadline_ms: Int): Result[PgError, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let rows = pg_query_params_tls(c, tls, sql, params, PG_DEFAULT_MAX_ROWS, deadline_ms)?; Ok(pg_rows_affected(rows))
+}
+
+pub fn pg_error_text_into(c: borrow PgConn, audit: Channel[RevealEntry], principal: Int, object: Int, reason: Int, out: var Bytes): Result[AuditFail, Int] with Suspend {
+    let raw_b = match try_recv(c.err_ch) { Some(b) => b, None => bytes_new(0) };
+    var copy = bytes_new(bytes_len(raw_b));
+    bytes_copy(copy, 0, raw_b, 0, bytes_len(raw_b));
+    discard send(c.err_ch, raw_b);
+    let txt = match str_from_bytes(copy) { Ok(s) => s, Err(_) => "" };
+    let rev = cls_reveal_str(classify(txt), audit, principal, 1, object, reason)?;
+    let rb = bytes_from_str(rev);
+    bytes_clear(out); bytes_push_copy(out, rb, 0, bytes_len(rb));
+    Ok(bytes_len(rb))
+}
+
+pub fn pg_tx_state(c: borrow PgConn): Int with Suspend { _pg_meta_read(c).tx_state }
+pub fn pg_backend_pid(c: borrow PgConn): Int with Suspend { _pg_meta_read(c).pid }
+pub fn pg_is_closed(c: borrow PgConn): Bool with Suspend { _pg_meta_read(c).closed }
+
+pub fn pg_begin(own c: PgConn, deadline_ms: Int): Result[PgError, PgTx] with Net, Suspend, Clock {
+    match pg_exec_params(c, "BEGIN", pg_params_new(), deadline_ms) {
+        Ok(_) => {
+            let committed = channel(1, Block); discard send(committed, false);
+            Ok(PgTx { pg: c, committed: committed })
+        },
+        Err(e) => { discard pg_close(c); Err(e) },
+    }
+}
+
+pub fn pg_begin_tls(own c: PgConn, tls: borrow TlsSession, deadline_ms: Int): Result[PgError, PgTx] with Foreign[Tls], Net, Suspend, Clock {
+    match pg_exec_params_tls(c, tls, "BEGIN", pg_params_new(), deadline_ms) {
+        Ok(_) => {
+            let committed = channel(1, Block); discard send(committed, false);
+            Ok(PgTx { pg: c, committed: committed })
+        },
+        Err(e) => { discard pg_close_tls(c, tls); Err(e) },
+    }
+}
+
+pub fn pg_tx_exec_params(tx: borrow PgTx, sql: borrow Str, params: borrow Bytes, deadline_ms: Int): Result[PgError, Int] with Net, Suspend, Clock { pg_exec_params(tx.pg, sql, params, deadline_ms) }
+pub fn pg_tx_query_params(tx: borrow PgTx, sql: borrow Str, params: borrow Bytes, max_rows: Int, deadline_ms: Int): Result[PgError, PgRows] with Net, Suspend, Clock { pg_query_params(tx.pg, sql, params, max_rows, deadline_ms) }
+pub fn pg_tx_exec_params_tls(tx: borrow PgTx, tls: borrow TlsSession, sql: borrow Str, params: borrow Bytes, deadline_ms: Int): Result[PgError, Int] with Foreign[Tls], Net, Suspend, Clock { pg_exec_params_tls(tx.pg, tls, sql, params, deadline_ms) }
+pub fn pg_tx_query_params_tls(tx: borrow PgTx, tls: borrow TlsSession, sql: borrow Str, params: borrow Bytes, max_rows: Int, deadline_ms: Int): Result[PgError, PgRows] with Foreign[Tls], Net, Suspend, Clock { pg_query_params_tls(tx.pg, tls, sql, params, max_rows, deadline_ms) }
+
+pub fn pg_commit(own tx: PgTx, deadline_ms: Int): Result[PgError, PgConn] with Net, Suspend, Clock {
+    let r = pg_exec_params(tx.pg, "COMMIT", pg_params_new(), deadline_ms);
+    let PgTx { pg, committed } = tx;
+    discard try_recv(committed);
+    match r { Ok(_) => Ok(pg), Err(e) => { discard pg_close(pg); Err(e) } }
+}
+
+pub fn pg_commit_tls(own tx: PgTx, tls: borrow TlsSession, deadline_ms: Int): Result[PgError, PgConn] with Foreign[Tls], Net, Suspend, Clock {
+    let r = pg_exec_params_tls(tx.pg, tls, "COMMIT", pg_params_new(), deadline_ms);
+    let PgTx { pg, committed } = tx;
+    discard try_recv(committed);
+    match r { Ok(_) => Ok(pg), Err(e) => { discard pg_close_tls(pg, tls); Err(e) } }
+}
+
+pub fn pg_rollback(own tx: PgTx, deadline_ms: Int): Result[PgError, PgConn] with Net, Suspend, Clock {
+    let r = pg_exec_params(tx.pg, "ROLLBACK", pg_params_new(), deadline_ms);
+    let PgTx { pg, committed } = tx;
+    discard try_recv(committed);
+    match r { Ok(_) => Ok(pg), Err(e) => { discard pg_close(pg); Err(e) } }
+}
+
+pub fn pg_rollback_tls(own tx: PgTx, tls: borrow TlsSession, deadline_ms: Int): Result[PgError, PgConn] with Foreign[Tls], Net, Suspend, Clock {
+    let r = pg_exec_params_tls(tx.pg, tls, "ROLLBACK", pg_params_new(), deadline_ms);
+    let PgTx { pg, committed } = tx;
+    discard try_recv(committed);
+    match r { Ok(_) => Ok(pg), Err(e) => { discard pg_close_tls(pg, tls); Err(e) } }
+}
+
+// ---------- Scoped Context (*_ctx) Entry Points (B-2498) ----------
+
+fn _pg_ctx_budget_ms(ctx: borrow Context, fallback_ms: Int): Result[PgError, Int] with Clock {
+    ctx_check(ctx)?;
+    match ctx_remaining_ms(ctx) {
+        Some(rem) => if rem <= 0 { Err(PgError::Timeout) } else if rem > 86400000 { Ok(86400000) } else { Ok(rem) },
+        None => Ok(fallback_ms),
+    }
+}
+
+fn _pg_ctx_io_err(ctx: borrow Context, e: IoError): PgError with Clock {
+    if ctx_was_canceled() { return convert(CtxErr::Canceled); }
+    match ctx_check(ctx) {
+        Err(ce) => convert(ce),
+        Ok(_) => _pg_io_err(e),
+    }
+}
+
+fn _pg_write_plain_ctx(ctx: borrow Context, c: borrow PgConn, b: borrow Bytes): Result[PgError, Int] with Net, Suspend, Clock {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        ctx_check(ctx)?;
+        match tcp_write(c.conn, b, sent, n - sent) {
+            Ok(w) => {
+                if w <= 0 { _pg_mark_closed(c); return Err(PgError::Closed); }
+                sent = sent + w;
+            },
+            Err(e) => {
+                let pe = _pg_ctx_io_err(ctx, e);
+                if pe is PgError::Timeout { _pg_cancel_best_effort(c); }
+                _pg_mark_closed(c);
+                return Err(pe);
+            },
+        }
+    }
+    Ok(sent)
+}
+
+fn _pg_read_more_plain_ctx(ctx: borrow Context, c: borrow PgConn): Result[PgError, Int] with Net, Suspend, Clock {
+    ctx_check(ctx)?;
+    var tmp = bytes_new(8192);
+    match tcp_read(c.conn, tmp, 0, 8192) {
+        Ok(n) => {
+            if n == 0 { _pg_mark_closed(c); return Err(PgError::Closed); }
+            var cur = _pg_rx_take(c);
+            bytes_push_copy(cur, tmp, 0, n);
+            _pg_rx_put(c, cur);
+            Ok(n)
+        },
+        Err(e) => {
+            let pe = _pg_ctx_io_err(ctx, e);
+            if pe is PgError::Timeout { _pg_cancel_best_effort(c); }
+            _pg_mark_closed(c);
+            Err(pe)
+        },
+    }
+}
+
+fn _pg_next_frame_plain_ctx(ctx: borrow Context, c: borrow PgConn, frame: var Bytes): Result[PgError, PgFrameHead] with Net, Suspend, Clock {
+    while true {
+        let sz = _pg_try_pop_frame(c, frame)?;
+        if sz > 0 { return Ok(PgFrameHead { tag: widen(bytes_get(frame, 0)), body_off: 5, body_len: sz - 5, next_pos: sz }); }
+        discard _pg_read_more_plain_ctx(ctx, c)?;
+    }
+    Err(PgError::Protocol)
+}
+
+fn _pg_open_tcp_ctx(ctx: borrow Context, host: Str, port: Int): Result[PgError, PgConn] with Net, Suspend, Clock {
+    ctx_check(ctx)?;
+    match tcp_connect_to(host, port) {
+        Ok(conn) => {
+            let meta = channel(1, Block);
+            discard send(meta, _PgMeta { pid: 0, key: 0, tx_state: 73, in_tx: false, is_tls: false, closed: false, port: port });
+            let rx_ch = channel(1, Block); discard send(rx_ch, bytes_new(0));
+            let err_ch = channel(1, Block); discard send(err_ch, bytes_new(0));
+            Ok(PgConn { conn: conn, meta: meta, rx_ch: rx_ch, err_ch: err_ch, host_bytes: bytes_from_str(host) })
+        },
+        Err(e) => Err(_pg_ctx_io_err(ctx, e)),
+    }
+}
+
+fn _pg_startup_plain_ctx(ctx: borrow Context, c: borrow PgConn, user: Str, db: Str, password: Classified[Str]): Result[PgError, Int] with Foreign[Crypto], Net, Suspend, Clock {
+    var msg = bytes_with_cap(128);
+    discard pg_enc_startup(msg, user, db)?;
+    discard _pg_write_plain_ctx(ctx, c, msg)?;
+    var actx = _pg_new_auth_ctx(user, password, false)?;
+    var ssig = bytes_with_cap(32);
+    var frame = bytes_with_cap(256);
+    var reply = bytes_with_cap(256);
+    while true {
+        let hd = _pg_next_frame_plain_ctx(ctx, c, frame)?;
+        let step = _pg_startup_step(c, frame, hd, actx, ssig, reply)?;
+        if step == 1 { discard _pg_write_plain_ctx(ctx, c, reply)?; }
+        else if step == 2 { return Ok(0); }
+    }
+    Err(PgError::Protocol)
+}
+
+/// Connects and authenticates via SCRAM-SHA-256 within `ctx` (`DeadlineScope` + `CancelToken`).
+pub fn pg_connect_ctx(ctx: borrow Context, host: Str, port: Int, user: Str, db: Str, password: Classified[Str]): Result[PgError, PgConn] with Foreign[Crypto], Net, Suspend, Clock {
+    let phase_ms = _pg_ctx_budget_ms(ctx, 30000)?;
+    with sub = ctx_timeout(ctx, phase_ms)? {
+        let sc = scope_ctx(sub);
+        let pg = _pg_open_tcp_ctx(sc, host, port)?;
+        let res = _pg_startup_plain_ctx(sc, pg, user, db, password);
+        discard sub.close();
+        match res {
+            Ok(_) => Ok(pg),
+            Err(e) => { discard pg_close(pg); Err(e) },
+        }
+    }
+}
+
+fn _pg_query_loop_ctx(ctx: borrow Context, c: borrow PgConn, max_rows: Int): Result[PgError, PgRows] with Net, Suspend, Clock {
+    var m = _PgQueryMeta { ncols: 0, nrows: 0, affected: 0, max_rows: max_rows, saw_err: false, err_out: PgError::Protocol };
+    var col_names = bytes_new(0);
+    var data = bytes_with_cap(128);
+    var row_offs = bytes_with_cap(32);
+    var frame = bytes_with_cap(256);
+    while true {
+        let hd = _pg_next_frame_plain_ctx(ctx, c, frame)?;
+        if hd.tag == 84 {
+            match pg_decode_row_desc_names(frame, hd.body_off, hd.body_len, col_names) { Ok(nc) => { m.ncols = nc; }, Err(e) => _pg_acc_err(m, e) }
+        } else if _pg_process_frame(c, frame, hd, m, data, row_offs) {
+            return if m.saw_err { Err(m.err_out) } else { Ok(pg_rows_finish(m.ncols, m.nrows, m.affected, col_names, data, row_offs)) };
+        }
+    }
+    Err(PgError::Protocol)
+}
+
+/// Executes a parameterized SQL query bounded by `ctx` (`DeadlineScope` restored on exit).
+pub fn pg_query_ctx(ctx: borrow Context, c: borrow PgConn, sql: borrow Str, params: borrow Bytes, max_rows: Int): Result[PgError, PgRows] with Net, Suspend, Clock {
+    if _pg_meta_read(c).closed { return Err(PgError::Closed); }
+    if max_rows < 0 { return Err(PgError::Limit); }
+    let phase_ms = _pg_ctx_budget_ms(ctx, 30000)?;
+    let req = _pg_build_ext_query(sql, params)?;
+    with sub = ctx_timeout(ctx, phase_ms)? {
+        let sc = scope_ctx(sub);
+        discard _pg_write_plain_ctx(sc, c, req)?;
+        _pg_query_loop_ctx(sc, c, max_rows)
+    }
+}
+
+/// Executes a parameterized SQL statement bounded by `ctx` and returns affected row count.
+pub fn pg_exec_ctx(ctx: borrow Context, c: borrow PgConn, sql: borrow Str, params: borrow Bytes): Result[PgError, Int] with Net, Suspend, Clock {
+    let rows = pg_query_ctx(ctx, c, sql, params, PG_DEFAULT_MAX_ROWS)?;
+    Ok(pg_rows_affected(rows))
+}
+
+/// Begins a linear `PgTx` transaction bounded by `ctx`.
+pub fn pg_begin_ctx(ctx: borrow Context, own c: PgConn): Result[PgError, PgTx] with Net, Suspend, Clock {
+    match pg_exec_ctx(ctx, c, "BEGIN", pg_params_new()) {
+        Ok(_) => {
+            let committed = channel(1, Block);
+            discard send(committed, false);
+            Ok(PgTx { pg: c, committed: committed })
+        },
+        Err(e) => { discard pg_close(c); Err(e) },
+    }
+}
+
+/// Executes a statement within an active `PgTx` bounded by `ctx`.
+pub fn pg_tx_exec_ctx(ctx: borrow Context, tx: borrow PgTx, sql: borrow Str, params: borrow Bytes): Result[PgError, Int] with Net, Suspend, Clock {
+    pg_exec_ctx(ctx, tx.pg, sql, params)
+}
+
+/// Queries rows within an active `PgTx` bounded by `ctx`.
+pub fn pg_tx_query_ctx(ctx: borrow Context, tx: borrow PgTx, sql: borrow Str, params: borrow Bytes, max_rows: Int): Result[PgError, PgRows] with Net, Suspend, Clock {
+    pg_query_ctx(ctx, tx.pg, sql, params, max_rows)
+}
+
+/// Commits `tx` within `ctx` and returns the underlying `PgConn`.
+pub fn pg_commit_ctx(ctx: borrow Context, own tx: PgTx): Result[PgError, PgConn] with Net, Suspend, Clock {
+    let r = pg_exec_ctx(ctx, tx.pg, "COMMIT", pg_params_new());
+    let PgTx { pg, committed } = tx;
+    discard try_recv(committed);
+    match r { Ok(_) => Ok(pg), Err(e) => { discard pg_close(pg); Err(e) } }
+}
+
+/// Rolls back `tx` within `ctx` and returns the underlying `PgConn`.
+pub fn pg_rollback_ctx(ctx: borrow Context, own tx: PgTx): Result[PgError, PgConn] with Net, Suspend, Clock {
+    let r = pg_exec_ctx(ctx, tx.pg, "ROLLBACK", pg_params_new());
+    let PgTx { pg, committed } = tx;
+    discard try_recv(committed);
+    match r { Ok(_) => Ok(pg), Err(e) => { discard pg_close(pg); Err(e) } }
+}

@@ -1,0 +1,355 @@
+// std/resilience/adaptive.cm: Deterministic integer-ppm Vegas/Gradient2 adaptive concurrency limiter (B-2475).
+import std.data;
+import types;
+
+static _ADP_PPM: Int = 1000000;
+static _ADP_RTT_FLOOR_NS: Int = 1000000;
+static _ADP_MAX_RTT_NS: Int = 60000000000;
+static _ADP_MAX_LIMIT: Int = 65536;
+static _ADP_ALPHA_SHORT: Int = 200000;
+static _ADP_SMOOTH: Int = 200000;
+static _ADP_GRAD_MIN: Int = 500000;
+static _ADP_STEP_DOWN_PPM: Int = 50000;
+static _ADP_DRIFT_WIN: Int = 100;
+static _ADP_DRIFT_RELAX: Int = 1010000;
+static _ADP_DRIFT_BLEND: Int = 250000;
+
+struct _AdpRelBox {
+    ch: Channel[Int],
+}
+
+resource type ConcurrencyPermit closes ResilienceErr {
+    permit_id: Int,
+    start_ms: Int,
+    rel_ch: Channel[Int],
+    on_unwind(self) deadline 16 {
+        let ConcurrencyPermit { permit_id, start_ms, rel_ch } = self;
+        let _ = permit_id;
+        let _ = start_ms;
+        discard send(rel_ch, -1);
+    }
+}
+
+unique type AdaptiveLimiter {
+    in_flight: Int,
+    min_limit: Int,
+    max_limit: Int,
+    limit_ppm: Int,
+    rtt_noload_ns: Int,
+    short_rtt_ns: Int,
+    window_min_rtt_ns: Int,
+    window_samples: Int,
+    has_sample: Bool,
+    next_permit_id: Int,
+    rel: _AdpRelBox,
+}
+
+fn _adp_isqrt(n: Int): Int {
+    if n <= 0 { return 0; }
+    var x = n;
+    var y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+fn _adp_refresh_baseline(lim: var AdaptiveLimiter, s_ns: Int) {
+    if s_ns < lim.rtt_noload_ns {
+        lim.rtt_noload_ns = s_ns;
+    }
+    if s_ns < lim.window_min_rtt_ns {
+        lim.window_min_rtt_ns = s_ns;
+    }
+    lim.window_samples = lim.window_samples + 1;
+    if lim.window_samples < _ADP_DRIFT_WIN {
+        return {};
+    }
+    let target = if lim.window_min_rtt_ns < lim.short_rtt_ns {
+        lim.window_min_rtt_ns
+    } else {
+        lim.short_rtt_ns
+    };
+    if target > lim.rtt_noload_ns {
+        let blended = (_ADP_DRIFT_BLEND * target + (_ADP_PPM - _ADP_DRIFT_BLEND) * lim.rtt_noload_ns) / _ADP_PPM;
+        let relaxed = (lim.rtt_noload_ns * _ADP_DRIFT_RELAX) / _ADP_PPM;
+        let capped = if relaxed < target { relaxed } else { target };
+        let next = if blended > capped { blended } else { capped };
+        lim.rtt_noload_ns = cv_clamp(next, _ADP_RTT_FLOOR_NS, target);
+    }
+    lim.window_samples = 0;
+    lim.window_min_rtt_ns = _ADP_MAX_RTT_NS;
+}
+
+fn _adp_compute_target(lim: borrow AdaptiveLimiter, grad: Int): Int {
+    let q_ppm = (lim.limit_ppm * (_ADP_PPM - grad)) / _ADP_PPM;
+    let sq = _adp_isqrt(adaptive_limit(lim));
+    let alpha_q = (if sq < 3 { 3 } else { sq }) * _ADP_PPM;
+    let beta_q = alpha_q * 2;
+    let min_ppm = lim.min_limit * _ADP_PPM;
+    let max_ppm = lim.max_limit * _ADP_PPM;
+    if q_ppm < alpha_q {
+        return cv_clamp(lim.limit_ppm + grad, min_ppm, max_ppm);
+    }
+    if q_ppm > beta_q {
+        let sd = (lim.limit_ppm * _ADP_STEP_DOWN_PPM) / _ADP_PPM;
+        let step = if sd < _ADP_PPM { _ADP_PPM } else { sd };
+        return cv_clamp(lim.limit_ppm - step, min_ppm, max_ppm);
+    }
+    lim.limit_ppm
+}
+
+fn _adp_update_limit(lim: var AdaptiveLimiter, s_ns: Int) {
+    if !lim.has_sample {
+        lim.has_sample = true;
+        lim.rtt_noload_ns = s_ns;
+        lim.short_rtt_ns = s_ns;
+        lim.window_min_rtt_ns = s_ns;
+        lim.window_samples = 1;
+    } else {
+        let ewma = (_ADP_ALPHA_SHORT * s_ns + (_ADP_PPM - _ADP_ALPHA_SHORT) * lim.short_rtt_ns) / _ADP_PPM;
+        lim.short_rtt_ns = cv_clamp(ewma, _ADP_RTT_FLOOR_NS, _ADP_MAX_RTT_NS);
+        _adp_refresh_baseline(lim, s_ns);
+    }
+    let denom = cv_clamp(lim.short_rtt_ns, _ADP_RTT_FLOOR_NS, _ADP_MAX_RTT_NS);
+    let grad = cv_clamp((lim.rtt_noload_ns * _ADP_PPM) / denom, _ADP_GRAD_MIN, _ADP_PPM);
+    let target = _adp_compute_target(lim, grad);
+    let next_ppm = (_ADP_SMOOTH * target + (_ADP_PPM - _ADP_SMOOTH) * lim.limit_ppm) / _ADP_PPM;
+    lim.limit_ppm = cv_clamp(next_ppm, lim.min_limit * _ADP_PPM, lim.max_limit * _ADP_PPM);
+}
+
+/// core: id=std.resilience.adaptive_new cost=alloc alloc=yes syscalls=0 hot=none tune=initializes deterministic integer-ppm adaptive concurrency limiter
+pub fn adaptive_new(min_limit: Int, initial_limit: Int, max_limit: Int): Result[ResilienceErr, AdaptiveLimiter] {
+    if min_limit < 1 || initial_limit < min_limit || max_limit < initial_limit || max_limit > _ADP_MAX_LIMIT {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    let ch_cap = if max_limit < 4 { 4 } else { max_limit };
+    let rel_ch: Channel[Int] = channel(ch_cap, DropOldest);
+    Ok(AdaptiveLimiter {
+        in_flight: 0,
+        min_limit: min_limit,
+        max_limit: max_limit,
+        limit_ppm: initial_limit * _ADP_PPM,
+        rtt_noload_ns: _ADP_RTT_FLOOR_NS,
+        short_rtt_ns: _ADP_RTT_FLOOR_NS,
+        window_min_rtt_ns: _ADP_MAX_RTT_NS,
+        window_samples: 0,
+        has_sample: false,
+        next_permit_id: 1,
+        rel: _AdpRelBox { ch: rel_ch },
+    })
+}
+
+/// core: id=std.resilience.adaptive_drain_cancels cost=O1 alloc=no syscalls=0 hot=none tune=drains cancelled ConcurrencyPermits without altering RTT baselines
+pub fn adaptive_drain_cancels(lim: var AdaptiveLimiter) {
+    var more = true;
+    while more {
+        match try_recv(lim.rel.ch) {
+            Some(v) => {
+                if v < 0 && lim.in_flight > 0 {
+                    lim.in_flight = lim.in_flight - 1;
+                }
+            },
+            None => { more = false; },
+        }
+    }
+}
+
+/// core: id=std.resilience.adaptive_try_acquire_at cost=O1 alloc=no syscalls=0 hot=none tune=zero-alloc admission returning Overloaded(retry_after_ms) when saturated
+pub fn adaptive_try_acquire_at(lim: var AdaptiveLimiter, start_ms: Int): Result[ResilienceErr, ConcurrencyPermit] {
+    if start_ms < 0 {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    adaptive_drain_cancels(lim);
+    if lim.in_flight >= adaptive_limit(lim) {
+        let retry_ms = lim.short_rtt_ns / 1000000;
+        return Err(ResilienceErr::Overloaded(if retry_ms < 1 { 1 } else { retry_ms }));
+    }
+    lim.in_flight = lim.in_flight + 1;
+    let pid = lim.next_permit_id;
+    lim.next_permit_id = pid + 1;
+    Ok(ConcurrencyPermit { permit_id: pid, start_ms: start_ms, rel_ch: lim.rel.ch.clone() })
+}
+
+/// core: id=std.resilience.adaptive_try_acquire cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over adaptive_try_acquire_at
+pub fn adaptive_try_acquire(lim: var AdaptiveLimiter): Result[ResilienceErr, ConcurrencyPermit] with Clock {
+    adaptive_try_acquire_at(lim, monotonic_ms())
+}
+
+fn _adp_drop_permit(permit: ConcurrencyPermit): Int {
+    let ConcurrencyPermit { permit_id, start_ms, rel_ch } = permit;
+    let _ = permit_id;
+    let _ = rel_ch;
+    start_ms
+}
+
+/// core: id=std.resilience.adaptive_release_ns cost=O1 alloc=no syscalls=0 hot=none tune=consumes ConcurrencyPermit and updates integer-ppm Vegas/Gradient2 state
+pub fn adaptive_release_ns(lim: var AdaptiveLimiter, permit: ConcurrencyPermit, rtt_ns: Int): Result[ResilienceErr, Unit] {
+    discard _adp_drop_permit(permit);
+    adaptive_drain_cancels(lim);
+    if lim.in_flight > 0 {
+        lim.in_flight = lim.in_flight - 1;
+    }
+    if rtt_ns < 0 {
+        return Ok({});
+    }
+    let s_ns = cv_clamp(rtt_ns, _ADP_RTT_FLOOR_NS, _ADP_MAX_RTT_NS);
+    _adp_update_limit(lim, s_ns);
+    Ok({})
+}
+
+/// core: id=std.resilience.adaptive_release_at cost=O1 alloc=no syscalls=0 hot=none tune=computes millisecond RTT delta and delegates to adaptive_release_ns
+pub fn adaptive_release_at(lim: var AdaptiveLimiter, permit: ConcurrencyPermit, end_ms: Int): Result[ResilienceErr, Unit] {
+    let st = permit.start_ms;
+    if end_ms < 0 {
+        discard _adp_drop_permit(permit);
+        adaptive_drain_cancels(lim);
+        if lim.in_flight > 0 { lim.in_flight = lim.in_flight - 1; }
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    let dt_ms = if end_ms > st { end_ms - st } else { 0 };
+    let rtt_ns = if dt_ms >= 60000 { _ADP_MAX_RTT_NS } else { dt_ms * 1000000 };
+    adaptive_release_ns(lim, permit, rtt_ns)
+}
+
+/// core: id=std.resilience.adaptive_release cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over adaptive_release_at
+pub fn adaptive_release(lim: var AdaptiveLimiter, permit: ConcurrencyPermit): Result[ResilienceErr, Unit] with Clock {
+    adaptive_release_at(lim, permit, monotonic_ms())
+}
+
+/// core: id=std.resilience.adaptive_limit cost=O1 alloc=no syscalls=0 hot=none tune=returns effective concurrency limit clamped to [min_limit, max_limit]
+pub fn adaptive_limit(lim: borrow AdaptiveLimiter): Int {
+    cv_clamp(lim.limit_ppm / _ADP_PPM, lim.min_limit, lim.max_limit)
+}
+
+/// core: id=std.resilience.adaptive_limit_ppm cost=O1 alloc=no syscalls=0 hot=none tune=returns fixed-point limit in ppm (1_000_000 scale)
+pub fn adaptive_limit_ppm(lim: borrow AdaptiveLimiter): Int {
+    lim.limit_ppm
+}
+
+/// core: id=std.resilience.adaptive_in_flight cost=O1 alloc=no syscalls=0 hot=none tune=returns current in-flight concurrency count
+pub fn adaptive_in_flight(lim: borrow AdaptiveLimiter): Int {
+    lim.in_flight
+}
+
+/// core: id=std.resilience.adaptive_noload_ns cost=O1 alloc=no syscalls=0 hot=none tune=returns tracked no-load RTT baseline in ns
+pub fn adaptive_noload_ns(lim: borrow AdaptiveLimiter): Int {
+    lim.rtt_noload_ns
+}
+
+fn _adp_bench_loop(iters: Int): Int {
+    var lim = match adaptive_new(4, 20, 100) {
+        Ok(x) => x,
+        Err(_) => { return -1; },
+    };
+    var i = 0;
+    while i < iters {
+        match adaptive_try_acquire_at(lim, 100 + i) {
+            Ok(p) => { discard adaptive_release_ns(lim, p, 2000000); },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    adaptive_limit(lim)
+}
+
+bench _adp_bench_loop {
+    (100);
+    (1000);
+}
+
+fn _adp_hold_and_wait(p: ConcurrencyPermit, ready: Channel[Int]) with Suspend {
+    discard send(ready, 1);
+    var i = 0;
+    while i < 100 {
+        yield();
+        i = i + 1;
+    }
+    discard _adp_drop_permit(p);
+}
+
+test "adaptive zero-load non-collapse, step-load 503 shed, regime shift, and cancel unwind" {
+    check adaptive_new(0, 10, 20) is Err(InvalidConfig);
+    check adaptive_new(10, 5, 20) is Err(InvalidConfig);
+    check adaptive_new(4, 20, 10) is Err(InvalidConfig);
+    check adaptive_new(4, 20, 65537) is Err(InvalidConfig);
+
+    var lim = match adaptive_new(4, 20, 100) {
+        Ok(x) => x,
+        Err(_) => { check false; return {}; },
+    };
+    var i = 0;
+    while i < 50 {
+        match adaptive_try_acquire_at(lim, 1000) {
+            Ok(p) => { check adaptive_release_at(lim, p, 1000) is Ok(_); },
+            Err(_) => { check false; },
+        }
+        i = i + 1;
+    }
+    check adaptive_limit(lim) >= 20;
+    check adaptive_noload_ns(lim) == _ADP_RTT_FLOOR_NS;
+
+    let before_spike = adaptive_limit(lim);
+    var s = 0;
+    while s < 150 {
+        match adaptive_try_acquire_at(lim, 2000) {
+            Ok(p) => { check adaptive_release_ns(lim, p, 40000000) is Ok(_); },
+            Err(_) => { check false; },
+        }
+        s = s + 1;
+    }
+    let after_spike = adaptive_limit(lim);
+    check after_spike < before_spike;
+    check after_spike >= 4;
+
+    var shed_lim = match adaptive_new(1, 1, 4) {
+        Ok(x) => x,
+        Err(_) => { check false; return {}; },
+    };
+    let p_hold = match adaptive_try_acquire_at(shed_lim, 10) {
+        Ok(p) => p,
+        Err(_) => { check false; return {}; },
+    };
+    check adaptive_in_flight(shed_lim) == 1;
+    match adaptive_try_acquire_at(shed_lim, 10) {
+        Ok(p) => { discard p.close(); check false; },
+        Err(e) => { check e is ResilienceErr::Overloaded(_); },
+    }
+    let ready: Channel[Int] = channel(1, Block);
+    let h = spawn _adp_hold_and_wait(p_hold, ready.clone());
+    check recv(ready) == 1;
+    cancel(h);
+    yield();
+    yield();
+    adaptive_drain_cancels(shed_lim);
+    check adaptive_in_flight(shed_lim) == 0;
+    match adaptive_try_acquire_at(shed_lim, 10) {
+        Ok(p_neg) => { check adaptive_release_at(shed_lim, p_neg, -5) is Err(InvalidConfig); },
+        Err(_) => { check false; },
+    }
+    check adaptive_in_flight(shed_lim) == 0;
+
+    var reg = match adaptive_new(4, 20, 100) {
+        Ok(x) => x,
+        Err(_) => { check false; return {}; },
+    };
+    var r0 = 0;
+    while r0 < 100 {
+        match adaptive_try_acquire_at(reg, 10) {
+            Ok(p) => { check adaptive_release_ns(reg, p, 2000000) is Ok(_); },
+            Err(_) => { check false; },
+        }
+        r0 = r0 + 1;
+    }
+    check adaptive_noload_ns(reg) == 2000000;
+    var r1 = 0;
+    while r1 < 500 {
+        match adaptive_try_acquire_at(reg, 20) {
+            Ok(p) => { check adaptive_release_ns(reg, p, 10000000) is Ok(_); },
+            Err(_) => { check false; },
+        }
+        r1 = r1 + 1;
+    }
+    check adaptive_noload_ns(reg) > 7000000;
+}

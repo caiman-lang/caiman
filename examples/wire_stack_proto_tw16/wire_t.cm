@@ -1,0 +1,347 @@
+// Unit tests for HPACK (RFC 7541), HTTP/2 (RFC 9113), gRPC 5-byte framing,
+// Rapid-Reset containment, and full end-to-end proto3-over-gRPC-over-HTTP/2 round-trip.
+import std.data;
+import proto3;
+import hpack;
+import h2;
+import grpc;
+
+test "HPACK RFC 7541 integer prefixes and Appendix C.2/C.3 wire vectors" {
+    var int_buf = bytes_with_cap(16);
+    check hpack_encode_int(int_buf, 5, 0, 10);
+    check hpack_encode_int(int_buf, 5, 0, 1337);
+    check bytes_len(int_buf) == 4 && bd_u8(int_buf, 0) == 10 && bd_u8(int_buf, 1) == 31 && bd_u8(int_buf, 2) == 154 && bd_u8(int_buf, 3) == 10;
+    match hpack_decode_int(int_buf, 1, 5) {
+        Ok(ir) => { check ir.val == 1337; check ir.next_pos == 4; },
+        Err(_) => { check bytes_len(int_buf) < 0; },
+    }
+
+    // RFC 7541 Appendix C.2.1: Literal Header Field with Indexing (custom-key: custom-header)
+    var dt = hpack_dyn_new(4096);
+    var blk1 = bytes_with_cap(64);
+    check hpack_encode_literal_inc(blk1, dt, 0, bytes_from_str("custom-key"), bytes_from_str("custom-header"));
+    check bytes_len(blk1) == 26 && bd_u8(blk1, 0) == 64 && bd_u8(blk1, 1) == 10 && bd_u8(blk1, 12) == 13 && hpack_dyn_cur_size(dt) == 55;
+
+    var dt_dec = hpack_dyn_new(4096);
+    var pairs1 = vb_new(256);
+    check hpack_decode_block(blk1, dt_dec, pairs1, 4096) is Ok(1);
+    check bytes_eq_str(vb_get(pairs1, 0), "custom-key");
+    check bytes_eq_str(vb_get(pairs1, 1), "custom-header");
+    check hpack_dyn_cur_size(dt_dec) == 55;
+
+    // RFC 7541 Appendix C.3.1 + C.3.2: static indexed + dynamic table reuse
+    var enc_dt = hpack_dyn_new(4096);
+    var req1 = bytes_with_cap(64);
+    check hpack_encode_indexed(req1, 2);
+    check hpack_encode_indexed(req1, 6);
+    check hpack_encode_indexed(req1, 4);
+    check hpack_encode_literal_inc(req1, enc_dt, 1, bytes_new(0), bytes_from_str("www.example.com"));
+    check bd_u8(req1, 0) == 130 && bd_u8(req1, 1) == 134 && bd_u8(req1, 2) == 132 && bd_u8(req1, 3) == 65 && bd_u8(req1, 4) == 15;
+
+    var dec_dt = hpack_dyn_new(4096);
+    var p_req1 = vb_new(256);
+    check hpack_decode_block(req1, dec_dt, p_req1, 4096) is Ok(4);
+    check bytes_eq_str(vb_get(p_req1, 0), ":method") && bytes_eq_str(vb_get(p_req1, 1), "GET");
+    check bytes_eq_str(vb_get(p_req1, 6), ":authority") && bytes_eq_str(vb_get(p_req1, 7), "www.example.com");
+
+    // Second request references dynamic entry 62 (:authority: www.example.com -> 0xbe)
+    var req2 = bytes_with_cap(32);
+    check hpack_encode_indexed(req2, 62);
+    check bd_u8(req2, 0) == 190;
+    var p_req2 = vb_new(128);
+    check hpack_decode_block(req2, dec_dt, p_req2, 4096) is Ok(1);
+    check bytes_eq_str(vb_get(p_req2, 0), ":authority");
+    check bytes_eq_str(vb_get(p_req2, 1), "www.example.com");
+}
+
+test "HPACK static table boundaries, literal without indexing, and FIFO eviction" {
+    check hpack_static_name(1) == ":authority" && hpack_static_name(3) == ":method" && hpack_static_val(3) == "POST";
+    check hpack_static_name(31) == "content-type" && hpack_static_name(61) == "www-authenticate";
+
+    var dt = hpack_dyn_new(110);
+    // Entry 1: "k1" (2) + "val1" (4) + 32 = 38; Entry 2: "k2" + "val22" + 32 = 39; total = 77
+    check hpack_dyn_insert(dt, bytes_from_str("k1"), bytes_from_str("val1"));
+    check hpack_dyn_insert(dt, bytes_from_str("k2"), bytes_from_str("val22"));
+    check hpack_dyn_len(dt) == 2;
+    check hpack_dyn_cur_size(dt) == 77;
+    // Entry 3: "k3" + "val333" + 32 = 40 -> 77 + 40 = 117 > 110 -> evicts oldest ("k1")
+    check hpack_dyn_insert(dt, bytes_from_str("k3"), bytes_from_str("val333"));
+    check hpack_dyn_evicted(dt) == 1;
+    check hpack_dyn_len(dt) == 2;
+    check hpack_dyn_cur_size(dt) == 79;
+
+    var nm = bytes_with_cap(16);
+    var vl = bytes_with_cap(16);
+    check hpack_dyn_get(dt, 62, nm, vl);
+    check bytes_eq_str(nm, "k3");
+    check hpack_dyn_get(dt, 63, nm, vl);
+    check bytes_eq_str(nm, "k2");
+
+    // Literal without indexing leaves dynamic table untouched
+    var no_idx = bytes_with_cap(32);
+    check hpack_encode_literal_no_idx(no_idx, 0, bytes_from_str("x-temp"), bytes_from_str("1"));
+    var pairs = vb_new(64);
+    check hpack_decode_block(no_idx, dt, pairs, 110) is Ok(1);
+    check hpack_dyn_len(dt) == 2;
+    check bytes_eq_str(vb_get(pairs, 0), "x-temp");
+
+    // Oversized entry empties dynamic table per RFC 7541 §4.4
+    check !hpack_dyn_insert(dt, bytes_from_str("huge-key"), bytes_new(100));
+    check hpack_dyn_len(dt) == 0;
+    check hpack_dyn_cur_size(dt) == 0;
+}
+
+test "HTTP/2 9-byte frame round-trips, R-bit masking, and RFC 9113 error rejections" {
+    var wire = bytes_with_cap(128);
+    let data_pl = bytes_from_str("hello-h2");
+    check h2_encode_frame(wire, H2_DATA, H2_FLAG_END_STREAM, 3, data_pl);
+    check h2_encode_window_update(wire, 0, 1024);
+    check h2_encode_rst_stream(wire, 5, H2_ERR_ENHANCE_YOUR_CALM);
+    check h2_encode_goaway(wire, 5, 0);
+
+    match h2_decode_validate(wire, 0, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => { check h.length == 8 && h.frame_type == 0 && h.flags == 1 && h.stream_id == 3; },
+        Err(_) => { check bytes_len(wire) < 0; },
+    }
+    match h2_decode_validate(wire, 17, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => { check h.length == 4 && h.frame_type == 8 && h.flags == 0 && h.stream_id == 0; },
+        Err(_) => { check bytes_len(wire) < 0; },
+    }
+    match h2_decode_validate(wire, 30, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => { check h.length == 4 && h.frame_type == 3 && h.flags == 0 && h.stream_id == 5; },
+        Err(_) => { check bytes_len(wire) < 0; },
+    }
+    match h2_decode_validate(wire, 43, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => { check h.length == 8 && h.frame_type == 7 && h.flags == 0 && h.stream_id == 0; },
+        Err(_) => { check bytes_len(wire) < 0; },
+    }
+
+    // R-bit set in stream_id (0x80000007) must mask to 7
+    var rbit = bytes_new(9);
+    bytes_put_be(rbit, 3, 1, H2_HEADERS);
+    bytes_put_be(rbit, 5, 4, 2147483655);
+    match h2_decode_validate(rbit, 0, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => { check h.length == 0 && h.frame_type == 1 && h.flags == 0 && h.stream_id == 7; },
+        Err(_) => { check bytes_len(rbit) < 0; },
+    }
+
+    // Rejections: DATA on stream 0, SETTINGS on stream 1, bad SETTINGS length, bad PING length, 0 WINDOW_UPDATE, oversize
+    var bad_data0 = bytes_new(10);
+    bytes_put_be(bad_data0, 2, 1, 1);
+    check h2_decode_validate(bad_data0, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    var bad_set_sid = bytes_new(9);
+    bytes_put_be(bad_set_sid, 3, 1, H2_SETTINGS);
+    bytes_put_be(bad_set_sid, 5, 4, 1);
+    check h2_decode_validate(bad_set_sid, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    var bad_set_len = bytes_new(14);
+    bytes_put_be(bad_set_len, 2, 1, 5);
+    bytes_put_be(bad_set_len, 3, 1, H2_SETTINGS);
+    check h2_decode_validate(bad_set_len, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::FrameSizeError);
+
+    var bad_ping = bytes_new(16);
+    bytes_put_be(bad_ping, 2, 1, 7);
+    bytes_put_be(bad_ping, 3, 1, H2_PING);
+    check h2_decode_validate(bad_ping, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::FrameSizeError);
+
+    var bad_wu = bytes_new(13);
+    bytes_put_be(bad_wu, 2, 1, 4);
+    bytes_put_be(bad_wu, 3, 1, H2_WINDOW_UPDATE);
+    check h2_decode_validate(bad_wu, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    var big = bytes_new(9);
+    bytes_put_be(big, 0, 3, 32768);
+    check h2_decode_validate(big, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::FrameSizeError);
+}
+
+test "HTTP/2 stream FSM, WINDOW_UPDATE flow control, and Rapid-Reset GOAWAY containment" {
+    let s1 = match h2_stream_step(H2StreamState::Idle, H2StreamEvent::SendHeaders(false)) { Ok(x) => x, Err(_) => H2StreamState::Closed };
+    check h2_stream_state_code(s1) == 1;
+    let s2 = match h2_stream_step(s1, H2StreamEvent::SendData(true)) { Ok(x) => x, Err(_) => H2StreamState::Closed };
+    check h2_stream_state_code(s2) == 2;
+    let s3 = match h2_stream_step(s2, H2StreamEvent::RecvData(true)) { Ok(x) => x, Err(_) => H2StreamState::Idle };
+    check h2_stream_state_code(s3) == 4;
+    check h2_stream_step(s3, H2StreamEvent::SendData(false)) is Err(H2Err::StreamClosed);
+    check h2_stream_step(H2StreamState::Idle, H2StreamEvent::RecvRst) is Err(H2Err::ProtocolError);
+
+    var conn = h2_conn_new(65535, H2_DEFAULT_MAX_FRAME, 4);
+    var swin = 65535;
+    swin = match h2_conn_consume_send(conn, swin, 1000) { Ok(v) => v, Err(_) => -1 };
+    check swin == 64535;
+    check h2_conn_send_win(conn) == 64535;
+    swin = match h2_conn_window_update(conn, 1, swin, 500) { Ok(v) => v, Err(_) => -1 };
+    check swin == 65035;
+    check h2_conn_window_update(conn, 1, swin, 2147483600) is Err(H2Err::FlowControlError);
+    check h2_conn_consume_send(conn, swin, 70000) is Err(H2Err::FlowControlError);
+
+    // Rapid-Reset storm: 4th RST_STREAM triggers GOAWAY(ENHANCE_YOUR_CALM)
+    var goaway = bytes_with_cap(32);
+    check h2_conn_on_stream_open(conn, 1) is Ok(1);
+    check h2_conn_on_rst_stream(conn, 1, goaway) is Ok(1);
+    check h2_conn_on_stream_open(conn, 3) is Ok(1);
+    check h2_conn_on_rst_stream(conn, 3, goaway) is Ok(2);
+    check h2_conn_on_stream_open(conn, 5) is Ok(1);
+    check h2_conn_on_rst_stream(conn, 5, goaway) is Ok(3);
+    check h2_conn_on_stream_open(conn, 7) is Ok(1);
+    check h2_conn_on_rst_stream(conn, 7, goaway) is Err(H2Err::EnhanceYourCalm);
+    check h2_conn_goaway_sent(conn);
+    check h2_conn_last_stream_id(conn) == 7;
+    check h2_conn_active_streams(conn) == 0;
+    check bytes_len(goaway) == 17;
+    match h2_decode_validate(goaway, 0, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => { check h.length == 8 && h.frame_type == 7 && h.flags == 0 && h.stream_id == 0; },
+        Err(_) => { check bytes_len(goaway) < 0; },
+    }
+    check bytes_get_be(goaway, 9, 4) == 7;
+    check bytes_get_be(goaway, 13, 4) == 11;
+    check h2_conn_on_stream_open(conn, 9) is Err(H2Err::EnhanceYourCalm);
+}
+
+test "end-to-end proto3 -> gRPC 5-byte frame -> HTTP/2 DATA -> decode round-trip" {
+    var pk = vi_new(4);
+    discard vi_push(pk, 10);
+    discard vi_push(pk, 20);
+    discard vi_push(pk, 300);
+
+    let msg = ProtoWireMsg {
+        id: 77, count: 9, signed_delta: -42, fixed_id: 305419896, fixed_ts: 1700000000123,
+        payload: bytes_from_str("grpc-payload"), note_text: "tw16-e2e",
+        nested: ProtoSubMsg { id: 12, tag_code: 88 }, choice: OneofVal::TextTag("rpc-ok"), packed_vals: pk,
+    };
+
+    var proto_wire = bytes_with_cap(128);
+    check proto_encode_demo(msg, proto_wire);
+    let plen = bytes_len(proto_wire);
+    check plen > 20;
+
+    var dt_enc = hpack_dyn_new(4096);
+    var hdr_blk = bytes_with_cap(128);
+    check grpc_encode_request_headers(hdr_blk, dt_enc, "localhost", "/tw16.Echo/Call");
+    var dt_dec = hpack_dyn_new(4096);
+    var hdr_pairs = vb_new(256);
+    check hpack_decode_block(hdr_blk, dt_dec, hdr_pairs, 4096) is Ok(6);
+    check bytes_eq_str(vb_get(hdr_pairs, 7), "/tw16.Echo/Call");
+    check bytes_eq_str(vb_get(hdr_pairs, 9), "application/grpc");
+
+    var h2_data = bytes_with_cap(256);
+    let total_written = match grpc_wrap_h2_data(1, true, false, proto_wire, h2_data) {
+        Ok(n) => n,
+        Err(_) => -1,
+    };
+    check total_written == 14 + plen;
+    check bytes_get_be(h2_data, 0, 3) == 5 + plen && bd_u8(h2_data, 3) == H2_DATA && bd_u8(h2_data, 9) == 0 && bytes_get_be(h2_data, 10, 4) == plen;
+
+    var recovered_proto = bytes_with_cap(128);
+    match grpc_unwrap_h2_data(h2_data, 0, H2_DEFAULT_MAX_FRAME, 65536, recovered_proto) {
+        Ok(fi) => {
+            check !fi.compressed;
+            check fi.payload_len == plen;
+            check fi.next_pos == total_written;
+        },
+        Err(_) => { check plen < 0; },
+    }
+
+    match proto_decode_demo(recovered_proto) {
+        Ok(d) => {
+            check d.id == 77;
+            check d.count == 9;
+            check d.signed_delta == -42;
+            check d.fixed_id == 305419896;
+            check d.fixed_ts == 1700000000123;
+            check bytes_eq_str(d.payload, "grpc-payload");
+            check d.note_text == "tw16-e2e";
+            check d.nested.id == 12;
+            check d.nested.tag_code == 88;
+            check d.choice is OneofVal::TextTag("rpc-ok");
+            check vi_len(d.packed_vals) == 3;
+            check vi_get(d.packed_vals, 2) == 300;
+        },
+        Err(_) => { check plen < 0; },
+    }
+}
+
+test "HPACK dynamic table shrink, 001xxxxx size update, and negative error branches" {
+    var dt = hpack_dyn_new(128);
+    check hpack_dyn_insert(dt, bytes_from_str("a1"), bytes_from_str("v1"));
+    check hpack_dyn_insert(dt, bytes_from_str("a2"), bytes_from_str("v2"));
+    check hpack_dyn_insert(dt, bytes_from_str("a3"), bytes_from_str("v3"));
+    check hpack_dyn_len(dt) == 3 && hpack_dyn_cur_size(dt) == 108;
+
+    hpack_dyn_set_max_size(dt, 72);
+    check hpack_dyn_evicted(dt) == 1 && hpack_dyn_len(dt) == 2 && hpack_dyn_cur_size(dt) == 72;
+    var nm = bytes_with_cap(8);
+    var vl = bytes_with_cap(8);
+    check hpack_dyn_get(dt, 62, nm, vl) && bytes_eq_str(nm, "a3") && bytes_eq_str(vl, "v3");
+    check hpack_dyn_get(dt, 63, nm, vl) && bytes_eq_str(nm, "a2") && bytes_eq_str(vl, "v2");
+
+    // 001xxxxx dynamic table size update to 36 (31 + 5 -> [0x3f, 0x05])
+    var upd = bytes_new(2);
+    bytes_put_be(upd, 0, 1, 63);
+    bytes_put_be(upd, 1, 1, 5);
+    var pairs = vb_new(64);
+    check hpack_decode_block(upd, dt, pairs, 128) is Ok(0);
+    check hpack_dyn_max_size(dt) == 36 && hpack_dyn_len(dt) == 1;
+    check hpack_dyn_cur_size(dt) == 36 && hpack_dyn_evicted(dt) == 2;
+    check hpack_dyn_get(dt, 62, nm, vl) && bytes_eq_str(nm, "a3") && bytes_eq_str(vl, "v3");
+
+    var too_big = bytes_new(3);
+    bytes_put_be(too_big, 0, 1, 63);
+    bytes_put_be(too_big, 1, 1, 200);
+    bytes_put_be(too_big, 2, 1, 1);
+    check hpack_decode_block(too_big, dt, pairs, 100) is Err(HpackErr::TableSizeExceeded);
+
+    var huff = bytes_new(3);
+    bytes_put_be(huff, 1, 1, 129);
+    bytes_put_be(huff, 2, 1, 97);
+    check hpack_decode_block(huff, dt, pairs, 128) is Err(HpackErr::HuffmanUnsupported);
+}
+
+test "RFC 9113, connection WINDOW_UPDATE, and gRPC negative error branches" {
+    var b = bytes_new(17);
+    bytes_put_be(b, 3, 1, H2_HEADERS);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    bytes_put_be(b, 0, 3, 8);
+    bytes_put_be(b, 3, 1, H2_PING);
+    bytes_put_be(b, 5, 4, 1);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    bytes_put_be(b, 3, 1, H2_GOAWAY);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    bytes_put_be(b, 0, 3, 6);
+    bytes_put_be(b, 3, 1, H2_SETTINGS);
+    bytes_put_be(b, 4, 1, H2_FLAG_ACK);
+    bytes_put_be(b, 5, 4, 0);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::FrameSizeError);
+
+    bytes_put_be(b, 0, 3, 4);
+    bytes_put_be(b, 3, 1, H2_RST_STREAM);
+    bytes_put_be(b, 4, 1, 0);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::ProtocolError);
+
+    bytes_put_be(b, 0, 3, 3);
+    bytes_put_be(b, 5, 4, 1);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::FrameSizeError);
+
+    bytes_put_be(b, 0, 3, 4);
+    bytes_put_be(b, 3, 1, H2_GOAWAY);
+    bytes_put_be(b, 5, 4, 0);
+    check h2_decode_validate(b, 0, H2_DEFAULT_MAX_FRAME) is Err(H2Err::FrameSizeError);
+
+    var conn = h2_conn_new(65535, H2_DEFAULT_MAX_FRAME, 4);
+    check h2_conn_window_update(conn, 0, 65535, 0) is Err(H2Err::ProtocolError);
+    check h2_conn_window_update(conn, 0, 65535, 2147483640) is Err(H2Err::FlowControlError);
+
+    var out_pl = bytes_with_cap(16);
+    var g_bad = bytes_new(6);
+    bytes_put_be(g_bad, 0, 1, 2);
+    check grpc_decode_frame(g_bad, 0, 16, out_pl) is Err(GrpcErr::BadFlag);
+    var g_big = bytes_new(8);
+    bytes_put_be(g_big, 1, 4, 100);
+    check grpc_decode_frame(g_big, 0, 16, out_pl) is Err(GrpcErr::MsgTooLarge);
+    var h_not_data = bytes_with_cap(16);
+    discard h2_encode_frame(h_not_data, H2_HEADERS, 0, 1, bytes_from_str("abcde"));
+    check grpc_unwrap_h2_data(h_not_data, 0, H2_DEFAULT_MAX_FRAME, 16, out_pl) is Err(GrpcErr::NotDataFrame);
+}

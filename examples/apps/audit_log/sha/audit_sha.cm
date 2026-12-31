@@ -1,0 +1,208 @@
+// The one place of the audit log reference that computes SHA-256 (lane 383, B-1111). C only: std.crypto.crypto is a foreign
+// package with no interpreter stand-in. std/audit.cm is pure and takes the digest from here: the writer seals entries and
+// headers with it, the file driver feeds the verifier core with it. A failed sha256 stops a writer (exit 2) and makes a
+// verifier answer `result UNUSABLE` (feed returns -1). Also the text forms of a hash: 64 lowercase hex characters for
+// algorithm 2, a decimal Int for algorithm 1.
+import std.data;
+import std.io;
+import std.audit;
+import std.crypto.crypto;
+
+// SHA-256 of inp, or -1 in ok[0] when the library failed (the buffer is then empty).
+fn sha_bytes(inp: borrow Bytes, ok: var Bytes): Bytes with Foreign[Crypto] {
+    match sha256(inp) {
+        Ok(d) => {
+            bytes_put_be(ok, 0, 1, 1);
+            d
+        },
+        Err(_) => {
+            bytes_put_be(ok, 0, 1, 0);
+            bytes_new(32)
+        },
+    }
+}
+
+// Stops the program with status 2 when the digest cannot be computed (a writer never writes a hash it did not compute).
+fn sha_or_stop(inp: borrow Bytes): Bytes with Foreign[Crypto] {
+    var ok = bytes_new(1);
+    let d = sha_bytes(inp, ok);
+    if bytes_get(ok, 0) == 0 {
+        print("sha256 failed: the audit log is not written");
+        exit(2);
+    }
+    d
+}
+
+// The record body of an entry of algorithm 2, chained to prev (32 bytes).
+fn au_seal_entry(e: borrow AuEntry, label: borrow Bytes, prev: borrow Bytes): Bytes with Foreign[Crypto] {
+    let body = au_entry_body_w(e, label);
+    au_entry_seal(body, prev, sha_or_stop(au_digest_input(prev, body)))
+}
+
+// The record body of a segment header of algorithm 2.
+fn au_seal_header(segno: Int, prev_last: borrow Bytes, first_seq: Int): Bytes with Foreign[Crypto] {
+    let part = au_header_part_w(AU_ALGO_SHA256, segno, prev_last, first_seq);
+    au_header_seal(part, sha_or_stop(au_digest_input(prev_last, part)))
+}
+
+// The header body and the entry body of a chosen algorithm (1: the placeholder through the W = 8 functions, with the head
+// narrowed to its last 8 bytes; 2: SHA-256). The head is always 32 bytes here.
+fn au_make_header(algo: Int, segno: Int, prev_last: borrow Bytes, first_seq: Int): Bytes with Foreign[Crypto] {
+    if algo == AU_ALGO_SHA256 {
+        return au_seal_header(segno, prev_last, first_seq);
+    }
+    au_header_body(AU_ALGO_CRC32C, segno, bytes_get_be(prev_last, 24, 8), first_seq)
+}
+
+fn au_make_entry(algo: Int, e: borrow AuEntry, label: borrow Bytes, prev: borrow Bytes): Bytes with Foreign[Crypto] {
+    if algo == AU_ALGO_SHA256 {
+        return au_seal_entry(e, label, prev);
+    }
+    au_encode(e, label, bytes_get_be(prev, 24, 8))
+}
+
+// The 32-byte head after an entry body of the given algorithm.
+fn au_head_of(algo: Int, body: borrow Bytes): Bytes {
+    if algo == AU_ALGO_SHA256 {
+        return au_rec_hash_w(body, 0, 32);
+    }
+    au_hash32(au_rec_hash(body, 0))
+}
+
+// Feed the verifier core with one record. Returns the core's status, or -1 when the digest could not be computed.
+fn au_feed_sha(st: var Bytes, open: var Bytes, b: borrow Bytes, off: Int, n: Int): Int with Foreign[Crypto] {
+    let inp = au_feed_input(st, b, off, n);
+    if bytes_len(inp) == 0 {
+        return au_feed_w(st, open, b, off, n, inp);
+    }
+    var ok = bytes_new(1);
+    let d = sha_bytes(inp, ok);
+    if bytes_get(ok, 0) == 0 {
+        return 0 - 1;
+    }
+    au_feed_w(st, open, b, off, n, d)
+}
+
+// ---------- keyed checkpoints (HMAC-SHA-256, B-1111 / B-1572) ----------
+
+// Reads the operator HMAC key from path (1 to 4,096 bytes). ok[0] is 1 on success, 0 on missing/empty/unreadable file.
+fn au_read_hmac_key(path: Str, ok: var Bytes): Bytes with Disk {
+    match io_file_read_path(path, 4096) {
+        Ok(k) => {
+            if bytes_len(k) < 1 {
+                bytes_put_be(ok, 0, 1, 0);
+                bytes_new(0)
+            } else {
+                bytes_put_be(ok, 0, 1, 1);
+                k
+            }
+        },
+        Err(_) => {
+            bytes_put_be(ok, 0, 1, 0);
+            bytes_new(0)
+        },
+    }
+}
+
+// Computes the 32-byte HMAC-SHA-256 tag for checkpoint (seq, hash32) under key; ok[0] is 1 on success, 0 on crypto failure.
+fn au_hmac_checkpoint(key: borrow Bytes, seq: Int, hash32: borrow Bytes, ok: var Bytes): Bytes with Foreign[Crypto] {
+    let inp = au_checkpoint_tag_input(seq, hash32);
+    match hmac_sha256(key, inp) {
+        Ok(mac) => {
+            bytes_put_be(ok, 0, 1, 1);
+            mac
+        },
+        Err(_) => {
+            bytes_put_be(ok, 0, 1, 0);
+            bytes_new(32)
+        },
+    }
+}
+
+// Constant-time verification of a 32-byte HMAC-SHA-256 checkpoint tag; ok[0] is 0 on crypto failure.
+fn au_hmac_verify(key: borrow Bytes, seq: Int, hash32: borrow Bytes, tag: borrow Bytes, ok: var Bytes): Bool with Foreign[Crypto] {
+    let mac = au_hmac_checkpoint(key, seq, hash32, ok);
+    if bytes_get(ok, 0) == 0 || bytes_len(tag) != 32 {
+        return false;
+    }
+    ct_equal(mac, tag)
+}
+
+fn au_wipe_key(key: var Bytes) with Foreign[Crypto] {
+    wipe(key);
+}
+
+// ---------- text forms ----------
+
+fn hex_digit(v: Int): Int {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+// Appends 2n lowercase hex characters of b[off, off + n) to w.
+fn au_hex_push(w: var Bytes, b: borrow Bytes, off: Int, n: Int) {
+    var i = 0;
+    while i < n {
+        let v = widen(bytes_get(b, off + i));
+        let hi = v / 16;
+        bytes_push_be(w, 1, hex_digit(hi));
+        bytes_push_be(w, 1, hex_digit(v - hi * 16));
+        i = i + 1;
+    }
+}
+
+// A hash as text: algorithm 2 as 64 hex characters, otherwise a decimal Int. h is the 32-byte head.
+fn au_hash_text(w: var Bytes, algo: Int, h: borrow Bytes) {
+    if algo == AU_ALGO_SHA256 {
+        au_hex_push(w, h, 0, 32);
+    } else {
+        io_w_int(w, bytes_get_be(h, 24, 8));
+    }
+}
+
+// Str form of a hash for print(): 64 hex characters or the decimal Int.
+fn au_hash_str(algo: Int, h: borrow Bytes): Str {
+    var w = bytes_with_cap(72);
+    au_hash_text(w, algo, h);
+    match str_from_bytes(w) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+}
+
+// The head of a verified log as text: 64 hex characters for algorithm 2, a decimal Int otherwise (0 for an empty log).
+fn au_head_text(st: borrow Bytes): Str {
+    au_hash_str(au_algo(st), au_last_hash_w(st))
+}
+
+// 64 hex characters (any case) as 32 bytes, or an empty Bytes when s is not exactly that.
+fn au_parse_hash64(s: Str): Bytes {
+    let t = bytes_from_str(s);
+    if bytes_len(t) != 64 {
+        return bytes_new(0);
+    }
+    var w = bytes_with_cap(32);
+    var i = 0;
+    while i < 64 {
+        let a = hex_val(widen(bytes_get(t, i)));
+        let b = hex_val(widen(bytes_get(t, i + 1)));
+        if a < 0 || b < 0 {
+            return bytes_new(0);
+        }
+        bytes_push_be(w, 1, a * 16 + b);
+        i = i + 2;
+    }
+    w
+}
+
+fn hex_val(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    0 - 1
+}

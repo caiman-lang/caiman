@@ -1,0 +1,347 @@
+// broker/s1/election.cm: std/lease group leadership, self-fencing grants,
+// up-to-date hints (O3=A), and real 3-broker Metadata v1 ISR builder.
+import std.data;
+import std.io;
+import std.lease.lease;
+import std.lease.voter;
+import wal;
+import repl;
+
+static ELEC_NUM_GROUPS: Int = 32;
+static ELEC_GRANT_STRIDE: Int = 32;
+static ELEC_ISR_LAG_MS: Int = 500;
+static ELEC_RENEW_MS: Int = 500;
+static LEASE_KIND_NACK: Int = 24;
+
+struct LeaseNack { key_hash: Int, key_len: Int, epoch: Int, promised: Int }
+
+struct ElecCfg {
+    lease_mode: Bool,
+    node_id: Int,
+    lease_port: Int,
+    l0: Int,
+    l1: Int,
+    l2: Int,
+    c0: Int,
+    c1: Int,
+    c2: Int,
+}
+
+fn _el_i64(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+
+fn _parse_ports3(spec: Str): Bytes {
+    var out = bytes_new(24);
+    if spec == "" { return out; }
+    let b = bytes_from_str(spec);
+    let n = bytes_len(b);
+    var s = 0;
+    var idx = 0;
+    var i = 0;
+    while i <= n && idx < 3 {
+        if i == n || widen(bytes_get(b, i)) == 44 {
+            var v = 0;
+            var ok = i > s;
+            var j = s;
+            while j < i && ok {
+                let ch = widen(bytes_get(b, j));
+                if ch < 48 || ch > 57 { ok = false; }
+                else { v = v * 10 + (ch - 48); }
+                j = j + 1;
+            }
+            if ok && v <= 65535 { bytes_put_be(out, idx * 8, 8, v); }
+            idx = idx + 1;
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn elec_parse_cfg(nid: Int, lport: Int, lpeers: Str, cpeers: Str): ElecCfg {
+    let lp = _parse_ports3(lpeers);
+    let cp = _parse_ports3(cpeers);
+    let l0 = _el_i64(lp, 0);
+    let l1 = _el_i64(lp, 8);
+    let l2 = _el_i64(lp, 16);
+    let lmode = nid >= 0 && lport > 0 && l0 > 0 && l1 > 0 && l2 > 0;
+    ElecCfg {
+        lease_mode: lmode, node_id: nid, lease_port: lport,
+        l0: l0, l1: l1, l2: l2,
+        c0: _el_i64(cp, 0), c1: _el_i64(cp, 8), c2: _el_i64(cp, 16),
+    }
+}
+
+pub fn elec_group_key(gid: Int): Bytes {
+    bytes_from_str("group/" + int_str(gid))
+}
+
+pub fn elec_key_to_gid(key: borrow Bytes): Int {
+    let n = bytes_len(key);
+    if n < 7 || n > 8 || !bytes_eq(key, 0, bytes_from_str("group/"), 0, 6) { return -1; }
+    var g = 0;
+    var i = 6;
+    while i < n {
+        let ch = widen(bytes_get(key, i));
+        if ch < 48 || ch > 57 { return -1; }
+        g = g * 10 + (ch - 48);
+        i = i + 1;
+    }
+    if g < 0 || g >= ELEC_NUM_GROUPS { return -1; }
+    g
+}
+
+pub fn elec_grants_new(): Bytes {
+    bytes_new(ELEC_NUM_GROUPS * ELEC_GRANT_STRIDE)
+}
+
+pub fn elec_grant_get(grants: borrow Bytes, gid: Int): LeaseGrant {
+    let off = gid * ELEC_GRANT_STRIDE;
+    LeaseGrant { epoch: _el_i64(grants, off), valid_until_ms: _el_i64(grants, off + 8), t_send_ms: _el_i64(grants, off + 16) }
+}
+
+pub fn elec_grant_set(grants: var Bytes, gid: Int, g: LeaseGrant) {
+    let off = gid * ELEC_GRANT_STRIDE;
+    bytes_put_be(grants, off, 8, g.epoch);
+    bytes_put_be(grants, off + 8, 8, g.valid_until_ms);
+    bytes_put_be(grants, off + 16, 8, g.t_send_ms);
+    bytes_put_be(grants, off + 24, 8, g.t_send_ms);
+}
+
+pub fn elec_grant_clear(grants: var Bytes, gid: Int) {
+    let off = gid * ELEC_GRANT_STRIDE;
+    bytes_put_be(grants, off, 8, 0);
+    bytes_put_be(grants, off + 8, 8, 0);
+}
+
+pub fn elec_grant_valid_at(grants: borrow Bytes, gid: Int, now_ms: Int): Bool {
+    let g = elec_grant_get(grants, gid);
+    g.epoch > 0 && now_ms < g.valid_until_ms
+}
+
+pub fn elec_has_valid_lease(grants: borrow Bytes, gid: Int): Bool with Clock {
+    let g = elec_grant_get(grants, gid);
+    lease_valid(g)
+}
+
+pub fn elec_needs_renew(grants: borrow Bytes, gid: Int, now_ms: Int): Bool {
+    let off = gid * ELEC_GRANT_STRIDE;
+    let ep = _el_i64(grants, off);
+    let vu = _el_i64(grants, off + 8);
+    let ts = _el_i64(grants, off + 16);
+    let rs = _el_i64(grants, off + 24);
+    ep > 0 && now_ms < vu && now_ms - ts >= ELEC_RENEW_MS && now_ms - rs >= 200
+}
+
+pub fn elec_mark_renew_sent(grants: var Bytes, gid: Int, now_ms: Int) {
+    bytes_put_be(grants, gid * ELEC_GRANT_STRIDE + 24, 8, now_ms);
+}
+
+pub fn elec_is_leader_valid(ecfg: borrow ElecCfg, rstate: borrow Bytes, grants: borrow Bytes, gid: Int): Bool with Clock {
+    if ecfg.node_id < 0 { return true; }
+    if repl_group_leader(rstate, gid) != ecfg.node_id { return false; }
+    if !ecfg.lease_mode { return true; }
+    elec_has_valid_lease(grants, gid)
+}
+
+pub fn elec_hint_bytes(log_ep: Int, log_end: Int): Bytes {
+    var b = bytes_with_cap(16);
+    bytes_push_be(b, 8, log_ep);
+    bytes_push_be(b, 8, log_end);
+    b
+}
+
+pub fn elec_encode_nack(key: borrow Bytes, epoch: Int, promised: Int, out: var Bytes): Bool {
+    let kl = bytes_len(key);
+    if kl < 1 || kl > LEASE_MAX_KEY_LEN { return false; }
+    let at = bytes_len(out);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, LEASE_KIND_NACK);
+    bytes_push_be(out, 2, LEASE_CSPK_VERSION);
+    bytes_push_be(out, 8, lease_key_hash(key));
+    bytes_push_be(out, 2, kl);
+    bytes_push_copy(out, key, 0, kl);
+    bytes_push_be(out, 8, epoch);
+    bytes_push_be(out, 8, promised);
+    let body_len = bytes_len(out) - at - 8;
+    bytes_put_be(out, at, 4, body_len);
+    bytes_put_be(out, at + 4, 4, widen(crc32c(out, at + 8, body_len)));
+    true
+}
+
+pub fn elec_decode_nack(wire: borrow Bytes, pos: Int): Option[LeaseNack] {
+    let next = lease_msg_frame_next(wire, pos);
+    if next < 0 { return None; }
+    if bytes_get_be(wire, pos + 8, 2) != LEASE_KIND_NACK { return None; }
+    if bytes_get_be(wire, pos + 10, 2) != LEASE_CSPK_VERSION { return None; }
+    let kh = bytes_get_be(wire, pos + 12, 8);
+    let kl = bytes_get_be(wire, pos + 20, 2);
+    if kl < 1 || kl > LEASE_MAX_KEY_LEN || pos + 22 + kl + 16 != next { return None; }
+    let key = bd_sub(wire, pos + 22, kl);
+    if kh != lease_key_hash(key) { return None; }
+    let bp = pos + 22 + kl;
+    Some(LeaseNack { key_hash: kh, key_len: kl, epoch: _el_i64(wire, bp), promised: _el_i64(wire, bp + 8) })
+}
+
+pub fn elec_nack_key(wire: borrow Bytes, pos: Int): Bytes {
+    let kl = bytes_get_be(wire, pos + 20, 2);
+    bd_sub(wire, pos + 22, kl)
+}
+
+pub fn elec_build_client(ecfg: borrow ElecCfg): Bytes {
+    var cl = lease_client_new(ecfg.node_id, lease_config_default());
+    discard lease_client_set_voter(cl, 0, "127.0.0.1", ecfg.l0);
+    discard lease_client_set_voter(cl, 1, "127.0.0.1", ecfg.l1);
+    discard lease_client_set_voter(cl, 2, "127.0.0.1", ecfg.l2);
+    cl
+}
+
+fn _compute_isr_mask(ecfg: borrow ElecCfg, rstate: borrow Bytes, gid: Int, ldr: Int, now_ms: Int): Int {
+    if !ecfg.lease_mode && ecfg.c0 <= 0 { return 1; }
+    var mask = 0;
+    var b = 0;
+    while b < 3 {
+        let ack = repl_group_ack_ms(rstate, gid, b);
+        if b == ldr || (ack > 0 && now_ms - ack < ELEC_ISR_LAG_MS) {
+            mask = mask | (1 << b);
+        }
+        b = b + 1;
+    }
+    if mask == 0 && ldr >= 0 && ldr < 3 { mask = 1 << ldr; }
+    mask
+}
+
+fn _pop_mask3(m: Int): Int { (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) }
+
+// allow: too_many_params reason="writes one partition entry in Metadata v1 response"
+fn _write_part_meta(ecfg: borrow ElecCfg, rstate: borrow Bytes, grants: borrow Bytes, w: var Bytes, p: Int, cluster: Bool, now_ms: Int) {
+    let gid = p % ELEC_NUM_GROUPS;
+    var ldr = if ecfg.node_id < 0 { 0 } else { repl_group_leader(rstate, gid) };
+    if ecfg.lease_mode && ldr == ecfg.node_id && !elec_grant_valid_at(grants, gid, now_ms) { ldr = -1; }
+    io_w_u16(w, 0); io_w_u32(w, p); io_w_u32(w, ldr);
+    if !cluster {
+        io_w_u32(w, 1); io_w_u32(w, 0); io_w_u32(w, 1); io_w_u32(w, 0);
+    } else {
+        io_w_u32(w, 3); io_w_u32(w, 0); io_w_u32(w, 1); io_w_u32(w, 2);
+        let mask = _compute_isr_mask(ecfg, rstate, gid, ldr, now_ms);
+        io_w_u32(w, _pop_mask3(mask));
+        var b = 0;
+        while b < 3 {
+            if (mask & (1 << b)) != 0 { io_w_u32(w, b); }
+            b = b + 1;
+        }
+    }
+}
+
+// allow: too_many_params reason="writes Metadata v1 topic partition leader, replicas, and ISR list"
+fn _write_cluster_topic_meta(ecfg: borrow ElecCfg, rstate: borrow Bytes, grants: borrow Bytes, w: var Bytes, name: borrow Bytes, np: Int, err: Int, now_ms: Int) {
+    io_w_u16(w, err); io_w_u16(w, bytes_len(name)); io_w_bytes(w, name); io_w_byte(w, 0);
+    if err != 0 { io_w_u32(w, 0); }
+    else {
+        io_w_u32(w, np);
+        let cluster = ecfg.node_id >= 0 && ecfg.c0 > 0 && ecfg.c1 > 0 && ecfg.c2 > 0;
+        var p = 0;
+        while p < np {
+            _write_part_meta(ecfg, rstate, grants, w, p, cluster, now_ms);
+            p = p + 1;
+        }
+    }
+}
+
+fn _write_brokers_meta(ecfg: borrow ElecCfg, self_port: Int, w: var Bytes) {
+    let cluster = ecfg.node_id >= 0 && ecfg.c0 > 0 && ecfg.c1 > 0 && ecfg.c2 > 0;
+    if cluster {
+        io_w_u32(w, 3);
+        io_w_u32(w, 0); io_w_u16(w, 9); io_w_text(w, "127.0.0.1"); io_w_u32(w, ecfg.c0); io_w_u16(w, -1);
+        io_w_u32(w, 1); io_w_u16(w, 9); io_w_text(w, "127.0.0.1"); io_w_u32(w, ecfg.c1); io_w_u16(w, -1);
+        io_w_u32(w, 2); io_w_u16(w, 9); io_w_text(w, "127.0.0.1"); io_w_u32(w, ecfg.c2); io_w_u16(w, -1);
+        io_w_u32(w, 0);
+    } else {
+        io_w_u32(w, 1);
+        io_w_u32(w, 0); io_w_u16(w, 9); io_w_text(w, "127.0.0.1"); io_w_u32(w, self_port); io_w_u16(w, -1);
+        io_w_u32(w, 0);
+    }
+}
+
+// allow: too_many_params reason="builds Metadata v1 response with cluster brokers, leaders, replicas, and ISR"
+pub fn elec_build_metadata(ecfg: borrow ElecCfg, reg: borrow PartRegistry, rstate: borrow Bytes, grants: borrow Bytes, body: borrow Bytes, self_port: Int, now_ms: Int): Bytes {
+    let n = bytes_len(body);
+    if n < 4 { return bytes_new(0); }
+    let count = widen(bytes_get_i32(body, 0));
+    var w = io_w_new(192);
+    _write_brokers_meta(ecfg, self_port, w);
+    if count == -1 {
+        let tb = part_reg_topics_bytes(reg);
+        io_w_u32(w, part_reg_topics_count(reg));
+        var p = 0;
+        while p + 6 <= bytes_len(tb) {
+            let nl = bytes_get_be(tb, p, 2);
+            _write_cluster_topic_meta(ecfg, rstate, grants, w, bd_sub(tb, p + 2, nl), bytes_get_be(tb, p + 2 + nl, 4), 0, now_ms);
+            p = p + 6 + nl;
+        }
+        return w;
+    }
+    if count < 0 { return bytes_new(0); }
+    io_w_u32(w, count);
+    var p = 4;
+    var i = 0;
+    while i < count {
+        if p + 2 > n { return bytes_new(0); }
+        let nl = bytes_get_be(body, p, 2);
+        if p + 2 + nl > n { return bytes_new(0); }
+        let np = part_reg_topic_count(reg, body, p + 2, nl);
+        _write_cluster_topic_meta(ecfg, rstate, grants, w, bd_sub(body, p + 2, nl), if np > 0 { np } else { 0 }, if np > 0 { 0 } else { 3 }, now_ms);
+        p = p + 2 + nl;
+        i = i + 1;
+    }
+    w
+}
+
+// ---------- Module unit tests (dual-engine: interp + c) ----------
+
+test "election keys, grant self-fencing, and cluster Metadata v1 ISR" {
+    let k0 = elec_group_key(0);
+    let k31 = elec_group_key(31);
+    check elec_key_to_gid(k0) == 0 && elec_key_to_gid(k31) == 31;
+    check elec_key_to_gid(bytes_from_str("group/32")) == -1;
+    check elec_key_to_gid(bytes_from_str("slot/0")) == -1;
+
+    var nw = bytes_with_cap(64);
+    check elec_encode_nack(k0, 3, 5, nw);
+    check match elec_decode_nack(nw, 0) {
+        Some(nk) => nk.epoch == 3 && nk.promised == 5 && bytes_eq(elec_nack_key(nw, 0), 0, k0, 0, bytes_len(k0)),
+        None => false,
+    };
+
+    var grants = elec_grants_new();
+    elec_grant_set(grants, 0, LeaseGrant { epoch: 2, valid_until_ms: 5000, t_send_ms: 3120 });
+    check elec_grant_valid_at(grants, 0, 4999);
+    check !elec_grant_valid_at(grants, 0, 5000);
+    check elec_needs_renew(grants, 0, 3620);
+    elec_mark_renew_sent(grants, 0, 3620);
+    check !elec_needs_renew(grants, 0, 3700);
+    elec_grant_clear(grants, 0);
+    check !elec_grant_valid_at(grants, 0, 4000);
+
+    let ecfg = elec_parse_cfg(0, 19001, "19001,19002,19003", "9091,9092,9093");
+    check ecfg.lease_mode && ecfg.l2 == 19003 && ecfg.c1 == 9092;
+    var rs = repl_state_new(0, 0);
+    repl_group_set_leader(rs, 0, 0, 2);
+    discard repl_record_durable(rs, 0, 0, 5, 4900);
+    discard repl_record_durable(rs, 0, 1, 5, 4800);
+    discard repl_record_durable(rs, 0, 2, 3, 4000); // > 500 ms stale at now=4950
+    elec_grant_set(grants, 0, LeaseGrant { epoch: 2, valid_until_ms: 6000, t_send_ms: 4120 });
+
+    var reg = part_reg_new();
+    match part_reg_ensure_spec(reg, "events:1") {
+        Ok(r1) => {
+            var body = bytes_new(4);
+            bytes_put_be(body, 0, 4, -1);
+            let mb = elec_build_metadata(ecfg, r1, rs, grants, body, 9091, 4950);
+            check bytes_get_be(mb, 0, 4) == 3;
+            let tp_off = 4 + 3 * (4 + 2 + 9 + 4 + 2) + 4;
+            check bytes_get_be(mb, tp_off, 4) == 1;
+        },
+        Err(_) => { check false; },
+    }
+}

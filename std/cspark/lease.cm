@@ -1,0 +1,213 @@
+// std/cspark/lease.cm: 3-voter epoch-fenced quorum (O4), CSPK kinds 16..23, voter durability, and partition simulator.
+import std.data;
+import std.io;
+import plan_proto;
+
+struct LeasePrepare { chunk: Int, epoch: Int }
+struct LeasePromise { chunk: Int, epoch: Int, ok: Bool, promised: Int, acc_epoch: Int, acc_holder: Int, com_epoch: Int, com_digest: Int }
+struct LeaseAccept { chunk: Int, epoch: Int, holder: Int, ttl_ms: Int }
+struct LeaseAccepted { chunk: Int, epoch: Int, ok: Bool, promised: Int }
+struct LeaseRenew { chunk: Int, epoch: Int, holder: Int }
+struct LeaseCommit { chunk: Int, epoch: Int, digest: Int }
+struct LeaseCommitted { chunk: Int, epoch: Int, ok: Bool, promised: Int, digest: Int }
+struct LeaseRelease { chunk: Int, epoch: Int, holder: Int }
+enum LeaseMsg {
+    Prepare(LeasePrepare), Promise(LeasePromise), Accept(LeaseAccept), Accepted(LeaseAccepted),
+    Renew(LeaseRenew), Commit(LeaseCommit), Committed(LeaseCommitted), Release(LeaseRelease),
+}
+struct LeaseSimResult {
+    total_rows: Int, committed_chunks: Int, minority_commits_after_cut: Int, majority_commits: Int,
+    lost_rows: Int, dup_rows: Int, fenced_events: Int, final_digest: Int,
+}
+struct _LpRes { val: Int, next: Int }
+
+/// Returns CSPK frame kind (16..23) for LeaseMsg.
+pub fn lease_msg_kind(msg: LeaseMsg): Int {
+    match msg {
+        LeaseMsg::Prepare(_) => 16, LeaseMsg::Promise(_) => 17, LeaseMsg::Accept(_) => 18, LeaseMsg::Accepted(_) => 19,
+        LeaseMsg::Renew(_) => 20, LeaseMsg::Commit(_) => 21, LeaseMsg::Committed(_) => 22, LeaseMsg::Release(_) => 23,
+    }
+}
+
+fn _lp_rd(b: borrow Bytes, pos: Int): Result[PlanError, _LpRes] {
+    let k = vr_len(b, pos);
+    if k < 0 { return Err(PlanError::Malformed(pos)); }
+    Ok(_LpRes { val: vr_get(b, pos), next: pos + k })
+}
+
+/// Encodes LeaseMsg as a CSPK frame (kinds 16..23) into w.
+pub fn lease_msg_encode(msg: LeaseMsg, w: var Bytes) {
+    var body = bytes_with_cap(48);
+    let kind = lease_msg_kind(msg);
+    match msg {
+        LeaseMsg::Prepare(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); },
+        LeaseMsg::Promise(m) => {
+            discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, if m.ok { 1 } else { 0 });
+            discard vr_put(body, m.promised); discard vr_put(body, m.acc_epoch); discard vr_put(body, m.acc_holder);
+            discard vr_put(body, m.com_epoch); discard vr_put(body, m.com_digest);
+        },
+        LeaseMsg::Accept(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, m.holder); discard vr_put(body, m.ttl_ms); },
+        LeaseMsg::Accepted(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, if m.ok { 1 } else { 0 }); discard vr_put(body, m.promised); },
+        LeaseMsg::Renew(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, m.holder); },
+        LeaseMsg::Commit(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, m.digest); },
+        LeaseMsg::Committed(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, if m.ok { 1 } else { 0 }); discard vr_put(body, m.promised); discard vr_put(body, m.digest); },
+        LeaseMsg::Release(m) => { discard vr_put(body, m.chunk); discard vr_put(body, m.epoch); discard vr_put(body, m.holder); },
+    }
+    csp_frame_encode(kind, 0, body, w);
+}
+
+/// Decodes a CSPK LeaseMsg frame starting at off.
+pub fn lease_msg_decode(b: borrow Bytes, off: Int): Result[PlanError, LeaseMsg] {
+    let f = csp_frame_decode(b, off)?;
+    let r0 = _lp_rd(f.body, 0)?; let chunk = r0.val;
+    let r1 = _lp_rd(f.body, r0.next)?; let epoch = r1.val; let pos = r1.next;
+    if f.kind == 16 { return Ok(LeaseMsg::Prepare(LeasePrepare { chunk: chunk, epoch: epoch })); }
+    if f.kind == 17 {
+        let r2 = _lp_rd(f.body, pos)?; let r3 = _lp_rd(f.body, r2.next)?; let r4 = _lp_rd(f.body, r3.next)?;
+        let r5 = _lp_rd(f.body, r4.next)?; let r6 = _lp_rd(f.body, r5.next)?; let r7 = _lp_rd(f.body, r6.next)?;
+        return Ok(LeaseMsg::Promise(LeasePromise { chunk: chunk, epoch: epoch, ok: r2.val != 0, promised: r3.val, acc_epoch: r4.val, acc_holder: r5.val, com_epoch: r6.val, com_digest: r7.val }));
+    }
+    if f.kind == 18 { let r2 = _lp_rd(f.body, pos)?; let r3 = _lp_rd(f.body, r2.next)?; return Ok(LeaseMsg::Accept(LeaseAccept { chunk: chunk, epoch: epoch, holder: r2.val, ttl_ms: r3.val })); }
+    if f.kind == 19 { let r2 = _lp_rd(f.body, pos)?; let r3 = _lp_rd(f.body, r2.next)?; return Ok(LeaseMsg::Accepted(LeaseAccepted { chunk: chunk, epoch: epoch, ok: r2.val != 0, promised: r3.val })); }
+    if f.kind == 20 { let r2 = _lp_rd(f.body, pos)?; return Ok(LeaseMsg::Renew(LeaseRenew { chunk: chunk, epoch: epoch, holder: r2.val })); }
+    if f.kind == 21 { let r2 = _lp_rd(f.body, pos)?; return Ok(LeaseMsg::Commit(LeaseCommit { chunk: chunk, epoch: epoch, digest: r2.val })); }
+    if f.kind == 22 { let r2 = _lp_rd(f.body, pos)?; let r3 = _lp_rd(f.body, r2.next)?; let r4 = _lp_rd(f.body, r3.next)?; return Ok(LeaseMsg::Committed(LeaseCommitted { chunk: chunk, epoch: epoch, ok: r2.val != 0, promised: r3.val, digest: r4.val })); }
+    if f.kind == 23 { let r2 = _lp_rd(f.body, pos)?; return Ok(LeaseMsg::Release(LeaseRelease { chunk: chunk, epoch: epoch, holder: r2.val })); }
+    Err(PlanError::Unsupported(f.kind, 0))
+}
+
+/// Client self-fencing deadline: t_send + TTL*(1-rho) - delta (rho = 0.01, delta = 500ms).
+pub fn lease_client_valid_until(t_send_ms: Int, ttl_ms: Int): Int { t_send_ms + (ttl_ms * 99) / 100 - 500 }
+/// True iff now_ms is strictly before the client self-fencing deadline.
+pub fn lease_client_is_valid(now_ms: Int, valid_until_ms: Int): Bool { now_ms < valid_until_ms }
+
+/// Allocates a voter state table for num_chunks chunks.
+pub fn lease_voter_new(num_chunks: Int): Bytes {
+    let n = if num_chunks < 1 { 1 } else { num_chunks };
+    var st = bytes_new(16 + n * 72);
+    bytes_put_be(st, 0, 8, 1280724820); bytes_put_be(st, 8, 8, n);
+    st
+}
+
+fn _voter_acc(st: var Bytes, m: LeaseAccept, now_ms: Int, is_renew: Bool): LeaseMsg {
+    let base = 16 + m.chunk * 72; let prom = widen(bytes_get_i64(st, base)); let com = widen(bytes_get_i64(st, base + 48)) != 0;
+    let same = widen(bytes_get_i64(st, base + 8)) != 0 && widen(bytes_get_i64(st, base + 16)) == m.epoch && widen(bytes_get_i64(st, base + 24)) == m.holder;
+    let ok = if is_renew { m.epoch >= prom && !com && same } else { m.epoch >= prom && !com };
+    if ok {
+        bytes_put_be(st, base, 8, m.epoch); bytes_put_be(st, base + 8, 8, 1); bytes_put_be(st, base + 16, 8, m.epoch);
+        bytes_put_be(st, base + 24, 8, m.holder); if !is_renew { bytes_put_be(st, base + 32, 8, m.ttl_ms); }
+        bytes_put_be(st, base + 40, 8, now_ms);
+    }
+    LeaseMsg::Accepted(LeaseAccepted { chunk: m.chunk, epoch: m.epoch, ok: ok, promised: widen(bytes_get_i64(st, base)) })
+}
+
+/// Applies one LeaseMsg to voter state st at voter-local monotonic now_ms.
+pub fn lease_voter_step(st: var Bytes, msg: LeaseMsg, now_ms: Int): Option[LeaseMsg] {
+    let nc = widen(bytes_get_i64(st, 8));
+    match msg {
+        LeaseMsg::Prepare(m) => if m.chunk < 0 || m.chunk >= nc { None } else {
+            let base = 16 + m.chunk * 72; let prom = widen(bytes_get_i64(st, base));
+            let exp = widen(bytes_get_i64(st, base + 8)) == 0 || widen(bytes_get_i64(st, base + 48)) != 0 || now_ms - widen(bytes_get_i64(st, base + 40)) >= (widen(bytes_get_i64(st, base + 32)) * 101 + 99) / 100;
+            let ok = m.epoch > prom && exp;
+            if ok { bytes_put_be(st, base, 8, m.epoch); }
+            Some(LeaseMsg::Promise(LeasePromise { chunk: m.chunk, epoch: m.epoch, ok: ok, promised: widen(bytes_get_i64(st, base)), acc_epoch: widen(bytes_get_i64(st, base + 16)), acc_holder: widen(bytes_get_i64(st, base + 24)), com_epoch: widen(bytes_get_i64(st, base + 56)), com_digest: widen(bytes_get_i64(st, base + 64)) }))
+        },
+        LeaseMsg::Accept(m) => if m.chunk < 0 || m.chunk >= nc { None } else { Some(_voter_acc(st, m, now_ms, false)) },
+        LeaseMsg::Renew(m) => if m.chunk < 0 || m.chunk >= nc { None } else { Some(_voter_acc(st, LeaseAccept { chunk: m.chunk, epoch: m.epoch, holder: m.holder, ttl_ms: 0 }, now_ms, true)) },
+        LeaseMsg::Commit(m) => if m.chunk < 0 || m.chunk >= nc { None } else {
+            let base = 16 + m.chunk * 72; let prom = widen(bytes_get_i64(st, base)); let has_com = widen(bytes_get_i64(st, base + 48)) != 0;
+            let ok = m.epoch >= prom && (!has_com || (widen(bytes_get_i64(st, base + 56)) == m.epoch && widen(bytes_get_i64(st, base + 64)) == m.digest));
+            if ok { bytes_put_be(st, base, 8, m.epoch); bytes_put_be(st, base + 48, 8, 1); bytes_put_be(st, base + 56, 8, m.epoch); bytes_put_be(st, base + 64, 8, m.digest); }
+            Some(LeaseMsg::Committed(LeaseCommitted { chunk: m.chunk, epoch: m.epoch, ok: ok, promised: widen(bytes_get_i64(st, base)), digest: widen(bytes_get_i64(st, base + 64)) }))
+        },
+        LeaseMsg::Release(m) => {
+            if m.chunk >= 0 && m.chunk < nc {
+                let base = 16 + m.chunk * 72;
+                if widen(bytes_get_i64(st, base + 8)) != 0 && widen(bytes_get_i64(st, base + 16)) == m.epoch && widen(bytes_get_i64(st, base + 24)) == m.holder && widen(bytes_get_i64(st, base + 48)) == 0 {
+                    bytes_put_be(st, base + 8, 8, 0);
+                }
+            }
+            None
+        },
+        _ => None,
+    }
+}
+
+/// Persists voter state to path with a CRC-32C frame and file_sync.
+pub fn lease_voter_persist(path: Str, st: borrow Bytes): Result[PlanError, Int] with Disk {
+    let n = bytes_len(st); var frame = bytes_with_cap(8 + n);
+    bytes_push_be(frame, 4, n); bytes_push_be(frame, 4, widen(crc32c(st, 0, n))); bytes_push_copy(frame, st, 0, n);
+    match file_create(path) {
+        Ok(f) => {
+            let wr = io_file_append_all(f, frame); let sr = file_sync(f); discard f.close();
+            match wr { Ok(_) => match sr { Ok(_) => Ok(8 + n), Err(_) => Err(PlanError::Malformed(0)) }, Err(_) => Err(PlanError::Malformed(0)) }
+        },
+        Err(_) => Err(PlanError::Malformed(0)),
+    }
+}
+
+/// Loads and CRC-verifies voter state from path.
+pub fn lease_voter_load(path: Str, num_chunks: Int): Result[PlanError, Bytes] with Disk {
+    let expect_len = 16 + (if num_chunks < 1 { 1 } else { num_chunks }) * 72;
+    match io_file_read_path(path, expect_len + 16) {
+        Ok(raw) => {
+            if bytes_len(raw) < 8 + expect_len { return Err(PlanError::Malformed(0)); }
+            let flen = bytes_get_be(raw, 0, 4); let crc = bytes_get_be(raw, 4, 4);
+            if flen != expect_len || bytes_len(raw) < 8 + flen { return Err(PlanError::Malformed(0)); }
+            if crc != widen(crc32c(raw, 8, flen)) { return Err(PlanError::Malformed(4)); }
+            let st = bd_sub(raw, 8, flen);
+            if widen(bytes_get_i64(st, 0)) != 1280724820 || widen(bytes_get_i64(st, 8)) != num_chunks { return Err(PlanError::Malformed(8)); }
+            Ok(st)
+        },
+        Err(_) => Err(PlanError::Malformed(0)),
+    }
+}
+
+fn _sim_q_step(v0: var Bytes, v1: var Bytes, v2: var Bytes, mask: Int, now_ms: Int, m: LeaseMsg): Int {
+    var acks = 0;
+    if (mask & 1) != 0 { match lease_voter_step(v0, m, now_ms) { Some(LeaseMsg::Promise(p)) => if p.ok { acks = acks + 1; }, Some(LeaseMsg::Accepted(a)) => if a.ok { acks = acks + 1; }, Some(LeaseMsg::Committed(c)) => if c.ok { acks = acks + 1; }, _ => {} } }
+    if (mask & 2) != 0 { match lease_voter_step(v1, m, now_ms + 1) { Some(LeaseMsg::Promise(p)) => if p.ok { acks = acks + 1; }, Some(LeaseMsg::Accepted(a)) => if a.ok { acks = acks + 1; }, Some(LeaseMsg::Committed(c)) => if c.ok { acks = acks + 1; }, _ => {} } }
+    if (mask & 4) != 0 { match lease_voter_step(v2, m, now_ms - 1) { Some(LeaseMsg::Promise(p)) => if p.ok { acks = acks + 1; }, Some(LeaseMsg::Accepted(a)) => if a.ok { acks = acks + 1; }, Some(LeaseMsg::Committed(c)) => if c.ok { acks = acks + 1; }, _ => {} } }
+    acks
+}
+
+/// Deterministic seeded simulation of an N=3 asymmetric (2-vs-1) partition.
+pub fn lease_sim_partition(seed: Int, num_chunks: Int, rows_per_chunk: Int): LeaseSimResult {
+    let nc = if num_chunks < 2 { 2 } else { num_chunks };
+    var v0 = lease_voter_new(nc); var v1 = lease_voter_new(nc); var v2 = lease_voter_new(nc);
+    var chunk_commits: Vec[Int] = []; var i = 0; while i < nc { vec_push(chunk_commits, 0); i = i + 1; }
+    var min_commits_after = 0; var maj_commits = 0; var fenced = 0; var total_rows = 0; var acc_dig = seed & 4294967295;
+    discard _sim_q_step(v0, v1, v2, 7, 100, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 1 }));
+    discard _sim_q_step(v0, v1, v2, 7, 100, LeaseMsg::Accept(LeaseAccept { chunk: 0, epoch: 1, holder: 2, ttl_ms: 10000 }));
+    if _sim_q_step(v0, v1, v2, 7, 100, LeaseMsg::Commit(LeaseCommit { chunk: 0, epoch: 1, digest: 1000 + seed })) >= 2 {
+        chunk_commits[0] = 1; total_rows = total_rows + rows_per_chunk; acc_dig = acc_dig ^ (1000 + seed);
+    }
+    discard _sim_q_step(v0, v1, v2, 7, 200, LeaseMsg::Prepare(LeasePrepare { chunk: 1, epoch: 1 }));
+    discard _sim_q_step(v0, v1, v2, 7, 200, LeaseMsg::Accept(LeaseAccept { chunk: 1, epoch: 1, holder: 2, ttl_ms: 10000 }));
+    let vu = lease_client_valid_until(200, 10000);
+    let ren_acks = _sim_q_step(v0, v1, v2, 4, 3200, LeaseMsg::Renew(LeaseRenew { chunk: 1, epoch: 1, holder: 2 }));
+    if ren_acks < 2 && !lease_client_is_valid(vu, vu) { fenced = fenced + 1; }
+    if ren_acks >= 2 && lease_client_is_valid(vu, vu) { min_commits_after = min_commits_after + 1; }
+    var c = 1;
+    while c < nc {
+        let ep = if c == 1 { 2 } else { 1 }; let vt = 10400 + c * 50;
+        let pr = _sim_q_step(v0, v1, v2, 3, vt, LeaseMsg::Prepare(LeasePrepare { chunk: c, epoch: ep }));
+        let ac = _sim_q_step(v0, v1, v2, 3, vt, LeaseMsg::Accept(LeaseAccept { chunk: c, epoch: ep, holder: 1, ttl_ms: 10000 }));
+        let dig = (c + 1) * 1009 + (seed & 65535);
+        if pr >= 2 && ac >= 2 && _sim_q_step(v0, v1, v2, 3, vt, LeaseMsg::Commit(LeaseCommit { chunk: c, epoch: ep, digest: dig })) >= 2 {
+            chunk_commits[c] = chunk_commits[c] + 1; maj_commits = maj_commits + 1; total_rows = total_rows + rows_per_chunk; acc_dig = acc_dig ^ dig;
+        }
+        c = c + 1;
+    }
+    var com_chunks = 0; var lost = 0; var dup = 0; i = 0;
+    while i < nc {
+        if chunk_commits[i] == 1 { com_chunks = com_chunks + 1; }
+        else if chunk_commits[i] == 0 { lost = lost + rows_per_chunk; }
+        else { dup = dup + (chunk_commits[i] - 1) * rows_per_chunk; }
+        i = i + 1;
+    }
+    LeaseSimResult {
+        total_rows: total_rows, committed_chunks: com_chunks, minority_commits_after_cut: min_commits_after,
+        majority_commits: maj_commits, lost_rows: lost, dup_rows: dup, fenced_events: fenced, final_digest: acc_dig,
+    }
+}

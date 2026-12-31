@@ -1,0 +1,359 @@
+// expect: ok
+import std.data;
+import std.io;
+import std.streamstore;
+import std.cspark.plan_proto;
+import std.cspark.column_batch;
+import std.cspark.shuffle_spill;
+import std.cspark.ops;
+import std.cspark.ops_agg;
+import std.cspark.ops_agg_fast;
+import std.cspark.s3_range_reader;
+import std.cspark.metrics;
+
+fn t(c: Bool, id: Int) { if !c { print("FAIL", id); } }
+
+fn make_batch_schema(): Schema {
+    var sc = csp_schema_new(1);
+    csp_schema_add(sc, "id", ColType::INT64, false, 0);
+    csp_schema_add(sc, "ok", ColType::BOOL, true, 0);
+    csp_schema_add(sc, "name", ColType::UTF8, true, 0);
+    csp_schema_add(sc, "d", ColType::DATE32, false, 0);
+    csp_schema_add(sc, "ts", ColType::TIMESTAMP_MS, false, 0);
+    csp_schema_add(sc, "amt", ColType::DECIMAL64, false, 2);
+    csp_schema_add(sc, "temp", ColType::FLOAT64, true, 0);
+    sc
+}
+
+fn fill_sample_rows(b: var Bytes, n: Int) {
+    var i = 0;
+    while i < n {
+        cb_set_i64(b, 0, i, 1000 + i);
+        cb_set_null(b, 1, i, i % 5 == 0);
+        cb_set_bool(b, 1, i, i % 2 == 1);
+        let tag = bytes_from_str("st_" + int_str(i));
+        cb_set_null(b, 2, i, false);
+        t(cb_push_utf8(b, 2, i, tag, 0, bytes_len(tag)), 100 + i);
+        cb_set_date32(b, 3, i, 19700 + i);
+        cb_set_i64(b, 4, i, 1700000000000 + i * 1000);
+        cb_set_i64(b, 5, i, i * 125 - 500);
+        cb_set_null(b, 6, i, i % 7 == 0);
+        cb_set_f64(b, 6, i, float(i) * 1.25 - 10.5);
+        i = i + 1;
+    }
+    cb_set_rows(b, n);
+}
+
+fn check_column_batch() {
+    let sc = make_batch_schema();
+    var b = cb_new(sc, 32);
+    t(cb_magic() == 4849606325303259185, 1);
+    t(widen(bytes_get_i64(b, 0)) == 4849606325303259185, 2);
+    t((cb_flags(b) & 1) == 1, 3);
+    t(cb_cols(b) == 7, 4);
+    var c = 0;
+    while c < 7 {
+        let vo = cb_validity_off(b, c);
+        let oo = cb_offsets_off(b, c);
+        let doff = cb_values_off(b, c);
+        t(vo == 0 || vo % 64 == 0, 10 + c);
+        t(oo == 0 || oo % 64 == 0, 20 + c);
+        t(doff % 64 == 0, 30 + c);
+        c = c + 1;
+    }
+    fill_sample_rows(b, 16);
+    t(cb_rows(b) == 16, 40);
+    t(cb_get_i64(b, 0, 5) == 1005, 41);
+    t(cb_is_null(b, 1, 5) && !cb_is_null(b, 1, 6), 42);
+    t(cb_get_bool(b, 1, 3), 43);
+    t(cb_get_date32(b, 3, 4) == 19704, 44);
+    t(cb_get_i64(b, 5, 1) == -375, 45);
+    t(float_bits(cb_get_f64(b, 6, 4)) == float_bits(4.0 * 1.25 - 10.5), 46);
+    let uo = cb_utf8_off(b, 2, 7);
+    let ul = cb_utf8_len(b, 2, 7);
+    t(bd_eq_range(b, uo, bytes_from_str("st_7"), 0, ul) && ul == 4, 47);
+
+    let cap_before = bytes_cap(b);
+    cb_clear(b);
+    t(cb_rows(b) == 0 && bytes_cap(b) == cap_before, 48);
+    fill_sample_rows(b, 8);
+    t(cb_rows(b) == 8 && cb_get_i64(b, 0, 7) == 1007, 49);
+
+    var packed = bytes_with_cap(4096);
+    let pcap = bytes_cap(packed);
+    t(cb_pack(b, packed), 50);
+    t(cb_rows(packed) == 8 && bytes_len(packed) < bytes_len(b), 51);
+    t(cb_pack(b, packed), 52);
+    t(bytes_cap(packed) == pcap, 53);
+}
+
+fn check_spill_and_repartition() with Disk {
+    let sc = make_batch_schema();
+    var b = cb_new(sc, 64);
+    fill_sample_rows(b, 32);
+    let cfg_digest = 987654321;
+
+    var lvl = 0;
+    while lvl <= 3 {
+        let pset = spill_repartition_batch(b, 2, 3, lvl, sc);
+        t(vec_len(pset.offs) == 8, 60 + lvl);
+        var total_rows = 0;
+        var p = 0;
+        while p < 8 {
+            if pset.lens[p] > 0 {
+                let pb = bd_sub(pset.buf, pset.offs[p], pset.lens[p]);
+                let pr = cb_rows(pb);
+                total_rows = total_rows + pr;
+                let run_path = spill_run_path("cspark_spill_test", SpillRunId {
+                    stage: 0, chunk: 0, epoch: 1, level: lvl, part: p, run_idx: 0,
+                });
+                match spill_write_run(run_path, pb, lvl, p, 0, cfg_digest) {
+                    Ok(nbytes) => {
+                        t(nbytes > 88, 70 + p);
+                        var rec = bytes_with_cap(8192);
+                        match spill_read_run(run_path, cfg_digest, rec) {
+                            Ok(snap) => t(snap.nrec == pr && snap.partition == p + 256 * lvl && cb_rows(rec) == pr, 80 + p),
+                            Err(_) => t(false, 99),
+                        }
+                    },
+                    Err(_) => t(false, 98),
+                }
+            }
+            p = p + 1;
+        }
+        t(total_rows == 32, 200 + lvl);
+        lvl = lvl + 1;
+    }
+
+    var frame = bytes_with_cap(4096);
+    t(spill_encode_run(frame, b, 0, 1, 0, cfg_digest), 210);
+    var out_bad = bytes_with_cap(8192);
+    match spill_decode_run(frame, cfg_digest + 1, out_bad) { Err(PlanError::Malformed(_)) => t(true, 211), _ => t(false, 212) }
+    var flipped = bytes_new(bytes_len(frame));
+    bytes_copy(flipped, 0, frame, 0, bytes_len(frame));
+    bytes_put_be(flipped, 12, 1, widen(bytes_get(flipped, 12)) ^ 1);
+    match spill_decode_run(flipped, cfg_digest, out_bad) { Err(PlanError::Malformed(_)) => t(true, 213), _ => t(false, 214) }
+}
+
+fn check_ops_and_helpers() with Disk, Clock {
+    // 1. Out-of-core HashAggregate spill + Filter + Project + HashJoin + Collect Sink
+    var wr = io_w_new(1024);
+    var i = 0;
+    while i < 40 {
+        io_w_text(wr, "k"); io_w_int(wr, i % 20); io_w_text(wr, ","); io_w_int(wr, i); io_w_byte(wr, 10);
+        i = i + 1;
+    }
+    let csv_p = "cspark_ops_test.csv";
+    discard io_file_write_new(csv_p, wr);
+
+    var p = csp_plan_new(bytes_from_str("ops"), PlanBudget { memory_bytes: 512, batch_rows: 16, fanout_bits: 2, chunk_bytes: 4096 }, 5000);
+    let sk = csp_plan_str(p, "k"); let sv = csp_plan_str(p, "v"); let sp = csp_plan_str(p, csv_p);
+    let f0 = vec_len(p.fields);
+    vec_push(p.fields, FieldSpec { name_idx: sk, col_type: ColType::UTF8, nullable: false, scale: 0 });
+    vec_push(p.fields, FieldSpec { name_idx: sv, col_type: ColType::INT64, nullable: false, scale: 0 });
+    vec_push(p.nodes, Node::Scan(ScanNode {
+        source: SourceKind::LocalPath(sp), schema_ver: 1, field_off: f0, field_len: 2,
+        format: DataFormat::CSV, csv: CsvOptions { delimiter: 44, header: false, max_field: 64 },
+    }));
+    // Filter v >= 0 (keeps all 40 rows with 20 distinct keys -> forces out-of-core spill + Grace join fallback)
+    vec_push(p.expr_ops, ExprOp::Col(1)); vec_push(p.expr_ops, ExprOp::Lit(ExprLit::I64(0)));
+    vec_push(p.expr_args, 0); vec_push(p.expr_args, 1);
+    vec_push(p.expr_ops, ExprOp::Call(6, 0, 2));
+    vec_push(p.nodes, Node::Filter(FilterNode { input: 0, pred_root: 2 }));
+    let gk = vec_len(p.int_pool); vec_push(p.int_pool, 0);
+    let ag = vec_len(p.agg_pool); vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::SUM, column: 1 });
+    vec_push(p.nodes, Node::Aggregate(AggNode { input: 1, key_off: gk, key_len: 1, agg_off: ag, agg_len: 1, phase: AggPhase::SINGLE }));
+    vec_push(p.nodes, Node::Join(JoinNode { build: 2, probe: 2, bk_off: gk, bk_len: 1, pk_off: gk, pk_len: 1, join_type: JoinType::INNER }));
+    vec_push(p.nodes, Node::Sink(SinkNode { input: 3, target: SinkTarget::Collect, format: DataFormat::CSV }));
+    p.root = 4;
+    match cspark_run_local(p) {
+        Ok(st) => { t(st.rows_in == 80 && st.rows_out == 20 && st.spill_bytes > 0 && st.skew_fallbacks > 0, 220); },
+        Err(_) => t(false, 221),
+    }
+    discard file_unlink(csv_p);
+
+    // 2. s3_range_reader helpers
+    var rh = bytes_with_cap(32);
+    s3_format_range_header(100, 199, rh);
+    t(bytes_eq_str(rh, "Range: bytes=100-199\r\n"), 222);
+    match s3_parse_content_range(bytes_from_str("bytes 100-199/1000")) {
+        Some(cr) => t(cr.start == 100 && cr.end_incl == 199 && cr.total == 1000, 223),
+        None => t(false, 224),
+    }
+    let chs = s3_split_chunks(250, 100);
+    t(vec_len(chs) == 3 && chs[2].start == 200 && chs[2].end_excl == 250, 225);
+    let rbuf = bytes_from_str("abc\ndef\nghi");
+    let br = s3_align_record_bounds(rbuf, 7, false);
+    t(br.start == 4 && br.end_excl == 8, 226);
+
+    // 3. metrics registry
+    var reg = cspark_metrics_new();
+    cspark_metrics_set_pending(reg, 3);
+    cspark_metrics_set_lag(reg, 4096);
+    cspark_metrics_inc_committed(reg, 2);
+    cspark_metrics_inc_spill(reg, 512);
+    cspark_metrics_inc_fenced(reg, 1);
+    let prom = cspark_metrics_render(reg);
+    t(bd_find(prom, bytes_from_str("caiman_etl_pending_chunks"), 0) >= 0, 227);
+    t(bd_find(prom, bytes_from_str("caiman_etl_fenced_total"), 0) >= 0, 228);
+}
+
+fn _make_2col_plan(csv_p: Str, mem_b: Int, b_rows: Int, fan_b: Int, delim: Int, scale1: Int): CsparkPlan {
+    var p = csp_plan_new(bytes_from_str("reg"), PlanBudget { memory_bytes: mem_b, batch_rows: b_rows, fanout_bits: fan_b, chunk_bytes: 4096 }, 5000);
+    let sk = csp_plan_str(p, "k"); let sv = csp_plan_str(p, "v");
+    let sp = csp_plan_str(p, csv_p);
+    let f0 = vec_len(p.fields);
+    vec_push(p.fields, FieldSpec { name_idx: sk, col_type: ColType::UTF8, nullable: false, scale: 0 });
+    vec_push(p.fields, FieldSpec { name_idx: sv, col_type: if scale1 > 0 { ColType::DECIMAL64 } else { ColType::INT64 }, nullable: false, scale: scale1 });
+    vec_push(p.nodes, Node::Scan(ScanNode {
+        source: SourceKind::LocalPath(sp), schema_ver: 1, field_off: f0, field_len: 2,
+        format: DataFormat::CSV, csv: CsvOptions { delimiter: delim, header: false, max_field: 256 },
+    }));
+    p
+}
+
+fn check_regressions_midbatch_quoted_overflow() with Disk, Clock {
+    // Regression 1: mid-batch hk_grown in csp_agg_stream must not double-count rows 0..r-1
+    var wr1 = io_w_new(4096); var i = 0;
+    while i < 100 {
+        io_w_text(wr1, "g"); io_w_int(wr1, i % 50); io_w_text(wr1, ",10\n");
+        i = i + 1;
+    }
+    let p1_csv = "cspark_reg1.csv"; let p1_out = "cspark_reg1.out";
+    discard io_file_write_new(p1_csv, wr1);
+    var p1 = _make_2col_plan(p1_csv, 2048, 128, 1, 44, 0);
+    let op1 = csp_plan_str(p1, p1_out);
+    vec_push(p1.expr_ops, ExprOp::Col(1)); vec_push(p1.expr_ops, ExprOp::Lit(ExprLit::I64(0)));
+    vec_push(p1.expr_args, 0); vec_push(p1.expr_args, 1);
+    vec_push(p1.expr_ops, ExprOp::Call(6, 0, 2));
+    vec_push(p1.nodes, Node::Filter(FilterNode { input: 0, pred_root: 2 }));
+    let gk1 = vec_len(p1.int_pool); vec_push(p1.int_pool, 0);
+    let ag1 = vec_len(p1.agg_pool);
+    vec_push(p1.agg_pool, AggSpec { agg_fn: AggFn::COUNT, column: 1 });
+    vec_push(p1.agg_pool, AggSpec { agg_fn: AggFn::SUM, column: 1 });
+    vec_push(p1.nodes, Node::Aggregate(AggNode { input: 1, key_off: gk1, key_len: 1, agg_off: ag1, agg_len: 2, phase: AggPhase::SINGLE }));
+    vec_push(p1.nodes, Node::Sink(SinkNode { input: 2, target: SinkTarget::LocalPath(op1), format: DataFormat::CSV }));
+    p1.root = 3;
+    match cspark_run_local(p1) {
+        Ok(st) => {
+            t(st.rows_in == 100 && st.rows_out == 50 && st.spill_bytes > 0, 230);
+            match io_file_read_path(p1_out, 65536) {
+                Ok(ob) => {
+                    t(bd_find(ob, bytes_from_str("g0,2,20\n"), 0) >= 0, 231);
+                    t(bd_find(ob, bytes_from_str("g49,2,20\n"), 0) >= 0, 232);
+                    t(bd_find(ob, bytes_from_str(",4,"), 0) < 0 && bd_find(ob, bytes_from_str(",40\n"), 0) < 0, 233);
+                },
+                Err(_) => t(false, 234),
+            }
+        },
+        Err(_) => t(false, 235),
+    }
+    discard file_unlink(p1_csv); discard file_unlink(p1_out);
+
+    // Regression 2a: csp_agg_csv_range_to_spill with quoted field "a;b";1.5
+    let q_txt = bytes_from_str("plain;4.0\n\"a;b\";1.5\n\"a;b\";2.5\n\"c;d\";1.0\n");
+    let q_len = bytes_len(q_txt);
+    let p2_csv = "cspark_reg2_q.csv"; let p2_cms = "cspark_reg2_q.cms";
+    discard io_file_write_new(p2_csv, q_txt);
+    var p2 = _make_2col_plan(p2_csv, 65536, 64, 1, 59, 1);
+    let gk2 = vec_len(p2.int_pool); vec_push(p2.int_pool, 0);
+    let ag2 = vec_len(p2.agg_pool);
+    vec_push(p2.agg_pool, AggSpec { agg_fn: AggFn::COUNT, column: 1 });
+    vec_push(p2.agg_pool, AggSpec { agg_fn: AggFn::SUM, column: 1 });
+    let an2 = AggNode { input: 0, key_off: gk2, key_len: 1, agg_off: ag2, agg_len: 2, phase: AggPhase::SINGLE };
+    let sn2 = match p2.nodes[0] { Node::Scan(s) => s, _ => ScanNode { source: SourceKind::LocalPath(0), schema_ver: 1, field_off: 0, field_len: 2, format: DataFormat::CSV, csv: CsvOptions { delimiter: 59, header: false, max_field: 64 } } };
+    var rs2: Vec[Int] = [0, q_len, 0, 0, 0];
+    match csp_agg_csv_range_to_spill(p2, an2, sn2, p2_csv, rs2, p2_cms) {
+        Ok(nr) => {
+            t(nr == 4, 240);
+            var cps: Vec[Str] = [p2_cms];
+            match csp_agg_merge_chunk_paths(p2, an2, cps) {
+                Ok(bs) => {
+                    let rb = bd_sub(bs.data, bs.offs[0], bs.lens[0]);
+                    t(cb_rows(rb) == 3, 241);
+                    var found_ab = false; var r = 0;
+                    while r < cb_rows(rb) {
+                        if bd_eq_range(rb, cb_utf8_off(rb, 0, r), bytes_from_str("a;b"), 0, cb_utf8_len(rb, 0, r)) && cb_utf8_len(rb, 0, r) == 3 {
+                            found_ab = true;
+                            t(cb_get_i64(rb, 1, r) == 2 && cb_get_i64(rb, 2, r) == 40, 242);
+                        }
+                        r = r + 1;
+                    }
+                    t(found_ab, 243);
+                },
+                Err(_) => t(false, 244),
+            }
+        },
+        Err(_) => t(false, 245),
+    }
+    discard file_unlink(p2_csv); discard file_unlink(p2_cms);
+
+    // Regression 2b: csp_agg_csv_range_to_spill spilling partial tbl above cap_g=16 (40 keys, 80 rows)
+    var wr2b = io_w_new(2048); var k2 = 0;
+    while k2 < 80 { io_w_text(wr2b, "u"); io_w_int(wr2b, k2 % 40); io_w_text(wr2b, ";1.5\n"); k2 = k2 + 1; }
+    let r2b_len = bytes_len(wr2b); let p2b_csv = "cspark_reg2b.csv"; let p2b_cms = "cspark_reg2b.cms";
+    discard io_file_write_new(p2b_csv, wr2b);
+    var p2b = _make_2col_plan(p2b_csv, 2048, 64, 1, 59, 1);
+    let gk2b = vec_len(p2b.int_pool); vec_push(p2b.int_pool, 0);
+    let ag2b = vec_len(p2b.agg_pool); vec_push(p2b.agg_pool, AggSpec { agg_fn: AggFn::SUM, column: 1 });
+    let an2b = AggNode { input: 0, key_off: gk2b, key_len: 1, agg_off: ag2b, agg_len: 1, phase: AggPhase::SINGLE };
+    let sn2b = match p2b.nodes[0] { Node::Scan(s) => s, _ => sn2 };
+    var rs2b: Vec[Int] = [0, r2b_len, 0, 0, 0];
+    match csp_agg_csv_range_to_spill(p2b, an2b, sn2b, p2b_csv, rs2b, p2b_cms) {
+        Ok(nr) => {
+            t(nr == 80 && rs2b[3] > 0, 246);
+            var cpsb: Vec[Str] = [p2b_cms];
+            match csp_agg_merge_chunk_paths(p2b, an2b, cpsb) {
+                Ok(bsb) => {
+                    let rbb = bd_sub(bsb.data, bsb.offs[0], bsb.lens[0]);
+                    t(cb_rows(rbb) == 40 && cb_get_i64(rbb, 1, 0) == 30, 247);
+                },
+                Err(_) => t(false, 248),
+            }
+        },
+        Err(_) => t(false, 249),
+    }
+    discard file_unlink(p2b_csv); discard file_unlink(p2b_cms);
+
+    // Regression 4: CSV batch UTF8 overflow mid-row at col > 0 must flush 0..row-1 and keep all cols 0..nc-1 intact
+    var wr4 = io_w_new(512);
+    io_w_text(wr4, "1,k1,"); var j = 0; while j < 80 { io_w_byte(wr4, 97); j = j + 1; } io_w_byte(wr4, 10);
+    io_w_text(wr4, "2,k2,"); j = 0; while j < 80 { io_w_byte(wr4, 98); j = j + 1; } io_w_byte(wr4, 10);
+    let p4_csv = "cspark_reg4.csv"; let p4_out = "cspark_reg4.out";
+    discard io_file_write_new(p4_csv, wr4);
+    var p4 = csp_plan_new(bytes_from_str("ovf"), PlanBudget { memory_bytes: 65536, batch_rows: 2, fanout_bits: 1, chunk_bytes: 4096 }, 5000);
+    let sid4 = csp_plan_str(p4, "id"); let stag4 = csp_plan_str(p4, "tag"); let snote4 = csp_plan_str(p4, "note");
+    let si4 = csp_plan_str(p4, p4_csv); let oi4 = csp_plan_str(p4, p4_out);
+    let f4 = vec_len(p4.fields);
+    vec_push(p4.fields, FieldSpec { name_idx: sid4, col_type: ColType::INT64, nullable: false, scale: 0 });
+    vec_push(p4.fields, FieldSpec { name_idx: stag4, col_type: ColType::UTF8, nullable: false, scale: 0 });
+    vec_push(p4.fields, FieldSpec { name_idx: snote4, col_type: ColType::UTF8, nullable: false, scale: 0 });
+    vec_push(p4.nodes, Node::Scan(ScanNode {
+        source: SourceKind::LocalPath(si4), schema_ver: 1, field_off: f4, field_len: 3,
+        format: DataFormat::CSV, csv: CsvOptions { delimiter: 44, header: false, max_field: 256 },
+    }));
+    vec_push(p4.nodes, Node::Sink(SinkNode { input: 0, target: SinkTarget::LocalPath(oi4), format: DataFormat::CSV }));
+    p4.root = 1;
+    match cspark_run_local(p4) {
+        Ok(st) => {
+            t(st.rows_in == 2 && st.rows_out == 2, 250);
+            match io_file_read_path(p4_out, 4096) {
+                Ok(ob) => {
+                    t(bd_find(ob, bytes_from_str("1,k1,aaaa"), 0) >= 0, 251);
+                    t(bd_find(ob, bytes_from_str("2,k2,bbbb"), 0) >= 0, 252);
+                },
+                Err(_) => t(false, 253),
+            }
+        },
+        Err(_) => t(false, 254),
+    }
+    discard file_unlink(p4_csv); discard file_unlink(p4_out);
+}
+
+pub fn main() with Disk, Clock {
+    check_column_batch();
+    check_spill_and_repartition();
+    check_ops_and_helpers();
+    check_regressions_midbatch_quoted_overflow();
+    print("done");
+}

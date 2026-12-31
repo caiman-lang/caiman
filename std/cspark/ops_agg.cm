@@ -1,0 +1,498 @@
+// std/cspark/ops_agg.cm: Out-of-core HashAggregate, partial-state spill, and partition merge operators.
+import std.data;
+import std.io;
+import std.csv;
+import std.text;
+import plan_proto;
+import column_batch;
+import shuffle_spill;
+
+/// Packed stream of serialized CMCB0001 batches.
+unique type CspBatchMeta { offs: Vec[Int], lens: Vec[Int] }
+
+/// Packed batch buffer with per-batch byte offsets and lengths.
+unique type CspBatchStream { data: Bytes, offs: Vec[Int], lens: Vec[Int] }
+
+/// Columnar aggregate accumulators shared across fast-path, streaming CSV, and spill merge.
+unique type CspAggAcc {
+    cnts: Vec[Int], sums_i: Vec[Int], mins_i: Vec[Int], maxs_i: Vec[Int],
+    sums_f: Vec[Float], mins_f: Vec[Float], maxs_f: Vec[Float], src_is_f: Vec[Bool],
+    key_off: Int, key_len: Int, agg_off: Int, agg_len: Int, n_aggs: Int,
+}
+
+/// Partitioned spill run metadata for out-of-core hash aggregation.
+unique type CspAggSpillCtx {
+    node_id: Int, cap_g: Int, part_sc: Schema,
+    paths: Vec[Str], parts: Vec[Int], run_ctr: Int, base: Str,
+}
+
+/// Packs and appends a non-empty column batch into a CspBatchStream.
+pub fn csp_bs_push(out_data: var Bytes, meta: var CspBatchMeta, batch: borrow Bytes) {
+    if cb_rows(batch) > 0 {
+        var packed = bytes_with_cap(bytes_len(batch));
+        discard cb_pack(batch, packed);
+        let off = bytes_len(out_data); let n = bytes_len(packed);
+        bytes_push_copy(out_data, packed, 0, n);
+        vec_push(meta.offs, off); vec_push(meta.lens, n);
+    }
+}
+
+/// Parses a fixed-scale decimal or integer field into scaled Int units.
+pub fn csp_parse_decimal(field: borrow Bytes, scale: Int): Option[Int] {
+    if scale <= 0 { return csv_int(field); }
+    let lo = text_trim_lo(field, 0, bytes_len(field)); let hi = text_trim_hi(field, lo, bytes_len(field));
+    if lo < 0 || lo >= hi { return None; }
+    var i = lo; var neg = false; let c0 = widen(bytes_get(field, i));
+    if c0 == 45 { neg = true; i = i + 1; } else if c0 == 43 { i = i + 1; }
+    if i >= hi { return None; }
+    var val = 0; var frac = 0; var seen_dot = false; var digits = 0;
+    while i < hi {
+        let c = widen(bytes_get(field, i));
+        if c == 46 && !seen_dot { seen_dot = true; }
+        else if c >= 48 && c <= 57 {
+            digits = digits + 1;
+            if !seen_dot { val = val * 10 + (c - 48); } else if frac < scale { val = val * 10 + (c - 48); frac = frac + 1; }
+        } else { return None; }
+        i = i + 1;
+    }
+    if digits == 0 { return None; }
+    while frac < scale { val = val * 10; frac = frac + 1; }
+    Some(if neg { 0 - val } else { val })
+}
+
+/// Parses and writes a CSV field slice into column `col`, row `row` of `batch`.
+pub fn csp_set_csv_field(batch: var Bytes, col: Int, row: Int, field: borrow Bytes, f_type: ColType, scale: Int): Bool {
+    if bytes_len(field) == 0 { cb_set_null(batch, col, row, true); return true; }
+    cb_set_null(batch, col, row, false);
+    match f_type {
+        ColType::UTF8 => cb_push_utf8(batch, col, row, field, 0, bytes_len(field)),
+        ColType::INT64 => match csv_int(field) { Some(v) => { cb_set_i64(batch, col, row, v); true }, None => { cb_set_null(batch, col, row, true); true } },
+        ColType::DECIMAL64 => match csp_parse_decimal(field, scale) { Some(v) => { cb_set_i64(batch, col, row, v); true }, None => { cb_set_null(batch, col, row, true); true } },
+        ColType::FLOAT64 => match csv_float(field) { Some(v) => { cb_set_f64(batch, col, row, v); true }, None => { cb_set_null(batch, col, row, true); true } },
+        ColType::BOOL => { cb_set_bool(batch, col, row, bytes_eq_str(field, "true") || bytes_eq_str(field, "1")); true },
+        ColType::DATE32 => match csv_date(field) { Some(v) => { cb_set_date32(batch, col, row, v); true }, None => { cb_set_null(batch, col, row, true); true } },
+        ColType::TIMESTAMP_MS => match csv_ts(field) { Some(v) => { cb_set_i64(batch, col, row, v); true }, None => { cb_set_null(batch, col, row, true); true } },
+    }
+}
+
+/// Encodes group-by key columns for row `row` into canonical slice bytes `dst`.
+pub fn csp_encode_key_row(b: borrow Bytes, row: Int, pool: borrow Vec[Int], off: Int, len: Int, dst: var Bytes) {
+    bytes_clear(dst); var i = 0;
+    while i < len {
+        let col = pool[off + i]; let tag = cb_col_type(b, col);
+        if cb_is_null(b, col, row) { bytes_push_be(dst, 1, 0); }
+        else {
+            bytes_push_be(dst, 1, 1);
+            if tag == 3 { let uo = cb_utf8_off(b, col, row); let ul = cb_utf8_len(b, col, row); bytes_push_be(dst, 4, ul); if ul > 0 { bytes_push_copy(dst, b, uo, ul); } }
+            else if tag == 4 { bytes_push_be(dst, 4, cb_get_date32(b, col, row)); }
+            else if tag == 2 { bytes_push_be(dst, 1, if cb_get_bool(b, col, row) { 1 } else { 0 }); }
+            else { bytes_push_be(dst, 8, cb_get_i64(b, col, row)); }
+        }
+        i = i + 1;
+    }
+}
+
+fn _agg_update_row(p: borrow CsparkPlan, b: borrow Bytes, r: Int, acc: var CspAggAcc, tbl: var Bytes, kbuf: var Bytes): Bool {
+    csp_encode_key_row(b, r, p.int_pool, acc.key_off, acc.key_len, kbuf);
+    let idx = hk_upsert_slice(tbl, kbuf, 0, bytes_len(kbuf), 1);
+    if idx < 0 { return false; }
+    if idx * acc.n_aggs >= vec_len(acc.cnts) {
+        var a = 0;
+        while a < acc.n_aggs {
+            vec_push(acc.cnts, 0); vec_push(acc.sums_i, 0); vec_push(acc.mins_i, 0); vec_push(acc.maxs_i, 0);
+            vec_push(acc.sums_f, 0.0); vec_push(acc.mins_f, 0.0); vec_push(acc.maxs_f, 0.0); a = a + 1;
+        }
+    }
+    var a = 0;
+    while a < acc.n_aggs {
+        let ag = p.agg_pool[acc.agg_off + a]; let slot = idx * acc.n_aggs + a;
+        if !cb_is_null(b, ag.column, r) {
+            let tag = cb_col_type(b, ag.column); let old_c = acc.cnts[slot]; acc.cnts[slot] = old_c + 1;
+            if tag == 7 {
+                let fv = cb_get_f64(b, ag.column, r); acc.sums_f[slot] = acc.sums_f[slot] + fv;
+                if old_c == 0 || fv < acc.mins_f[slot] { acc.mins_f[slot] = fv; }
+                if old_c == 0 || fv > acc.maxs_f[slot] { acc.maxs_f[slot] = fv; }
+            } else {
+                let iv = if tag == 4 { cb_get_date32(b, ag.column, r) } else { cb_get_i64(b, ag.column, r) };
+                acc.sums_i[slot] = acc.sums_i[slot] + iv;
+                if old_c == 0 || iv < acc.mins_i[slot] { acc.mins_i[slot] = iv; }
+                if old_c == 0 || iv > acc.maxs_i[slot] { acc.maxs_i[slot] = iv; }
+            }
+        }
+        a = a + 1;
+    }
+    true
+}
+
+fn _agg_write_key(kb: borrow Bytes, ob: var Bytes, dr: Int, key_len: Int, out_sc: borrow Schema) {
+    var kpos = 0; var k = 0;
+    while k < key_len {
+        let pres = widen(bytes_get(kb, kpos)); kpos = kpos + 1;
+        cb_set_null(ob, k, dr, pres == 0);
+        if pres != 0 {
+            match out_sc.types[k] {
+                ColType::UTF8 => { let ul = bytes_get_be(kb, kpos, 4); kpos = kpos + 4; discard cb_push_utf8(ob, k, dr, kb, kpos, ul); kpos = kpos + ul; },
+                ColType::DATE32 => { cb_set_date32(ob, k, dr, widen(bytes_get_i32(kb, kpos))); kpos = kpos + 4; },
+                ColType::BOOL => { cb_set_bool(ob, k, dr, widen(bytes_get(kb, kpos)) != 0); kpos = kpos + 1; },
+                _ => { cb_set_i64(ob, k, dr, widen(bytes_get_i64(kb, kpos))); kpos = kpos + 8; },
+            }
+        }
+        k = k + 1;
+    }
+}
+
+fn _agg_write_vals_u(p: borrow CsparkPlan, acc: borrow CspAggAcc, e: Int, ob: var Bytes, dr: Int, u_of_agg: borrow Vec[Int]) {
+    var a = 0; let use_map = vec_len(u_of_agg) == acc.agg_len;
+    while a < acc.agg_len {
+        let ag = p.agg_pool[acc.agg_off + a]; let u = if use_map { u_of_agg[a] } else { a };
+        let slot = e * acc.n_aggs + u; let ocol = acc.key_len + a; cb_set_null(ob, ocol, dr, false); let is_f = acc.src_is_f[a];
+        match ag.agg_fn {
+            AggFn::COUNT => cb_set_i64(ob, ocol, dr, acc.cnts[slot]),
+            AggFn::SUM => if is_f { cb_set_f64(ob, ocol, dr, acc.sums_f[slot]); } else { cb_set_i64(ob, ocol, dr, acc.sums_i[slot]); },
+            AggFn::MIN => if is_f { cb_set_f64(ob, ocol, dr, acc.mins_f[slot]); } else { cb_set_i64(ob, ocol, dr, acc.mins_i[slot]); },
+            AggFn::MAX => if is_f { cb_set_f64(ob, ocol, dr, acc.maxs_f[slot]); } else { cb_set_i64(ob, ocol, dr, acc.maxs_i[slot]); },
+            AggFn::MEAN => {
+                let c = acc.cnts[slot];
+                cb_set_f64(ob, ocol, dr, if c == 0 { 0.0 } else if is_f { acc.sums_f[slot] / float(c) } else { float(acc.sums_i[slot]) / float(c) });
+            },
+        }
+        a = a + 1;
+    }
+}
+
+/// Emits accumulated aggregate groups into a packed CspBatchStream.
+pub fn csp_agg_emit_all(p: borrow CsparkPlan, out_sc: borrow Schema, acc: borrow CspAggAcc, tbl: borrow Bytes): CspBatchStream {
+    var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] };
+    let ng = hk_len(tbl); var empty_map: Vec[Int] = [];
+    if ng > 0 {
+        var ob = cb_new(out_sc, p.budget.batch_rows); var dr = 0; var e = 0;
+        while e < ng {
+            _agg_write_key(hk_key_at(tbl, e), ob, dr, acc.key_len, out_sc);
+            _agg_write_vals_u(p, acc, e, ob, dr, empty_map);
+            dr = dr + 1;
+            if dr >= p.budget.batch_rows { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); cb_clear(ob); dr = 0; }
+            e = e + 1;
+        }
+        if dr > 0 { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); }
+    }
+    let CspBatchMeta { offs, lens } = meta; CspBatchStream { data: out_data, offs: offs, lens: lens }
+}
+
+/// Emits accumulated single-UTF8-key groups directly from raw keys in `tbl`.
+pub fn csp_agg_emit_fast_utf8(p: borrow CsparkPlan, out_sc: borrow Schema, acc: borrow CspAggAcc, tbl: borrow Bytes, u_of_agg: borrow Vec[Int]): CspBatchStream {
+    var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] };
+    let ng = hk_len(tbl);
+    if ng > 0 {
+        var ob = cb_new(out_sc, p.budget.batch_rows); var dr = 0; var e = 0;
+        while e < ng {
+            let kb = hk_key_at(tbl, e); cb_set_null(ob, 0, dr, false); discard cb_push_utf8(ob, 0, dr, kb, 0, bytes_len(kb));
+            _agg_write_vals_u(p, acc, e, ob, dr, u_of_agg);
+            dr = dr + 1;
+            if dr >= p.budget.batch_rows { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); cb_clear(ob); dr = 0; }
+            e = e + 1;
+        }
+        if dr > 0 { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); }
+    }
+    let CspBatchMeta { offs, lens } = meta; CspBatchStream { data: out_data, offs: offs, lens: lens }
+}
+
+fn _agg_flush_spill(p: borrow CsparkPlan, inp: borrow CspBatchStream, key_col: Int, in_sc: borrow Schema, spill_paths: var Vec[Str], spill_parts: var Vec[Int]): Result[PlanError, Int] with Disk {
+    let bits = p.budget.fanout_bits; let npart = 1 << bits; var sbytes = 0; var i = 0;
+    while i < vec_len(inp.offs) {
+        let b = bd_sub(inp.data, inp.offs[i], inp.lens[i]);
+        let pset = spill_repartition_batch(b, key_col, bits, 0, in_sc);
+        var part = 0;
+        while part < npart {
+            if pset.lens[part] > 0 {
+                let pb = bd_sub(pset.buf, pset.offs[part], pset.lens[part]);
+                let rp = spill_run_path("cspark_agg_spill", SpillRunId { stage: 0, chunk: 0, epoch: 0, level: 0, part: part, run_idx: i });
+                sbytes = sbytes + spill_write_run(rp, pb, 0, part, i, 0)?;
+                vec_push(spill_paths, rp); vec_push(spill_parts, part);
+            }
+            part = part + 1;
+        }
+        i = i + 1;
+    }
+    Ok(sbytes)
+}
+
+/// Computes output schema for an Aggregate node.
+pub fn csp_agg_out_schema(p: borrow CsparkPlan, an: AggNode, in_sc: borrow Schema, src_f: var Vec[Bool]): Schema {
+    var ag_sc = csp_schema_new(1); var k = 0;
+    while k < an.key_len { let idx = p.int_pool[an.key_off + k]; csp_schema_add(ag_sc, in_sc.names[idx], in_sc.types[idx], in_sc.nullables[idx], in_sc.scales[idx]); k = k + 1; }
+    var a = 0;
+    while a < an.agg_len {
+        let ag = p.agg_pool[an.agg_off + a]; let ct = in_sc.types[ag.column]; vec_push(src_f, match ct { ColType::FLOAT64 => true, _ => false });
+        let rct = match ag.agg_fn { AggFn::COUNT => ColType::INT64, AggFn::MEAN => ColType::FLOAT64, _ => ct };
+        csp_schema_add(ag_sc, in_sc.names[ag.column], rct, false, in_sc.scales[ag.column]); a = a + 1;
+    }
+    ag_sc
+}
+
+/// Computes partial spill run schema `(keys, cnt, sum, min, max...)` for an Aggregate node.
+pub fn csp_agg_spill_schema(in_sc: borrow Schema, p: borrow CsparkPlan, an: AggNode): Schema {
+    var sc = csp_schema_new(1); var k = 0;
+    while k < an.key_len { let idx = p.int_pool[an.key_off + k]; csp_schema_add(sc, in_sc.names[idx], in_sc.types[idx], in_sc.nullables[idx], in_sc.scales[idx]); k = k + 1; }
+    var a = 0;
+    while a < an.agg_len {
+        let ag = p.agg_pool[an.agg_off + a]; let is_f = match in_sc.types[ag.column] { ColType::FLOAT64 => true, _ => false };
+        let vt = if is_f { ColType::FLOAT64 } else { ColType::INT64 };
+        csp_schema_add(sc, "c", ColType::INT64, false, 0); csp_schema_add(sc, "s", vt, false, 0);
+        csp_schema_add(sc, "n", vt, false, 0); csp_schema_add(sc, "x", vt, false, 0); a = a + 1;
+    }
+    sc
+}
+
+fn _agg_write_spill_batch(p: borrow CsparkPlan, acc: borrow CspAggAcc, tbl: borrow Bytes, scx: borrow CspAggSpillCtx, raw_key: Bool, u_of_agg: borrow Vec[Int]): Bytes {
+    let ng = hk_len(tbl); var ob = cb_new(scx.part_sc, ng); let use_map = raw_key && vec_len(u_of_agg) == acc.agg_len; var e = 0;
+    while e < ng {
+        let kb = hk_key_at(tbl, e);
+        if raw_key { cb_set_null(ob, 0, e, false); discard cb_push_utf8(ob, 0, e, kb, 0, bytes_len(kb)); }
+        else { _agg_write_key(kb, ob, e, acc.key_len, scx.part_sc); }
+        var a = 0;
+        while a < acc.agg_len {
+            let u = if use_map { u_of_agg[a] } else { a }; let slot = e * acc.n_aggs + u; let c0 = acc.key_len + a * 4;
+            cb_set_i64(ob, c0, e, acc.cnts[slot]);
+            if acc.src_is_f[a] { cb_set_f64(ob, c0 + 1, e, acc.sums_f[slot]); cb_set_f64(ob, c0 + 2, e, acc.mins_f[slot]); cb_set_f64(ob, c0 + 3, e, acc.maxs_f[slot]); }
+            else { cb_set_i64(ob, c0 + 1, e, acc.sums_i[slot]); cb_set_i64(ob, c0 + 2, e, acc.mins_i[slot]); cb_set_i64(ob, c0 + 3, e, acc.maxs_i[slot]); }
+            a = a + 1;
+        }
+        e = e + 1;
+    }
+    cb_set_rows(ob, ng); ob
+}
+
+/// Flushes accumulated partial aggregate state in `tbl` into partitioned spill files.
+pub fn csp_agg_flush_spill_tbl(p: borrow CsparkPlan, acc: borrow CspAggAcc, tbl: borrow Bytes, scx: var CspAggSpillCtx, raw_key: Bool, u_of_agg: borrow Vec[Int]): Result[PlanError, Int] with Disk {
+    let ng = hk_len(tbl); if ng <= 0 { return Ok(0); }
+    let ob = _agg_write_spill_batch(p, acc, tbl, scx, raw_key, u_of_agg);
+    let bits = p.budget.fanout_bits; let npart = 1 << bits; let pset = spill_repartition_batch(ob, 0, bits, 0, scx.part_sc);
+    var sbytes = 0; var part = 0; let ridx = scx.run_ctr; scx.run_ctr = ridx + 1;
+    while part < npart {
+        if pset.lens[part] > 0 {
+            let pb = bd_sub(pset.buf, pset.offs[part], pset.lens[part]);
+            let bdir = if bytes_len(bytes_from_str(scx.base)) > 0 { scx.base } else { "cspark_agg_spill" };
+            let rp = spill_run_path(bdir, SpillRunId { stage: scx.node_id, chunk: 0, epoch: 0, level: 0, part: part, run_idx: ridx });
+            sbytes = sbytes + spill_write_run(rp, pb, 0, part, ridx, 0)?;
+            vec_push(scx.paths, rp); vec_push(scx.parts, part);
+        }
+        part = part + 1;
+    }
+    Ok(sbytes)
+}
+
+fn _agg_merge_slot(rb: borrow Bytes, r: Int, idx: Int, a: Int, acc: var CspAggAcc) {
+    let c0 = acc.key_len + a * 4; let slot = idx * acc.n_aggs + a; let rc = cb_get_i64(rb, c0, r);
+    if rc > 0 {
+        let old_c = acc.cnts[slot]; acc.cnts[slot] = old_c + rc;
+        if acc.src_is_f[a] {
+            let rs = cb_get_f64(rb, c0 + 1, r); let rmn = cb_get_f64(rb, c0 + 2, r); let rmx = cb_get_f64(rb, c0 + 3, r);
+            acc.sums_f[slot] = acc.sums_f[slot] + rs;
+            if old_c == 0 || rmn < acc.mins_f[slot] { acc.mins_f[slot] = rmn; }
+            if old_c == 0 || rmx > acc.maxs_f[slot] { acc.maxs_f[slot] = rmx; }
+        } else {
+            let rs = cb_get_i64(rb, c0 + 1, r); let rmn = cb_get_i64(rb, c0 + 2, r); let rmx = cb_get_i64(rb, c0 + 3, r);
+            acc.sums_i[slot] = acc.sums_i[slot] + rs;
+            if old_c == 0 || rmn < acc.mins_i[slot] { acc.mins_i[slot] = rmn; }
+            if old_c == 0 || rmx > acc.maxs_i[slot] { acc.maxs_i[slot] = rmx; }
+        }
+    }
+}
+
+fn _agg_merge_partial_row(rb: borrow Bytes, r: Int, acc: var CspAggAcc, tbl: var Bytes, kbuf: var Bytes): Bool {
+    bytes_clear(kbuf); var k = 0;
+    while k < acc.key_len {
+        let tag = cb_col_type(rb, k);
+        if cb_is_null(rb, k, r) { bytes_push_be(kbuf, 1, 0); } else {
+            bytes_push_be(kbuf, 1, 1);
+            if tag == 3 { let uo = cb_utf8_off(rb, k, r); let ul = cb_utf8_len(rb, k, r); bytes_push_be(kbuf, 4, ul); if ul > 0 { bytes_push_copy(kbuf, rb, uo, ul); } }
+            else if tag == 4 { bytes_push_be(kbuf, 4, cb_get_date32(rb, k, r)); }
+            else if tag == 2 { bytes_push_be(kbuf, 1, if cb_get_bool(rb, k, r) { 1 } else { 0 }); }
+            else { bytes_push_be(kbuf, 8, cb_get_i64(rb, k, r)); }
+        }
+        k = k + 1;
+    }
+    let idx = hk_upsert_slice(tbl, kbuf, 0, bytes_len(kbuf), 1);
+    if idx < 0 { return false; }
+    if idx * acc.n_aggs >= vec_len(acc.cnts) {
+        var a = 0; while a < acc.n_aggs { vec_push(acc.cnts, 0); vec_push(acc.sums_i, 0); vec_push(acc.mins_i, 0); vec_push(acc.maxs_i, 0); vec_push(acc.sums_f, 0.0); vec_push(acc.mins_f, 0.0); vec_push(acc.maxs_f, 0.0); a = a + 1; }
+    }
+    var a = 0; while a < acc.n_aggs { _agg_merge_slot(rb, r, idx, a, acc); a = a + 1; }
+    true
+}
+
+/// Resets accumulator vectors and clears the open-addressed hash table.
+pub fn csp_agg_reset_acc(acc: var CspAggAcc, tbl: var Bytes) {
+    hk_clear(tbl); vec_clear(acc.cnts); vec_clear(acc.sums_i); vec_clear(acc.mins_i); vec_clear(acc.maxs_i);
+    vec_clear(acc.sums_f); vec_clear(acc.mins_f); vec_clear(acc.maxs_f);
+}
+
+/// Feeds one decoded ColumnBatch into `acc`/`tbl`, spilling partitioned runs into `scx` when capacity reaches 75%.
+pub fn csp_agg_feed_batch_stream(p: borrow CsparkPlan, batch: borrow Bytes, acc: var CspAggAcc, tbl: var Bytes, kbuf: var Bytes, scx: var CspAggSpillCtx): Result[PlanError, Int] with Disk {
+    let rows = cb_rows(batch); var r = 0; var sb = 0; var empty_map: Vec[Int] = [];
+    while r < rows {
+        if hk_len(tbl) >= (scx.cap_g * 3) / 4 || !_agg_update_row(p, batch, r, acc, tbl, kbuf) {
+            sb = sb + csp_agg_flush_spill_tbl(p, acc, tbl, scx, false, empty_map)?;
+            csp_agg_reset_acc(acc, tbl);
+            discard _agg_update_row(p, batch, r, acc, tbl, kbuf);
+        }
+        r = r + 1;
+    }
+    Ok(sb)
+}
+
+fn _agg_merge_one_part(acc: var CspAggAcc, kbuf: var Bytes, scx: borrow CspAggSpillCtx, part: Int, rb: var Bytes, mtbl: var Bytes): Result[PlanError, Int] with Disk {
+    csp_agg_reset_acc(acc, mtbl); var sp = 0;
+    while sp < vec_len(scx.paths) {
+        if scx.parts[sp] == part {
+            discard spill_read_run(scx.paths[sp], 0, rb)?;
+            let rows = cb_rows(rb); var r = 0;
+            while r < rows {
+                if !_agg_merge_partial_row(rb, r, acc, mtbl, kbuf) { return Ok(0); }
+                r = r + 1;
+            }
+        }
+        sp = sp + 1;
+    }
+    Ok(1)
+}
+
+/// Merges partitioned spill runs into final aggregate batches and unlinks spill files.
+pub fn csp_agg_merge_spilled(p: borrow CsparkPlan, ag_sc: borrow Schema, acc: var CspAggAcc, kbuf: var Bytes, scx: borrow CspAggSpillCtx): Result[PlanError, CspBatchStream] with Disk {
+    let npart = 1 << p.budget.fanout_bits; var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] };
+    var rb = bytes_with_cap(65536); var mtbl = hk_new(scx.cap_g, 0); var part = 0;
+    while part < npart {
+        while _agg_merge_one_part(acc, kbuf, scx, part, rb, mtbl)? == 0 && hk_capacity(mtbl) < 1048576 {
+            mtbl = hk_grown(mtbl, hk_next_cap(mtbl, 1048576));
+        }
+        var sp = 0;
+        while sp < vec_len(scx.paths) {
+            if scx.parts[sp] == part { discard file_unlink(scx.paths[sp]); }
+            sp = sp + 1;
+        }
+        let sub = csp_agg_emit_all(p, ag_sc, acc, mtbl);
+        var j = 0; while j < vec_len(sub.offs) { csp_bs_push(out_data, meta, bd_sub(sub.data, sub.offs[j], sub.lens[j])); j = j + 1; }
+        part = part + 1;
+    }
+    let CspBatchMeta { offs, lens } = meta; Ok(CspBatchStream { data: out_data, offs: offs, lens: lens })
+}
+
+fn _agg_comb_need_rows(scx: borrow CspAggSpillCtx, pdata: borrow Bytes, pmeta: borrow CspBatchMeta, tot_rows: Int): Int {
+    let nc = csp_schema_len(scx.part_sc); var u_cols: Vec[Int] = []; var u_sums: Vec[Int] = [];
+    var k = 0; while k < nc { match scx.part_sc.types[k] { ColType::UTF8 => { vec_push(u_cols, k); vec_push(u_sums, 0); }, _ => {} } k = k + 1; }
+    var bi = 0;
+    while bi < vec_len(pmeta.offs) {
+        let b = bd_sub(pdata, pmeta.offs[bi], pmeta.lens[bi]); let nr = cb_rows(b); var u = 0;
+        while u < vec_len(u_cols) {
+            let oo = cb_offsets_off(b, u_cols[u]);
+            if oo > 0 && nr > 0 { u_sums[u] = u_sums[u] + bytes_get_be(b, oo + nr * 4, 4); }
+            u = u + 1;
+        }
+        bi = bi + 1;
+    }
+    var max_ub = tot_rows * 64; var u = 0;
+    while u < vec_len(u_sums) { if u_sums[u] > max_ub { max_ub = u_sums[u]; } u = u + 1; }
+    let nr_for_u = (max_ub / 64) + 2;
+    if nr_for_u > tot_rows { nr_for_u } else { tot_rows }
+}
+
+/// Merges partitioned spill runs in `scx` into one partial-aggregate CMSNAP01 file `out_path` and unlinks temp runs.
+pub fn csp_agg_merge_spill_to_chunk(p: borrow CsparkPlan, scx: borrow CspAggSpillCtx, acc: var CspAggAcc, kbuf: var Bytes, out_path: Str): Result[PlanError, Int] with Disk {
+    let npart = 1 << p.budget.fanout_bits; var pdata = bytes_with_cap(4096); var pmeta = CspBatchMeta { offs: [], lens: [] };
+    var rb = bytes_with_cap(65536); var mtbl = hk_new(scx.cap_g, 0); var empty_map: Vec[Int] = [];
+    var tot_rows = 0; var part = 0;
+    while part < npart {
+        while _agg_merge_one_part(acc, kbuf, scx, part, rb, mtbl)? == 0 && hk_capacity(mtbl) < 1048576 {
+            mtbl = hk_grown(mtbl, hk_next_cap(mtbl, 1048576));
+        }
+        var sp = 0; while sp < vec_len(scx.paths) { if scx.parts[sp] == part { discard file_unlink(scx.paths[sp]); } sp = sp + 1; }
+        if hk_len(mtbl) > 0 {
+            let pob = _agg_write_spill_batch(p, acc, mtbl, scx, false, empty_map);
+            tot_rows = tot_rows + hk_len(mtbl); csp_bs_push(pdata, pmeta, pob);
+        }
+        part = part + 1;
+    }
+    if tot_rows == 0 { var eb = cb_new(scx.part_sc, 1); cb_set_rows(eb, 0); return spill_write_run(out_path, eb, 0, 0, 0, 0); }
+    if vec_len(pmeta.offs) == 1 { return spill_write_run(out_path, bd_sub(pdata, pmeta.offs[0], pmeta.lens[0]), 0, 0, 0, 0); }
+    var comb = cb_new(scx.part_sc, _agg_comb_need_rows(scx, pdata, pmeta, tot_rows)); var dr = 0; var bi = 0;
+    while bi < vec_len(pmeta.offs) {
+        let b = bd_sub(pdata, pmeta.offs[bi], pmeta.lens[bi]); let nr = cb_rows(b); var r = 0;
+        while r < nr { spill_copy_row(b, r, comb, dr); dr = dr + 1; r = r + 1; }
+        bi = bi + 1;
+    }
+    cb_set_rows(comb, dr);
+    spill_write_run(out_path, comb, 0, 0, 0, 0)
+}
+
+fn _agg_update_batch_keep(p: borrow CsparkPlan, rb: borrow Bytes, acc: var CspAggAcc, tbl: var Bytes, kbuf: var Bytes, rbox: var Vec[Int]): Bool {
+    let rows = cb_rows(rb); var r = rbox[0];
+    while r < rows {
+        if !_agg_update_row(p, rb, r, acc, tbl, kbuf) { rbox[0] = r; return false; }
+        r = r + 1;
+    }
+    rbox[0] = r; true
+}
+
+/// Evaluates an Aggregate node over an upstream CspBatchStream with optional hash-partition spill.
+pub fn csp_agg_stream(p: borrow CsparkPlan, an: AggNode, in_sc: borrow Schema, inp: borrow CspBatchStream, rows_spill: var Vec[Int]): Result[PlanError, CspBatchStream] with Disk {
+    var src_f: Vec[Bool] = []; let ag_sc = csp_agg_out_schema(p, an, in_sc, src_f);
+    var cap_g = p.budget.memory_bytes / 128; if cap_g < 16 { cap_g = 16; } if cap_g > 65536 { cap_g = 65536; }
+    var tbl = hk_new(cap_g, 0); var kbuf = bytes_with_cap(128);
+    var acc = CspAggAcc { cnts: [], sums_i: [], mins_i: [], maxs_i: [], sums_f: [], mins_f: [], maxs_f: [], src_is_f: src_f, key_off: an.key_off, key_len: an.key_len, agg_off: an.agg_off, agg_len: an.agg_len, n_aggs: an.agg_len };
+    var spilled = false; var i = 0;
+    while i < vec_len(inp.offs) {
+        let b = bd_sub(inp.data, inp.offs[i], inp.lens[i]); let rows = cb_rows(b); var r = 0;
+        while r < rows {
+            if hk_len(tbl) >= (cap_g * 3) / 4 || !_agg_update_row(p, b, r, acc, tbl, kbuf) { spilled = true; break; }
+            r = r + 1;
+        }
+        if spilled { break; }
+        i = i + 1;
+    }
+    if !spilled { return Ok(csp_agg_emit_all(p, ag_sc, acc, tbl)); }
+    var spill_paths: Vec[Str] = []; var spill_parts: Vec[Int] = [];
+    let kcol = if an.key_len > 0 { p.int_pool[an.key_off] } else { 0 };
+    rows_spill[1] = rows_spill[1] + _agg_flush_spill(p, inp, kcol, in_sc, spill_paths, spill_parts)?;
+    let npart = 1 << p.budget.fanout_bits; var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] };
+    var rb = bytes_with_cap(65536); var part = 0;
+    while part < npart {
+        csp_agg_reset_acc(acc, tbl);
+        var sp = 0;
+        while sp < vec_len(spill_paths) {
+            if spill_parts[sp] == part {
+                discard spill_read_run(spill_paths[sp], 0, rb)?; discard file_unlink(spill_paths[sp]);
+                var rbox: Vec[Int] = [0];
+                while !_agg_update_batch_keep(p, rb, acc, tbl, kbuf, rbox) && hk_capacity(tbl) < 1048576 {
+                    tbl = hk_grown(tbl, hk_next_cap(tbl, 1048576));
+                }
+            }
+            sp = sp + 1;
+        }
+        let sub = csp_agg_emit_all(p, ag_sc, acc, tbl);
+        var j = 0; while j < vec_len(sub.offs) { csp_bs_push(out_data, meta, bd_sub(sub.data, sub.offs[j], sub.lens[j])); j = j + 1; }
+        part = part + 1;
+    }
+    let CspBatchMeta { offs, lens } = meta; Ok(CspBatchStream { data: out_data, offs: offs, lens: lens })
+}
+
+/// Writes one partial-aggregate spill file for a worker chunk and returns its written byte count.
+pub fn csp_agg_write_chunk_spill(p: borrow CsparkPlan, acc: borrow CspAggAcc, tbl: borrow Bytes, scx: borrow CspAggSpillCtx, u_of_agg: borrow Vec[Int], out_path: Str): Result[PlanError, Int] with Disk {
+    let ob = if hk_len(tbl) == 0 { var b = cb_new(scx.part_sc, 1); cb_set_rows(b, 0); b } else { _agg_write_spill_batch(p, acc, tbl, scx, vec_len(u_of_agg) > 0, u_of_agg) };
+    spill_write_run(out_path, ob, 0, 0, 0, 0)
+}
+
+/// Merges partial-aggregate CMSNAP01 chunk files into one final CspBatchStream.
+pub fn csp_agg_merge_chunk_paths(p: borrow CsparkPlan, an: AggNode, paths: borrow Vec[Str]): Result[PlanError, CspBatchStream] with Disk {
+    let in_sc = csp_plan_node_schema(p, an.input); var src_f: Vec[Bool] = []; let ag_sc = csp_agg_out_schema(p, an, in_sc, src_f);
+    var acc = CspAggAcc { cnts: [], sums_i: [], mins_i: [], maxs_i: [], sums_f: [], mins_f: [], maxs_f: [], src_is_f: src_f, key_off: an.key_off, key_len: an.key_len, agg_off: an.agg_off, agg_len: an.agg_len, n_aggs: an.agg_len };
+    var mtbl = hk_new(1024, 0); var kbuf = bytes_with_cap(128); var rb = bytes_with_cap(65536); var sp = 0;
+    while sp < vec_len(paths) {
+        discard spill_read_run(paths[sp], 0, rb)?; let rows = cb_rows(rb); var r = 0;
+        while r < rows {
+            if !_agg_merge_partial_row(rb, r, acc, mtbl, kbuf) { mtbl = hk_grown(mtbl, hk_next_cap(mtbl, 1048576)); discard _agg_merge_partial_row(rb, r, acc, mtbl, kbuf); }
+            r = r + 1;
+        }
+        sp = sp + 1;
+    }
+    Ok(csp_agg_emit_all(p, ag_sc, acc, mtbl))
+}

@@ -1,0 +1,314 @@
+// Access control witnesses (std.acl), classified credentials (std.classified),
+// observability (std.obs), and ADMIN_COMMANDS static dispatch for the X3 core.
+import std.acl;
+import std.classified;
+import std.obs;
+import std.data;
+import types;
+
+struct ClientCred {
+    tenant_key: Int,
+    token: Classified[Str],
+}
+
+pub fn make_cred(tenant_key: Int, raw_token: Str): ClientCred {
+    ClientCred { tenant_key: tenant_key, token: classify(raw_token) }
+}
+
+pub fn cred_matches(a: borrow ClientCred, b: borrow ClientCred): Bool {
+    let ta = a.token;
+    let tb = b.token;
+    cls_same_str(ta, tb)
+}
+
+// Formats a safe JSON log line with masked credential suffix (raw token never leaves Classified).
+pub fn format_cred_log(cred: borrow ClientCred, out: var Bytes, ts_ms: Int): Bool {
+    let tok = cred.token;
+    obs_log_begin(out, 20, ts_ms, "auth_check");
+    let ok1 = obs_f_int(out, "tenant", cred.tenant_key);
+    let ok2 = obs_f_str(out, "masked_token", cls_mask_last(tok, 4));
+    let ok3 = obs_log_end(out);
+    ok1 && ok2 && ok3
+}
+
+// Audited emergency reveal: records RevealEntry on a Block-policy audit channel before unwrapping.
+pub fn audit_reveal_token(
+    cred: borrow ClientCred,
+    audit_ch: Channel[RevealEntry],
+    principal_id: Int,
+    reason: Int
+): Result[SvcErr, Int] with Suspend {
+    let tok = cred.token;
+    match cls_reveal_str(tok, audit_ch, principal_id, 1, cred.tenant_key, reason) {
+        Ok(raw) => Ok(len(raw)),
+        Err(_) => Err(SvcErr::Forbidden),
+    }
+}
+
+fn role_mask_of(r: RoleId): Int {
+    match acl_role_add(0, r) {
+        Ok(m) => m,
+        Err(_) => 0,
+    }
+}
+
+// Builds the flattened RBAC policy with role inheritance:
+//   Ingestor -> Ingest
+//   Operator -> ReadStats, ProposePolicy (+ inherits Ingestor)
+//   Reviewer -> ReadStats, ApprovePolicy
+//   Admin    -> ActivatePolicy, AuditReveal (+ inherits Operator)
+pub fn build_gateway_policy(): Bytes {
+    var base = acl_policy_new();
+    discard acl_allow(base, RoleId::Ingestor, PermId::Ingest);
+    discard acl_allow(base, RoleId::Operator, PermId::ReadStats);
+    discard acl_allow(base, RoleId::Operator, PermId::ProposePolicy);
+    discard acl_allow(base, RoleId::Reviewer, PermId::ReadStats);
+    discard acl_allow(base, RoleId::Reviewer, PermId::ApprovePolicy);
+    discard acl_allow(base, RoleId::Admin, PermId::ActivatePolicy);
+    discard acl_allow(base, RoleId::Admin, PermId::AuditReveal);
+
+    var hier = acl_hier_new();
+    discard acl_inherit(hier, RoleId::Operator, RoleId::Ingestor);
+    discard acl_inherit(hier, RoleId::Admin, RoleId::Operator);
+
+    match acl_policy_flatten(base, hier) {
+        Ok(eff) => eff,
+        Err(_) => base,
+    }
+}
+
+// Builds a subject-to-Principal table (sole constructor of opaque Principal outside std).
+pub fn build_subject_table(): Bytes {
+    var tab = acl_tab_new();
+    discard acl_tab_add(tab, bytes_from_str("svc-ingestor-1"), 101, role_mask_of(RoleId::Ingestor));
+    discard acl_tab_add(tab, bytes_from_str("svc-operator-1"), 102, role_mask_of(RoleId::Operator));
+    discard acl_tab_add(tab, bytes_from_str("svc-reviewer-1"), 103, role_mask_of(RoleId::Reviewer));
+    discard acl_tab_add(tab, bytes_from_str("svc-admin-1"), 104, role_mask_of(RoleId::Admin));
+    tab
+}
+
+pub fn lookup_principal(tab: borrow Bytes, subject: Str): Option[Principal] {
+    acl_tab_find(tab, bytes_from_str(subject))
+}
+
+fn denied_to_svc_err(e: Denied): SvcErr {
+    match e {
+        Denied::NoSuchRole => SvcErr::Forbidden,
+        Denied::NoPermission => SvcErr::Forbidden,
+        Denied::BadPolicy => SvcErr::Unauthorized,
+        Denied::SameDuty => SvcErr::SameDuty,
+        Denied::BadPrincipal => SvcErr::Unauthorized,
+        _ => SvcErr::Forbidden,
+    }
+}
+
+// Authorizes ingestion and returns an unforgeable Granted witness.
+pub fn authorize_ingest(policy: borrow Bytes, who: borrow Principal): Result[SvcErr, Granted] {
+    match acl_authorize(policy, who, PermId::Ingest) {
+        Ok(g) => {
+            if !acl_check(policy, who, g, PermId::Ingest.bit()) {
+                return Err(SvcErr::Forbidden);
+            }
+            Ok(g)
+        },
+        Err(e) => Err(denied_to_svc_err(e)),
+    }
+}
+
+// Two-person separation-of-duties policy rotation:
+// 1. Author holds ProposePolicy; Approver holds ApprovePolicy and author.id != approver.id.
+// 2. Appends author, approve, and act records to `sod_log` and runs `acl_sod_check`.
+// 3. Returns updated PolicySnap committed to current policy digest.
+pub fn rotate_policy_two_person(
+    policy: borrow Bytes,
+    author: borrow Principal,
+    approver: borrow Principal,
+    next_snap: PolicySnap,
+    sod_log: var Bytes,
+    base_seq: Int
+): Result[SvcErr, PolicySnap] {
+    match acl_authorize(policy, author, PermId::ProposePolicy) {
+        Ok(_) => {},
+        Err(e) => { return Err(denied_to_svc_err(e)); },
+    }
+    match acl_approve(policy, next_snap.version, author, approver, PermId::ApprovePolicy) {
+        Ok(app) => {
+            acl_rec_push(sod_log, base_seq, 1, app.author, app.subject, PermId::ProposePolicy.bit());
+            acl_rec_push(sod_log, base_seq + 1, 2, app.approver, app.subject, app.perm);
+            acl_rec_push(sod_log, base_seq + 2, 3, app.approver, app.subject, PermId::ActivatePolicy.bit());
+            if acl_sod_check(sod_log) != -1 {
+                return Err(SvcErr::SameDuty);
+            }
+            Ok(PolicySnap {
+                version: next_snap.version,
+                digest: app.policy,
+                rate_limit: next_snap.rate_limit,
+                quota_cap: next_snap.quota_cap,
+                velocity_n: next_snap.velocity_n,
+                outlier_min_amt: next_snap.outlier_min_amt,
+            })
+        },
+        Err(e) => Err(denied_to_svc_err(e)),
+    }
+}
+
+fn cmd_check_digest(snap: borrow PolicySnap, who: borrow Principal, g: borrow Granted, policy: borrow Bytes): Result[SvcErr, Int] {
+    if !acl_check(policy, who, g, PermId::ReadStats.bit()) {
+        return Err(SvcErr::Forbidden);
+    }
+    if snap.digest != acl_policy_digest(policy) {
+        return Err(SvcErr::Unauthorized);
+    }
+    Ok(snap.version)
+}
+
+fn cmd_check_quota(snap: borrow PolicySnap, who: borrow Principal, g: borrow Granted, policy: borrow Bytes): Result[SvcErr, Int] {
+    if !acl_check(policy, who, g, PermId::ReadStats.bit()) {
+        return Err(SvcErr::Forbidden);
+    }
+    Ok(snap.quota_cap)
+}
+
+fn cmd_check_rate_limit(snap: borrow PolicySnap, who: borrow Principal, g: borrow Granted, policy: borrow Bytes): Result[SvcErr, Int] {
+    if !acl_check(policy, who, g, PermId::ReadStats.bit()) {
+        return Err(SvcErr::Forbidden);
+    }
+    Ok(snap.rate_limit)
+}
+
+registry ADMIN_COMMANDS: Registry[Int, fn(borrow PolicySnap, borrow Principal, borrow Granted, borrow Bytes): Result[SvcErr, Int]] {
+    1 => cmd_check_digest,
+    2 => cmd_check_quota,
+    3 => cmd_check_rate_limit,
+};
+
+pub fn run_admin_command(
+    op: Int,
+    snap: borrow PolicySnap,
+    who: borrow Principal,
+    g: borrow Granted,
+    policy: borrow Bytes
+): Result[SvcErr, Int] {
+    match ADMIN_COMMANDS.call(op, snap, who, g, policy) {
+        Some(res) => res,
+        None => Err(SvcErr::Forbidden),
+    }
+}
+
+fn run_acl_checks(
+    policy: var Bytes,
+    ingestor: Principal,
+    operator: Principal,
+    reviewer: Principal,
+    admin: Principal
+): Bool {
+    // Admin inherits Operator -> inherits Ingestor
+    let g_adm = match authorize_ingest(policy, admin) {
+        Ok(g) => g,
+        Err(_) => { return false; },
+    };
+    if acl_granted_perm(g_adm) != 0 { return false; }
+
+    // Reviewer lacks Ingest
+    if !(authorize_ingest(policy, reviewer) is Err(SvcErr::Forbidden)) { return false; }
+
+    // Two-person rotation: operator proposes, reviewer approves -> succeeds
+    var sod = bytes_with_cap(256);
+    let cand = PolicySnap { version: 2, digest: 0, rate_limit: 8, quota_cap: 20000, velocity_n: 6, outlier_min_amt: 25000 };
+    match rotate_policy_two_person(policy, operator, reviewer, cand, sod, 1) {
+        Ok(s) => {
+            if s.version != 2 || s.digest != acl_policy_digest(policy) { return false; }
+            match acl_authorize(policy, reviewer, PermId::ReadStats) {
+                Ok(rg) => {
+                    if !(run_admin_command(1, s, reviewer, rg, policy) is Ok(2)) { return false; }
+                    if !(run_admin_command(2, s, reviewer, rg, policy) is Ok(20000)) { return false; }
+                    if !(run_admin_command(9, s, reviewer, rg, policy) is Err(SvcErr::Forbidden)) { return false; }
+                },
+                Err(_) => { return false; },
+            }
+        },
+        Err(_) => { return false; },
+    }
+
+    // Dual-role principal (Operator | Reviewer) trying to approve their own proposal -> SameDuty!
+    let dual_roles = role_mask_of(RoleId::Operator) + role_mask_of(RoleId::Reviewer);
+    var dual_tab = acl_tab_new();
+    discard acl_tab_add(dual_tab, bytes_from_str("svc-dual-1"), 105, dual_roles);
+    match lookup_principal(dual_tab, "svc-dual-1") {
+        Some(dual) => {
+            if !(rotate_policy_two_person(policy, dual, dual, cand, sod, 10) is Err(SvcErr::SameDuty)) { return false; }
+        },
+        None => { return false; },
+    }
+    if !(rotate_policy_two_person(policy, ingestor, reviewer, cand, sod, 10) is Err(SvcErr::Forbidden)) { return false; }
+
+    // Policy mutation invalidates stale Granted witness via acl_check
+    discard acl_deny(policy, RoleId::Admin, PermId::Ingest);
+    discard acl_deny(policy, RoleId::Operator, PermId::Ingest);
+    discard acl_deny(policy, RoleId::Ingestor, PermId::Ingest);
+    !acl_check(policy, admin, g_adm, PermId::Ingest.bit())
+}
+
+test "ACL inheritance, revocation check, two-person approval, and SoD log verification" {
+    var policy = build_gateway_policy();
+    let tab = build_subject_table();
+    match lookup_principal(tab, "svc-ingestor-1") {
+        Some(ingestor) => {
+            match lookup_principal(tab, "svc-operator-1") {
+                Some(operator) => {
+                    match lookup_principal(tab, "svc-reviewer-1") {
+                        Some(reviewer) => {
+                            match lookup_principal(tab, "svc-admin-1") {
+                                Some(admin) => {
+                                    check run_acl_checks(policy, ingestor, operator, reviewer, admin);
+                                },
+                                None => { check false; },
+                            }
+                        },
+                        None => { check false; },
+                    }
+                },
+                None => { check false; },
+            }
+        },
+        None => { check false; },
+    }
+}
+
+fn bytes_has_sub(hay: borrow Bytes, needle: Str): Bool {
+    let nb = bytes_from_str(needle);
+    let hl = bytes_len(hay);
+    let nl = bytes_len(nb);
+    if nl == 0 { return true; }
+    var i = 0;
+    while i + nl <= hl {
+        if bytes_eq(hay, i, nb, 0, nl) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+test "Classified[Str] masks secrets in obs logs and audits reveals over Block channel" {
+    let c1 = make_cred(501, "tok_live_9876543210");
+    let c2 = make_cred(501, "tok_live_9876543210");
+    let c3 = make_cred(502, "tok_live_0000000000");
+    check cred_matches(c1, c2);
+    check !cred_matches(c1, c3);
+
+    var log_line = bytes_with_cap(256);
+    check format_cred_log(c1, log_line, 1700000);
+    check bytes_has_sub(log_line, "****3210");
+    check !bytes_has_sub(log_line, "987654");
+
+    let audit_ch: Channel[RevealEntry] = channel(2, Block);
+    match audit_reveal_token(c1, audit_ch.clone(), 104, 1) {
+        Ok(n) => { check n == 19; },
+        Err(_) => { check false; },
+    }
+    let entry = recv(audit_ch);
+    check entry.principal == 104;
+    check entry.object == 501;
+    check entry.reason == 1;
+}

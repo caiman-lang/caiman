@@ -1,0 +1,221 @@
+// expect: ok
+// B-2392: SwissTable v2 layout (tag == 2), 8B CTRL wrap mirror, backward-shift deletion, hk_find/upsert/clear, hash_partition.
+import std.data;
+
+fn t(c: Bool, id: Int) {
+    if !c {
+        print("FAIL", id);
+    }
+}
+
+fn check_swisstable_v2(m: borrow Bytes, want_kw: Int, id: Int) {
+    let n = bytes_get_be(m, 0, 8);
+    let s = bytes_get_be(m, 8, 8);
+    let cap = bytes_get_be(m, 16, 8);
+    let kw = bytes_get_be(m, 24, 8);
+    let tag = bytes_get_be(m, 40, 8);
+    t(tag == 2, id * 100 + 1);
+    t(kw == want_kw, id * 100 + 2);
+    t(s >= 8 && s >= 2 * cap && (s & (s - 1)) == 0, id * 100 + 3);
+    t(n >= 0 && n <= cap, id * 100 + 4);
+    // 8-byte wrap mirror invariant: ctrl[S + i] == ctrl[i] for i in 0..8
+    var i = 0;
+    while i < 8 {
+        t(widen(bytes_get(m, 48 + s + i)) == widen(bytes_get(m, 48 + i)), id * 100 + 10 + i);
+        i = i + 1;
+    }
+    // Control bytes never hold 0x7F (reserved tombstone) and live count matches n
+    var live = 0;
+    var sl = 0;
+    while sl < s {
+        let c = widen(bytes_get(m, 48 + sl));
+        let idx = bytes_get_be(m, 56 + s + 4 * sl, 4);
+        t(c != 127, id * 100 + 20);
+        if c == 0 {
+            t(idx == 0, id * 100 + 21);
+        } else {
+            t((c & 128) == 128, id * 100 + 22);
+            t(idx >= 1 && idx <= n, id * 100 + 23);
+            live = live + 1;
+        }
+        sl = sl + 1;
+    }
+    t(live == n, id * 100 + 24);
+}
+
+pub fn main() {
+    // 1. hash_partition(h, bits, level)
+    let hp_h: Int = -1;
+    t(hash_partition(hp_h, 6, 0) == 63, 1);
+    t(hash_partition(hp_h, 4, 3) == 15, 2);
+    t(hash_partition(0, 6, 0) == 0, 3);
+    t(hash_partition(hp_h, 0, 0) == -1, 4);
+    t(hash_partition(hp_h, 7, 0) == -1, 5);
+    t(hash_partition(hp_h, 6, -1) == -1, 6);
+    t(hash_partition(hp_h, 6, 4) == -1, 7);
+    let h_part = str_hash64("Hamburg");
+    t(hash_partition(h_part, 6, 0) >= 0 && hash_partition(h_part, 6, 0) < 64, 8);
+    t(hash_partition(h_part, 6, 1) >= 0 && hash_partition(h_part, 6, 1) < 64, 9);
+    t(hash_partition(h_part, 6, 2) >= 0 && hash_partition(h_part, 6, 2) < 64, 10);
+    t(hash_partition(h_part, 6, 3) >= 0 && hash_partition(h_part, 6, 3) < 64, 11);
+
+    // 2. mi_ SwissTable v2 + mirror invariant + backward-shift + clear
+    var mi = mi_new(8);
+    check_swisstable_v2(mi, 8, 1);
+    var k = 0;
+    while k < 8 {
+        t(mi_put(mi, k * 100 - 300, k * 11), 20 + k);
+        check_swisstable_v2(mi, 8, 2 + k);
+        k = k + 1;
+    }
+    t(!mi_put(mi, 9999, 1), 30);
+    t(mi_remove(mi, -300) && mi_remove(mi, 0) && mi_remove(mi, 400), 31);
+    check_swisstable_v2(mi, 8, 10);
+    t(mi_len(mi) == 5 && !mi_has(mi, 0) && opt_or(mi_get(mi, 200), -1) == 55, 32);
+    mi_clear(mi);
+    check_swisstable_v2(mi, 8, 11);
+    t(mi_len(mi) == 0 && !mi_has(mi, 200), 33);
+
+    // 3. Fixed-width hk_ (kw = 4): hk_upsert_slice, hk_find_slice, bad ranges, width mismatch, hk_clear
+    var hf = hk_new(4, 4);
+    check_swisstable_v2(hf, 4, 12);
+    let src = bytes_from_str("abcdwxyzabcd1234");
+    t(hk_upsert_slice(hf, src, 0, 4, 10) == 0, 40);
+    t(hk_upsert_slice(hf, src, 4, 4, 20) == 1, 41);
+    // Duplicate key returns existing index and leaves existing value untouched
+    t(hk_upsert_slice(hf, src, 8, 4, 999) == 0, 42);
+    t(hk_value_at(hf, 0) == 10 && hk_value_at(hf, 1) == 20, 43);
+    hk_set_at(hf, 0, 77);
+    t(hk_value_at(hf, 0) == 77, 44);
+    t(hk_find_slice(hf, src, 8, 4) == 0, 45);
+    t(hk_find_slice(hf, src, 12, 4) == -1, 46);
+    // Bad ranges & width mismatch return -1 (never trap)
+    t(hk_find_slice(hf, src, -1, 4) == -1, 47);
+    t(hk_find_slice(hf, src, 0, -1) == -1, 48);
+    t(hk_find_slice(hf, src, 14, 4) == -1, 49);
+    t(hk_find_slice(hf, src, 0, 3) == -1, 50);
+    t(hk_upsert_slice(hf, src, -1, 4, 1) == -1, 51);
+    t(hk_upsert_slice(hf, src, 0, 3, 1) == -1, 52);
+    t(hk_find_int(hf, 1) == -1 && hk_upsert_int(hf, 1, 2) == -1, 53);
+    check_swisstable_v2(hf, 4, 13);
+    t(hk_upsert_slice(hf, src, 12, 4, 30) == 2, 54);
+    let src2 = bytes_from_str("qwer");
+    let src3 = bytes_from_str("tyui");
+    t(hk_upsert_slice(hf, src2, 0, 4, 40) == 3, 55);
+    t(hk_upsert_slice(hf, src3, 0, 4, 50) == -1, 56);
+    check_swisstable_v2(hf, 4, 14);
+    hk_clear(hf);
+    check_swisstable_v2(hf, 4, 15);
+    t(hk_len(hf) == 0 && hk_find_slice(hf, src, 0, 4) == -1, 57);
+    t(hk_upsert_slice(hf, src, 0, 4, 111) == 0 && hk_value_at(hf, 0) == 111, 58);
+
+    // 4. Fixed-width Int hk_ (kw = 8): hk_upsert_int, hk_find_int, shared with hk_put/hk_get/hk_find_slice
+    var hi = hk_new(8, 8);
+    check_swisstable_v2(hi, 8, 16);
+    t(hk_upsert_int(hi, 42, 100) == 0, 60);
+    t(hk_upsert_int(hi, -7, 200) == 1, 61);
+    t(hk_upsert_int(hi, 42, 999) == 0, 62);
+    t(hk_value_at(hi, 0) == 100, 63);
+    t(hk_find_int(hi, 42) == 0 && hk_find_int(hi, -7) == 1 && hk_find_int(hi, 99) == -1, 64);
+    // Generic hk_get/hk_put shares the exact same hash and slot with hk_find_int
+    let k42: Int = 42;
+    let k55: Int = 55;
+    t(opt_or(hk_get(hi, k42), -1) == 100, 65);
+    t(hk_put(hi, k55, 550) && hk_find_int(hi, 55) == 2 && hk_value_at(hi, 2) == 550, 66);
+    var be42 = bytes_new(8);
+    bytes_put_be(be42, 0, 8, 42);
+    t(hk_find_slice(hi, be42, 0, 8) == 0, 67);
+    check_swisstable_v2(hi, 8, 17);
+
+    // 5. Variable-width hk_ (kw = 0): slice + int + resize + remove + clear
+    var hv = hk_new(4, 0);
+    check_swisstable_v2(hv, 0, 18);
+    let s1 = bytes_from_str("Hamburg;12.5");
+    t(hk_upsert_slice(hv, s1, 0, 7, 1) == 0, 70);
+    t(hk_upsert_slice(hv, s1, 0, 0, 2) == 1, 71);
+    t(hk_upsert_int(hv, 42, 3) == 2, 72);
+    t(hk_find_slice(hv, s1, 0, 7) == 0 && hk_find_slice(hv, s1, 0, 0) == 1 && hk_find_int(hv, 42) == 2, 73);
+    t(hk_find_slice(hv, bytes_from_str("Hamburg"), 0, 7) == 0, 74);
+    let hv_grown = hk_grown(hv, 8);
+    check_swisstable_v2(hv_grown, 0, 19);
+    t(hk_find_slice(hv_grown, bytes_from_str("Hamburg"), 0, 7) == 0, 75);
+    t(hk_find_int(hv_grown, 42) == 2 && hk_value_at(hv_grown, 2) == 3, 76);
+    t(hk_remove(hv, bytes_from_str("Hamburg")), 77);
+    check_swisstable_v2(hv, 0, 20);
+    t(hk_find_slice(hv, s1, 0, 7) == -1 && hk_find_int(hv, 42) == 0, 78);
+    let len_before_clear = bytes_len(hv);
+    hk_clear(hv);
+    check_swisstable_v2(hv, 0, 21);
+    t(hk_len(hv) == 0 && bytes_len(hv) < len_before_clear, 79);
+
+    // 6. Churn stress against linear model (insert, overwrite, remove, wraparound)
+    var cm = mi_new(32);
+    var keys = vi_new(32);
+    var vals = vi_new(32);
+    var step = 0;
+    var rng = 1234567;
+    while step < 400 {
+        rng = wrapping_add(wrapping_mul(rng, 1103515245), 12345);
+        let key = (rng >> 16) & 63;
+        let val = step + 1000;
+        let pos = vi_index_of(keys, key);
+        if (step & 3) == 0 {
+            let ok = mi_remove(cm, key);
+            match pos {
+                Some(idx) => {
+                    t(ok, 1000 + step);
+                    let last = vi_len(keys) - 1;
+                    if idx != last {
+                        let lk = vi_get(keys, last);
+                        let lv = vi_get(vals, last);
+                        discard vi_set(keys, idx, lk);
+                        discard vi_set(vals, idx, lv);
+                    }
+                    discard vi_pop(keys);
+                    discard vi_pop(vals);
+                }
+                None => t(!ok, 1000 + step),
+            }
+        } else {
+            let full = vi_len(keys) >= 32;
+            let ok = mi_put(cm, key, val);
+            match pos {
+                Some(idx) => {
+                    t(ok, 2000 + step);
+                    discard vi_set(vals, idx, val);
+                }
+                None => {
+                    if full {
+                        t(!ok, 2000 + step);
+                    } else {
+                        t(ok, 2000 + step);
+                        discard vi_push(keys, key);
+                        discard vi_push(vals, val);
+                    }
+                }
+            }
+        }
+        t(mi_len(cm) == vi_len(keys), 3000 + step);
+        var j = 0;
+        while j < vi_len(keys) {
+            t(mi_key_at(cm, j) == vi_get(keys, j), 4000 + step);
+            t(mi_value_at(cm, j) == vi_get(vals, j), 5000 + step);
+            t(opt_or(mi_get(cm, vi_get(keys, j)), -1) == vi_get(vals, j), 6000 + step);
+            j = j + 1;
+        }
+        step = step + 1;
+    }
+    check_swisstable_v2(cm, 8, 22);
+
+    print("done");
+}
+
+test "hk_find_slice and hk_upsert_int zero alloc" {
+    var hf = hk_new(4, 8);
+    let idx = hk_upsert_int(hf, 7, 99);
+    check idx == 0;
+    check hk_find_int(hf, 7) == 0;
+    check hk_value_at(hf, 0) == 99;
+    hk_clear(hf);
+    check hk_find_int(hf, 7) == -1;
+}

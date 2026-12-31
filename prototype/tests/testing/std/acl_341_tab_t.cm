@@ -1,0 +1,202 @@
+// Lane 341 (C4, first part): the subject table maps an authenticated subject (for example a certificate subject) to a
+// principal (id and roles). 1,024 entries at most, a subject of 1 to 255 bytes, no duplicates, a linear scan.
+import std.data;
+import std.acl;
+
+// A subject of n bytes whose content depends on k: "subject-<k>" padded with 'x' to n bytes (n at least 12 here).
+fn subj(k: Int, n: Int): Bytes {
+    var b = bytes_new(0);
+    bytes_push_be(b, 1, 115);
+    bytes_push_be(b, 1, 45);
+    bytes_push_be(b, 1, 48 + (k / 1000) % 10);
+    bytes_push_be(b, 1, 48 + (k / 100) % 10);
+    bytes_push_be(b, 1, 48 + (k / 10) % 10);
+    bytes_push_be(b, 1, 48 + k % 10);
+    while bytes_len(b) < n {
+        bytes_push_be(b, 1, 120);
+    }
+    b
+}
+
+// Lengths of 6 to 18 bytes, and 255 bytes for every 97th subject, so the entries have different sizes.
+fn sublen(k: Int): Int {
+    if k % 97 == 0 { 255 } else { 6 + (k % 5) * 3 }
+}
+
+fn found_id(o: Option[Principal]): Int {
+    match o {
+        Some(p) => acl_principal_id(p),
+        None => -1,
+    }
+}
+
+fn found_roles(o: Option[Principal]): Int {
+    match o {
+        Some(p) => acl_principal_roles(p),
+        None => -1,
+    }
+}
+
+test "add refuses a duplicate, an empty subject, 256 bytes and the 1,025th entry; accepts 255 bytes and the 1,024th" {
+    var t = acl_tab_new();
+    check acl_tab_count(t) == 0;
+    check acl_tab_add(t, subj(1, 12), 100, 3);
+    check !acl_tab_add(t, subj(1, 12), 101, 3);
+    check !acl_tab_add(t, bytes_new(0), 102, 3);
+    check !acl_tab_add(t, subj(2, 256), 103, 3);
+    check !acl_tab_add(t, subj(2, 300), 103, 3);
+    check acl_tab_add(t, subj(2, 255), 104, 5);
+    check acl_tab_add(t, subj(3, 6), 105, 0);
+    // bad ids and roles
+    check !acl_tab_add(t, subj(4, 12), -1, 3);
+    check !acl_tab_add(t, subj(4, 12), 106, -1);
+    check !acl_tab_add(t, subj(4, 12), 106, 4611686018427387904);
+    // the failed adds left no entry
+    check found_id(acl_tab_find(t, subj(4, 12))) == -1;
+    check found_id(acl_tab_find(t, subj(2, 256))) == -1;
+    check found_id(acl_tab_find(t, subj(2, 255))) == 104;
+    // fill to 1,024 entries (3 are in already)
+    var n = 3;
+    var k = 10;
+    while n < 1024 {
+        check acl_tab_add(t, subj(k, 12), 1000 + k, k % 64);
+        n = n + 1;
+        k = k + 1;
+    }
+    check n == 1024;
+    check !acl_tab_add(t, subj(5000, 12), 7, 1);
+    check !acl_tab_add(t, subj(5001, 255), 8, 1);
+    check found_id(acl_tab_find(t, subj(5000, 12))) == -1;
+}
+
+test "find returns each of 1,024 added subjects with its id and roles, and None for 20 absent ones" {
+    var t = acl_tab_new();
+    var added = 0;
+    for k in 0..1024 {
+        let len = sublen(k);
+        if acl_tab_add(t, subj(k, len), 5000 + k, (k * 3) % 1000) { added = added + 1; }
+    }
+    check added == 1024;
+    var hit = 0;
+    var wrong = 0;
+    for k in 0..1024 {
+        let len = sublen(k);
+        let o = acl_tab_find(t, subj(k, len));
+        if found_id(o) == 5000 + k && found_roles(o) == (k * 3) % 1000 { hit = hit + 1; } else { wrong = wrong + 1; }
+    }
+    var none = 0;
+    for k in 0..20 {
+        // the same digits at another length are another subject; so is a number never added
+        if found_id(acl_tab_find(t, subj(k, sublen(k) + 1))) == -1 && found_id(acl_tab_find(t, subj(2000 + k, 12))) == -1 { none = none + 1; }
+    }
+    // an empty subject and a subject of 256 bytes are never found
+    check found_id(acl_tab_find(t, bytes_new(0))) == -1;
+    check found_id(acl_tab_find(t, subj(1, 256))) == -1;
+    print("found", hit, "wrong", wrong, "absent answered None", none);
+    check hit == 1024;
+    check wrong == 0;
+    check none == 20;
+}
+
+test "the digest differs after any add and equals for equal tables" {
+    var t = acl_tab_new();
+    var u = acl_tab_new();
+    check acl_tab_digest(t) == acl_tab_digest(u);
+    var seen = vi_new(70);
+    discard vi_push(seen, acl_tab_digest(t));
+    var changes = 0;
+    for k in 0..64 {
+        let before = acl_tab_digest(t);
+        check acl_tab_add(t, subj(k, 12), k, 1);
+        check acl_tab_add(u, subj(k, 12), k, 1);
+        let after = acl_tab_digest(t);
+        if after != before && !vi_contains(seen, after) { changes = changes + 1; }
+        discard vi_push(seen, after);
+        check after == acl_tab_digest(u);
+    }
+    check changes == 64;
+    // a refused add leaves the digest alone
+    let d = acl_tab_digest(t);
+    check !acl_tab_add(t, subj(1, 12), 9, 9);
+    check acl_tab_digest(t) == d;
+    // the same subjects with other roles give another digest
+    var v = acl_tab_new();
+    for k in 0..64 { discard acl_tab_add(v, subj(k, 12), k, 2); }
+    check acl_tab_digest(v) != d;
+}
+
+test "add refuses duplicate principal IDs with divergent role masks" {
+    var t = acl_tab_new();
+    check acl_tab_add(t, bytes_from_str("CN=alice-admin"), 7, 8);
+    check !acl_tab_add(t, bytes_from_str("CN=alice-ro"), 7, 1);
+    check found_id(acl_tab_find(t, bytes_from_str("CN=alice-ro"))) == -1;
+    // Same id with identical role mask is accepted (alias subject).
+    check acl_tab_add(t, bytes_from_str("CN=alice-alias"), 7, 8);
+    check found_roles(acl_tab_find(t, bytes_from_str("CN=alice-alias"))) == 8;
+}
+
+test "empty and invalid-id tables fail closed without stopping" {
+    var empty = acl_tab_new();
+    check found_id(acl_tab_find(empty, subj(1, 12))) == -1;
+    check acl_tab_epoch(empty) == 1;
+    check !acl_tab_set_roles(empty, 5, 1);
+    var bad = acl_tab_new_id(-1);
+    check acl_tab_count(bad) == -1;
+    check acl_tab_epoch(bad) == 0;
+    check acl_tab_digest(bad) == 0;
+    check !acl_tab_add(bad, subj(1, 12), 5, 1);
+    check !acl_tab_set_roles(bad, 5, 1);
+    check found_id(acl_tab_find(bad, subj(1, 12))) == -1;
+}
+
+test "acl_tab_set_roles updates aliases for id and refuses invalid inputs" {
+    var t = acl_tab_new();
+    check acl_tab_add(t, bytes_from_str("CN=alice-a"), 7, 1);
+    check acl_tab_add(t, bytes_from_str("CN=alice-b"), 7, 1);
+    check !acl_tab_set_roles(t, -1, 4);
+    check !acl_tab_set_roles(t, 7, -1);
+    check !acl_tab_set_roles(t, 7, 4611686018427387904);
+    check !acl_tab_set_roles(t, 999, 4);
+    check acl_tab_epoch(t) == 1;
+    check acl_tab_set_roles(t, 7, 4);
+    check acl_tab_epoch(t) == 2;
+    check found_roles(acl_tab_find(t, bytes_from_str("CN=alice-a"))) == 4;
+    check found_roles(acl_tab_find(t, bytes_from_str("CN=alice-b"))) == 4;
+}
+
+fn check_tab_id(p: borrow Bytes, id: Int): Bool {
+    var t = acl_tab_new_id(id);
+    if !acl_tab_add(t, bytes_from_str("CN=big"), 7, 1) {
+        return false;
+    }
+    match acl_tab_find(t, bytes_from_str("CN=big")) {
+        Some(who) => match acl_authorize_bit_tab(p, t, who, 1) {
+            Ok(g) => acl_check_tab(p, t, who, g, 1),
+            Err(_) => false,
+        },
+        None => false,
+    }
+}
+
+test "B-2293-F1: large tab.id (2146483645, 10^10, i64::MAX) and large epochs never overflow _acl_tab_policy_seal" {
+    var p = acl_policy_new();
+    discard acl_policy_allow(p, 0, 1);
+    check check_tab_id(p, 2146483645);
+    check check_tab_id(p, 10000000000);
+    check check_tab_id(p, 9223372036854775807);
+    var t2 = acl_tab_new_id(9223372036854775807);
+    check acl_tab_add(t2, bytes_from_str("CN=bump"), 7, 1);
+    var i = 0;
+    while i < 2200 {
+        check acl_tab_set_roles(t2, 7, 1);
+        i = i + 1;
+    }
+    check acl_tab_epoch(t2) == 2201;
+    match acl_tab_find(t2, bytes_from_str("CN=bump")) {
+        Some(who2) => match acl_authorize_bit_tab(p, t2, who2, 1) {
+            Ok(g2) => { check acl_check_tab(p, t2, who2, g2, 1); },
+            Err(_) => { check false; },
+        },
+        None => { check false; },
+    }
+}

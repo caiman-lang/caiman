@@ -1,0 +1,179 @@
+// Example (lane 307): sums a file of newline-delimited JSON records with the streaming reader of std/jsonstream.cm.
+// The program writes 3,000 records {"id":N,"name":"uN","tags":[...],"amount":F} to a file, reads the file back in
+// 4,096-byte chunks through a reader with a 4,096-byte window and a 256-byte token limit (multi mode: one top-level value
+// per line), sums `amount` as a Float and `id` as an Int, and counts records and tags. It then writes a second file
+// with one bad byte in a known place and prints the error code and the offset the reader reports. The reader never
+// holds more than its window, whatever the size of the file. Runs in the interpreter and in C.
+// Note: decode[T] does not read JSON (it reads the name=value; stand-in format), so the program fills its sums by hand.
+import std.io;
+import std.jsonstream;
+
+// One record: id n, 0 to 3 tags, an amount in cents that depends on n.
+fn record(w: var Bytes, n: Int) {
+    io_w_text(w, "{\"id\":");
+    io_w_int(w, n);
+    io_w_text(w, ",\"name\":\"u");
+    io_w_int(w, n);
+    io_w_text(w, "\",\"tags\":[");
+    var k = 0;
+    while k < n % 4 {
+        if k > 0 {
+            io_w_text(w, ",");
+        }
+        io_w_text(w, "\"t");
+        io_w_int(w, k);
+        io_w_text(w, "\"");
+        k = k + 1;
+    }
+    io_w_text(w, "],\"amount\":");
+    let cents = (n * 37) % 10000;
+    io_w_int(w, cents / 100);
+    io_w_text(w, ".");
+    io_w_int_zpad(w, cents % 100, 2);
+    io_w_text(w, "}\n");
+}
+
+// Writes `count` records to path, 100 at a time. When bad >= 0, the colon before the amount of record `bad` becomes a
+// semicolon; the answer is the offset of that byte in the file (-1 when no byte was changed).
+fn write_file(path: Str, count: Int, bad: Int): Result[IoErr, Int] with Disk {
+    var planted = -1;
+    var written = 0;
+    var n = 0;
+    var batch = io_w_new(8192);
+    while n < count {
+        if n % 100 == 0 {
+            bytes_clear(batch);
+        }
+        let before = bytes_len(batch);
+        record(batch, n);
+        if n == bad {
+            var p = bytes_len(batch) - 1;
+            while p > before && widen(bytes_get(batch, p)) != 58 {
+                p = p - 1;
+            }
+            bytes_put_be(batch, p, 1, 59);
+            planted = written + (p - before);
+        }
+        written = written + (bytes_len(batch) - before);
+        n = n + 1;
+        if n % 100 == 0 || n == count {
+            if n <= 100 {
+                discard io_file_write_new(path, batch)?;
+            } else {
+                discard io_file_append_path(path, batch)?;
+            }
+        }
+    }
+    Ok(planted)
+}
+
+struct Totals { records: Int, id_sum: Int, tags: Int, amount: Float, err: Int, offset: Int }
+
+// Reads the file in 4,096-byte chunks; err is 0 or the reader's error code, offset the reader's error offset.
+fn sum_open(f: borrow File): Result[IoErr, Totals] with Disk {
+    let size = file_size(f)?;
+    var s = jsr_new(4096, 256, true);
+    var chunk = bytes_with_cap(4096);
+    var fpos = 0;
+    var cpos = 0;
+    var key = 0;
+    var t = Totals { records: 0, id_sum: 0, tags: 0, amount: 0.0, err: 0, offset: 0 };
+    var fin = false;
+    while !fin {
+        let ev = jsr_next(s);
+        if ev == 0 {
+            if cpos < bytes_len(chunk) {
+                cpos = cpos + jsr_feed(s, chunk, cpos, bytes_len(chunk) - cpos);
+            } else if fpos < size {
+                bytes_clear(chunk);
+                let r = file_read_at(f, fpos, chunk, 0, 4096)?;
+                if r == 0 {
+                    return Err(IoErr::Short);
+                }
+                fpos = fpos + r;
+                cpos = 0;
+            } else {
+                jsr_end(s);
+            }
+        } else if ev == 5 {
+            var k = bytes_with_cap(16);
+            discard jsr_str_into(s, k);
+            key = 0;
+            if k == bytes_from_str("id") {
+                key = 1;
+            } else if k == bytes_from_str("tags") {
+                key = 2;
+            } else if k == bytes_from_str("amount") {
+                key = 3;
+            }
+        } else if ev == 6 {
+            if key == 2 {
+                t.tags = t.tags + 1;
+            }
+        } else if ev == 7 {
+            if key == 1 {
+                t.id_sum = t.id_sum + opt_int(jsr_int(s));
+            } else if key == 3 {
+                t.amount = t.amount + opt_float(jsr_float(s));
+            }
+        } else if ev == 12 {
+            t.records = t.records + 1;
+        } else if ev == 11 {
+            fin = true;
+        } else if ev == -1 {
+            t.err = jsr_err(s);
+            t.offset = jsr_offset(s);
+            fin = true;
+        }
+    }
+    Ok(t)
+}
+
+fn sum_file(path: Str): Result[IoErr, Totals] with Disk {
+    match file_open_read(path) {
+        Ok(f) => {
+            let r = sum_open(f);
+            discard f.close();
+            r
+        },
+        Err(_) => Err(IoErr::Failed),
+    }
+}
+
+fn opt_int(o: Option[Int]): Int {
+    match o {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn opt_float(o: Option[Float]): Float {
+    match o {
+        Some(v) => v,
+        None => 0.0,
+    }
+}
+
+fn report(label: Str, r: Result[IoErr, Totals]) {
+    match r {
+        Ok(t) => {
+            print(label, "records", t.records, "id sum", t.id_sum, "tags", t.tags);
+            print(label, "amount sum", t.amount);
+            print(label, "reader error code", t.err, "offset", t.offset);
+        },
+        Err(e) => print(label, "i/o error"),
+    }
+}
+
+pub fn main() with Disk {
+    match write_file("json_stream_sum_good.ndjson", 3000, -1) {
+        Ok(_) => print("good file written"),
+        Err(e) => print("good file not written"),
+    }
+    report("good", sum_file("json_stream_sum_good.ndjson"));
+    match write_file("json_stream_sum_bad.ndjson", 3000, 1500) {
+        Ok(p) => print("bad byte planted at offset", p),
+        Err(e) => print("bad file not written"),
+    }
+    report("bad", sum_file("json_stream_sum_bad.ndjson"));
+}

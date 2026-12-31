@@ -1,0 +1,155 @@
+// std/postgres/fenced.cm: B-2421 Fenced & idempotent PostgreSQL transactions (caiman_fence + caiman_idem).
+import std.data;
+import std.io;
+import std.tls.tls;
+import wire_v3;
+import postgres;
+
+fn _pgf_fail_rollback(c: borrow PgConn, err: PgError, deadline_ms: Int): Result[PgError, Bytes] with Net, Suspend, Clock {
+    discard pg_exec_params(c, "ROLLBACK", pg_params_new(), deadline_ms);
+    Err(err)
+}
+
+fn _pgf_fail_rollback_tls(c: borrow PgConn, tls: borrow TlsSession, err: PgError, deadline_ms: Int): Result[PgError, Bytes] with Foreign[Tls], Net, Suspend, Clock {
+    discard pg_exec_params_tls(c, tls, "ROLLBACK", pg_params_new(), deadline_ms);
+    Err(err)
+}
+
+fn _pgf_fence_params(fence_key: borrow Str, epoch: Int): Result[PgError, Bytes] {
+    var p = pg_params_new();
+    discard pg_params_push_text(p, fence_key)?;
+    discard pg_params_push_int(p, epoch)?;
+    Ok(p)
+}
+
+fn _pgf_idem_key_params(idem_key: borrow Str): Result[PgError, Bytes] {
+    var p = pg_params_new();
+    discard pg_params_push_text(p, idem_key)?;
+    Ok(p)
+}
+
+fn _pgf_idem_put_params(idem_key: borrow Str, res: borrow Bytes): Result[PgError, Bytes] {
+    var p = pg_params_new();
+    discard pg_params_push_text(p, idem_key)?;
+    discard pg_params_push_bytes(p, res)?;
+    Ok(p)
+}
+
+fn _pgf_extract_result(rows: borrow PgRows): Result[PgError, Bytes] {
+    if pg_rows_count(rows) > 0 && pg_rows_cols(rows) > 0 {
+        if pg_rows_is_null(rows, 0, 0)? { return Ok(bytes_new(0)); }
+        let raw = pg_rows_bytes(rows, 0, 0)?;
+        return pg_bytea_decode(raw);
+    }
+    var out = bytes_new(8);
+    bytes_put_be(out, 0, 8, pg_rows_affected(rows));
+    Ok(out)
+}
+
+// allow: too_many_params reason="SPEC 4.1 pg_fenced_tx API: connection, fence key/epoch, idempotency key, SQL, params, deadline"
+pub fn pg_fenced_tx(c: borrow PgConn, fence_key: borrow Str, epoch: Int, idem_key: borrow Str, sql: borrow Str, params: borrow Bytes, deadline_ms: Int): Result[PgError, Bytes] with Net, Suspend, Clock {
+    let fp = _pgf_fence_params(fence_key, epoch)?;
+    let ikp = _pgf_idem_key_params(idem_key)?;
+    discard pg_exec_params(c, "BEGIN", pg_params_new(), deadline_ms)?;
+
+    let fence_sql = "UPDATE caiman_fence SET epoch = $2 WHERE fence_key = $1 AND epoch <= $2";
+    let updated = match pg_exec_params(c, fence_sql, fp, deadline_ms) {
+        Ok(n) => n,
+        Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+    };
+    if updated <= 0 {
+        return _pgf_fail_rollback(c, PgError::Fenced, deadline_ms);
+    }
+
+    let sel_sql = "SELECT result FROM caiman_idem WHERE idem_key = $1";
+    let idem_rows = match pg_query_params(c, sel_sql, ikp, 1, deadline_ms) {
+        Ok(r) => r,
+        Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+    };
+    if pg_rows_count(idem_rows) > 0 {
+        let prev = match pg_rows_bytes(idem_rows, 0, 0) {
+            Ok(raw) => match pg_bytea_decode(raw) { Ok(d) => d, Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); } },
+            Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+        };
+        return match pg_exec_params(c, "COMMIT", pg_params_new(), deadline_ms) {
+            Ok(_) => Ok(prev),
+            Err(e) => _pgf_fail_rollback(c, e, deadline_ms),
+        };
+    }
+
+    let user_rows = match pg_query_params(c, sql, params, PG_DEFAULT_MAX_ROWS, deadline_ms) {
+        Ok(r) => r,
+        Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+    };
+    let tx_res = match _pgf_extract_result(user_rows) {
+        Ok(b) => b,
+        Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+    };
+    let put_p = match _pgf_idem_put_params(idem_key, tx_res) {
+        Ok(p) => p,
+        Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+    };
+    let ins_sql = "INSERT INTO caiman_idem (idem_key, result) VALUES ($1, $2) ON CONFLICT (idem_key) DO NOTHING";
+    match pg_exec_params(c, ins_sql, put_p, deadline_ms) {
+        Ok(_) => {},
+        Err(e) => { return _pgf_fail_rollback(c, e, deadline_ms); },
+    }
+    match pg_exec_params(c, "COMMIT", pg_params_new(), deadline_ms) {
+        Ok(_) => Ok(tx_res),
+        Err(e) => _pgf_fail_rollback(c, e, deadline_ms),
+    }
+}
+
+// allow: too_many_params reason="SPEC 4.1 pg_fenced_tx_tls API: connection, TLS session, fence key/epoch, idempotency key, SQL, params, deadline"
+pub fn pg_fenced_tx_tls(c: borrow PgConn, tls: borrow TlsSession, fence_key: borrow Str, epoch: Int, idem_key: borrow Str, sql: borrow Str, params: borrow Bytes, deadline_ms: Int): Result[PgError, Bytes] with Foreign[Tls], Net, Suspend, Clock {
+    let fp = _pgf_fence_params(fence_key, epoch)?;
+    let ikp = _pgf_idem_key_params(idem_key)?;
+    discard pg_exec_params_tls(c, tls, "BEGIN", pg_params_new(), deadline_ms)?;
+
+    let fence_sql = "UPDATE caiman_fence SET epoch = $2 WHERE fence_key = $1 AND epoch <= $2";
+    let updated = match pg_exec_params_tls(c, tls, fence_sql, fp, deadline_ms) {
+        Ok(n) => n,
+        Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+    };
+    if updated <= 0 {
+        return _pgf_fail_rollback_tls(c, tls, PgError::Fenced, deadline_ms);
+    }
+
+    let sel_sql = "SELECT result FROM caiman_idem WHERE idem_key = $1";
+    let idem_rows = match pg_query_params_tls(c, tls, sel_sql, ikp, 1, deadline_ms) {
+        Ok(r) => r,
+        Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+    };
+    if pg_rows_count(idem_rows) > 0 {
+        let prev = match pg_rows_bytes(idem_rows, 0, 0) {
+            Ok(raw) => match pg_bytea_decode(raw) { Ok(d) => d, Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); } },
+            Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+        };
+        return match pg_exec_params_tls(c, tls, "COMMIT", pg_params_new(), deadline_ms) {
+            Ok(_) => Ok(prev),
+            Err(e) => _pgf_fail_rollback_tls(c, tls, e, deadline_ms),
+        };
+    }
+
+    let user_rows = match pg_query_params_tls(c, tls, sql, params, PG_DEFAULT_MAX_ROWS, deadline_ms) {
+        Ok(r) => r,
+        Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+    };
+    let tx_res = match _pgf_extract_result(user_rows) {
+        Ok(b) => b,
+        Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+    };
+    let put_p = match _pgf_idem_put_params(idem_key, tx_res) {
+        Ok(p) => p,
+        Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+    };
+    let ins_sql = "INSERT INTO caiman_idem (idem_key, result) VALUES ($1, $2) ON CONFLICT (idem_key) DO NOTHING";
+    match pg_exec_params_tls(c, tls, ins_sql, put_p, deadline_ms) {
+        Ok(_) => {},
+        Err(e) => { return _pgf_fail_rollback_tls(c, tls, e, deadline_ms); },
+    }
+    match pg_exec_params_tls(c, tls, "COMMIT", pg_params_new(), deadline_ms) {
+        Ok(_) => Ok(tx_res),
+        Err(e) => _pgf_fail_rollback_tls(c, tls, e, deadline_ms),
+    }
+}

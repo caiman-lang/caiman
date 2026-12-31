@@ -1,0 +1,429 @@
+// std/actor_mesh/transport/mtls.cm: OpenSSL TLS 1.3 mutual-TLS memory-BIO wrapper and std/acl URI SAN authorization.
+import std.data;
+import std.acl;
+import std.tls.tls;
+
+static MESH_MTLS_TLS13_VER: Int = 772;
+static MESH_MTLS_REC_MAX: Int = 16384;
+static MESH_MTLS_ACL_ROLE: Int = 1;
+static MESH_MTLS_ACL_PERM: Int = 1;
+
+enum MeshMtlsError { Io, Timeout, Verify, Unauthorized, Handshake, Protocol, Closed, Truncated, BadConfig }
+impl Error for MeshMtlsError { code: "mesh_mtls", retryable: false, personal: false }
+
+@foreign(lib: MeshMtls, reason: "releases one SSL_CTX ref and frees the handle wrapper", closes: cm_mesh_mtls_ctx_free)
+resource type MeshMtlsCtx closes MeshMtlsError { }
+
+@foreign(lib: MeshMtls, reason: "frees OpenSSL SSL object, both BIO_s_mem BIOs, and releases SSL_CTX ref", closes: cm_mesh_mtls_session_free)
+resource type MeshMtlsSession closes MeshMtlsError { }
+
+unique type MeshAclPolicy { policy: Bytes, tab: SubjectTab, perm_bit: Int, next_id: Int }
+
+@foreign(lib: MeshMtls, reason: "loads CA, cert chain, and private key files into a TLS 1.3 mTLS server SSL_CTX", symbol: "cm_mesh_mtls_ctx_server_files")
+fn _mtls_raw_ctx_srv_files(ca: borrow Str, cert: borrow Str, key: borrow Str): Option[MeshMtlsCtx] with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "loads CA, cert chain, and private key files into a TLS 1.3 mTLS client SSL_CTX", symbol: "cm_mesh_mtls_ctx_client_files")
+fn _mtls_raw_ctx_cli_files(ca: borrow Str, cert: borrow Str, key: borrow Str): Option[MeshMtlsCtx] with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "loads CA, cert chain, and private key PEM buffers into a TLS 1.3 mTLS server SSL_CTX", symbol: "cm_mesh_mtls_ctx_server_pem")
+fn _mtls_raw_ctx_srv_pem(ca: borrow Bytes, cert: borrow Bytes, key: borrow Bytes): Option[MeshMtlsCtx] with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "loads CA, cert chain, and private key PEM buffers into a TLS 1.3 mTLS client SSL_CTX", symbol: "cm_mesh_mtls_ctx_client_pem")
+fn _mtls_raw_ctx_cli_pem(ca: borrow Bytes, cert: borrow Bytes, key: borrow Bytes): Option[MeshMtlsCtx] with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "reads slot id of MeshMtlsCtx", symbol: "cm_mesh_mtls_ctx_id")
+fn _mtls_raw_ctx_id(ctx: borrow MeshMtlsCtx): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "increments refcount on an active SSL_CTX slot for worker sharing", symbol: "cm_mesh_mtls_ctx_retain_id")
+fn _mtls_raw_ctx_retain(id: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "decrements refcount on an SSL_CTX slot and frees it at zero", symbol: "cm_mesh_mtls_ctx_release_id")
+fn _mtls_raw_ctx_release(id: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "allocates one SSL object with two BIO_s_mem BIOs bound to ctx_id", symbol: "cm_mesh_mtls_session_new")
+fn _mtls_raw_sess_new(ctx_id: Int): Option[MeshMtlsSession] with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "copies ciphertext bytes into the session read memory BIO; keeps nothing", symbol: "cm_mesh_mtls_feed")
+fn _mtls_raw_feed(s: borrow MeshMtlsSession, b: borrow Bytes, off: Int, n: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "drains ciphertext bytes from the session write memory BIO; keeps nothing", symbol: "cm_mesh_mtls_out")
+fn _mtls_raw_out(s: borrow MeshMtlsSession, b: var Bytes, max_n: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "advances TLS 1.3 mTLS handshake over memory BIOs; never waits", symbol: "cm_mesh_mtls_handshake")
+fn _mtls_raw_handshake(s: borrow MeshMtlsSession, role: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "decrypts up to 16384 bytes from memory BIO; never waits", symbol: "cm_mesh_mtls_read")
+fn _mtls_raw_read(s: borrow MeshMtlsSession, b: var Bytes): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "encrypts up to 16384 bytes into write memory BIO; never waits", symbol: "cm_mesh_mtls_write")
+fn _mtls_raw_write(s: borrow MeshMtlsSession, b: borrow Bytes, off: Int, n: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "queues close_notify or aborts session on write error", symbol: "cm_mesh_mtls_shutdown")
+fn _mtls_raw_shutdown(s: borrow MeshMtlsSession, mode: Int): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "extracts verified peer X.509 GEN_URI SAN into b and frees X509/GENERAL_NAMES", symbol: "cm_mesh_mtls_peer_uri_san")
+fn _mtls_raw_peer_uri(s: borrow MeshMtlsSession, b: var Bytes): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "reads X509 verify result code", symbol: "cm_mesh_mtls_verify")
+fn _mtls_raw_verify(s: borrow MeshMtlsSession): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "reads negotiated TLS protocol version", symbol: "cm_mesh_mtls_version")
+fn _mtls_raw_version(s: borrow MeshMtlsSession): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "copies first session error text into b", symbol: "cm_mesh_mtls_error")
+fn _mtls_raw_error(s: borrow MeshMtlsSession, b: var Bytes): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "returns total live OpenSSL contexts plus sessions", symbol: "cm_mesh_mtls_live")
+fn _mtls_raw_live(): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "returns live OpenSSL session count", symbol: "cm_mesh_mtls_sessions_live")
+fn _mtls_raw_sessions_live(): Int with Foreign[MeshMtls];
+
+@foreign(lib: MeshMtls, reason: "returns live OpenSSL context count", symbol: "cm_mesh_mtls_ctxs_live")
+fn _mtls_raw_ctxs_live(): Int with Foreign[MeshMtls];
+
+// ---------- Context & session construction ----------
+
+pub fn mesh_mtls_ctx_server_files(ca_path: borrow Str, cert_path: borrow Str, key_path: borrow Str): Result[MeshMtlsError, MeshMtlsCtx] with Foreign[MeshMtls] {
+    match _mtls_raw_ctx_srv_files(ca_path, cert_path, key_path) {
+        Some(c) => Ok(c),
+        None => Err(MeshMtlsError::BadConfig),
+    }
+}
+
+pub fn mesh_mtls_ctx_client_files(ca_path: borrow Str, cert_path: borrow Str, key_path: borrow Str): Result[MeshMtlsError, MeshMtlsCtx] with Foreign[MeshMtls] {
+    match _mtls_raw_ctx_cli_files(ca_path, cert_path, key_path) {
+        Some(c) => Ok(c),
+        None => Err(MeshMtlsError::BadConfig),
+    }
+}
+
+pub fn mesh_mtls_ctx_server_pem(ca_pem: borrow Bytes, cert_pem: borrow Bytes, key_pem: borrow Bytes): Result[MeshMtlsError, MeshMtlsCtx] with Foreign[MeshMtls] {
+    match _mtls_raw_ctx_srv_pem(ca_pem, cert_pem, key_pem) {
+        Some(c) => Ok(c),
+        None => Err(MeshMtlsError::BadConfig),
+    }
+}
+
+pub fn mesh_mtls_ctx_client_pem(ca_pem: borrow Bytes, cert_pem: borrow Bytes, key_pem: borrow Bytes): Result[MeshMtlsError, MeshMtlsCtx] with Foreign[MeshMtls] {
+    match _mtls_raw_ctx_cli_pem(ca_pem, cert_pem, key_pem) {
+        Some(c) => Ok(c),
+        None => Err(MeshMtlsError::BadConfig),
+    }
+}
+
+fn mesh_mtls_ctx_id(ctx: borrow MeshMtlsCtx): Int with Foreign[MeshMtls] { _mtls_raw_ctx_id(ctx) }
+fn mesh_mtls_ctx_retain(id: Int): Bool with Foreign[MeshMtls] { _mtls_raw_ctx_retain(id) == 0 }
+fn mesh_mtls_ctx_release(id: Int): Bool with Foreign[MeshMtls] { _mtls_raw_ctx_release(id) == 0 }
+
+pub fn mesh_mtls_session_new_id(ctx_id: Int): Result[MeshMtlsError, MeshMtlsSession] with Foreign[MeshMtls] {
+    match _mtls_raw_sess_new(ctx_id) {
+        Some(s) => Ok(s),
+        None => Err(MeshMtlsError::BadConfig),
+    }
+}
+
+pub fn mesh_mtls_session_new(ctx: borrow MeshMtlsCtx): Result[MeshMtlsError, MeshMtlsSession] with Foreign[MeshMtls] {
+    mesh_mtls_session_new_id(_mtls_raw_ctx_id(ctx))
+}
+
+pub fn mesh_mtls_live(): Int with Foreign[MeshMtls] { _mtls_raw_live() }
+pub fn mesh_mtls_sessions_live(): Int with Foreign[MeshMtls] { _mtls_raw_sessions_live() }
+pub fn mesh_mtls_ctxs_live(): Int with Foreign[MeshMtls] { _mtls_raw_ctxs_live() }
+pub fn mesh_mtls_verify_code(s: borrow MeshMtlsSession): Int with Foreign[MeshMtls] { _mtls_raw_verify(s) }
+pub fn mesh_mtls_version(s: borrow MeshMtlsSession): Int with Foreign[MeshMtls] { _mtls_raw_version(s) }
+
+pub fn mesh_mtls_error_into(s: borrow MeshMtlsSession, out: var Bytes): Int with Foreign[MeshMtls] {
+    _mtls_raw_error(s, out)
+}
+
+pub fn mesh_mtls_peer_uri_san(s: borrow MeshMtlsSession): Result[MeshMtlsError, Bytes] with Foreign[MeshMtls] {
+    var buf = bytes_new(512);
+    let n = _mtls_raw_peer_uri(s, buf);
+    if n < 0 { return Err(MeshMtlsError::Verify); }
+    bytes_truncate(buf, n);
+    Ok(buf)
+}
+
+// ---------- std/acl URI SAN policy ----------
+
+pub fn mesh_acl_new(): MeshAclPolicy {
+    var pol = acl_policy_new();
+    discard acl_policy_allow(pol, MESH_MTLS_ACL_ROLE, MESH_MTLS_ACL_PERM);
+    MeshAclPolicy { policy: pol, tab: acl_tab_new(), perm_bit: MESH_MTLS_ACL_PERM, next_id: 1 }
+}
+
+pub fn mesh_acl_allow_uri(own acl: MeshAclPolicy, uri: borrow Bytes): MeshAclPolicy {
+    let MeshAclPolicy { policy, tab, perm_bit, next_id } = acl;
+    var t = tab;
+    let added = acl_tab_add(t, uri, next_id, 2);
+    MeshAclPolicy {
+        policy: policy,
+        tab: t,
+        perm_bit: perm_bit,
+        next_id: if added { next_id + 1 } else { next_id },
+    }
+}
+
+pub fn mesh_acl_authorize_uri(acl: borrow MeshAclPolicy, uri: borrow Bytes): Result[MeshMtlsError, Granted] {
+    if bytes_len(uri) == 0 { return Err(MeshMtlsError::Unauthorized); }
+    let who = match acl_tab_find(acl.tab, uri) {
+        Some(p) => p,
+        None => { return Err(MeshMtlsError::Unauthorized); },
+    };
+    match acl_authorize_bit_tab(acl.policy, acl.tab, who, acl.perm_bit) {
+        Ok(g) => Ok(g),
+        Err(_) => Err(MeshMtlsError::Unauthorized),
+    }
+}
+
+pub fn mesh_acl_verify_session(acl: borrow MeshAclPolicy, s: borrow MeshMtlsSession): Result[MeshMtlsError, Bytes] with Foreign[MeshMtls] {
+    let uri = mesh_mtls_peer_uri_san(s)?;
+    discard mesh_acl_authorize_uri(acl, uri)?;
+    Ok(uri)
+}
+
+pub fn mesh_acl_pack_add(spec: var Bytes, uri: borrow Bytes): Bool {
+    let n = bytes_len(uri);
+    if n < 1 || n > 255 { return false; }
+    bytes_push_be(spec, 2, n);
+    bytes_push_copy(spec, uri, 0, n);
+    true
+}
+
+pub fn mesh_acl_from_spec(spec: borrow Bytes): MeshAclPolicy {
+    var acl = mesh_acl_new();
+    let total = bytes_len(spec);
+    var p = 0;
+    while p + 2 <= total {
+        let n = bytes_get_be(spec, p, 2);
+        if n < 1 || p + 2 + n > total { return acl; }
+        acl = mesh_acl_allow_uri(acl, bd_sub(spec, p + 2, n));
+        p = p + 2 + n;
+    }
+    acl
+}
+
+// ---------- Memory BIO API ----------
+
+pub fn mesh_mtls_mem_feed(s: borrow MeshMtlsSession, b: borrow Bytes, off: Int, n: Int): Int with Foreign[MeshMtls] {
+    _mtls_raw_feed(s, b, off, n)
+}
+
+pub fn mesh_mtls_mem_out(s: borrow MeshMtlsSession, b: var Bytes, max_n: Int): Int with Foreign[MeshMtls] {
+    _mtls_raw_out(s, b, max_n)
+}
+
+pub fn mesh_mtls_mem_handshake(s: borrow MeshMtlsSession, eof: Bool, role: Int): Result[MeshMtlsError, Bool] with Foreign[MeshMtls] {
+    let r = _mtls_raw_handshake(s, role);
+    if r == 1 { Ok(true) }
+    else if r == 0 { if eof { Err(MeshMtlsError::Truncated) } else { Ok(false) } }
+    else if r == -2 { Err(MeshMtlsError::Verify) }
+    else if r == -3 { Err(MeshMtlsError::Protocol) }
+    else { Err(MeshMtlsError::Handshake) }
+}
+
+pub fn mesh_mtls_mem_send(s: borrow MeshMtlsSession, b: borrow Bytes, off: Int, n: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls] {
+    if n < 0 || off < 0 || off > bytes_len(b) || n > bytes_len(b) - off {
+        return Err(MeshMtlsError::Protocol);
+    }
+    let want = if n > MESH_MTLS_REC_MAX { MESH_MTLS_REC_MAX } else { n };
+    let r = _mtls_raw_write(s, b, off, want);
+    if r >= 0 { Ok(r) } else { Err(MeshMtlsError::Protocol) }
+}
+
+pub fn mesh_mtls_mem_recv(s: borrow MeshMtlsSession, out: var Bytes, eof: Bool): Result[MeshMtlsError, Int] with Foreign[MeshMtls] {
+    if bytes_len(out) == 0 { return Err(MeshMtlsError::Protocol); }
+    let r = _mtls_raw_read(s, out);
+    if r > 0 { Ok(r) }
+    else if r == 0 { if eof { Err(MeshMtlsError::Truncated) } else { Ok(0) } }
+    else if r == -1 { Err(MeshMtlsError::Closed) }
+    else if r == -3 { Err(MeshMtlsError::Verify) }
+    else { Err(MeshMtlsError::Protocol) }
+}
+
+pub fn mesh_mtls_mem_shutdown(s: borrow MeshMtlsSession): Result[MeshMtlsError, Int] with Foreign[MeshMtls] {
+    if _mtls_raw_shutdown(s, 0) >= 0 { Ok(0) } else { Err(MeshMtlsError::Protocol) }
+}
+
+// ---------- Socket pump over std/net Conn ----------
+
+fn _mtls_io_err(e: IoError): MeshMtlsError {
+    match e {
+        IoError::TimedOut => MeshMtlsError::Timeout,
+        _ => MeshMtlsError::Io,
+    }
+}
+
+fn _mtls_left(t0: Int, total: Int): Int with Clock {
+    let left = total - (monotonic_ms() - t0);
+    if left > 86400000 { 86400000 } else { left }
+}
+
+fn _mtls_sock_read(c: borrow Conn, buf: var Bytes, t0: Int, total: Int): Result[MeshMtlsError, Int] with Net, Suspend, Clock {
+    let left = _mtls_left(t0, total);
+    if left <= 0 { return Err(MeshMtlsError::Timeout); }
+    net_deadline(left);
+    let r = tcp_read(c, buf, 0, bytes_len(buf));
+    net_deadline(0);
+    match r {
+        Ok(n) => Ok(n),
+        Err(e) => Err(_mtls_io_err(e)),
+    }
+}
+
+fn _mtls_sock_write(c: borrow Conn, buf: borrow Bytes, off: Int, n: Int, t0: Int, total: Int): Result[MeshMtlsError, Int] with Net, Suspend, Clock {
+    let left = _mtls_left(t0, total);
+    if left <= 0 { return Err(MeshMtlsError::Timeout); }
+    net_deadline(left);
+    let r = tcp_write(c, buf, off, n);
+    net_deadline(0);
+    match r {
+        Ok(w) => if w > 0 { Ok(w) } else { Err(MeshMtlsError::Io) },
+        Err(e) => Err(_mtls_io_err(e)),
+    }
+}
+
+fn _mtls_flush_all(c: borrow Conn, s: borrow MeshMtlsSession, scratch: var Bytes, t0: Int, total: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    var moved = 0;
+    var n = _mtls_raw_out(s, scratch, bytes_len(scratch));
+    while n > 0 {
+        var sent = 0;
+        while sent < n {
+            sent = sent + _mtls_sock_write(c, scratch, sent, n - sent, t0, total)?;
+        }
+        moved = moved + n;
+        n = _mtls_raw_out(s, scratch, bytes_len(scratch));
+    }
+    Ok(moved)
+}
+
+fn _mtls_flush(c: borrow Conn, s: borrow MeshMtlsSession, scratch: var Bytes, t0: Int, total: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    let r = _mtls_flush_all(c, s, scratch, t0, total);
+    if r is Err(_) { discard _mtls_raw_shutdown(s, 1); }
+    r
+}
+
+fn _mtls_handshake_read(c: borrow Conn, s: borrow MeshMtlsSession, scratch: var Bytes, t0: Int, deadline_ms: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    let n = _mtls_sock_read(c, scratch, t0, deadline_ms)?;
+    if n == 0 { return Err(MeshMtlsError::Truncated); }
+    if _mtls_raw_feed(s, scratch, 0, n) != n { return Err(MeshMtlsError::Protocol); }
+    Ok(n)
+}
+
+fn _mtls_handshake_pump(c: borrow Conn, s: borrow MeshMtlsSession, deadline_ms: Int, role: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    if deadline_ms <= 0 { return Err(MeshMtlsError::Timeout); }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    var done = false;
+    while !done {
+        match mesh_mtls_mem_handshake(s, false, role) {
+            Err(e) => { discard _mtls_flush(c, s, scratch, t0, deadline_ms); return Err(e); },
+            Ok(finished) => {
+                discard _mtls_flush(c, s, scratch, t0, deadline_ms)?;
+                if finished { done = true; }
+                else { discard _mtls_handshake_read(c, s, scratch, t0, deadline_ms)?; }
+            },
+        }
+    }
+    Ok(0)
+}
+
+pub fn mesh_mtls_connect(c: borrow Conn, s: borrow MeshMtlsSession, deadline_ms: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    _mtls_handshake_pump(c, s, deadline_ms, 1)
+}
+
+pub fn mesh_mtls_accept(c: borrow Conn, s: borrow MeshMtlsSession, deadline_ms: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    _mtls_handshake_pump(c, s, deadline_ms, 2)
+}
+
+pub fn mesh_mtls_send_all(c: borrow Conn, s: borrow MeshMtlsSession, buf: borrow Bytes, off: Int, len: Int, deadline_ms: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    if deadline_ms <= 0 { return Err(MeshMtlsError::Timeout); }
+    if len == 0 { return Ok(0); }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    var sent = 0;
+    while sent < len {
+        let k = mesh_mtls_mem_send(s, buf, off + sent, len - sent)?;
+        if k == 0 {
+            discard _mtls_flush(c, s, scratch, t0, deadline_ms)?;
+            let m = _mtls_sock_read(c, scratch, t0, deadline_ms)?;
+            if m == 0 { return Err(MeshMtlsError::Truncated); }
+            if _mtls_raw_feed(s, scratch, 0, m) != m { return Err(MeshMtlsError::Protocol); }
+        } else {
+            sent = sent + k;
+            discard _mtls_flush(c, s, scratch, t0, deadline_ms)?;
+        }
+    }
+    Ok(sent)
+}
+
+pub fn mesh_mtls_recv_some(c: borrow Conn, s: borrow MeshMtlsSession, out: var Bytes, deadline_ms: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    if deadline_ms <= 0 { return Err(MeshMtlsError::Timeout); }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    while true {
+        match mesh_mtls_mem_recv(s, out, false) {
+            Ok(n) => { if n > 0 { return Ok(n); } },
+            Err(e) => {
+                discard _mtls_flush(c, s, scratch, t0, deadline_ms);
+                return Err(e);
+            },
+        }
+        discard _mtls_flush(c, s, scratch, t0, deadline_ms)?;
+        let m = _mtls_sock_read(c, scratch, t0, deadline_ms)?;
+        if m == 0 { return mesh_mtls_mem_recv(s, out, true); }
+        if _mtls_raw_feed(s, scratch, 0, m) != m { return Err(MeshMtlsError::Protocol); }
+    }
+    Err(MeshMtlsError::Protocol)
+}
+
+pub fn mesh_mtls_shutdown_send(c: borrow Conn, s: borrow MeshMtlsSession, deadline_ms: Int): Result[MeshMtlsError, Int] with Foreign[MeshMtls], Net, Suspend, Clock {
+    if deadline_ms <= 0 { return Err(MeshMtlsError::Timeout); }
+    let t0 = monotonic_ms();
+    var scratch = bytes_new(16384);
+    discard mesh_mtls_mem_shutdown(s)?;
+    discard _mtls_flush(c, s, scratch, t0, deadline_ms)?;
+    Ok(0)
+}
+
+fn _expect_ctx_bad_cfg(r: Result[MeshMtlsError, MeshMtlsCtx]): Bool with Foreign[MeshMtls] {
+    match r {
+        Ok(ctx) => { discard ctx.close(); false },
+        Err(MeshMtlsError::BadConfig) => true,
+        Err(_) => false,
+    }
+}
+
+fn _expect_sess_bad_cfg(r: Result[MeshMtlsError, MeshMtlsSession]): Bool with Foreign[MeshMtls] {
+    match r {
+        Ok(s) => { discard s.close(); false },
+        Err(MeshMtlsError::BadConfig) => true,
+        Err(_) => false,
+    }
+}
+
+test "MeshMtls rejects missing files, tracks zero live handles, and enforces std/acl URI SAN policy" {
+    check mesh_mtls_live() == 0;
+    check _expect_ctx_bad_cfg(mesh_mtls_ctx_server_files("no_ca.pem", "no_cert.pem", "no_key.pem"));
+    check _expect_ctx_bad_cfg(mesh_mtls_ctx_client_files("no_ca.pem", "no_cert.pem", "no_key.pem"));
+    check _expect_ctx_bad_cfg(mesh_mtls_ctx_server_pem(bytes_from_str("bad"), bytes_from_str("bad"), bytes_from_str("bad")));
+    check _expect_ctx_bad_cfg(mesh_mtls_ctx_client_pem(bytes_from_str("bad"), bytes_from_str("bad"), bytes_from_str("bad")));
+    check !mesh_mtls_ctx_retain(0) && !mesh_mtls_ctx_release(0);
+    check !mesh_mtls_ctx_retain(-1) && !mesh_mtls_ctx_release(-1);
+    check !mesh_mtls_ctx_retain(256) && !mesh_mtls_ctx_release(256);
+    check _expect_sess_bad_cfg(mesh_mtls_session_new_id(0));
+    check _expect_sess_bad_cfg(mesh_mtls_session_new_id(256));
+    check mesh_mtls_live() == 0;
+
+    var spec = bytes_with_cap(128);
+    check mesh_acl_pack_add(spec, bytes_from_str("spiffe://caiman/ns/tickets/sa/pod-a"));
+    check mesh_acl_pack_add(spec, bytes_from_str("spiffe://caiman/ns/tickets/sa/pod-b"));
+    let acl = mesh_acl_from_spec(spec);
+    check mesh_acl_authorize_uri(acl, bytes_from_str("spiffe://caiman/ns/tickets/sa/pod-a")) is Ok(_);
+    check mesh_acl_authorize_uri(acl, bytes_from_str("spiffe://caiman/ns/tickets/sa/pod-b")) is Ok(_);
+    check mesh_acl_authorize_uri(acl, bytes_from_str("spiffe://caiman/ns/tickets/sa/rogue")) is Err(Unauthorized);
+    check mesh_acl_authorize_uri(acl, bytes_new(0)) is Err(Unauthorized);
+    // Keep std.tls.tls linked & verified zero sessions
+    check tls_sessions_live() == 0;
+}

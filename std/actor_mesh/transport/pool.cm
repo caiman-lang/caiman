@@ -1,0 +1,1081 @@
+// allow: file_too_long reason="mTLS listener, peer link pool (<=4 links/peer), 64 KiB coalescing writer, corr_id reader, redirect/retry/cancel/traceparent"
+// std/actor_mesh/transport/pool.cm: mTLS listener and peer link pool over CAMF and BIO_s_mem OpenSSL TLS 1.3.
+import std.data;
+import std.io;
+import std.apm.apm;
+import std.actor_mesh.camf;
+import std.actor_mesh.lease_port;
+import std.actor_mesh.directory;
+import std.actor_mesh.host;
+import mtls;
+
+static MESH_MAX_LINKS_PER_PEER: Int = 4;
+static MESH_MAX_PEERS: Int = 4;
+static MESH_WRITE_SLAB_BYTES: Int = 65536;
+static MESH_OUTBOUND_QUEUE_CAP: Int = 256;
+static MESH_BACKOFF_MIN_MS: Int = 50;
+static MESH_BACKOFF_MAX_MS: Int = 2000;
+static _MESH_INFLIGHT_CAP: Int = 512;
+
+unique type MeshOutMsg {
+    kind: Int,
+    slot_epoch: Int,
+    corr_id: Int,
+    traceparent: Bytes,
+    key: Bytes,
+    body: Bytes,
+    reply: Channel[Bytes],
+}
+
+unique type MeshInboundReq {
+    kind: Int,
+    slot_epoch: Int,
+    corr_id: Int,
+    traceparent: Bytes,
+    key: Bytes,
+    body: Bytes,
+    peer_uri: Bytes,
+    reply: Channel[Bytes],
+}
+
+unique type _MeshWaiter { corr_id: Int, reply: Channel[Bytes] }
+unique type _MeshSlab { data: Bytes, waiters: Int, stop: Bool }
+unique type _LinkEnd { out_ch: Channel[MeshOutMsg], wstop_ch: Channel[Int], stop_ch: Channel[Int], drop_ch: Channel[Int], done_ch: Channel[Int] }
+
+unique type _PeerEnd {
+    peer_id: Int,
+    port: Int,
+    nlinks: Int,
+    l0: _LinkEnd,
+    l1: _LinkEnd,
+    l2: _LinkEnd,
+    l3: _LinkEnd,
+}
+
+unique type MeshClient {
+    meta: Bytes,
+    corr_ch: Channel[Int],
+    p0_l0: Channel[MeshOutMsg], p0_l1: Channel[MeshOutMsg], p0_l2: Channel[MeshOutMsg], p0_l3: Channel[MeshOutMsg],
+    p1_l0: Channel[MeshOutMsg], p1_l1: Channel[MeshOutMsg], p1_l2: Channel[MeshOutMsg], p1_l3: Channel[MeshOutMsg],
+    p2_l0: Channel[MeshOutMsg], p2_l1: Channel[MeshOutMsg], p2_l2: Channel[MeshOutMsg], p2_l3: Channel[MeshOutMsg],
+    p3_l0: Channel[MeshOutMsg], p3_l1: Channel[MeshOutMsg], p3_l2: Channel[MeshOutMsg], p3_l3: Channel[MeshOutMsg],
+}
+
+struct MeshPoolStats { slabs_written: Int, frames_coalesced: Int, link_drops: Int, reconnects: Int }
+struct _LinkTarget { ctx_id: Int, peer_id: Int, port: Int, link_idx: Int }
+struct _IoChannels { slab_ch: Channel[_MeshSlab], wait_reg_ch: Channel[_MeshWaiter], stop_ch: Channel[Int], drop_ch: Channel[Int], stats_ch: Channel[Int], done_ch: Channel[Int] }
+
+resource type MeshPendingAsk closes MeshError {
+    corr_id: Int,
+    slot_epoch: Int,
+    cancel_ch: Channel[MeshOutMsg],
+    key: Bytes,
+    done: Channel[Int],
+    on_unwind(self) deadline 5000 {
+        let MeshPendingAsk { corr_id, slot_epoch, cancel_ch, key, done } = self;
+        let fin = match try_recv(done) { Some(v) => v, None => 0 };
+        if fin == 0 {
+            let sink: Channel[Bytes] = channel(1, Fail);
+            discard send(cancel_ch, MeshOutMsg {
+                kind: CAMF_KIND_CANCEL, slot_epoch: slot_epoch, corr_id: corr_id,
+                traceparent: bytes_new(0), key: key, body: bytes_new(0), reply: sink,
+            });
+        }
+    }
+}
+
+resource type MeshMtlsListener closes MeshMtlsError {
+    port: Int,
+    stop_ch: Channel[Int],
+    done_ch: Channel[Int],
+    rej_ch: Channel[Int],
+    on_unwind(self) deadline 50000 {
+        let MeshMtlsListener { port, stop_ch, done_ch, rej_ch } = self;
+        discard send(stop_ch, 1);
+        net_deadline(150);
+        match tcp_connect_to("127.0.0.1", port) { Ok(c) => { discard c.close(); }, Err(_) => {} }
+        net_deadline(0);
+        discard recv(done_ch);
+        while try_recv(rej_ch) is Some(_) {}
+    }
+}
+
+resource type MeshPeerPool closes MeshMtlsError {
+    ctx_id: Int,
+    peer_count: Int,
+    meta: Bytes,
+    corr_ch: Channel[Int],
+    stats_ch: Channel[Int],
+    p0: _PeerEnd,
+    p1: _PeerEnd,
+    p2: _PeerEnd,
+    p3: _PeerEnd,
+    on_unwind(self) deadline 50000 {
+        let MeshPeerPool { ctx_id, peer_count, meta, corr_ch, stats_ch, p0, p1, p2, p3 } = self;
+        _peer_end_signal_stop(p0);
+        _peer_end_signal_stop(p1);
+        _peer_end_signal_stop(p2);
+        _peer_end_signal_stop(p3);
+        _peer_end_join(p0);
+        _peer_end_join(p1);
+        _peer_end_join(p2);
+        _peer_end_join(p3);
+        discard mesh_mtls_ctx_release(ctx_id);
+        discard try_recv(corr_ch);
+        while try_recv(stats_ch) is Some(_) {}
+        let _ = peer_count;
+        let _ = meta;
+    }
+}
+
+// ---------- Backoff, APM traceparent, and spec helpers ----------
+
+pub fn mesh_reconnect_backoff_ms(attempt: Int, seed: Int): Int {
+    var shift = if attempt < 0 { 0 } else if attempt > 6 { 6 } else { attempt };
+    var base = MESH_BACKOFF_MIN_MS << shift;
+    if base > MESH_BACKOFF_MAX_MS { base = MESH_BACKOFF_MAX_MS; }
+    let half = base / 2;
+    let span = if half < 1 { 1 } else { half };
+    let mix = ((seed * 1103515245 + attempt * 12345 + 71) & 2147483647) % (span + 1);
+    let val = half + mix;
+    if val < MESH_BACKOFF_MIN_MS { MESH_BACKOFF_MIN_MS }
+    else if val > MESH_BACKOFF_MAX_MS { MESH_BACKOFF_MAX_MS }
+    else { val }
+}
+
+pub fn mesh_traceparent_from_apm(rec: borrow Bytes, span_handle: Int): Bytes {
+    match apm_span_traceparent(rec, span_handle) {
+        Some(tp) => {
+            var out = bytes_with_cap(56);
+            if apm_format_traceparent(out, tp) { out } else { bytes_new(0) }
+        },
+        None => bytes_new(0),
+    }
+}
+
+pub fn mesh_peer_spec_add(specs: var Bytes, peer_id: Int, port: Int, num_links: Int): Bool {
+    if peer_id <= 0 || port <= 0 || port > 65535 || num_links < 1 || num_links > MESH_MAX_LINKS_PER_PEER {
+        return false;
+    }
+    if bytes_len(specs) / 24 >= MESH_MAX_PEERS { return false; }
+    bytes_push_be(specs, 8, peer_id);
+    bytes_push_be(specs, 8, port);
+    bytes_push_be(specs, 8, num_links);
+    true
+}
+
+pub fn mesh_srv_encode_reply(corr_id: Int, slot_epoch: Int, payload: borrow Bytes): Bytes {
+    let body = mesh_reply_encode_ok(payload);
+    let f = camf_frame_new(CAMF_KIND_REPLY, slot_epoch, corr_id, bytes_new(0), bytes_new(0), body);
+    var wire = bytes_with_cap(48 + bytes_len(payload));
+    discard camf_encode(wire, f);
+    wire
+}
+
+pub fn mesh_srv_encode_not_owner(corr_id: Int, owner_id: Int, new_epoch: Int): Bytes {
+    let body = camf_encode_not_owner(owner_id, new_epoch);
+    let f = camf_frame_new(CAMF_KIND_NOT_OWNER, new_epoch, corr_id, bytes_new(0), bytes_new(0), body);
+    var wire = bytes_with_cap(64);
+    discard camf_encode(wire, f);
+    wire
+}
+
+pub fn mesh_srv_encode_err(corr_id: Int, slot_epoch: Int, err: MeshError): Bytes {
+    let body = mesh_reply_encode_err(err);
+    let f = camf_frame_new(CAMF_KIND_REPLY, slot_epoch, corr_id, bytes_new(0), bytes_new(0), body);
+    var wire = bytes_with_cap(64);
+    discard camf_encode(wire, f);
+    wire
+}
+
+fn _cp_b(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    if n == 0 { bytes_new(0) } else { bd_sub(src, 0, n) }
+}
+
+fn _wait_backoff_or_stop(stop_ch: Channel[Int], delay_ms: Int): Bool with Suspend, Clock {
+    let target = monotonic_ms() + delay_ms;
+    while monotonic_ms() < target {
+        if try_recv(stop_ch) is Some(_) { return true; }
+        yield();
+    }
+    try_recv(stop_ch) is Some(_)
+}
+
+// ---------- mTLS Listener & Server Connection (1 coalescing writer + 1 reader per conn) ----------
+
+fn _srv_drain_slab(rep_in: Channel[Bytes], slab: var Bytes): Bool with Suspend {
+    while bytes_len(slab) < MESH_WRITE_SLAB_BYTES {
+        match try_recv(rep_in) {
+            None => { return true; },
+            Some(nxt) => {
+                if bytes_len(nxt) == 0 { return false; }
+                bytes_push_copy(slab, nxt, 0, bytes_len(nxt));
+            },
+        }
+    }
+    true
+}
+
+fn _srv_writer_loop(rep_in: Channel[Bytes], slab_out: Channel[Bytes]) with Suspend {
+    var running = true;
+    while running {
+        let first = recv(rep_in);
+        if bytes_len(first) == 0 {
+            discard send(slab_out, bytes_new(0));
+            running = false;
+        } else {
+            var slab = bytes_with_cap(MESH_WRITE_SLAB_BYTES);
+            bytes_push_copy(slab, first, 0, bytes_len(first));
+            running = _srv_drain_slab(rep_in, slab);
+            discard send(slab_out, slab);
+            if !running { discard send(slab_out, bytes_new(0)); }
+        }
+    }
+}
+
+fn _srv_flush_slabs(c: borrow Conn, s: borrow MeshMtlsSession, slab_ch: Channel[Bytes], pending: var Int): Bool with Foreign[MeshMtls], Net, Suspend, Clock {
+    var ok = true;
+    while ok {
+        match try_recv(slab_ch) {
+            None => { return true; },
+            Some(slab) => {
+                let n = bytes_len(slab);
+                if n == 0 { return false; }
+                if mesh_mtls_send_all(c, s, slab, 0, n, 2000) is Err(_) { ok = false; }
+                else if pending > 0 { pending = pending - 1; }
+            },
+        }
+    }
+    false
+}
+
+fn _srv_dispatch_frame(
+    cf: CamfFrame,
+    peer_uri: borrow Bytes,
+    handler_ch: Channel[MeshInboundReq],
+    rep_in: Channel[Bytes],
+    pending: var Int
+) with Suspend {
+    let CamfFrame { kind, version, slot_epoch, corr_id, traceparent, key, body } = cf;
+    let _ = version;
+    if kind == CAMF_KIND_PING {
+        let pong = camf_frame_new(CAMF_KIND_PONG, slot_epoch, corr_id, bytes_new(0), bytes_new(0), body);
+        var pw = bytes_with_cap(64);
+        if camf_encode(pw, pong) is Ok(_) { discard send(rep_in, pw); pending = pending + 1; }
+        return {};
+    }
+    let req = MeshInboundReq {
+        kind: kind, slot_epoch: slot_epoch, corr_id: corr_id,
+        traceparent: traceparent, key: key, body: body,
+        peer_uri: _cp_b(peer_uri), reply: rep_in.clone(),
+    };
+    if send(handler_ch, req) is Err(_) {
+        if kind == CAMF_KIND_ASK {
+            discard send(rep_in, mesh_srv_encode_err(corr_id, slot_epoch, MeshError::Overloaded));
+            pending = pending + 1;
+        }
+    } else if kind == CAMF_KIND_ASK {
+        pending = pending + 1;
+    }
+}
+
+fn _srv_drain_rx(
+    rx: var Bytes,
+    peer_uri: borrow Bytes,
+    handler_ch: Channel[MeshInboundReq],
+    rep_in: Channel[Bytes],
+    pending: var Int
+): Bool with Suspend {
+    var pos = 0;
+    let total = bytes_len(rx);
+    while pos < total {
+        match camf_decode_checked(rx, pos) {
+            Ok(cf) => {
+                let flen = 8 + bytes_get_be(rx, pos, 4);
+                _srv_dispatch_frame(cf, peer_uri, handler_ch, rep_in, pending);
+                pos = pos + flen;
+            },
+            Err(CamfDecodeError::Truncated) => {
+                io_compact(rx, pos);
+                return true;
+            },
+            Err(_) => { return false; },
+        }
+    }
+    bytes_clear(rx);
+    true
+}
+
+unique type _SrvPumpCh { handler_ch: Channel[MeshInboundReq], rep_in: Channel[Bytes], slab_out: Channel[Bytes], stop_ch: Channel[Int], peer_uri: Bytes }
+
+fn _srv_io_step(
+    c: borrow Conn,
+    sess: borrow MeshMtlsSession,
+    ch: borrow _SrvPumpCh,
+    rx: var Bytes,
+    tmp: var Bytes,
+    pending: var Int
+): Bool with Foreign[MeshMtls], Net, Suspend, Clock {
+    if try_recv(ch.stop_ch) is Some(_) { return false; }
+    if !_srv_flush_slabs(c, sess, ch.slab_out, pending) { return false; }
+    let wait_ms = if pending > 0 { 1 } else { 20 };
+    match mesh_mtls_recv_some(c, sess, tmp, wait_ms) {
+        Ok(n) => {
+            bytes_push_copy(rx, tmp, 0, n);
+            if !_srv_drain_rx(rx, ch.peer_uri, ch.handler_ch, ch.rep_in, pending) { return false; }
+            yield();
+            yield();
+            _srv_flush_slabs(c, sess, ch.slab_out, pending)
+        },
+        Err(MeshMtlsError::Timeout) => true,
+        Err(_) => false,
+    }
+}
+
+fn _srv_io_pump(
+    c: borrow Conn,
+    sess: borrow MeshMtlsSession,
+    peer_uri: borrow Bytes,
+    handler_ch: Channel[MeshInboundReq],
+    stop_ch: Channel[Int]
+) with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    let rep_in: Channel[Bytes] = channel(1024, Block);
+    let slab_out: Channel[Bytes] = channel(64, Block);
+    spawn _srv_writer_loop(rep_in.clone(), slab_out.clone());
+    let ch = _SrvPumpCh { handler_ch: handler_ch, rep_in: rep_in.clone(), slab_out: slab_out.clone(), stop_ch: stop_ch, peer_uri: _cp_b(peer_uri) };
+    var rx = bytes_with_cap(65536);
+    var tmp = bytes_new(16384);
+    var pending = 0;
+    while _srv_io_step(c, sess, ch, rx, tmp, pending) {}
+    discard send(rep_in, bytes_new(0));
+    var draining = true;
+    while draining {
+        let b = recv(slab_out);
+        if bytes_len(b) == 0 { draining = false; }
+    }
+}
+
+struct _SrvConnCh { handler_ch: Channel[MeshInboundReq], stop_ch: Channel[Int], rej_ch: Channel[Int], done_ch: Channel[Int] }
+
+fn _srv_conn_worker(
+    c: Conn,
+    ctx_id: Int,
+    acl_spec: Bytes,
+    ch: _SrvConnCh
+) with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    match mesh_mtls_session_new_id(ctx_id) {
+        Err(_) => { discard send(ch.rej_ch, 1); },
+        Ok(sess) => {
+            let hs = mesh_mtls_accept(c, sess, 5000);
+            if hs is Err(_) {
+                discard send(ch.rej_ch, 1);
+            } else {
+                let acl = mesh_acl_from_spec(acl_spec);
+                match mesh_acl_verify_session(acl, sess) {
+                    Err(_) => {
+                        discard send(ch.rej_ch, 2);
+                        discard mesh_mtls_shutdown_send(c, sess, 200);
+                    },
+                    Ok(uri) => {
+                        _srv_io_pump(c, sess, uri, ch.handler_ch, ch.stop_ch);
+                        discard mesh_mtls_shutdown_send(c, sess, 200);
+                    },
+                }
+            }
+            discard sess.close();
+        },
+    }
+    discard c.close();
+    discard mesh_mtls_ctx_release(ctx_id);
+    discard send(ch.done_ch, 1);
+}
+
+struct _SrvAcceptCh { handler_ch: Channel[MeshInboundReq], stop_ch: Channel[Int], rej_ch: Channel[Int], done_ch: Channel[Int] }
+
+fn _srv_accept_loop(l: Listener, ctx_id: Int, acl_spec: Bytes, ch: _SrvAcceptCh) with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    let conn_stop: Channel[Int] = channel(128, Fail);
+    let conn_done: Channel[Int] = channel(256, Block);
+    var spawned = 0;
+    var finished = 0;
+    var running = true;
+    while running {
+        while try_recv(conn_done) is Some(_) { finished = finished + 1; }
+        match tcp_accept(l) {
+            Err(_) => { running = false; },
+            Ok(c) => {
+                if try_recv(ch.stop_ch) is Some(_) {
+                    discard c.close();
+                    running = false;
+                } else if mesh_mtls_ctx_retain(ctx_id) {
+                    spawned = spawned + 1;
+                    let cch = _SrvConnCh { handler_ch: ch.handler_ch.clone(), stop_ch: conn_stop.clone(), rej_ch: ch.rej_ch.clone(), done_ch: conn_done.clone() };
+                    spawn _srv_conn_worker(c, ctx_id, _cp_b(acl_spec), cch);
+                } else {
+                    discard c.close();
+                }
+            },
+        }
+    }
+    var k = 0;
+    while k < spawned - finished + 4 { discard send(conn_stop, 1); k = k + 1; }
+    while finished < spawned { discard recv(conn_done); finished = finished + 1; }
+    discard l.close();
+    discard mesh_mtls_ctx_release(ctx_id);
+    discard send(ch.done_ch, 1);
+}
+
+pub fn mesh_listener_start(
+    port: Int,
+    srv_ctx: borrow MeshMtlsCtx,
+    acl_spec: borrow Bytes,
+    handler_ch: Channel[MeshInboundReq]
+): Result[MeshMtlsError, MeshMtlsListener] with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    let cid = mesh_mtls_ctx_id(srv_ctx);
+    if !mesh_mtls_ctx_retain(cid) { return Err(MeshMtlsError::BadConfig); }
+    let l = match tcp_listen(port) {
+        Ok(x) => x,
+        Err(_) => { discard mesh_mtls_ctx_release(cid); return Err(MeshMtlsError::Io); },
+    };
+    let stop_ch: Channel[Int] = channel(4, Fail);
+    let done_ch: Channel[Int] = channel(1, Block);
+    let rej_ch: Channel[Int] = channel(128, Fail);
+    let ach = _SrvAcceptCh { handler_ch: handler_ch, stop_ch: stop_ch.clone(), rej_ch: rej_ch.clone(), done_ch: done_ch.clone() };
+    spawn _srv_accept_loop(l, cid, _cp_b(acl_spec), ach);
+    Ok(MeshMtlsListener { port: port, stop_ch: stop_ch, done_ch: done_ch, rej_ch: rej_ch })
+}
+
+pub fn mesh_listener_rejected_count(l: borrow MeshMtlsListener): Int with Suspend {
+    var cnt = 0;
+    while try_recv(l.rej_ch) is Some(_) { cnt = cnt + 1; }
+    cnt
+}
+
+pub fn mesh_listener_close(own l: MeshMtlsListener): Result[MeshMtlsError, Unit] with Net, Suspend {
+    let MeshMtlsListener { port, stop_ch, done_ch, rej_ch } = l;
+    discard send(stop_ch, 1);
+    net_deadline(200);
+    match tcp_connect_to("127.0.0.1", port) { Ok(c) => { discard c.close(); }, Err(_) => {} }
+    net_deadline(0);
+    discard recv(done_ch);
+    while try_recv(rej_ch) is Some(_) {}
+    Ok({})
+}
+
+// ---------- Peer Link: 1 coalescing writer riverflow + 1 reader/I/O riverflow ----------
+
+fn _encode_out_msg(slab: var Bytes, m: MeshOutMsg, wait_reg_ch: Channel[_MeshWaiter], waiters: var Int) with Suspend {
+    let MeshOutMsg { kind, slot_epoch, corr_id, traceparent, key, body, reply } = m;
+    let cf = camf_frame_new(kind, slot_epoch, corr_id, traceparent, key, body);
+    let before = bytes_len(slab);
+    if camf_encode(slab, cf) is Ok(_) {
+        if kind == CAMF_KIND_ASK || kind == CAMF_KIND_PING {
+            discard send(wait_reg_ch, _MeshWaiter { corr_id: corr_id, reply: reply });
+            waiters = waiters + 1;
+        }
+    } else {
+        bytes_truncate(slab, before);
+        if kind == CAMF_KIND_ASK || kind == CAMF_KIND_PING {
+            discard send(reply, mesh_reply_encode_err(MeshError::BadFrame));
+        }
+    }
+}
+
+fn _fail_one_out_msg(m: MeshOutMsg) with Suspend {
+    let MeshOutMsg { kind, slot_epoch, corr_id, traceparent, key, body, reply } = m;
+    let _ = slot_epoch; let _ = corr_id; let _ = traceparent; let _ = key; let _ = body;
+    if kind == CAMF_KIND_ASK || kind == CAMF_KIND_PING {
+        discard send(reply, mesh_reply_encode_err(MeshError::Unreachable));
+    }
+}
+
+fn _drain_fail_out_ch(out_ch: Channel[MeshOutMsg]) with Suspend {
+    while true {
+        match try_recv(out_ch) {
+            None => { return {}; },
+            Some(m) => { _fail_one_out_msg(m); },
+        }
+    }
+}
+
+fn _link_drain_batch(
+    out_ch: Channel[MeshOutMsg],
+    wstop_ch: Channel[Int],
+    wait_reg_ch: Channel[_MeshWaiter],
+    slab: var Bytes,
+    wcnt: var Int,
+    fcnt: var Int
+): Bool with Suspend {
+    while bytes_len(slab) < MESH_WRITE_SLAB_BYTES && wcnt < 128 {
+        if try_recv(wstop_ch) is Some(_) { return false; }
+        match try_recv(out_ch) {
+            None => { return true; },
+            Some(nxt) => {
+                if nxt.kind == 0 { return false; }
+                fcnt = fcnt + 1;
+                _encode_out_msg(slab, nxt, wait_reg_ch, wcnt);
+            },
+        }
+    }
+    true
+}
+
+fn _link_writer_loop(
+    out_ch: Channel[MeshOutMsg],
+    wstop_ch: Channel[Int],
+    slab_ch: Channel[_MeshSlab],
+    wait_reg_ch: Channel[_MeshWaiter],
+    stats_ch: Channel[Int]
+) with Suspend {
+    var running = true;
+    while running {
+        if try_recv(wstop_ch) is Some(_) {
+            running = false;
+        } else {
+            let first = recv(out_ch);
+            if first.kind == 0 {
+                running = false;
+            } else if try_recv(wstop_ch) is Some(_) {
+                _fail_one_out_msg(first);
+                running = false;
+            } else {
+                var slab = bytes_with_cap(MESH_WRITE_SLAB_BYTES);
+                var wcnt = 0;
+                var fcnt = 1;
+                _encode_out_msg(slab, first, wait_reg_ch, wcnt);
+                running = _link_drain_batch(out_ch, wstop_ch, wait_reg_ch, slab, wcnt, fcnt);
+                discard send(stats_ch, 1000000 + fcnt);
+                discard send(slab_ch, _MeshSlab { data: slab, waiters: wcnt, stop: false });
+            }
+        }
+    }
+    _drain_fail_out_ch(out_ch);
+    discard send(slab_ch, _MeshSlab { data: bytes_new(0), waiters: 0, stop: true });
+}
+
+fn _fail_all_inflight(iq: Channel[_MeshWaiter], icnt: var Int) with Suspend {
+    let err_b = mesh_reply_encode_err(MeshError::Unreachable);
+    while icnt > 0 {
+        let w = recv(iq);
+        discard send(w.reply, _cp_b(err_b));
+        icnt = icnt - 1;
+    }
+}
+
+fn _fail_waiters_direct(wait_reg_ch: Channel[_MeshWaiter], count: Int) with Suspend {
+    let err_b = mesh_reply_encode_err(MeshError::Unreachable);
+    var k = 0;
+    while k < count {
+        let w = recv(wait_reg_ch);
+        discard send(w.reply, _cp_b(err_b));
+        k = k + 1;
+    }
+}
+
+fn _deliver_corr_reply(iq: Channel[_MeshWaiter], icnt: var Int, corr_id: Int, payload: borrow Bytes): Bool with Suspend {
+    let n = icnt + 0;
+    var i = 0;
+    while i < n {
+        let w = recv(iq);
+        if w.corr_id == corr_id {
+            discard send(w.reply, _cp_b(payload));
+            icnt = icnt - 1;
+            return true;
+        }
+        discard send(iq, w);
+        i = i + 1;
+    }
+    false
+}
+
+fn _link_decode_replies(rx: var Bytes, iq: Channel[_MeshWaiter], icnt: var Int): Bool with Suspend {
+    var pos = 0;
+    let total = bytes_len(rx);
+    while pos < total {
+        match camf_decode_checked(rx, pos) {
+            Ok(cf) => {
+                let flen = 8 + bytes_get_be(rx, pos, 4);
+                let CamfFrame { kind, version, slot_epoch, corr_id, traceparent, key, body } = cf;
+                let _ = version; let _ = slot_epoch; let _ = traceparent; let _ = key;
+                let reply_raw = if kind == CAMF_KIND_NOT_OWNER {
+                    match camf_decode_not_owner(body) {
+                        Ok(no) => mesh_reply_encode_err(MeshError::NotOwner(no.owner_id, no.epoch)),
+                        Err(_) => mesh_reply_encode_err(MeshError::BadFrame),
+                    }
+                } else if kind == CAMF_KIND_PONG {
+                    mesh_reply_encode_ok(body)
+                } else {
+                    body
+                };
+                discard _deliver_corr_reply(iq, icnt, corr_id, reply_raw);
+                pos = pos + flen;
+            },
+            Err(CamfDecodeError::Truncated) => {
+                io_compact(rx, pos);
+                return true;
+            },
+            Err(_) => { return false; },
+        }
+    }
+    bytes_clear(rx);
+    true
+}
+
+fn _link_register_waiters(wait_reg_ch: Channel[_MeshWaiter], iq: Channel[_MeshWaiter], icnt: var Int, count: Int) with Suspend {
+    var k = 0;
+    while k < count {
+        discard send(iq, recv(wait_reg_ch));
+        icnt = icnt + 1;
+        k = k + 1;
+    }
+}
+
+fn _link_send_one_slab(
+    c: borrow Conn,
+    sess: borrow MeshMtlsSession,
+    ch: borrow _IoChannels,
+    iq: Channel[_MeshWaiter],
+    icnt: var Int,
+    sl: _MeshSlab
+): Bool with Foreign[MeshMtls], Net, Suspend, Clock {
+    _link_register_waiters(ch.wait_reg_ch, iq, icnt, sl.waiters);
+    let n = bytes_len(sl.data);
+    if n > 0 && mesh_mtls_send_all(c, sess, sl.data, 0, n, 2000) is Err(_) { return false; }
+    try_recv(ch.drop_ch) is None
+}
+
+fn _link_drain_slabs_connected(
+    c: borrow Conn,
+    sess: borrow MeshMtlsSession,
+    ch: borrow _IoChannels,
+    iq: Channel[_MeshWaiter],
+    icnt: var Int,
+    stop_flags: var Int
+): Bool with Foreign[MeshMtls], Net, Suspend, Clock {
+    while true {
+        if icnt > _MESH_INFLIGHT_CAP - 128 { return true; }
+        let opt = if icnt == 0 { Some(recv(ch.slab_ch)) } else { try_recv(ch.slab_ch) };
+        match opt {
+            None => { return true; },
+            Some(sl) => {
+                if sl.stop { stop_flags = stop_flags | 3; return false; }
+                if !_link_send_one_slab(c, sess, ch, iq, icnt, sl) { return false; }
+            },
+        }
+    }
+    true
+}
+
+fn _link_run_connected(
+    c: borrow Conn,
+    sess: borrow MeshMtlsSession,
+    ch: borrow _IoChannels,
+    iq: Channel[_MeshWaiter],
+    icnt: var Int,
+    stop_flags: var Int
+) with Foreign[MeshMtls], Net, Suspend, Clock {
+    var rx = bytes_with_cap(65536);
+    var tmp = bytes_new(16384);
+    var alive = true;
+    while alive {
+        if try_recv(ch.stop_ch) is Some(_) { stop_flags = stop_flags | 1; alive = false; }
+        else if try_recv(ch.drop_ch) is Some(_) { alive = false; }
+        else if !_link_drain_slabs_connected(c, sess, ch, iq, icnt, stop_flags) { alive = false; }
+        else if icnt > 0 {
+            match mesh_mtls_recv_some(c, sess, tmp, 2) {
+                Ok(n) => {
+                    bytes_push_copy(rx, tmp, 0, n);
+                    if !_link_decode_replies(rx, iq, icnt) { alive = false; }
+                },
+                Err(MeshMtlsError::Timeout) => {},
+                Err(_) => { alive = false; },
+            }
+        }
+    }
+}
+
+fn _link_try_connect_once(
+    tgt: _LinkTarget,
+    acl_spec: borrow Bytes,
+    ch: borrow _IoChannels,
+    iq: Channel[_MeshWaiter],
+    icnt: var Int,
+    stop_flags: var Int
+): Bool with Foreign[MeshMtls], Net, Suspend, Clock {
+    net_deadline(500);
+    let cr = tcp_connect_to("127.0.0.1", tgt.port);
+    net_deadline(0);
+    let c = match cr { Ok(x) => x, Err(_) => { return false; } };
+    var connected = false;
+    match mesh_mtls_session_new_id(tgt.ctx_id) {
+        Err(_) => {},
+        Ok(sess) => {
+            if mesh_mtls_connect(c, sess, 2000) is Ok(_) {
+                let acl = mesh_acl_from_spec(acl_spec);
+                let vr = mesh_acl_verify_session(acl, sess);
+                let auth_ok = match vr { Ok(_) => true, Err(_) => false };
+                if auth_ok {
+                    connected = true;
+                    _link_run_connected(c, sess, ch, iq, icnt, stop_flags);
+                    discard mesh_mtls_shutdown_send(c, sess, 100);
+                }
+            }
+            discard sess.close();
+        },
+    }
+    discard c.close();
+    connected
+}
+
+fn _link_drain_queued_fail(ch: borrow _IoChannels, iq: Channel[_MeshWaiter], icnt: var Int, stop_flags: var Int) with Suspend {
+    _fail_all_inflight(iq, icnt);
+    while true {
+        match try_recv(ch.slab_ch) {
+            None => { return {}; },
+            Some(sl) => {
+                if sl.stop { stop_flags = stop_flags | 3; }
+                _fail_waiters_direct(ch.wait_reg_ch, sl.waiters);
+            },
+        }
+    }
+}
+
+fn _link_io_step(
+    tgt: _LinkTarget,
+    acl_spec: borrow Bytes,
+    ch: borrow _IoChannels,
+    iq: Channel[_MeshWaiter],
+    icnt: var Int,
+    conn_st: var Int
+): Bool with Foreign[MeshMtls], Net, Suspend, Clock {
+    if try_recv(ch.stop_ch) is Some(_) { return false; }
+    var stop_flags = 0;
+    var attempt = conn_st & 65535;
+    var ever_conn = (conn_st & 65536) != 0;
+    let was_conn = _link_try_connect_once(tgt, acl_spec, ch, iq, icnt, stop_flags);
+    if was_conn {
+        if ever_conn { discard send(ch.stats_ch, 3); }
+        ever_conn = true;
+        attempt = 0;
+    }
+    if icnt > 0 || !was_conn {
+        _fail_all_inflight(iq, icnt);
+        if was_conn && stop_flags == 0 { discard send(ch.stats_ch, 2); }
+    }
+    if (stop_flags & 2) != 0 { conn_st = conn_st | 131072; return false; }
+    if (stop_flags & 1) != 0 { return false; }
+    _link_drain_queued_fail(ch, iq, icnt, stop_flags);
+    if (stop_flags & 2) != 0 { conn_st = conn_st | 131072; return false; }
+    let delay = mesh_reconnect_backoff_ms(attempt, tgt.peer_id * 31 + tgt.link_idx);
+    attempt = attempt + 1;
+    conn_st = (if ever_conn { 65536 } else { 0 }) | (attempt & 65535);
+    !_wait_backoff_or_stop(ch.stop_ch, delay)
+}
+
+fn _link_io_loop(tgt: _LinkTarget, acl_spec: Bytes, ch: _IoChannels) with Foreign[MeshMtls], Net, Suspend, Clock {
+    let iq: Channel[_MeshWaiter] = channel(_MESH_INFLIGHT_CAP, Block);
+    var icnt = 0;
+    var conn_st = 0;
+    while _link_io_step(tgt, acl_spec, ch, iq, icnt, conn_st) {}
+    _fail_all_inflight(iq, icnt);
+    var saw_stop = (conn_st & 131072) != 0;
+    while !saw_stop {
+        let sl = recv(ch.slab_ch);
+        if sl.stop { saw_stop = true; }
+        _fail_waiters_direct(ch.wait_reg_ch, sl.waiters);
+    }
+    discard mesh_mtls_ctx_release(tgt.ctx_id);
+    discard send(ch.done_ch, 1);
+}
+
+// ---------- MeshPeerPool construction, routing, retry, redirect, and shutdown ----------
+
+fn _dummy_link(): _LinkEnd {
+    _LinkEnd {
+        out_ch: channel(1, Fail), wstop_ch: channel(1, Fail), stop_ch: channel(1, Fail),
+        drop_ch: channel(1, Fail), done_ch: channel(1, Fail),
+    }
+}
+
+fn _spawn_link(tgt: _LinkTarget, acl_spec: borrow Bytes, stats_ch: Channel[Int]): _LinkEnd with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    let out_ch: Channel[MeshOutMsg] = channel(MESH_OUTBOUND_QUEUE_CAP, Fail);
+    let wstop_ch: Channel[Int] = channel(4, Fail);
+    let slab_ch: Channel[_MeshSlab] = channel(64, Block);
+    let wait_reg_ch: Channel[_MeshWaiter] = channel(_MESH_INFLIGHT_CAP, Block);
+    let stop_ch: Channel[Int] = channel(4, Fail);
+    let drop_ch: Channel[Int] = channel(4, Fail);
+    let done_ch: Channel[Int] = channel(1, Block);
+    discard mesh_mtls_ctx_retain(tgt.ctx_id);
+    spawn _link_writer_loop(out_ch.clone(), wstop_ch.clone(), slab_ch.clone(), wait_reg_ch.clone(), stats_ch.clone());
+    let io_ch = _IoChannels {
+        slab_ch: slab_ch, wait_reg_ch: wait_reg_ch, stop_ch: stop_ch.clone(),
+        drop_ch: drop_ch.clone(), stats_ch: stats_ch, done_ch: done_ch.clone(),
+    };
+    spawn _link_io_loop(tgt, _cp_b(acl_spec), io_ch);
+    _LinkEnd { out_ch: out_ch, wstop_ch: wstop_ch, stop_ch: stop_ch, drop_ch: drop_ch, done_ch: done_ch }
+}
+
+fn _spawn_peer(ctx_id: Int, peer_id: Int, port: Int, nlinks: Int, acl_spec: borrow Bytes, stats_ch: Channel[Int]): _PeerEnd with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    let l0 = if nlinks >= 1 { _spawn_link(_LinkTarget { ctx_id: ctx_id, peer_id: peer_id, port: port, link_idx: 0 }, acl_spec, stats_ch.clone()) } else { _dummy_link() };
+    let l1 = if nlinks >= 2 { _spawn_link(_LinkTarget { ctx_id: ctx_id, peer_id: peer_id, port: port, link_idx: 1 }, acl_spec, stats_ch.clone()) } else { _dummy_link() };
+    let l2 = if nlinks >= 3 { _spawn_link(_LinkTarget { ctx_id: ctx_id, peer_id: peer_id, port: port, link_idx: 2 }, acl_spec, stats_ch.clone()) } else { _dummy_link() };
+    let l3 = if nlinks >= 4 { _spawn_link(_LinkTarget { ctx_id: ctx_id, peer_id: peer_id, port: port, link_idx: 3 }, acl_spec, stats_ch.clone()) } else { _dummy_link() };
+    _PeerEnd { peer_id: peer_id, port: port, nlinks: nlinks, l0: l0, l1: l1, l2: l2, l3: l3 }
+}
+
+fn _dummy_peer(): _PeerEnd {
+    _PeerEnd { peer_id: 0, port: 0, nlinks: 0, l0: _dummy_link(), l1: _dummy_link(), l2: _dummy_link(), l3: _dummy_link() }
+}
+
+fn _stop_one_link(lk: borrow _LinkEnd) with Suspend {
+    let sink: Channel[Bytes] = channel(1, Fail);
+    discard send(lk.wstop_ch, 1);
+    discard send(lk.stop_ch, 1);
+    discard send(lk.out_ch, MeshOutMsg {
+        kind: 0, slot_epoch: 0, corr_id: 0, traceparent: bytes_new(0),
+        key: bytes_new(0), body: bytes_new(0), reply: sink,
+    });
+}
+
+fn _peer_end_signal_stop(p: borrow _PeerEnd) with Suspend {
+    if p.nlinks >= 1 { _stop_one_link(p.l0); }
+    if p.nlinks >= 2 { _stop_one_link(p.l1); }
+    if p.nlinks >= 3 { _stop_one_link(p.l2); }
+    if p.nlinks >= 4 { _stop_one_link(p.l3); }
+}
+
+fn _peer_end_join(p: borrow _PeerEnd) with Suspend {
+    if p.nlinks >= 1 { discard recv(p.l0.done_ch); }
+    if p.nlinks >= 2 { discard recv(p.l1.done_ch); }
+    if p.nlinks >= 3 { discard recv(p.l2.done_ch); }
+    if p.nlinks >= 4 { discard recv(p.l3.done_ch); }
+}
+
+fn _peer_end_drop(p: borrow _PeerEnd) with Suspend {
+    if p.nlinks >= 1 { discard send(p.l0.drop_ch, 1); }
+    if p.nlinks >= 2 { discard send(p.l1.drop_ch, 1); }
+    if p.nlinks >= 3 { discard send(p.l2.drop_ch, 1); }
+    if p.nlinks >= 4 { discard send(p.l3.drop_ch, 1); }
+}
+
+fn _spawn_peer_at(specs: borrow Bytes, idx: Int, cnt: Int, cid: Int, acl_spec: borrow Bytes, stats_ch: Channel[Int]): _PeerEnd with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    if idx >= cnt { return _dummy_peer(); }
+    let off = idx * 24;
+    _spawn_peer(cid, widen(bytes_get_i64(specs, off)), widen(bytes_get_i64(specs, off + 8)), widen(bytes_get_i64(specs, off + 16)), acl_spec, stats_ch)
+}
+
+pub fn mesh_pool_open(
+    client_ctx: borrow MeshMtlsCtx,
+    acl_spec: borrow Bytes,
+    peer_specs: borrow Bytes
+): Result[MeshMtlsError, MeshPeerPool] with Foreign[MeshMtls], Net, Suspend, Spawn, Clock {
+    let slen = bytes_len(peer_specs);
+    if slen < 24 || slen % 24 != 0 || slen / 24 > MESH_MAX_PEERS {
+        return Err(MeshMtlsError::BadConfig);
+    }
+    let cid = mesh_mtls_ctx_id(client_ctx);
+    if !mesh_mtls_ctx_retain(cid) { return Err(MeshMtlsError::BadConfig); }
+    let cnt = slen / 24;
+    let corr_ch: Channel[Int] = channel(1, Block);
+    discard send(corr_ch, 1);
+    let stats_ch: Channel[Int] = channel(4096, Fail);
+    let p0 = _spawn_peer_at(peer_specs, 0, cnt, cid, acl_spec, stats_ch.clone());
+    let p1 = _spawn_peer_at(peer_specs, 1, cnt, cid, acl_spec, stats_ch.clone());
+    let p2 = _spawn_peer_at(peer_specs, 2, cnt, cid, acl_spec, stats_ch.clone());
+    let p3 = _spawn_peer_at(peer_specs, 3, cnt, cid, acl_spec, stats_ch.clone());
+    Ok(MeshPeerPool {
+        ctx_id: cid, peer_count: cnt, meta: _cp_b(peer_specs),
+        corr_ch: corr_ch, stats_ch: stats_ch, p0: p0, p1: p1, p2: p2, p3: p3,
+    })
+}
+
+pub fn mesh_pool_client(pool: borrow MeshPeerPool): MeshClient {
+    MeshClient {
+        meta: _cp_b(pool.meta), corr_ch: pool.corr_ch.clone(),
+        p0_l0: pool.p0.l0.out_ch.clone(), p0_l1: pool.p0.l1.out_ch.clone(), p0_l2: pool.p0.l2.out_ch.clone(), p0_l3: pool.p0.l3.out_ch.clone(),
+        p1_l0: pool.p1.l0.out_ch.clone(), p1_l1: pool.p1.l1.out_ch.clone(), p1_l2: pool.p1.l2.out_ch.clone(), p1_l3: pool.p1.l3.out_ch.clone(),
+        p2_l0: pool.p2.l0.out_ch.clone(), p2_l1: pool.p2.l1.out_ch.clone(), p2_l2: pool.p2.l2.out_ch.clone(), p2_l3: pool.p2.l3.out_ch.clone(),
+        p3_l0: pool.p3.l0.out_ch.clone(), p3_l1: pool.p3.l1.out_ch.clone(), p3_l2: pool.p3.l2.out_ch.clone(), p3_l3: pool.p3.l3.out_ch.clone(),
+    }
+}
+
+pub fn mesh_client_clone(cl: borrow MeshClient): MeshClient {
+    MeshClient {
+        meta: _cp_b(cl.meta), corr_ch: cl.corr_ch.clone(),
+        p0_l0: cl.p0_l0.clone(), p0_l1: cl.p0_l1.clone(), p0_l2: cl.p0_l2.clone(), p0_l3: cl.p0_l3.clone(),
+        p1_l0: cl.p1_l0.clone(), p1_l1: cl.p1_l1.clone(), p1_l2: cl.p1_l2.clone(), p1_l3: cl.p1_l3.clone(),
+        p2_l0: cl.p2_l0.clone(), p2_l1: cl.p2_l1.clone(), p2_l2: cl.p2_l2.clone(), p2_l3: cl.p2_l3.clone(),
+        p3_l0: cl.p3_l0.clone(), p3_l1: cl.p3_l1.clone(), p3_l2: cl.p3_l2.clone(), p3_l3: cl.p3_l3.clone(),
+    }
+}
+
+pub fn mesh_pool_drop_peer(pool: borrow MeshPeerPool, peer_id: Int) with Suspend {
+    if pool.p0.peer_id == peer_id { _peer_end_drop(pool.p0); }
+    if pool.p1.peer_id == peer_id { _peer_end_drop(pool.p1); }
+    if pool.p2.peer_id == peer_id { _peer_end_drop(pool.p2); }
+    if pool.p3.peer_id == peer_id { _peer_end_drop(pool.p3); }
+}
+
+pub fn mesh_pool_drain_stats(pool: borrow MeshPeerPool): MeshPoolStats with Suspend {
+    var slabs = 0;
+    var frames = 0;
+    var drops = 0;
+    var reconns = 0;
+    while true {
+        match try_recv(pool.stats_ch) {
+            None => { return MeshPoolStats { slabs_written: slabs, frames_coalesced: frames, link_drops: drops, reconnects: reconns }; },
+            Some(v) => {
+                if v >= 1000000 { slabs = slabs + 1; frames = frames + (v - 1000000); }
+                else if v == 2 { drops = drops + 1; }
+                else if v == 3 { reconns = reconns + 1; }
+            },
+        }
+    }
+    MeshPoolStats { slabs_written: slabs, frames_coalesced: frames, link_drops: drops, reconnects: reconns }
+}
+
+pub fn mesh_pool_close(own pool: MeshPeerPool): Result[MeshMtlsError, Unit] with Foreign[MeshMtls], Suspend {
+    let MeshPeerPool { ctx_id, peer_count, meta, corr_ch, stats_ch, p0, p1, p2, p3 } = pool;
+    _peer_end_signal_stop(p0); _peer_end_signal_stop(p1); _peer_end_signal_stop(p2); _peer_end_signal_stop(p3);
+    _peer_end_join(p0); _peer_end_join(p1); _peer_end_join(p2); _peer_end_join(p3);
+    discard try_recv(corr_ch);
+    while try_recv(stats_ch) is Some(_) {}
+    discard mesh_mtls_ctx_release(ctx_id);
+    let _ = peer_count; let _ = meta;
+    Ok({})
+}
+
+fn _client_next_corr(cl: borrow MeshClient): Int with Suspend {
+    let id = recv(cl.corr_ch);
+    discard send(cl.corr_ch, id + 1);
+    id
+}
+
+fn _client_pick_slot(meta: borrow Bytes, peer_id: Int): Int {
+    let cnt = bytes_len(meta) / 24;
+    var i = 0;
+    while i < cnt {
+        if widen(bytes_get_i64(meta, i * 24)) == peer_id { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _client_link_ch_01(cl: borrow MeshClient, slot: Int, lidx: Int): Channel[MeshOutMsg] {
+    if slot == 0 {
+        if lidx == 0 { cl.p0_l0.clone() } else if lidx == 1 { cl.p0_l1.clone() }
+        else if lidx == 2 { cl.p0_l2.clone() } else { cl.p0_l3.clone() }
+    } else {
+        if lidx == 0 { cl.p1_l0.clone() } else if lidx == 1 { cl.p1_l1.clone() }
+        else if lidx == 2 { cl.p1_l2.clone() } else { cl.p1_l3.clone() }
+    }
+}
+
+fn _client_link_ch_23(cl: borrow MeshClient, slot: Int, lidx: Int): Channel[MeshOutMsg] {
+    if slot == 2 {
+        if lidx == 0 { cl.p2_l0.clone() } else if lidx == 1 { cl.p2_l1.clone() }
+        else if lidx == 2 { cl.p2_l2.clone() } else { cl.p2_l3.clone() }
+    } else {
+        if lidx == 0 { cl.p3_l0.clone() } else if lidx == 1 { cl.p3_l1.clone() }
+        else if lidx == 2 { cl.p3_l2.clone() } else { cl.p3_l3.clone() }
+    }
+}
+
+fn _client_link_ch(cl: borrow MeshClient, slot: Int, lidx: Int): Channel[MeshOutMsg] {
+    if slot <= 1 { _client_link_ch_01(cl, slot, lidx) } else { _client_link_ch_23(cl, slot, lidx) }
+}
+
+// allow: too_many_params reason="single ask call carrying peer, epoch, key, body, and traceparent"
+pub fn mesh_client_ask(
+    cl: borrow MeshClient,
+    peer_id: Int,
+    slot_epoch: Int,
+    key: borrow Bytes,
+    body: borrow Bytes,
+    traceparent: borrow Bytes
+): Result[MeshError, Bytes] with Suspend {
+    let slot = _client_pick_slot(cl.meta, peer_id);
+    if slot < 0 { return Err(MeshError::Unreachable); }
+    let nlinks = widen(bytes_get_i64(cl.meta, slot * 24 + 16));
+    let corr = _client_next_corr(cl);
+    let lidx = (corr - 1) % nlinks;
+    let out_ch = _client_link_ch(cl, slot, lidx);
+    let rep_ch: Channel[Bytes] = channel(1, Block);
+    let done_ch: Channel[Int] = channel(1, Block);
+    let guard = MeshPendingAsk {
+        corr_id: corr, slot_epoch: slot_epoch, cancel_ch: out_ch.clone(),
+        key: _cp_b(key), done: done_ch.clone(),
+    };
+    let msg = MeshOutMsg {
+        kind: CAMF_KIND_ASK, slot_epoch: slot_epoch, corr_id: corr,
+        traceparent: _cp_b(traceparent), key: _cp_b(key), body: _cp_b(body), reply: rep_ch.clone(),
+    };
+    if send(out_ch, msg) is Err(_) {
+        discard send(done_ch, 1);
+        let MeshPendingAsk { corr_id, slot_epoch, cancel_ch, key, done } = guard;
+        discard try_recv(done);
+        let _ = corr_id; let _ = slot_epoch; let _ = cancel_ch; let _ = key;
+        return Err(MeshError::Overloaded);
+    }
+    let raw = recv(rep_ch);
+    discard send(done_ch, 1);
+    let MeshPendingAsk { corr_id, slot_epoch, cancel_ch, key, done } = guard;
+    discard try_recv(done);
+    let _ = corr_id; let _ = slot_epoch; let _ = cancel_ch; let _ = key;
+    mesh_reply_decode(raw)
+}
+
+// allow: too_many_params reason="retriable ask reusing exact 16-byte idem_key with NotOwner redirect and backoff"
+pub fn mesh_client_ask_retry(
+    cl: borrow MeshClient,
+    dir: var MeshDirectory,
+    key: borrow Bytes,
+    idem_key: borrow Bytes,
+    body: borrow Bytes,
+    traceparent: borrow Bytes,
+    max_attempts: Int
+): Result[MeshError, Bytes] with Suspend, Clock {
+    if bytes_len(idem_key) != 16 { return Err(MeshError::BadFrame); }
+    var payload = bytes_with_cap(16 + bytes_len(body));
+    bytes_push_copy(payload, idem_key, 0, 16);
+    if bytes_len(body) > 0 { bytes_push_copy(payload, body, 0, bytes_len(body)); }
+    var attempt = 0;
+    while attempt < max_attempts {
+        let rt = mesh_dir_route_key(dir, key);
+        match mesh_client_ask(cl, rt.owner_id, rt.epoch, key, payload, traceparent) {
+            Ok(rep) => { return Ok(rep); },
+            Err(MeshError::NotOwner(new_owner, new_ep)) => {
+                discard mesh_dir_on_not_owner(dir, rt.slot, new_owner, new_ep);
+            },
+            Err(MeshError::Unreachable) => {
+                let d = mesh_reconnect_backoff_ms(attempt, rt.slot + 1);
+                let target = monotonic_ms() + d;
+                while monotonic_ms() < target { yield(); }
+            },
+            Err(e) => { return Err(e); },
+        }
+        attempt = attempt + 1;
+    }
+    Err(MeshError::Unreachable)
+}
+
+test "reconnect backoff bounds 50..2000 ms, peer spec limit <= 4, and APM traceparent formatting" {
+    var a = 0;
+    while a < 12 {
+        let d = mesh_reconnect_backoff_ms(a, 42);
+        check d >= MESH_BACKOFF_MIN_MS && d <= MESH_BACKOFF_MAX_MS;
+        a = a + 1;
+    }
+    var specs = bytes_with_cap(64);
+    check !mesh_peer_spec_add(specs, 1, 9001, 0);
+    check !mesh_peer_spec_add(specs, 1, 9001, 5);
+    check mesh_peer_spec_add(specs, 1, 9001, 4);
+    check mesh_peer_spec_add(specs, 2, 9002, 2);
+
+    var rec = apm_recorder_new(8);
+    let sp = apm_span_begin_str(rec, -1, "mesh.ask");
+    let tp = mesh_traceparent_from_apm(rec, sp);
+    check bytes_len(tp) == 55 && camf_valid_traceparent(tp);
+    discard apm_span_end(rec, sp);
+    check mesh_mtls_live() == 0;
+}

@@ -1,0 +1,229 @@
+// File driver for the audit verifier core in std/audit.cm (lane 311). Reads a segment one frame at a time into two
+// fixed buffers (8 + 512 bytes), so memory does not grow with the log. Needs `with Disk`; real files need --run-c.
+// Lane 383: the digest of an algorithm 2 record comes from audit_sha.cm (SHA-256, Foreign[Crypto]); a segment of algorithm 1
+// is read as before.
+import std.data;
+import std.io;
+import std.audit;
+import audit_sha;
+
+struct DirScan { files: Int, status: Int }
+
+// The seqs in an effects file (8 bytes each, big-endian) as a map; -1 when it cannot be read or holds more than the map takes.
+fn load_effects(path: Str, fx: var Bytes): Int with Disk {
+    match io_file_read_path(path, 8000000) {
+        Ok(b) => {
+            var n = 0;
+            var p = 0;
+            while p + 8 <= bytes_len(b) {
+                if !mi_put(fx, bytes_get_be(b, p, 8), 1) {
+                    return 0 - 1;
+                }
+                n = n + 1;
+                p = p + 8;
+            }
+            n
+        },
+        Err(_) => 0 - 1,
+    }
+}
+
+// What a segment name is on disk (lane 476, B-1504; B-1729): Present (it opens), Missing (the host says NotFound: the
+// end of the log, or a gap), Denied (IoError::Denied), or Unreadable (any other open error).
+enum SegProbe { Present, Missing, Denied, Unreadable }
+
+fn seg_probe(path: Str): SegProbe with Disk {
+    match file_open_read(path) {
+        Ok(f) => {
+            discard f.close();
+            SegProbe::Present
+        },
+        Err(IoError::NotFound) => SegProbe::Missing,
+        Err(IoError::Denied) => SegProbe::Denied,
+        Err(_) => SegProbe::Unreadable,
+    }
+}
+
+// Only the question "does it open": an unreadable segment answers false, like a missing one. verify_dir and view_dir do not
+// use it, because they must tell the two apart.
+fn seg_exists(path: Str): Bool with Disk {
+    match seg_probe(path) {
+        SegProbe::Present => true,
+        _ => false,
+    }
+}
+
+// Read n bytes at pos into buf (offset 0); false when the read fails or is short.
+fn read_exact(f: borrow File, pos: Int, buf: var Bytes, n: Int): Bool with Disk {
+    match file_read_at(f, pos, buf, 0, n) {
+        Ok(got) => got == n,
+        Err(_) => false,
+    }
+}
+
+// Verify the open segment file f; the file is closed here. Returns the state status, or -1 on an I/O error.
+// fx: effect seqs not yet matched; an Intent entry removes its seq (effects without a durable Intent stay).
+fn scan_open(f: File, st: var Bytes, open: var Bytes, fx: var Bytes, last: Bool): Int with Disk, Foreign[Crypto] {
+    let size = match file_size(f) {
+        Ok(v) => v,
+        Err(_) => 0 - 1,
+    };
+    var hb = bytes_new(8);
+    var body = bytes_new(AU_MAX_BODY);
+    au_set(st, AU_S_VALID_END, 0);
+    au_set(st, AU_S_HAVE_HDR, 0);
+    var pos = 0;
+    var r = 0;
+    var running = size >= 0;
+    if size < 0 {
+        r = 0 - 1;
+    }
+    while running && pos < size {
+        let rem = size - pos;
+        if rem >= 8 {
+            if !read_exact(f, pos, hb, 8) {
+                r = 0 - 1;
+                running = false;
+            }
+        }
+        if running {
+            let n = au_frame_len(hb, 0, rem);
+            if n < 0 {
+                r = au_frame_problem(st, n, last);
+                running = false;
+            } else {
+                if !read_exact(f, pos + 8, body, n) {
+                    r = 0 - 1;
+                    running = false;
+                } else {
+                    r = au_feed_sha(st, open, body, 0, n);
+                    if r != 0 {
+                        running = false;
+                    } else {
+                        if au_rec_kind(body, 0) == AU_KIND_ENTRY && au_rec_action_code(body, 0) == 8 {
+                            discard mi_remove(fx, au_rec_seq(body, 0));
+                        }
+                        pos = pos + 8 + n;
+                        au_set(st, AU_S_VALID_END, pos);
+                    }
+                }
+            }
+        }
+    }
+    discard f.close();
+    r
+}
+
+fn scan_segment(path: Str, st: var Bytes, open: var Bytes, fx: var Bytes, last: Bool): Int with Disk, Foreign[Crypto] {
+    match file_open_read(path) {
+        Ok(f) => scan_open(f, st, open, fx, last),
+        Err(IoError::Denied) => 0 - 2,
+        Err(_) => 0 - 1,
+    }
+}
+
+// Verify segments dir/audit-000001.log, 000002, ... in order until one is missing. Then a segment found within 8 names
+// after the last one is a gap (E_SEGMENT). Ends with au_finish (the checkpoint test).
+// A name that exists but cannot be opened (SegProbe::Unreadable: the segment itself, a name in the look-ahead, or a directory
+// that cannot be traversed) ends the scan with status -1, which verify.cm and audit_view.cm print as `result UNUSABLE io_error`
+// (exit 2): a log that was not read is never `result OK` (lane 476, B-1504). The first problem in log order decides.
+// Each segment's name is built once (au_seg_path runs once per segment, B-1114): the name of segment n + 1 is built while
+// segment n is scanned and is the name probed at the next turn. The C backend does not free a Str that a function
+// returns (B-700), so every au_seg_path call leaves one live block until exit; calling it once per segment instead of
+// three times cuts the growth of `live` with the number of segment files to a third.
+// Parses "audit-NNNNNN.log" (16 bytes) into N >= 1, else 0.
+fn parse_seg_name(b: borrow Bytes, off: Int, n: Int): Int {
+    if n != 16 {
+        return 0;
+    }
+    if !bytes_eq(b, off, bytes_from_str("audit-"), 0, 6) || !bytes_eq(b, off + 12, bytes_from_str(".log"), 0, 4) {
+        return 0;
+    }
+    var val = 0;
+    var i = 0;
+    while i < 6 {
+        let c = widen(bytes_get(b, off + 6 + i));
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    }
+    val
+}
+
+// Smallest segment number >= 1 present in dir (1 when missing/empty, -2 on Denied, -1 on other unreadable directory).
+fn find_first_seg(dir: Str): Int with Disk {
+    match dir_list(dir) {
+        Ok(b) => {
+            var best = 0;
+            var pos = 0;
+            let total = bytes_len(b);
+            while pos + 2 <= total {
+                let n = bytes_get_be(b, pos, 2);
+                pos = pos + 2;
+                if pos + n > total {
+                    return 1;
+                }
+                let seg = parse_seg_name(b, pos, n);
+                if seg >= 1 && (best == 0 || seg < best) {
+                    best = seg;
+                }
+                pos = pos + n;
+            }
+            if best == 0 { 1 } else { best }
+        },
+        Err(IoError::NotFound) => 1,
+        Err(IoError::Denied) => 0 - 2,
+        Err(_) => 0 - 1,
+    }
+}
+
+fn verify_dir(dir: Str, st: var Bytes, open: var Bytes, fx: var Bytes): DirScan with Disk, Foreign[Crypto] {
+    var n = 1;
+    if au_trim(st) {
+        let first = find_first_seg(dir);
+        if first < 0 {
+            return DirScan { files: 0, status: first };
+        }
+        n = first;
+    }
+    var r = 0;
+    var files = 0;
+    var path = au_seg_path(dir, n);
+    var here = seg_probe(path);
+    while r == 0 && here != SegProbe::Missing {
+        if here == SegProbe::Denied {
+            r = 0 - 2;
+        } else if here == SegProbe::Unreadable {
+            r = 0 - 1;
+        } else {
+            let next_path = au_seg_path(dir, n + 1);
+            let there = seg_probe(next_path);
+            r = scan_segment(path, st, open, fx, there == SegProbe::Missing);
+            files = files + 1;
+            path = next_path;
+            here = there;
+            n = n + 1;
+        }
+    }
+    var k = n + 1;
+    while r == 0 && k <= n + 8 {
+        let ahead = seg_probe(au_seg_path(dir, k));
+        if ahead == SegProbe::Denied {
+            r = 0 - 2;
+        } else if ahead == SegProbe::Unreadable {
+            r = 0 - 1;
+        } else if ahead == SegProbe::Present {
+            au_set(st, AU_S_STATUS, AU_E_SEGMENT);
+            let exp = au_get(st, AU_S_EXP_SEQ);
+            au_set(st, AU_S_BAD_SEQ, exp);
+            r = AU_E_SEGMENT;
+        }
+        k = k + 1;
+    }
+    if r == 0 {
+        r = au_finish(st);
+    }
+    DirScan { files: files, status: r }
+}

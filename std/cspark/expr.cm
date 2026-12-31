@@ -1,0 +1,221 @@
+// std/cspark/expr.cm: Batch-vectorized expression evaluator over CMCB0001 ColumnBatch slabs.
+import std.data;
+import plan_proto;
+import column_batch;
+
+unique type ExprEvalCtx {
+    rows: Int,
+    vals_i: Vec[Int],
+    vals_f: Vec[Float],
+    nulls: Vec[Bool],
+    str_offs: Vec[Int],
+    str_lens: Vec[Int],
+    sp_types: Vec[Int],
+}
+
+fn _load_col(batch: borrow Bytes, col: Int, ctx: var ExprEvalCtx, str_buf: var Bytes): Int {
+    let tag = cb_col_type(batch, col);
+    var r = 0;
+    while r < ctx.rows {
+        let isn = cb_is_null(batch, col, r);
+        vec_push(ctx.nulls, isn);
+        if tag == 7 {
+            vec_push(ctx.vals_i, 0);
+            vec_push(ctx.vals_f, if isn { 0.0 } else { cb_get_f64(batch, col, r) });
+            vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        } else if tag == 3 {
+            vec_push(ctx.vals_i, 0); vec_push(ctx.vals_f, 0.0);
+            if isn {
+                vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+            } else {
+                let uo = cb_utf8_off(batch, col, r); let ul = cb_utf8_len(batch, col, r);
+                let so = bytes_len(str_buf);
+                if ul > 0 { bytes_push_copy(str_buf, batch, uo, ul); }
+                vec_push(ctx.str_offs, so); vec_push(ctx.str_lens, ul);
+            }
+        } else {
+            let v = if isn { 0 } else if tag == 2 { if cb_get_bool(batch, col, r) { 1 } else { 0 } } else if tag == 4 { cb_get_date32(batch, col, r) } else { cb_get_i64(batch, col, r) };
+            vec_push(ctx.vals_i, v); vec_push(ctx.vals_f, 0.0);
+            vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        }
+        r = r + 1;
+    }
+    tag
+}
+
+fn _load_lit(p: borrow CsparkPlan, lit: ExprLit, ctx: var ExprEvalCtx, str_buf: var Bytes): Int {
+    var tag = 1; var iv = 0; var fv = 0.0; var so = 0; var sl = 0;
+    match lit {
+        ExprLit::I64(v) => { tag = 1; iv = v; },
+        ExprLit::B(v) => { tag = 2; iv = if v { 1 } else { 0 }; },
+        ExprLit::F64(v) => { tag = 7; fv = v; },
+        ExprLit::Utf8(si) => {
+            tag = 3; let b = bytes_from_str(p.str_pool[si]);
+            so = bytes_len(str_buf); sl = bytes_len(b);
+            if sl > 0 { bytes_push_copy(str_buf, b, 0, sl); }
+        },
+    }
+    var r = 0;
+    while r < ctx.rows {
+        vec_push(ctx.nulls, false); vec_push(ctx.vals_i, iv); vec_push(ctx.vals_f, fv);
+        vec_push(ctx.str_offs, so); vec_push(ctx.str_lens, sl);
+        r = r + 1;
+    }
+    tag
+}
+
+fn _eval_cmp(fid: Int, ctx: var ExprEvalCtx, str_buf: borrow Bytes, ab: Int, bb: Int, tag: Int) {
+    var r = 0;
+    while r < ctx.rows {
+        let nul = ctx.nulls[ab + r] || ctx.nulls[bb + r];
+        vec_push(ctx.nulls, nul);
+        var res = false;
+        if !nul {
+            if tag == 3 {
+                let la = ctx.str_lens[ab + r]; let lb = ctx.str_lens[bb + r];
+                let eq = la == lb && bytes_eq(str_buf, ctx.str_offs[ab + r], str_buf, ctx.str_offs[bb + r], la);
+                res = if fid == 1 { eq } else { !eq };
+            } else if tag == 7 {
+                let x = ctx.vals_f[ab + r]; let y = ctx.vals_f[bb + r];
+                res = if fid == 1 { x == y } else if fid == 2 { x != y } else if fid == 3 { x < y } else if fid == 4 { x <= y } else if fid == 5 { x > y } else { x >= y };
+            } else {
+                let x = ctx.vals_i[ab + r]; let y = ctx.vals_i[bb + r];
+                res = if fid == 1 { x == y } else if fid == 2 { x != y } else if fid == 3 { x < y } else if fid == 4 { x <= y } else if fid == 5 { x > y } else { x >= y };
+            }
+        }
+        vec_push(ctx.vals_i, if res { 1 } else { 0 }); vec_push(ctx.vals_f, 0.0);
+        vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        r = r + 1;
+    }
+}
+
+fn _eval_arith(fid: Int, ctx: var ExprEvalCtx, ab: Int, bb: Int, tag: Int) {
+    var r = 0;
+    while r < ctx.rows {
+        var nul = ctx.nulls[ab + r] || ctx.nulls[bb + r];
+        var iv = 0; var fv = 0.0;
+        if !nul && tag == 7 {
+            let x = ctx.vals_f[ab + r]; let y = ctx.vals_f[bb + r];
+            fv = if fid == 10 { x + y } else if fid == 11 { x - y } else if fid == 12 { x * y } else { x / y };
+        } else if !nul {
+            let x = ctx.vals_i[ab + r]; let y = ctx.vals_i[bb + r];
+            if fid == 13 && y == 0 { nul = true; }
+            else { iv = if fid == 10 { x + y } else if fid == 11 { x - y } else if fid == 12 { x * y } else { x / y }; }
+        }
+        vec_push(ctx.nulls, nul); vec_push(ctx.vals_i, iv); vec_push(ctx.vals_f, fv);
+        vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        r = r + 1;
+    }
+}
+
+fn _eval_logic(fid: Int, ctx: var ExprEvalCtx, ab: Int, bb: Int) {
+    var r = 0;
+    while r < ctx.rows {
+        let nul = if fid == 9 { ctx.nulls[ab + r] } else { ctx.nulls[ab + r] || ctx.nulls[bb + r] };
+        var res = false;
+        if !nul {
+            let a = ctx.vals_i[ab + r] != 0;
+            if fid == 9 { res = !a; }
+            else { let b = ctx.vals_i[bb + r] != 0; res = if fid == 7 { a && b } else { a || b }; }
+        }
+        vec_push(ctx.nulls, nul); vec_push(ctx.vals_i, if res { 1 } else { 0 }); vec_push(ctx.vals_f, 0.0);
+        vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        r = r + 1;
+    }
+}
+
+fn _eval_str_misc(fid: Int, ctx: var ExprEvalCtx, str_buf: borrow Bytes, ab: Int, bb: Int, cb: Int) {
+    var r = 0;
+    while r < ctx.rows {
+        let nul = ctx.nulls[ab + r];
+        if fid == 14 {
+            vec_push(ctx.nulls, false); vec_push(ctx.vals_i, if nul { 1 } else { 0 }); vec_push(ctx.vals_f, 0.0);
+            vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        } else if fid == 15 {
+            let n2 = nul || ctx.nulls[bb + r];
+            let ao = ctx.str_offs[ab + r]; let bo = ctx.str_offs[bb + r]; let bl = ctx.str_lens[bb + r];
+            let ok = !n2 && ctx.str_lens[ab + r] >= bl && bytes_eq(str_buf, ao, str_buf, bo, bl);
+            vec_push(ctx.nulls, n2); vec_push(ctx.vals_i, if ok { 1 } else { 0 }); vec_push(ctx.vals_f, 0.0);
+            vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        } else if fid == 16 {
+            let n3 = nul || ctx.nulls[bb + r] || ctx.nulls[cb + r];
+            vec_push(ctx.nulls, n3); vec_push(ctx.vals_i, 0); vec_push(ctx.vals_f, 0.0);
+            if n3 { vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0); } else {
+                let s0 = ctx.str_offs[ab + r]; let sl = ctx.str_lens[ab + r];
+                var st = ctx.vals_i[bb + r]; var ln = ctx.vals_i[cb + r];
+                if st < 0 { st = 0; } if st > sl { st = sl; } if ln < 0 { ln = 0; } if st + ln > sl { ln = sl - st; }
+                vec_push(ctx.str_offs, s0 + st); vec_push(ctx.str_lens, ln);
+            }
+        } else {
+            vec_push(ctx.nulls, nul);
+            let ts = ctx.vals_i[ab + r];
+            vec_push(ctx.vals_i, if nul { 0 } else { (ts / 86400000) * 86400000 }); vec_push(ctx.vals_f, 0.0);
+            vec_push(ctx.str_offs, 0); vec_push(ctx.str_lens, 0);
+        }
+        r = r + 1;
+    }
+}
+
+fn _eval_node(p: borrow CsparkPlan, idx: Int, batch: borrow Bytes, ctx: var ExprEvalCtx, str_buf: var Bytes): Result[PlanError, Int] {
+    let slot = vec_len(ctx.sp_types);
+    match p.expr_ops[idx] {
+        ExprOp::Col(c) => { let t = _load_col(batch, c, ctx, str_buf); vec_push(ctx.sp_types, t); Ok(slot) },
+        ExprOp::Lit(l) => { let t = _load_lit(p, l, ctx, str_buf); vec_push(ctx.sp_types, t); Ok(slot) },
+        ExprOp::Call(fid, aoff, alen) => {
+            if fid < 1 || fid > 17 { return Err(PlanError::UnknownFunction(fid)); }
+            var s0 = 0; var s1 = 0; var s2 = 0;
+            if alen >= 1 { s0 = _eval_node(p, p.expr_args[aoff], batch, ctx, str_buf)?; }
+            if alen >= 2 { s1 = _eval_node(p, p.expr_args[aoff + 1], batch, ctx, str_buf)?; }
+            if alen >= 3 { s2 = _eval_node(p, p.expr_args[aoff + 2], batch, ctx, str_buf)?; }
+            let out_slot = vec_len(ctx.sp_types);
+            let ab = s0 * ctx.rows; let bb = s1 * ctx.rows; let cb = s2 * ctx.rows;
+            let t0 = ctx.sp_types[s0];
+            var rtag = 2;
+            if fid <= 6 { _eval_cmp(fid, ctx, str_buf, ab, bb, t0); rtag = 2; }
+            else if fid <= 9 { _eval_logic(fid, ctx, ab, bb); rtag = 2; }
+            else if fid <= 13 { _eval_arith(fid, ctx, ab, bb, t0); rtag = t0; }
+            else { _eval_str_misc(fid, ctx, str_buf, ab, bb, cb); rtag = if fid == 16 { 3 } else if fid == 17 { 5 } else { 2 }; }
+            vec_push(ctx.sp_types, rtag);
+            Ok(out_slot)
+        },
+    }
+}
+
+/// Evaluates predicate expression pred_root over batch and appends passing row indices to sel.
+pub fn expr_eval_filter(p: borrow CsparkPlan, pred_root: Int, batch: borrow Bytes, sel: var Vec[Int]): Result[PlanError, Int] {
+    vec_clear(sel);
+    let rows = cb_rows(batch);
+    if rows <= 0 { return Ok(0); }
+    var ctx = ExprEvalCtx { rows: rows, vals_i: [], vals_f: [], nulls: [], str_offs: [], str_lens: [], sp_types: [] };
+    var str_buf = bytes_with_cap(rows * 32);
+    let s = _eval_node(p, pred_root, batch, ctx, str_buf)?;
+    let base = s * rows; var r = 0;
+    while r < rows {
+        if !ctx.nulls[base + r] && ctx.vals_i[base + r] != 0 { vec_push(sel, r); }
+        r = r + 1;
+    }
+    Ok(vec_len(sel))
+}
+
+/// Evaluates expression expr_root over batch and writes results into out_col of out_batch.
+pub fn expr_eval_into_col(p: borrow CsparkPlan, expr_root: Int, batch: borrow Bytes, out_batch: var Bytes, out_col: Int): Result[PlanError, Int] {
+    let rows = cb_rows(batch);
+    if rows <= 0 { return Ok(0); }
+    var ctx = ExprEvalCtx { rows: rows, vals_i: [], vals_f: [], nulls: [], str_offs: [], str_lens: [], sp_types: [] };
+    var str_buf = bytes_with_cap(rows * 32);
+    let s = _eval_node(p, expr_root, batch, ctx, str_buf)?;
+    let base = s * rows; let tag = cb_col_type(out_batch, out_col); var r = 0;
+    while r < rows {
+        let isn = ctx.nulls[base + r];
+        cb_set_null(out_batch, out_col, r, isn);
+        if tag == 3 {
+            if !isn { discard cb_push_utf8(out_batch, out_col, r, str_buf, ctx.str_offs[base + r], ctx.str_lens[base + r]); }
+            else { discard cb_push_utf8(out_batch, out_col, r, str_buf, 0, 0); }
+        } else if tag == 7 { cb_set_f64(out_batch, out_col, r, ctx.vals_f[base + r]); }
+        else if tag == 2 { cb_set_bool(out_batch, out_col, r, ctx.vals_i[base + r] != 0); }
+        else if tag == 4 { cb_set_date32(out_batch, out_col, r, ctx.vals_i[base + r]); }
+        else { cb_set_i64(out_batch, out_col, r, ctx.vals_i[base + r]); }
+        r = r + 1;
+    }
+    Ok(rows)
+}

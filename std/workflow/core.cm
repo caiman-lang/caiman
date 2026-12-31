@@ -1,0 +1,412 @@
+// std/workflow/core.cm: Effect-checked durable workflow core types, opaque idempotency keys, and pure decide_step.
+import std.data;
+import std.classified;
+import sha256_pure;
+
+static WF_PHASE_INIT: Int = 0;
+static WF_PHASE_RESERVED: Int = 1;
+static WF_PHASE_AWAITING_SIGNAL: Int = 2;
+static WF_PHASE_CHARGED: Int = 3;
+static WF_PHASE_CHILD_PENDING: Int = 4;
+static WF_PHASE_COMPLETED: Int = 5;
+static WF_PHASE_UNWINDING: Int = 6;
+static WF_PHASE_TIMED_OUT: Int = 7;
+static WF_PHASE_POISONED: Int = 8;
+
+enum WfErr {
+    MalformedEvent,
+    PermanentDownstream,
+    PoisonPillLimit,
+    Poisoned,
+    SchemaGap,
+    InvalidTimerDuration,
+    Corrupt,
+    AuditFailed,
+    Fenced,
+    Overloaded,
+    DuplicateSignal,
+}
+
+impl Error for WfErr { code: "E_WF", retryable: false, personal: false }
+
+enum ActivityErr {
+    Transient(Int),
+    Permanent(Int),
+    Timeout,
+    Fenced,
+}
+
+impl Error for ActivityErr { code: "E_WF_ACTIVITY", retryable: true, personal: false }
+
+unique type IdempotencyKey { digest: Bytes }
+
+struct IdempotentWitness { step_seq: Int }
+
+unique type ActivityCmd {
+    step_seq: Int,
+    activity_id: Int,
+    payload: Bytes,
+    comp_handler_id: Int,
+    comp_payload: Bytes,
+    max_attempts: Int,
+}
+
+struct TimerCmd {
+    timer_id: Int,
+    delay_ms: Int,
+}
+
+unique type ChildCmd {
+    child_seq: Int,
+    child_kind: Int,
+    input: Bytes,
+}
+
+struct SignalSpec {
+    signal_kind: Int,
+    timer_id: Int,
+    timeout_ms: Int,
+}
+
+unique type CompSpec {
+    reason_code: Int,
+    detail: Bytes,
+}
+
+unique type WfState {
+    workflow_kind_id: Int,
+    schema_ver: Int,
+    step_seq: Int,
+    last_seq_no: Int,
+    phase: Int,
+    det_seed: Bytes,
+    user_payload: Bytes,
+    pii_tag: Classified[Str],
+}
+
+unique enum WfEvent {
+    Started(Int, Bytes),
+    ActivityOk(Int, Bytes),
+    ActivityErr(Int, WfErr),
+    TimerFired(Int, Int),
+    SignalArrived(Int, Classified[Str], Bytes),
+    ChildDone(Int, Int, Bytes),
+}
+
+unique enum WfDecision {
+    RunActivity(ActivityCmd),
+    ArmTimer(TimerCmd),
+    SpawnChild(ChildCmd),
+    AwaitSignal(SignalSpec),
+    Compensate(CompSpec),
+    Complete(Bytes),
+    FailPermanent(WfErr),
+}
+
+sealed trait IdempotentActivity {
+    fn execute(
+        borrow self,
+        key: borrow IdempotencyKey,
+        witness: borrow IdempotentWitness,
+        payload: borrow Bytes
+    ): Result[ActivityErr, Bytes] with Net, Suspend;
+}
+
+struct EchoActivity { tag: Int }
+
+impl IdempotentActivity for EchoActivity {
+    fn execute(
+        borrow self,
+        key: borrow IdempotencyKey,
+        witness: borrow IdempotentWitness,
+        payload: borrow Bytes
+    ): Result[ActivityErr, Bytes] with Net, Suspend {
+        let _ = witness;
+        Ok(wf_build_cmd_frame(key, self.tag, payload))
+    }
+}
+
+idempotent fn _wf_copy(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    var out = bytes_with_cap(n);
+    if n > 0 { bytes_push_copy(out, src, 0, n); }
+    out
+}
+
+idempotent fn _wf_hex_ch(v: Int): Int {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+/// core: id=std.workflow.wf_derive_idem_key cost=O1 alloc=bounded syscalls=0 hot=none tune=pure SHA-256 over 24B
+idempotent pub fn wf_derive_idem_key(workflow_id: borrow Bytes, step_seq: Int): Result[WfErr, IdempotencyKey] {
+    if bytes_len(workflow_id) != 16 || step_seq < 0 {
+        return Err(WfErr::MalformedEvent);
+    }
+    var buf = bytes_with_cap(24);
+    bytes_push_copy(buf, workflow_id, 0, 16);
+    bytes_push_be(buf, 8, step_seq);
+    Ok(IdempotencyKey { digest: wf_sha256(buf) })
+}
+
+/// core: id=std.workflow.wf_derive_comp_idem_key cost=O1 alloc=bounded syscalls=0 hot=none tune=pure SHA-256 over 28B
+idempotent pub fn wf_derive_comp_idem_key(workflow_id: borrow Bytes, step_seq: Int): Result[WfErr, IdempotencyKey] {
+    if bytes_len(workflow_id) != 16 || step_seq < 0 {
+        return Err(WfErr::MalformedEvent);
+    }
+    var buf = bytes_with_cap(28);
+    bytes_push_copy(buf, workflow_id, 0, 16);
+    bytes_push_be(buf, 8, step_seq);
+    bytes_push_be(buf, 1, 99);
+    bytes_push_be(buf, 1, 111);
+    bytes_push_be(buf, 1, 109);
+    bytes_push_be(buf, 1, 112);
+    Ok(IdempotencyKey { digest: wf_sha256(buf) })
+}
+
+/// core: id=std.workflow.wf_idem_bytes cost=O1 alloc=bounded syscalls=0 hot=none tune=32B digest copy
+idempotent pub fn wf_idem_bytes(k: borrow IdempotencyKey): Bytes {
+    _wf_copy(k.digest)
+}
+
+/// core: id=std.workflow.wf_idem_hex cost=O1 alloc=bounded syscalls=0 hot=none tune=64-char lowercase hex
+idempotent pub fn wf_idem_hex(k: borrow IdempotencyKey): Str {
+    let n = bytes_len(k.digest);
+    var out = bytes_with_cap(n * 2);
+    var i = 0;
+    while i < n {
+        let b = widen(bytes_get(k.digest, i));
+        bytes_push_be(out, 1, _wf_hex_ch((b >> 4) & 15));
+        bytes_push_be(out, 1, _wf_hex_ch(b & 15));
+        i = i + 1;
+    }
+    match str_from_bytes(out) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}
+
+/// core: id=std.workflow.wf_mint_witness cost=O1 alloc=no syscalls=0 hot=none tune=opaque witness mint
+idempotent pub fn wf_mint_witness(k: borrow IdempotencyKey, step_seq: Int): IdempotentWitness {
+    let _ = bytes_len(k.digest);
+    IdempotentWitness { step_seq: step_seq }
+}
+
+/// core: id=std.workflow.wf_id_make cost=O1 alloc=bounded syscalls=0 hot=none tune=16B big-endian workflow id
+pub fn wf_id_make(hi: Int, lo: Int): Bytes {
+    var b = bytes_with_cap(16);
+    bytes_push_be(b, 8, hi);
+    bytes_push_be(b, 8, lo);
+    b
+}
+
+/// core: id=std.workflow.wf_child_id_derive cost=O1 alloc=bounded syscalls=0 hot=none tune=16B SHA-256 prefix
+pub fn wf_child_id_derive(parent_wf_id: borrow Bytes, seq_no: Int): Bytes {
+    let plen = bytes_len(parent_wf_id);
+    var buf = bytes_with_cap(plen + 8);
+    if plen > 0 { bytes_push_copy(buf, parent_wf_id, 0, plen); }
+    bytes_push_be(buf, 8, seq_no);
+    let dig = wf_sha256(buf);
+    var out = bytes_with_cap(16);
+    bytes_push_copy(out, dig, 0, 16);
+    out
+}
+
+/// core: id=std.workflow.wf_state_new cost=O1 alloc=bounded syscalls=0 hot=none tune=pure deterministic seed init
+pub fn wf_state_new(workflow_kind_id: Int, schema_ver: Int, workflow_id: borrow Bytes, pii_tag: Classified[Str]): WfState {
+    WfState {
+        workflow_kind_id: workflow_kind_id,
+        schema_ver: schema_ver,
+        step_seq: 0,
+        last_seq_no: 0,
+        phase: WF_PHASE_INIT,
+        det_seed: wf_sha256(workflow_id),
+        user_payload: bytes_new(0),
+        pii_tag: pii_tag,
+    }
+}
+
+/// core: id=std.workflow.wf_redact_pii cost=O1 alloc=yes syscalls=0 hot=none tune=delegates to cls_mask_last
+pub fn wf_redact_pii(s: borrow Classified[Str]): Str {
+    cls_mask_last(s, 4)
+}
+
+/// core: id=std.workflow.wf_build_cmd_frame cost=On alloc=bounded syscalls=0 hot=none tune=idempotent wire frame
+idempotent pub fn wf_build_cmd_frame(key: borrow IdempotencyKey, cmd_tag: Int, payload: borrow Bytes): Bytes {
+    let plen = bytes_len(payload);
+    var out = bytes_with_cap(40 + plen);
+    bytes_push_copy(out, key.digest, 0, bytes_len(key.digest));
+    bytes_push_be(out, 4, cmd_tag);
+    bytes_push_be(out, 4, plen);
+    if plen > 0 { bytes_push_copy(out, payload, 0, plen); }
+    out
+}
+
+/// core: id=std.workflow.wf_http_status cost=O1 alloc=no syscalls=0 hot=none tune=tag switch
+pub fn wf_http_status(err: WfErr): Int {
+    match err {
+        WfErr::Overloaded => 503,
+        WfErr::Fenced => 409,
+        WfErr::MalformedEvent => 400,
+        WfErr::SchemaGap => 400,
+        WfErr::InvalidTimerDuration => 400,
+        WfErr::PermanentDownstream => 500,
+        WfErr::PoisonPillLimit => 500,
+        WfErr::Poisoned => 500,
+        WfErr::Corrupt => 500,
+        WfErr::AuditFailed => 500,
+        WfErr::DuplicateSignal => 500,
+    }
+}
+
+fn _decide_started(state: borrow WfState, ts_ms: Int, input: Bytes): WfDecision {
+    if state.phase == WF_PHASE_POISONED { return WfDecision::FailPermanent(WfErr::Poisoned); }
+    if state.phase == WF_PHASE_COMPLETED { return WfDecision::Complete(_wf_copy(state.user_payload)); }
+    if state.phase != WF_PHASE_INIT || ts_ms < 0 { return WfDecision::FailPermanent(WfErr::MalformedEvent); }
+    let comp_copy = _wf_copy(input);
+    WfDecision::RunActivity(ActivityCmd {
+        step_seq: state.step_seq + 1,
+        activity_id: 1,
+        payload: input,
+        comp_handler_id: 101,
+        comp_payload: comp_copy,
+        max_attempts: 8,
+    })
+}
+
+fn _decide_act_ok(state: borrow WfState, seq: Int, res: Bytes): WfDecision {
+    if state.phase == WF_PHASE_POISONED { return WfDecision::FailPermanent(WfErr::Poisoned); }
+    if state.phase == WF_PHASE_COMPLETED || state.phase == WF_PHASE_CHILD_PENDING { return WfDecision::Complete(res); }
+    if state.phase == WF_PHASE_UNWINDING || state.phase == WF_PHASE_TIMED_OUT {
+        return WfDecision::Compensate(CompSpec { reason_code: state.phase, detail: res });
+    }
+    if state.phase == WF_PHASE_INIT || state.phase == WF_PHASE_RESERVED {
+        return WfDecision::AwaitSignal(SignalSpec { signal_kind: 1, timer_id: seq, timeout_ms: 300000 });
+    }
+    WfDecision::SpawnChild(ChildCmd { child_seq: state.step_seq + 1, child_kind: state.workflow_kind_id, input: res })
+}
+
+fn _decide_act_err(state: borrow WfState, seq: Int, err: WfErr): WfDecision {
+    if state.phase == WF_PHASE_POISONED { return WfDecision::FailPermanent(WfErr::Poisoned); }
+    if state.phase == WF_PHASE_COMPLETED { return WfDecision::Complete(_wf_copy(state.user_payload)); }
+    if seq <= 0 { return WfDecision::FailPermanent(WfErr::MalformedEvent); }
+    if state.phase >= WF_PHASE_RESERVED && state.phase <= WF_PHASE_CHILD_PENDING {
+        return WfDecision::Compensate(CompSpec { reason_code: wf_http_status(err), detail: _wf_copy(state.user_payload) });
+    }
+    WfDecision::FailPermanent(err)
+}
+
+fn _decide_timer(state: borrow WfState, timer_id: Int, fired_ts_ms: Int): WfDecision {
+    if state.phase == WF_PHASE_POISONED { return WfDecision::FailPermanent(WfErr::Poisoned); }
+    if state.phase == WF_PHASE_COMPLETED || state.phase == WF_PHASE_CHARGED {
+        return WfDecision::Complete(_wf_copy(state.user_payload));
+    }
+    if fired_ts_ms < 0 { return WfDecision::FailPermanent(WfErr::MalformedEvent); }
+    if state.phase == WF_PHASE_AWAITING_SIGNAL || state.phase == WF_PHASE_UNWINDING {
+        return WfDecision::Compensate(CompSpec { reason_code: timer_id, detail: _wf_copy(state.user_payload) });
+    }
+    if state.phase == WF_PHASE_RESERVED {
+        let p1 = _wf_copy(state.user_payload);
+        let p2 = _wf_copy(state.user_payload);
+        return WfDecision::RunActivity(ActivityCmd {
+            step_seq: state.step_seq + 1, activity_id: 2, payload: p1,
+            comp_handler_id: 102, comp_payload: p2, max_attempts: 8,
+        });
+    }
+    if state.phase == WF_PHASE_TIMED_OUT { return WfDecision::FailPermanent(WfErr::PermanentDownstream); }
+    WfDecision::ArmTimer(TimerCmd { timer_id: timer_id, delay_ms: 1000 })
+}
+
+fn _decide_signal(state: borrow WfState, sig_kind: Int, payload: Bytes): WfDecision {
+    if state.phase == WF_PHASE_POISONED { return WfDecision::FailPermanent(WfErr::Poisoned); }
+    if state.phase == WF_PHASE_COMPLETED { return WfDecision::Complete(_wf_copy(state.user_payload)); }
+    if state.phase == WF_PHASE_TIMED_OUT || state.phase == WF_PHASE_UNWINDING {
+        return WfDecision::Compensate(CompSpec { reason_code: sig_kind, detail: payload });
+    }
+    if state.phase == WF_PHASE_CHARGED { return WfDecision::FailPermanent(WfErr::DuplicateSignal); }
+    if state.phase != WF_PHASE_AWAITING_SIGNAL || sig_kind <= 0 {
+        return WfDecision::FailPermanent(WfErr::MalformedEvent);
+    }
+    let comp_copy = _wf_copy(payload);
+    WfDecision::RunActivity(ActivityCmd {
+        step_seq: state.step_seq + 1, activity_id: 2, payload: payload,
+        comp_handler_id: 102, comp_payload: comp_copy, max_attempts: 8,
+    })
+}
+
+fn _decide_child(state: borrow WfState, child_seq: Int, status_code: Int, res: Bytes): WfDecision {
+    if state.phase == WF_PHASE_POISONED { return WfDecision::FailPermanent(WfErr::Poisoned); }
+    if state.phase == WF_PHASE_COMPLETED { return WfDecision::Complete(res); }
+    if child_seq <= 0 { return WfDecision::FailPermanent(WfErr::MalformedEvent); }
+    if status_code == 0 { return WfDecision::Complete(res); }
+    WfDecision::Compensate(CompSpec { reason_code: status_code, detail: res })
+}
+
+/// core: id=std.workflow.decide_step cost=O1 alloc=bounded syscalls=0 hot=none tune=pure 0-effect monotone phase transition
+pub fn decide_step(state: borrow WfState, ev: WfEvent): WfDecision {
+    match ev {
+        WfEvent::Started(ts_ms, input) => _decide_started(state, ts_ms, input),
+        WfEvent::ActivityOk(seq, res) => _decide_act_ok(state, seq, res),
+        WfEvent::ActivityErr(seq, err) => _decide_act_err(state, seq, err),
+        WfEvent::TimerFired(tid, ts_ms) => _decide_timer(state, tid, ts_ms),
+        WfEvent::SignalArrived(sk, sender_pii, payload) => {
+            let _ = sender_pii;
+            _decide_signal(state, sk, payload)
+        },
+        WfEvent::ChildDone(cseq, code, res) => _decide_child(state, cseq, code, res),
+    }
+}
+
+test "wf_derive_idem_key, comp key, hex, witness, child id, and PII redaction" {
+    let wfid = wf_id_make(0x0102030405060708, 0x090a0b0c0d0e0f10);
+    check bytes_len(wfid) == 16;
+    check wf_derive_idem_key(bytes_new(8), 1) is Err(MalformedEvent);
+    check wf_derive_idem_key(wfid, -1) is Err(MalformedEvent);
+
+    match wf_derive_idem_key(wfid, 2) {
+        Ok(k1) => {
+            let b1 = wf_idem_bytes(k1);
+            check bytes_len(b1) == 32;
+            check len(wf_idem_hex(k1)) == 64;
+            let w = wf_mint_witness(k1, 2);
+            check w.step_seq == 2;
+            let frm = wf_build_cmd_frame(k1, 7, bytes_from_str("pay"));
+            check bytes_len(frm) == 43;
+            check bytes_get_be(frm, 32, 4) == 7;
+            check bytes_get_be(frm, 36, 4) == 3;
+            match wf_derive_comp_idem_key(wfid, 2) {
+                Ok(kc) => { check !bytes_eq(b1, 0, wf_idem_bytes(kc), 0, 32); },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+    let cid1 = wf_child_id_derive(wfid, 1);
+    let cid2 = wf_child_id_derive(wfid, 2);
+    check bytes_len(cid1) == 16 && !bytes_eq(cid1, 0, cid2, 0, 16);
+    let pii = classify("alice@example.com");
+    check wf_redact_pii(pii) == "****.com";
+    check wf_http_status(WfErr::Overloaded) == 503;
+    check wf_http_status(WfErr::Fenced) == 409;
+    check wf_http_status(WfErr::SchemaGap) == 400;
+    check wf_http_status(WfErr::Corrupt) == 500;
+}
+
+test "decide_step pure monotone phase lattice across happy path, late timer, late signal, and poisoned" {
+    let wfid = wf_id_make(1, 2);
+    var st = wf_state_new(42, 1, wfid, classify("buyer@shop.io"));
+    check bytes_len(st.det_seed) == 32;
+
+    check decide_step(st, WfEvent::Started(1000, bytes_from_str("ord1"))) is RunActivity(_);
+    st.phase = WF_PHASE_RESERVED;
+    check decide_step(st, WfEvent::ActivityOk(1, bytes_from_str("res"))) is AwaitSignal(_);
+    st.phase = WF_PHASE_AWAITING_SIGNAL;
+    check decide_step(st, WfEvent::SignalArrived(1, classify("payer@bank.io"), bytes_from_str("ok"))) is RunActivity(_);
+    st.phase = WF_PHASE_CHARGED;
+    // Monotone: late TimerFired after Charged stays Complete (never reverts to TimedOut/Compensate)
+    check decide_step(st, WfEvent::TimerFired(1, 999999)) is Complete(_);
+    // Monotone: late SignalArrived after TimedOut triggers Compensate (never advances to Charged)
+    st.phase = WF_PHASE_TIMED_OUT;
+    check decide_step(st, WfEvent::SignalArrived(1, classify("payer@bank.io"), bytes_from_str("late"))) is Compensate(_);
+    st.phase = WF_PHASE_POISONED;
+    check decide_step(st, WfEvent::TimerFired(1, 1000)) is FailPermanent(Poisoned);
+}

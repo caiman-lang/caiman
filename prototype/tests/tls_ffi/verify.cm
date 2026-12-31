@@ -1,0 +1,128 @@
+// Lane 335 (DECISIONS 117.335), check C2: verification is on by default. Every row runs on the in-process loopback (no socket).
+// Files made by the test in the run folder: ca.pem (test CA), cert.pem and key.pem (signed by it, SAN localhost), self.pem and
+// self.key (self-signed, a common name and no subjectAltName), old.pem and old.key (self-signed, expired in 2020), both.pem (old.pem
+// and self.pem together, a trust file), ca2.pem and cert2.pem and key2.pem (another CA).
+import std.tls.tls;
+
+fn err_name(e: TlsError): Str {
+    match e {
+        TlsError::Io => "Io",
+        TlsError::Timeout => "Timeout",
+        TlsError::Verify => "Verify",
+        TlsError::Handshake => "Handshake",
+        TlsError::Protocol => "Protocol",
+        TlsError::Closed => "Closed",
+        TlsError::Truncated => "Truncated",
+        _ => "other",
+    }
+}
+
+fn ctx_id(r: Result[TlsError, Int]): Int {
+    match r {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+}
+
+fn move_some(from: borrow TlsSession, to: borrow TlsSession, buf: var Bytes): Int with Foreign[Tls] {
+    let n = tls_mem_out(from, buf, 16384);
+    if n > 0 {
+        discard tls_mem_feed(to, buf, 0, n);
+    }
+    n
+}
+
+// The first error of either side, or Ok(rounds).
+fn drive(c: borrow TlsSession, s: borrow TlsSession): Result[TlsError, Int] with Foreign[Tls] {
+    var buf = bytes_new(16384);
+    var cd = false;
+    var sd = false;
+    var round = 0;
+    while round < 100 {
+        if !cd {
+            cd = tls_mem_handshake(c, false)?;
+        }
+        if !sd {
+            sd = tls_mem_handshake(s, false)?;
+        }
+        if cd && sd {
+            return Ok(round);
+        }
+        discard move_some(c, s, buf);
+        discard move_some(s, c, buf);
+        round = round + 1;
+    }
+    Err(TlsError::Timeout)
+}
+
+fn row(label: Str, cli: Int, srv: Int, host: Str) with Foreign[Tls] {
+    match tls_session_new(cli, host) {
+        Some(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    let r = drive(c, s);
+                    let sent = tls_mem_send(c, bytes_from_str("secret"), 0, 6);
+                    let refused = match sent { Ok(_) => false, Err(_) => true };
+                    var buf = bytes_new(16384);
+                    var rb = bytes_new(64);
+                    discard move_some(c, s, buf);
+                    let got = match tls_mem_recv(s, rb, false) { Ok(n) => n, Err(_) => 0 };
+                    match r {
+                        Ok(_) => print(label, "Ok", "verify", tls_verify_code(c)),
+                        Err(e) => print(label, err_name(e), "verify", tls_verify_code(c), "send refused", refused, "server got", got),
+                    }
+                    discard s.close();
+                },
+                None => print(label, "no server session"),
+            }
+            discard c.close();
+        },
+        None => print(label, "no client session"),
+    }
+}
+
+pub fn main() with Foreign[Tls] {
+    let srv = ctx_id(tls_ctx_server("cert.pem", "key.pem"));
+    let srv_self = ctx_id(tls_ctx_server("self.pem", "self.key"));
+    let srv_old = ctx_id(tls_ctx_server("old.pem", "old.key"));
+    let srv_other = ctx_id(tls_ctx_server("cert2.pem", "key2.pem"));
+    let cli = ctx_id(tls_ctx_client("ca.pem"));
+    let cli_both = ctx_id(tls_ctx_client("both.pem"));
+    let cli_system = ctx_id(tls_ctx_client(""));
+    print("contexts", srv, srv_self, srv_old, srv_other, cli, cli_both, cli_system);
+    row("good", cli, srv, "localhost");
+    row("wrong host name", cli, srv, "example.com");
+    row("self-signed not trusted", cli, srv_self, "localhost");
+    row("expired", cli_both, srv_old, "localhost");
+    row("common name only", cli_both, srv_self, "localhost");
+    row("another CA", cli, srv_other, "localhost");
+    row("system store, test CA not in it", cli_system, srv, "localhost");
+    // A certificate and a key that do not match: no context, and the next good one takes the next free id.
+    var bad = 0;
+    var i = 0;
+    while i < 20 {
+        match tls_ctx_server("cert.pem", "key2.pem") {
+            Ok(_) => { bad = bad + 1; },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    print("mismatched key accepted", bad, "next id", ctx_id(tls_ctx_server("cert.pem", "key.pem")));
+    match tls_ctx_client("missing_ca.pem") {
+        Ok(id) => print("missing CA file", "context", id),
+        Err(e) => print("missing CA file", err_name(e)),
+    }
+    match tls_ctx_server("missing.pem", "missing.key") {
+        Ok(id) => print("missing certificate", "context", id),
+        Err(e) => print("missing certificate", err_name(e)),
+    }
+    match tls_session_new(cli, "") {
+        Some(c) => { print("empty host name", "session", tls_version(c)); discard c.close(); },
+        None => print("empty host name", "None"),
+    }
+    match tls_session_new(99, "localhost") {
+        Some(c) => { print("unknown context", "session"); discard c.close(); },
+        None => print("unknown context", "None"),
+    }
+    print("sessions live", tls_sessions_live());
+}

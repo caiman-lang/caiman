@@ -1,0 +1,267 @@
+// std/authz/codec.cm: internal pure byte-level helpers for RBAC/ABAC slots, SubjectRegistry records, and bundles.
+import std.data;
+import std.acl;
+import std.audit;
+
+static _AUTHZ_POLICY_MAGIC: Int = 246601;
+static _AUTHZ_REG_MAGIC: Int = 246602;
+static _AUTHZ_PROOF_MAGIC: Int = 246603;
+static _AUTHZ_CAP_MAGIC: Int = 246604;
+static _AUTHZ_SINK_MAGIC: Int = 246701;
+static _AUTHZ_AUDIT_CAP: Int = 64;
+static _AUTHZ_MAX_SUBJECTS: Int = 4096;
+static _AUTHZ_REG_REC_LEN: Int = 112;
+static _AUTHZ_ABAC_META_LEN: Int = 4096;
+static _AUTHZ_ABAC_TOTAL_LEN: Int = 6144;
+static _AUTHZ_MAX_TTL_MS: Int = 86400000;
+static _AUTHZ_MAX_ROLES_MASK: Int = 4611686018427387904;
+static _AUTHZ_MAX_EXP_MS: Int = 4102444800000;
+static _AUTHZ_POLICY_BUNDLE_LEN: Int = 10328;
+
+fn _az_min(a: Int, b: Int): Int {
+    if a < b { a } else { b }
+}
+
+fn _az_bflag(cond: Bool, t: Int, f: Int): Int {
+    if cond { t } else { f }
+}
+
+fn _az_copy_bytes(b: borrow Bytes): Bytes {
+    let n = bytes_len(b);
+    var out = bytes_new(n);
+    if n > 0 { bytes_copy(out, 0, b, 0, n); }
+    out
+}
+
+fn _az_slice32(b: borrow Bytes, off: Int): Bytes {
+    var out = bytes_new(32);
+    bytes_copy(out, 0, b, off, 32);
+    out
+}
+
+// Constant-time 32-byte equality using branchless XOR accumulation (pure dual-engine).
+fn _az_pure_ct_eq32(a: borrow Bytes, a_off: Int, b: borrow Bytes, b_off: Int): Bool {
+    if a_off < 0 || b_off < 0 || a_off + 32 > bytes_len(a) || b_off + 32 > bytes_len(b) {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < 32 {
+        diff = diff | (widen(bytes_get(a, a_off + i)) ^ widen(bytes_get(b, b_off + i)));
+        i = i + 1;
+    }
+    diff == 0
+}
+
+fn _az_is_zero32(b: borrow Bytes, off: Int): Bool {
+    if off < 0 || off + 32 > bytes_len(b) { return true; }
+    var acc = 0;
+    var i = 0;
+    while i < 32 {
+        acc = acc | widen(bytes_get(b, off + i));
+        i = i + 1;
+    }
+    acc == 0
+}
+
+fn _az_roles_ok(roles: Int): Bool {
+    roles >= 0 && roles < _AUTHZ_MAX_ROLES_MASK
+}
+
+fn _az_rbac_holds(rbac: borrow Bytes, roles: Int, bit: Int): Bool {
+    if bytes_len(rbac) != 4096 || bit < 0 || bit > 63 || !_az_roles_ok(roles) {
+        return false;
+    }
+    var r = roles;
+    var i = 0;
+    while i < 62 && r > 0 {
+        if r % 2 == 1 && widen(bytes_get(rbac, i * 64 + bit)) == 1 { return true; }
+        r = r / 2;
+        i = i + 1;
+    }
+    false
+}
+
+// Fail-closed zero-byte ABAC accessors over abac_rules (6144 bytes):
+// byte 0: configured (0=deny), byte 1: disable_same_tenant (0=same_tenant ON),
+// byte 2: allow_cross_tenant (0=false), byte 3: allow_non_prod (0=prod_only ON),
+// byte 4: require_spiffe_match, byte 5: require_sod_approval, byte 6: has_spiffe_dig,
+// bytes 8..16: min_clearance, bytes 16..24: ttl_ms, bytes 4096+bit*32: 32B spiffe digest.
+fn _az_abac_cfg(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64)) == 1 }
+fn _az_abac_same_ten(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64 + 1)) == 0 }
+fn _az_abac_xten(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64 + 2)) == 1 }
+fn _az_abac_prod_only(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64 + 3)) == 0 }
+fn _az_abac_req_spiffe(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64 + 4)) == 1 }
+fn _az_abac_req_sod(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64 + 5)) == 1 }
+fn _az_abac_has_spiffe(abac: borrow Bytes, bit: Int): Bool { widen(bytes_get(abac, bit * 64 + 6)) == 1 }
+fn _az_abac_min_clr(abac: borrow Bytes, bit: Int): Int { bytes_get_be(abac, bit * 64 + 8, 8) }
+fn _az_abac_ttl(abac: borrow Bytes, bit: Int): Int { bytes_get_be(abac, bit * 64 + 16, 8) }
+
+fn _az_abac_write_slot(
+    abac: var Bytes,
+    bit: Int,
+    flags: Int,
+    min_clr: Int,
+    ttl_ms: Int,
+    spiffe_dig: borrow Bytes
+): Bool {
+    if bytes_len(abac) != _AUTHZ_ABAC_TOTAL_LEN || bytes_len(spiffe_dig) != 32 { return false; }
+    if bit < 0 || bit > 63 || min_clr < 0 || ttl_ms < 1 || ttl_ms > _AUTHZ_MAX_TTL_MS { return false; }
+    let off = bit * 64;
+    let has_dig = !_az_is_zero32(spiffe_dig, 0);
+    bytes_put_be(abac, off, 1, 1);
+    bytes_put_be(abac, off + 1, 1, flags & 1);
+    bytes_put_be(abac, off + 2, 1, (flags >> 1) & 1);
+    bytes_put_be(abac, off + 3, 1, (flags >> 2) & 1);
+    bytes_put_be(abac, off + 4, 1, (flags >> 3) & 1);
+    bytes_put_be(abac, off + 5, 1, (flags >> 4) & 1);
+    bytes_put_be(abac, off + 6, 1, _az_bflag(has_dig, 1, 0));
+    bytes_put_be(abac, off + 7, 1, 0);
+    bytes_put_be(abac, off + 8, 8, min_clr);
+    bytes_put_be(abac, off + 16, 8, ttl_ms);
+    bytes_copy(abac, _AUTHZ_ABAC_META_LEN + bit * 32, spiffe_dig, 0, 32);
+    true
+}
+
+fn _az_abac_validate_all(abac: borrow Bytes): Bool {
+    if bytes_len(abac) != _AUTHZ_ABAC_TOTAL_LEN { return false; }
+    var bit = 0;
+    while bit < 64 {
+        let off = bit * 64;
+        let cfg = widen(bytes_get(abac, off));
+        if cfg != 0 && cfg != 1 { return false; }
+        if cfg == 1 {
+            let clr = bytes_get_be(abac, off + 8, 8);
+            let ttl = bytes_get_be(abac, off + 16, 8);
+            if clr < 0 || ttl < 1 || ttl > _AUTHZ_MAX_TTL_MS { return false; }
+        }
+        bit = bit + 1;
+    }
+    true
+}
+
+fn _az_pure_digest32(tag: Int, id: Int, epoch: Int, a: borrow Bytes, b: borrow Bytes): Bytes {
+    var hdr = bytes_with_cap(32);
+    bytes_push_be(hdr, 8, tag);
+    bytes_push_be(hdr, 8, id);
+    bytes_push_be(hdr, 8, epoch);
+    bytes_push_be(hdr, 8, bytes_len(a) + bytes_len(b));
+    let c0 = widen(crc32c(hdr, 0, bytes_len(hdr)));
+    let c1 = widen(crc32c(a, 0, bytes_len(a)));
+    let c2 = widen(crc32c(b, 0, bytes_len(b)));
+    var mix = bytes_with_cap(24);
+    bytes_push_be(mix, 8, c0 ^ (c1 << 1));
+    bytes_push_be(mix, 8, c1 ^ (c2 << 3) ^ epoch);
+    bytes_push_be(mix, 8, c2 ^ (c0 << 5) ^ id);
+    let c3 = widen(crc32c(mix, 0, bytes_len(mix)));
+    var out = bytes_with_cap(32);
+    bytes_push_be(out, 4, c0);
+    bytes_push_be(out, 4, c1);
+    bytes_push_be(out, 4, c2);
+    bytes_push_be(out, 4, c3);
+    bytes_push_be(out, 4, c0 ^ c2);
+    bytes_push_be(out, 4, c1 ^ c3);
+    bytes_push_be(out, 4, (c0 + c1) & 4294967295);
+    bytes_push_be(out, 4, (c2 + c3) & 4294967295);
+    out
+}
+
+fn _az_reg_find_pure_buf(recs: borrow Bytes, count: Int, sub_dig: borrow Bytes): Int {
+    if bytes_len(sub_dig) != 32 { return -1; }
+    var i = 0;
+    while i < count {
+        if _az_pure_ct_eq32(recs, i * _AUTHZ_REG_REC_LEN, sub_dig, 0) { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _az_reg_upsert_buf(
+    recs: borrow Bytes,
+    sub_dig: borrow Bytes,
+    ten_dig: borrow Bytes,
+    sp_dig: borrow Bytes,
+    roles: Int,
+    clr: Int,
+    idx: Int
+): Bytes {
+    if idx >= 0 {
+        let off = idx * _AUTHZ_REG_REC_LEN;
+        var nb = _az_copy_bytes(recs);
+        bytes_copy(nb, off + 32, ten_dig, 0, 32);
+        bytes_copy(nb, off + 64, sp_dig, 0, 32);
+        bytes_put_be(nb, off + 96, 8, roles);
+        bytes_put_be(nb, off + 104, 8, clr);
+        return nb;
+    }
+    var nb = bytes_with_cap(bytes_len(recs) + _AUTHZ_REG_REC_LEN);
+    if bytes_len(recs) > 0 { bytes_push_copy(nb, recs, 0, bytes_len(recs)); }
+    bytes_push_copy(nb, sub_dig, 0, 32);
+    bytes_push_copy(nb, ten_dig, 0, 32);
+    bytes_push_copy(nb, sp_dig, 0, 32);
+    bytes_push_be(nb, 8, roles);
+    bytes_push_be(nb, 8, clr);
+    nb
+}
+
+fn _az_reg_set_roles_buf(recs: borrow Bytes, idx: Int, roles: Int): Bytes {
+    var nb = _az_copy_bytes(recs);
+    bytes_put_be(nb, idx * _AUTHZ_REG_REC_LEN + 96, 8, roles);
+    nb
+}
+
+fn _az_encode_pol_buf(pol_id: Int, epoch: Int, rbac: borrow Bytes, hier: borrow Bytes, abac: borrow Bytes): Bytes {
+    var w = bytes_with_cap(_AUTHZ_POLICY_BUNDLE_LEN);
+    bytes_push_copy(w, bytes_from_str("CMPOL1"), 0, 6);
+    bytes_push_be(w, 2, 1);
+    bytes_push_be(w, 8, pol_id);
+    bytes_push_be(w, 8, epoch);
+    bytes_push_copy(w, rbac, 0, 4096);
+    bytes_push_copy(w, hier, 0, 64);
+    bytes_push_copy(w, abac, 0, _AUTHZ_ABAC_TOTAL_LEN);
+    w
+}
+
+fn _az_encode_reg_buf(reg_id: Int, epoch: Int, count: Int, recs: borrow Bytes): Bytes {
+    var w = bytes_with_cap(32 + bytes_len(recs));
+    bytes_push_copy(w, bytes_from_str("CMREG1"), 0, 6);
+    bytes_push_be(w, 2, 1);
+    bytes_push_be(w, 8, reg_id);
+    bytes_push_be(w, 8, epoch);
+    bytes_push_be(w, 8, count);
+    if bytes_len(recs) > 0 { bytes_push_copy(w, recs, 0, bytes_len(recs)); }
+    w
+}
+
+fn _az_clamp_label(s: Str): Bytes {
+    let raw = bytes_from_str(s);
+    if bytes_len(raw) <= AU_MAX_LABEL { raw } else { bd_sub(raw, 0, AU_MAX_LABEL) }
+}
+
+fn _az_make_au_draft(
+    act: AuAction,
+    sub_dig: borrow Bytes,
+    object_id: Int,
+    perm_bit: Int,
+    outcome_code: Int,
+    reason_code: Int,
+    label_txt: Str
+): Bytes with Clock {
+    let p_tag = bytes_get_be(sub_dig, 0, 8);
+    let t_sec = wall_clock_ms() / 1000;
+    au_encode(
+        AuEntry {
+            seq: 0,
+            time_utc: t_sec,
+            principal: p_tag,
+            action: act,
+            object: object_id,
+            link: 0,
+            outcome: outcome_code,
+            reason: reason_code,
+            input_digest: perm_bit,
+        },
+        _az_clamp_label(label_txt),
+        0
+    )
+}

@@ -1,0 +1,2086 @@
+// Lane 307: std/jsonstream.cm against js_valid and the whole-document walker (C1). The corpus is 93 valid and 156 invalid
+// documents. A valid document must give the walker's event text under every chunking (sizes 1, 2, 3, 5, 7, 13, 64 and the
+// whole document, a 64-byte window with a 32-byte token limit, and every single split point of a document of 80 bytes or
+// fewer into two chunks). An invalid document must give the error code and offset written below, the same under every
+// chunking. The offsets are judged from RFC 8259 and RFC 3629 by the rule "the length of the longest prefix that is a
+// prefix of a valid document" (the length of the input when it ends inside a value); they come from a reference parser
+// written from the RFCs (scratch/gen307.py of the lane), not from the code under test.
+// Divergence found by the lane (STOP RULE), closed by lane 355 (B-1016): js_valid used to accept a lone UTF-16 surrogate
+// escape ("\\ud800"), against the header of std/json.cm and RFC 8259 section 8.2, and the reader followed it. Both refuse it
+// now: the four lone-surrogate documents moved from the valid side to the invalid rows 147 to 150 (error 4 at the first byte
+// that cannot be part of a valid pair), and the valid rows 49 to 52 are the boundary escapes U+D7FF, U+E000, U+10000, U+10FFFF.
+import std.json;
+import std.jsonstream;
+import std.data;
+import std.io;
+
+// ---------- helpers shared by the lane 307 test files (each file carries its own copy) ----------
+
+// Bytes of a text where #hh stands for the byte hh (so the corpus below is plain ASCII).
+fn dec(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var out = bytes_with_cap(bytes_len(b) + 1);
+    var i = 0;
+    while i < bytes_len(b) {
+        let c = widen(bytes_get(b, i));
+        if c == 35 {
+            bytes_push_be(out, 1, tx_hex_val(widen(bytes_get(b, i + 1))) * 16 + tx_hex_val(widen(bytes_get(b, i + 2))));
+            i = i + 3;
+        } else {
+            bytes_push_be(out, 1, c);
+            i = i + 1;
+        }
+    }
+    out
+}
+
+// ---------- the walker: the event text of a valid document, made with the whole-document reader js_* ----------
+
+fn wk_str(b: borrow Bytes, pos: Int, tag: Str, out: var Bytes) {
+    var t = bytes_with_cap(16);
+    io_w_text(out, tag);
+    if js_str_into(b, pos, t) {
+        io_w_bytes(out, t);
+    } else {
+        io_w_text(out, "?");
+    }
+    io_w_text(out, ";");
+}
+
+fn wk_val(b: borrow Bytes, pos: Int, out: var Bytes): Int {
+    let c = widen(bytes_get(b, pos));
+    if c == 123 {
+        io_w_text(out, "{ ");
+        var p = js_skip_ws(b, pos + 1);
+        if widen(bytes_get(b, p)) == 125 {
+            io_w_text(out, "} ");
+            return p + 1;
+        }
+        while true {
+            wk_str(b, p, "K", out);
+            p = js_skip_ws(b, js_str_end(b, p));
+            p = js_skip_ws(b, p + 1);
+            p = js_skip_ws(b, wk_val(b, p, out));
+            if widen(bytes_get(b, p)) == 125 {
+                io_w_text(out, "} ");
+                return p + 1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 91 {
+        io_w_text(out, "[ ");
+        var p = js_skip_ws(b, pos + 1);
+        if widen(bytes_get(b, p)) == 93 {
+            io_w_text(out, "] ");
+            return p + 1;
+        }
+        while true {
+            p = js_skip_ws(b, wk_val(b, p, out));
+            if widen(bytes_get(b, p)) == 93 {
+                io_w_text(out, "] ");
+                return p + 1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 34 {
+        wk_str(b, pos, "S", out);
+        return js_str_end(b, pos);
+    }
+    if c == 116 {
+        io_w_text(out, "T ");
+        return pos + 4;
+    }
+    if c == 102 {
+        io_w_text(out, "F ");
+        return pos + 5;
+    }
+    if c == 110 {
+        io_w_text(out, "Z ");
+        return pos + 4;
+    }
+    let e = js_num_end(b, pos);
+    io_w_text(out, "N");
+    bytes_push_copy(out, b, pos, e - pos);
+    io_w_text(out, ";");
+    e
+}
+
+// The walker text of a document that js_valid accepts, then END.
+fn wk_doc(b: borrow Bytes, out: var Bytes) {
+    discard wk_val(b, js_skip_ws(b, 0), out);
+    io_w_text(out, "END");
+}
+
+// ---------- the stream side: the same text from jsr_ events, with the input cut as the caller says ----------
+
+fn rd_ev(s: borrow Bytes, ev: Int, out: var Bytes) {
+    if ev == 1 {
+        io_w_text(out, "{ ");
+    } else if ev == 2 {
+        io_w_text(out, "} ");
+    } else if ev == 3 {
+        io_w_text(out, "[ ");
+    } else if ev == 4 {
+        io_w_text(out, "] ");
+    } else if ev == 5 || ev == 6 {
+        var t = bytes_with_cap(16);
+        io_w_text(out, if ev == 5 { "K" } else { "S" });
+        if jsr_str_into(s, t) {
+            io_w_bytes(out, t);
+        } else {
+            io_w_text(out, "?");
+        }
+        io_w_text(out, ";");
+    } else if ev == 7 {
+        io_w_text(out, "N");
+        discard jsr_raw_into(s, out);
+        io_w_text(out, ";");
+    } else if ev == 8 {
+        io_w_text(out, "T ");
+    } else if ev == 9 {
+        io_w_text(out, "F ");
+    } else if ev == 10 {
+        io_w_text(out, "Z ");
+    } else if ev == 12 {
+        io_w_text(out, "V ");
+    }
+}
+
+// Reads d to the end: the first feed is `first` bytes, later feeds `chunk` bytes. The text is the events, then END or
+// "ERR code@offset" (STUCK if jsr_feed took nothing while jsr_next wanted input).
+fn rd(d: borrow Bytes, first: Int, chunk: Int, win: Int, mt: Int, multi: Bool): Bytes {
+    var s = jsr_new(win, mt, multi);
+    var out = bytes_with_cap(256);
+    var pos = 0;
+    var step = first;
+    var guard = 0;
+    var fin = false;
+    while !fin && guard < 200000 {
+        guard = guard + 1;
+        let ev = jsr_next(s);
+        if ev == 0 {
+            if pos < bytes_len(d) {
+                var k = bytes_len(d) - pos;
+                if k > step {
+                    k = step;
+                }
+                let t = jsr_feed(s, d, pos, k);
+                if t == 0 {
+                    io_w_text(out, "STUCK");
+                    fin = true;
+                }
+                pos = pos + t;
+                step = chunk;
+            } else {
+                jsr_end(s);
+            }
+        } else if ev == -1 {
+            io_w_text(out, "ERR ");
+            io_w_int(out, jsr_err(s));
+            io_w_text(out, "@");
+            io_w_int(out, jsr_offset(s));
+            fin = true;
+        } else if ev == 11 {
+            io_w_text(out, "END");
+            fin = true;
+        } else {
+            rd_ev(s, ev, out);
+        }
+    }
+    if !fin {
+        io_w_text(out, "GUARD");
+    }
+    out
+}
+
+// The chunk sizes of the test: 1, 2, 3, 5, 7, 13, 64 and the whole document.
+fn csize(k: Int, n: Int): Int {
+    if k == 0 {
+        1
+    } else if k == 1 {
+        2
+    } else if k == 2 {
+        3
+    } else if k == 3 {
+        5
+    } else if k == 4 {
+        7
+    } else if k == 5 {
+        13
+    } else if k == 6 {
+        64
+    } else if n < 1 {
+        1
+    } else {
+        n
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn ends_with(a: borrow Bytes, w: borrow Bytes): Bool {
+    let la = bytes_len(a);
+    let lw = bytes_len(w);
+    la >= lw && bytes_eq(a, la - lw, w, 0, lw)
+}
+
+fn err_text(code: Int, off: Int): Bytes {
+    var w = io_w_new(16);
+    io_w_text(w, "ERR ");
+    io_w_int(w, code);
+    io_w_text(w, "@");
+    io_w_int(w, off);
+    w
+}
+
+// ---------- the corpus ("#hh" is the byte hh) ----------
+
+fn nv(): Int {
+    93
+}
+
+fn ni(): Int {
+    156
+}
+
+fn vdoc(i: Int): Str {
+    if i == 0 {
+        return "null";
+    }
+    if i == 1 {
+        return "true";
+    }
+    if i == 2 {
+        return "false";
+    }
+    if i == 3 {
+        return "0";
+    }
+    if i == 4 {
+        return "-0";
+    }
+    if i == 5 {
+        return "1";
+    }
+    if i == 6 {
+        return "-1";
+    }
+    if i == 7 {
+        return "12";
+    }
+    if i == 8 {
+        return "123456789";
+    }
+    if i == 9 {
+        return "9223372036854775807";
+    }
+    if i == 10 {
+        return "-9223372036854775808";
+    }
+    if i == 11 {
+        return "9223372036854775808";
+    }
+    if i == 12 {
+        return "-9223372036854775809";
+    }
+    if i == 13 {
+        return "123456789012345678901234567890";
+    }
+    if i == 14 {
+        return "1.5";
+    }
+    if i == 15 {
+        return "-0.5";
+    }
+    if i == 16 {
+        return "0.0";
+    }
+    if i == 17 {
+        return "0.25";
+    }
+    if i == 18 {
+        return "1e5";
+    }
+    if i == 19 {
+        return "1E5";
+    }
+    if i == 20 {
+        return "1e+5";
+    }
+    if i == 21 {
+        return "1e-5";
+    }
+    if i == 22 {
+        return "1.25e10";
+    }
+    if i == 23 {
+        return "-1.5E-3";
+    }
+    if i == 24 {
+        return "0e0";
+    }
+    if i == 25 {
+        return "0.1e1";
+    }
+    if i == 26 {
+        return "100";
+    }
+    if i == 27 {
+        return "1.0";
+    }
+    if i == 28 {
+        return "10e-2";
+    }
+    if i == 29 {
+        return "-12.5e+3";
+    }
+    if i == 30 {
+        return "\"\"";
+    }
+    if i == 31 {
+        return "\"a\"";
+    }
+    if i == 32 {
+        return "\"abc def\"";
+    }
+    if i == 33 {
+        return "\"say \\\"hi\\\"\"";
+    }
+    if i == 34 {
+        return "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"";
+    }
+    if i == 35 {
+        return "\"\\u0041\"";
+    }
+    if i == 36 {
+        return "\"\\u00e9\"";
+    }
+    if i == 37 {
+        return "\"\\u20ac\"";
+    }
+    if i == 38 {
+        return "\"\\ud83d\\ude00\"";
+    }
+    if i == 39 {
+        return "\"\\u0000\"";
+    }
+    if i == 40 {
+        return "\"a\\u0042c\"";
+    }
+    if i == 41 {
+        return "\"~ #7f\"";
+    }
+    if i == 42 {
+        return "\"#c3#a9\"";
+    }
+    if i == 43 {
+        return "\"#e2#82#ac\"";
+    }
+    if i == 44 {
+        return "\"#f0#9f#98#80\"";
+    }
+    if i == 45 {
+        return "\"a#c3#a9#e2#82#ac#f0#9f#98#80z\"";
+    }
+    if i == 46 {
+        return "\"#df#bf#e0#a0#80#ef#bf#bf#f0#90#80#80#f4#8f#bf#bf\"";
+    }
+    if i == 47 {
+        return "\"#ed#9f#bf\"";
+    }
+    if i == 48 {
+        return "\"#ee#80#80\"";
+    }
+    if i == 49 {
+        return "\"\\ud7ff\"";
+    }
+    if i == 50 {
+        return "\"\\ue000\"";
+    }
+    if i == 51 {
+        return "\"\\udbff\\udc00\"";
+    }
+    if i == 52 {
+        return "\"\\udbff\\udfff\"";
+    }
+    if i == 53 {
+        return " 1 ";
+    }
+    if i == 54 {
+        return "#091";
+    }
+    if i == 55 {
+        return "#0a1#0d#0a";
+    }
+    if i == 56 {
+        return " #09#0d#0a[ #09#0d#0a1 #09#0d#0a, #09#0d#0a2 #09#0d#0a] #09#0d#0a";
+    }
+    if i == 57 {
+        return " { \"a\" : 1 , \"b\" : [ ] } ";
+    }
+    if i == 58 {
+        return "[ ]";
+    }
+    if i == 59 {
+        return "{ }";
+    }
+    if i == 60 {
+        return "[#0a]";
+    }
+    if i == 61 {
+        return "[]";
+    }
+    if i == 62 {
+        return "{}";
+    }
+    if i == 63 {
+        return "[[]]";
+    }
+    if i == 64 {
+        return "[{}]";
+    }
+    if i == 65 {
+        return "{\"a\":[]}";
+    }
+    if i == 66 {
+        return "{\"a\":{}}";
+    }
+    if i == 67 {
+        return "[1,2,3]";
+    }
+    if i == 68 {
+        return "[\"a\",\"b\"]";
+    }
+    if i == 69 {
+        return "{\"a\":1}";
+    }
+    if i == 70 {
+        return "{\"a\":1,\"b\":2}";
+    }
+    if i == 71 {
+        return "{\"a\":{\"b\":{\"c\":null}}}";
+    }
+    if i == 72 {
+        return "[true,false,null]";
+    }
+    if i == 73 {
+        return "[1,[2,[3,[4]]]]";
+    }
+    if i == 74 {
+        return "{\"\":1}";
+    }
+    if i == 75 {
+        return "{\"a\":1,\"a\":2}";
+    }
+    if i == 76 {
+        return "[[[[1]]]]";
+    }
+    if i == 77 {
+        return "{\"a\\nb\":1}";
+    }
+    if i == 78 {
+        return "{\"\\u00e9\":\"\\u00e9\"}";
+    }
+    if i == 79 {
+        return "[null,null]";
+    }
+    if i == 80 {
+        return "[{\"a\":[1,{\"b\":[]}]},[{}]]";
+    }
+    if i == 81 {
+        return "{\"id\":1,\"name\":\"x\",\"tags\":[\"a\",\"b\"],\"amount\":1.5}";
+    }
+    if i == 82 {
+        return "[1.5,-2,3e2,\"s\",true,null,{},[]]";
+    }
+    if i == 83 {
+        return "[[],[],[]]";
+    }
+    if i == 84 {
+        return "{\"a\":[],\"b\":{},\"c\":\"\"}";
+    }
+    if i == 85 {
+        return "{\"#c3#a9\":\"#e2#82#ac\",\"k\":[\"#f0#9f#98#80\"]}";
+    }
+    if i == 86 {
+        return "[[[1]]]";
+    }
+    if i == 87 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 88 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 89 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 90 {
+        return "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}";
+    }
+    if i == 91 {
+        return "[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":1}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]";
+    }
+    if i == 92 {
+        return "[[[{\"a\":[{\"b\":[{}]}]}]]]";
+    }
+    ""
+}
+fn idoc(i: Int): Str {
+    if i == 0 {
+        return "";
+    }
+    if i == 1 {
+        return " ";
+    }
+    if i == 2 {
+        return "#09#0d#0a";
+    }
+    if i == 3 {
+        return "x";
+    }
+    if i == 4 {
+        return "nul";
+    }
+    if i == 5 {
+        return "nulL";
+    }
+    if i == 6 {
+        return "tru";
+    }
+    if i == 7 {
+        return "truee";
+    }
+    if i == 8 {
+        return "True";
+    }
+    if i == 9 {
+        return "NaN";
+    }
+    if i == 10 {
+        return "Infinity";
+    }
+    if i == 11 {
+        return "-Infinity";
+    }
+    if i == 12 {
+        return "nan";
+    }
+    if i == 13 {
+        return "undefined";
+    }
+    if i == 14 {
+        return "fals";
+    }
+    if i == 15 {
+        return "falsey";
+    }
+    if i == 16 {
+        return "nulll";
+    }
+    if i == 17 {
+        return "+1";
+    }
+    if i == 18 {
+        return ".5";
+    }
+    if i == 19 {
+        return "1.";
+    }
+    if i == 20 {
+        return "1.e5";
+    }
+    if i == 21 {
+        return "01";
+    }
+    if i == 22 {
+        return "-01";
+    }
+    if i == 23 {
+        return "00";
+    }
+    if i == 24 {
+        return "1e";
+    }
+    if i == 25 {
+        return "1e+";
+    }
+    if i == 26 {
+        return "1E-";
+    }
+    if i == 27 {
+        return "-";
+    }
+    if i == 28 {
+        return "--1";
+    }
+    if i == 29 {
+        return "0x10";
+    }
+    if i == 30 {
+        return "1_000";
+    }
+    if i == 31 {
+        return "1 2";
+    }
+    if i == 32 {
+        return "-.5";
+    }
+    if i == 33 {
+        return "1.5.3";
+    }
+    if i == 34 {
+        return "1e5e5";
+    }
+    if i == 35 {
+        return "0.";
+    }
+    if i == 36 {
+        return "-e1";
+    }
+    if i == 37 {
+        return "'a'";
+    }
+    if i == 38 {
+        return "'";
+    }
+    if i == 39 {
+        return "\"abc";
+    }
+    if i == 40 {
+        return "\"abc\\";
+    }
+    if i == 41 {
+        return "\"\\x\"";
+    }
+    if i == 42 {
+        return "\"\\u12\"";
+    }
+    if i == 43 {
+        return "\"\\u12G4\"";
+    }
+    if i == 44 {
+        return "\"\\u\"";
+    }
+    if i == 45 {
+        return "\"\\u123";
+    }
+    if i == 46 {
+        return "\"\\";
+    }
+    if i == 47 {
+        return "\"a#0ab\"";
+    }
+    if i == 48 {
+        return "\"\\q\"";
+    }
+    if i == 49 {
+        return "\"\\U0041\"";
+    }
+    if i == 50 {
+        return "\"a#01b\"";
+    }
+    if i == 51 {
+        return "\"a#09b\"";
+    }
+    if i == 52 {
+        return "\"a#1fb\"";
+    }
+    if i == 53 {
+        return "\"#00\"";
+    }
+    if i == 54 {
+        return "[";
+    }
+    if i == 55 {
+        return "{";
+    }
+    if i == 56 {
+        return "]";
+    }
+    if i == 57 {
+        return "}";
+    }
+    if i == 58 {
+        return "[1";
+    }
+    if i == 59 {
+        return "[1,";
+    }
+    if i == 60 {
+        return "[1,]";
+    }
+    if i == 61 {
+        return "[,1]";
+    }
+    if i == 62 {
+        return "[1 2]";
+    }
+    if i == 63 {
+        return "[1,,2]";
+    }
+    if i == 64 {
+        return "{\"a\"";
+    }
+    if i == 65 {
+        return "{\"a\":";
+    }
+    if i == 66 {
+        return "{\"a\":1";
+    }
+    if i == 67 {
+        return "{\"a\":1,";
+    }
+    if i == 68 {
+        return "{\"a\":1,}";
+    }
+    if i == 69 {
+        return "{,}";
+    }
+    if i == 70 {
+        return "{\"a\" 1}";
+    }
+    if i == 71 {
+        return "{\"a\"::1}";
+    }
+    if i == 72 {
+        return "{a:1}";
+    }
+    if i == 73 {
+        return "{1:2}";
+    }
+    if i == 74 {
+        return "{\"a\":1 \"b\":2}";
+    }
+    if i == 75 {
+        return "[}";
+    }
+    if i == 76 {
+        return "{]";
+    }
+    if i == 77 {
+        return "[1}";
+    }
+    if i == 78 {
+        return "{\"a\":1]";
+    }
+    if i == 79 {
+        return "[[]";
+    }
+    if i == 80 {
+        return "[]]";
+    }
+    if i == 81 {
+        return "{}}";
+    }
+    if i == 82 {
+        return "[1]x";
+    }
+    if i == 83 {
+        return "[1] 2";
+    }
+    if i == 84 {
+        return "{} {}";
+    }
+    if i == 85 {
+        return "nullx";
+    }
+    if i == 86 {
+        return "\"a\"\"b\"";
+    }
+    if i == 87 {
+        return "[1,2]]";
+    }
+    if i == 88 {
+        return "1,";
+    }
+    if i == 89 {
+        return ",";
+    }
+    if i == 90 {
+        return ":";
+    }
+    if i == 91 {
+        return "[\"a\" \"b\"]";
+    }
+    if i == 92 {
+        return "[tru]";
+    }
+    if i == 93 {
+        return "[nulll]";
+    }
+    if i == 94 {
+        return "[truefalse]";
+    }
+    if i == 95 {
+        return "[--1]";
+    }
+    if i == 96 {
+        return "[+1]";
+    }
+    if i == 97 {
+        return "[0123]";
+    }
+    if i == 98 {
+        return "[.5]";
+    }
+    if i == 99 {
+        return "[1.]";
+    }
+    if i == 100 {
+        return "[1e]";
+    }
+    if i == 101 {
+        return "{\"a\":}";
+    }
+    if i == 102 {
+        return "{\"a\":,}";
+    }
+    if i == 103 {
+        return "[,]";
+    }
+    if i == 104 {
+        return "[1,2";
+    }
+    if i == 105 {
+        return "{\"a\":[1,2}";
+    }
+    if i == 106 {
+        return "[{\"a\":1]";
+    }
+    if i == 107 {
+        return "{\"a\":\"b\"";
+    }
+    if i == 108 {
+        return "[\"a\",";
+    }
+    if i == 109 {
+        return "{\"a\":\"b\",";
+    }
+    if i == 110 {
+        return "#0b1";
+    }
+    if i == 111 {
+        return "#0c1";
+    }
+    if i == 112 {
+        return "#001";
+    }
+    if i == 113 {
+        return "1#00";
+    }
+    if i == 114 {
+        return "[1]#00";
+    }
+    if i == 115 {
+        return "#ef#bb#bf1";
+    }
+    if i == 116 {
+        return "#c2#a01";
+    }
+    if i == 117 {
+        return "\"#c3\"";
+    }
+    if i == 118 {
+        return "\"#80\"";
+    }
+    if i == 119 {
+        return "\"#c0#80\"";
+    }
+    if i == 120 {
+        return "\"#c1#bf\"";
+    }
+    if i == 121 {
+        return "\"#e0#80#80\"";
+    }
+    if i == 122 {
+        return "\"#e0#9f#bf\"";
+    }
+    if i == 123 {
+        return "\"#f0#80#80#80\"";
+    }
+    if i == 124 {
+        return "\"#f0#8f#bf#bf\"";
+    }
+    if i == 125 {
+        return "\"#ed#a0#80\"";
+    }
+    if i == 126 {
+        return "\"#ed#bf#bf\"";
+    }
+    if i == 127 {
+        return "\"#f4#90#80#80\"";
+    }
+    if i == 128 {
+        return "\"#f5#80#80#80\"";
+    }
+    if i == 129 {
+        return "\"#ff\"";
+    }
+    if i == 130 {
+        return "\"#fe\"";
+    }
+    if i == 131 {
+        return "\"#c3(\"";
+    }
+    if i == 132 {
+        return "\"#e2#82\"";
+    }
+    if i == 133 {
+        return "\"#e2(#a1\"";
+    }
+    if i == 134 {
+        return "\"#f0#9f#98\"";
+    }
+    if i == 135 {
+        return "\"#f0#9f(#8c\"";
+    }
+    if i == 136 {
+        return "\"#c2\"";
+    }
+    if i == 137 {
+        return "\"#bf\"";
+    }
+    if i == 138 {
+        return "\"a#c3\"";
+    }
+    if i == 139 {
+        return "\"#e2#82";
+    }
+    if i == 140 {
+        return "\"#f0#9f#98";
+    }
+    if i == 141 {
+        return "\"#c3";
+    }
+    if i == 142 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 143 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[";
+    }
+    if i == 144 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 145 {
+        return "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}";
+    }
+    if i == 146 {
+        return "[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]";
+    }
+    if i == 147 {
+        return "\"\\ud800\"";
+    }
+    if i == 148 {
+        return "\"\\udc00\"";
+    }
+    if i == 149 {
+        return "\"\\ud800x\"";
+    }
+    if i == 150 {
+        return "\"\\udc00\\ud800\"";
+    }
+    if i == 151 {
+        return "\"\\ud800\\u0041\"";
+    }
+    if i == 152 {
+        return "\"\\ud800\\ud800\"";
+    }
+    if i == 153 {
+        return "\"\\ud800\\n\"";
+    }
+    if i == 154 {
+        return "{\"\\ud800\":1}";
+    }
+    if i == 155 {
+        return "[\"a\",\"\\udc00\"]";
+    }
+    ""
+}
+fn icode(i: Int): Int {
+    if i == 0 {
+        return 2;
+    }
+    if i == 1 {
+        return 2;
+    }
+    if i == 2 {
+        return 2;
+    }
+    if i == 3 {
+        return 1;
+    }
+    if i == 4 {
+        return 2;
+    }
+    if i == 5 {
+        return 1;
+    }
+    if i == 6 {
+        return 2;
+    }
+    if i == 7 {
+        return 8;
+    }
+    if i == 8 {
+        return 1;
+    }
+    if i == 9 {
+        return 1;
+    }
+    if i == 10 {
+        return 1;
+    }
+    if i == 11 {
+        return 3;
+    }
+    if i == 12 {
+        return 1;
+    }
+    if i == 13 {
+        return 1;
+    }
+    if i == 14 {
+        return 2;
+    }
+    if i == 15 {
+        return 8;
+    }
+    if i == 16 {
+        return 8;
+    }
+    if i == 17 {
+        return 1;
+    }
+    if i == 18 {
+        return 1;
+    }
+    if i == 19 {
+        return 2;
+    }
+    if i == 20 {
+        return 3;
+    }
+    if i == 21 {
+        return 3;
+    }
+    if i == 22 {
+        return 3;
+    }
+    if i == 23 {
+        return 3;
+    }
+    if i == 24 {
+        return 2;
+    }
+    if i == 25 {
+        return 2;
+    }
+    if i == 26 {
+        return 2;
+    }
+    if i == 27 {
+        return 2;
+    }
+    if i == 28 {
+        return 3;
+    }
+    if i == 29 {
+        return 8;
+    }
+    if i == 30 {
+        return 8;
+    }
+    if i == 31 {
+        return 8;
+    }
+    if i == 32 {
+        return 3;
+    }
+    if i == 33 {
+        return 8;
+    }
+    if i == 34 {
+        return 8;
+    }
+    if i == 35 {
+        return 2;
+    }
+    if i == 36 {
+        return 3;
+    }
+    if i == 37 {
+        return 1;
+    }
+    if i == 38 {
+        return 1;
+    }
+    if i == 39 {
+        return 2;
+    }
+    if i == 40 {
+        return 2;
+    }
+    if i == 41 {
+        return 4;
+    }
+    if i == 42 {
+        return 4;
+    }
+    if i == 43 {
+        return 4;
+    }
+    if i == 44 {
+        return 4;
+    }
+    if i == 45 {
+        return 2;
+    }
+    if i == 46 {
+        return 2;
+    }
+    if i == 47 {
+        return 4;
+    }
+    if i == 48 {
+        return 4;
+    }
+    if i == 49 {
+        return 4;
+    }
+    if i == 50 {
+        return 4;
+    }
+    if i == 51 {
+        return 4;
+    }
+    if i == 52 {
+        return 4;
+    }
+    if i == 53 {
+        return 4;
+    }
+    if i == 54 {
+        return 2;
+    }
+    if i == 55 {
+        return 2;
+    }
+    if i == 56 {
+        return 1;
+    }
+    if i == 57 {
+        return 1;
+    }
+    if i == 58 {
+        return 2;
+    }
+    if i == 59 {
+        return 2;
+    }
+    if i == 60 {
+        return 1;
+    }
+    if i == 61 {
+        return 1;
+    }
+    if i == 62 {
+        return 1;
+    }
+    if i == 63 {
+        return 1;
+    }
+    if i == 64 {
+        return 2;
+    }
+    if i == 65 {
+        return 2;
+    }
+    if i == 66 {
+        return 2;
+    }
+    if i == 67 {
+        return 2;
+    }
+    if i == 68 {
+        return 1;
+    }
+    if i == 69 {
+        return 1;
+    }
+    if i == 70 {
+        return 1;
+    }
+    if i == 71 {
+        return 1;
+    }
+    if i == 72 {
+        return 1;
+    }
+    if i == 73 {
+        return 1;
+    }
+    if i == 74 {
+        return 1;
+    }
+    if i == 75 {
+        return 1;
+    }
+    if i == 76 {
+        return 1;
+    }
+    if i == 77 {
+        return 1;
+    }
+    if i == 78 {
+        return 1;
+    }
+    if i == 79 {
+        return 2;
+    }
+    if i == 80 {
+        return 8;
+    }
+    if i == 81 {
+        return 8;
+    }
+    if i == 82 {
+        return 8;
+    }
+    if i == 83 {
+        return 8;
+    }
+    if i == 84 {
+        return 8;
+    }
+    if i == 85 {
+        return 8;
+    }
+    if i == 86 {
+        return 8;
+    }
+    if i == 87 {
+        return 8;
+    }
+    if i == 88 {
+        return 8;
+    }
+    if i == 89 {
+        return 1;
+    }
+    if i == 90 {
+        return 1;
+    }
+    if i == 91 {
+        return 1;
+    }
+    if i == 92 {
+        return 1;
+    }
+    if i == 93 {
+        return 1;
+    }
+    if i == 94 {
+        return 1;
+    }
+    if i == 95 {
+        return 3;
+    }
+    if i == 96 {
+        return 1;
+    }
+    if i == 97 {
+        return 3;
+    }
+    if i == 98 {
+        return 1;
+    }
+    if i == 99 {
+        return 3;
+    }
+    if i == 100 {
+        return 3;
+    }
+    if i == 101 {
+        return 1;
+    }
+    if i == 102 {
+        return 1;
+    }
+    if i == 103 {
+        return 1;
+    }
+    if i == 104 {
+        return 2;
+    }
+    if i == 105 {
+        return 1;
+    }
+    if i == 106 {
+        return 1;
+    }
+    if i == 107 {
+        return 2;
+    }
+    if i == 108 {
+        return 2;
+    }
+    if i == 109 {
+        return 2;
+    }
+    if i == 110 {
+        return 1;
+    }
+    if i == 111 {
+        return 1;
+    }
+    if i == 112 {
+        return 1;
+    }
+    if i == 113 {
+        return 8;
+    }
+    if i == 114 {
+        return 8;
+    }
+    if i == 115 {
+        return 1;
+    }
+    if i == 116 {
+        return 1;
+    }
+    if i == 117 {
+        return 5;
+    }
+    if i == 118 {
+        return 5;
+    }
+    if i == 119 {
+        return 5;
+    }
+    if i == 120 {
+        return 5;
+    }
+    if i == 121 {
+        return 5;
+    }
+    if i == 122 {
+        return 5;
+    }
+    if i == 123 {
+        return 5;
+    }
+    if i == 124 {
+        return 5;
+    }
+    if i == 125 {
+        return 5;
+    }
+    if i == 126 {
+        return 5;
+    }
+    if i == 127 {
+        return 5;
+    }
+    if i == 128 {
+        return 5;
+    }
+    if i == 129 {
+        return 5;
+    }
+    if i == 130 {
+        return 5;
+    }
+    if i == 131 {
+        return 5;
+    }
+    if i == 132 {
+        return 5;
+    }
+    if i == 133 {
+        return 5;
+    }
+    if i == 134 {
+        return 5;
+    }
+    if i == 135 {
+        return 5;
+    }
+    if i == 136 {
+        return 5;
+    }
+    if i == 137 {
+        return 5;
+    }
+    if i == 138 {
+        return 5;
+    }
+    if i == 139 {
+        return 2;
+    }
+    if i == 140 {
+        return 2;
+    }
+    if i == 141 {
+        return 2;
+    }
+    if i == 142 {
+        return 6;
+    }
+    if i == 143 {
+        return 6;
+    }
+    if i == 144 {
+        return 6;
+    }
+    if i == 145 {
+        return 6;
+    }
+    if i == 146 {
+        return 6;
+    }
+    if i == 147 {
+        return 4;
+    }
+    if i == 148 {
+        return 4;
+    }
+    if i == 149 {
+        return 4;
+    }
+    if i == 150 {
+        return 4;
+    }
+    if i == 151 {
+        return 4;
+    }
+    if i == 152 {
+        return 4;
+    }
+    if i == 153 {
+        return 4;
+    }
+    if i == 154 {
+        return 4;
+    }
+    if i == 155 {
+        return 4;
+    }
+    -1
+}
+fn ioff(i: Int): Int {
+    if i == 0 {
+        return 0;
+    }
+    if i == 1 {
+        return 1;
+    }
+    if i == 2 {
+        return 3;
+    }
+    if i == 3 {
+        return 0;
+    }
+    if i == 4 {
+        return 3;
+    }
+    if i == 5 {
+        return 3;
+    }
+    if i == 6 {
+        return 3;
+    }
+    if i == 7 {
+        return 4;
+    }
+    if i == 8 {
+        return 0;
+    }
+    if i == 9 {
+        return 0;
+    }
+    if i == 10 {
+        return 0;
+    }
+    if i == 11 {
+        return 1;
+    }
+    if i == 12 {
+        return 1;
+    }
+    if i == 13 {
+        return 0;
+    }
+    if i == 14 {
+        return 4;
+    }
+    if i == 15 {
+        return 5;
+    }
+    if i == 16 {
+        return 4;
+    }
+    if i == 17 {
+        return 0;
+    }
+    if i == 18 {
+        return 0;
+    }
+    if i == 19 {
+        return 2;
+    }
+    if i == 20 {
+        return 2;
+    }
+    if i == 21 {
+        return 1;
+    }
+    if i == 22 {
+        return 2;
+    }
+    if i == 23 {
+        return 1;
+    }
+    if i == 24 {
+        return 2;
+    }
+    if i == 25 {
+        return 3;
+    }
+    if i == 26 {
+        return 3;
+    }
+    if i == 27 {
+        return 1;
+    }
+    if i == 28 {
+        return 1;
+    }
+    if i == 29 {
+        return 1;
+    }
+    if i == 30 {
+        return 1;
+    }
+    if i == 31 {
+        return 2;
+    }
+    if i == 32 {
+        return 1;
+    }
+    if i == 33 {
+        return 3;
+    }
+    if i == 34 {
+        return 3;
+    }
+    if i == 35 {
+        return 2;
+    }
+    if i == 36 {
+        return 1;
+    }
+    if i == 37 {
+        return 0;
+    }
+    if i == 38 {
+        return 0;
+    }
+    if i == 39 {
+        return 4;
+    }
+    if i == 40 {
+        return 5;
+    }
+    if i == 41 {
+        return 2;
+    }
+    if i == 42 {
+        return 5;
+    }
+    if i == 43 {
+        return 5;
+    }
+    if i == 44 {
+        return 3;
+    }
+    if i == 45 {
+        return 6;
+    }
+    if i == 46 {
+        return 2;
+    }
+    if i == 47 {
+        return 2;
+    }
+    if i == 48 {
+        return 2;
+    }
+    if i == 49 {
+        return 2;
+    }
+    if i == 50 {
+        return 2;
+    }
+    if i == 51 {
+        return 2;
+    }
+    if i == 52 {
+        return 2;
+    }
+    if i == 53 {
+        return 1;
+    }
+    if i == 54 {
+        return 1;
+    }
+    if i == 55 {
+        return 1;
+    }
+    if i == 56 {
+        return 0;
+    }
+    if i == 57 {
+        return 0;
+    }
+    if i == 58 {
+        return 2;
+    }
+    if i == 59 {
+        return 3;
+    }
+    if i == 60 {
+        return 3;
+    }
+    if i == 61 {
+        return 1;
+    }
+    if i == 62 {
+        return 3;
+    }
+    if i == 63 {
+        return 3;
+    }
+    if i == 64 {
+        return 4;
+    }
+    if i == 65 {
+        return 5;
+    }
+    if i == 66 {
+        return 6;
+    }
+    if i == 67 {
+        return 7;
+    }
+    if i == 68 {
+        return 7;
+    }
+    if i == 69 {
+        return 1;
+    }
+    if i == 70 {
+        return 5;
+    }
+    if i == 71 {
+        return 5;
+    }
+    if i == 72 {
+        return 1;
+    }
+    if i == 73 {
+        return 1;
+    }
+    if i == 74 {
+        return 7;
+    }
+    if i == 75 {
+        return 1;
+    }
+    if i == 76 {
+        return 1;
+    }
+    if i == 77 {
+        return 2;
+    }
+    if i == 78 {
+        return 6;
+    }
+    if i == 79 {
+        return 3;
+    }
+    if i == 80 {
+        return 2;
+    }
+    if i == 81 {
+        return 2;
+    }
+    if i == 82 {
+        return 3;
+    }
+    if i == 83 {
+        return 4;
+    }
+    if i == 84 {
+        return 3;
+    }
+    if i == 85 {
+        return 4;
+    }
+    if i == 86 {
+        return 3;
+    }
+    if i == 87 {
+        return 5;
+    }
+    if i == 88 {
+        return 1;
+    }
+    if i == 89 {
+        return 0;
+    }
+    if i == 90 {
+        return 0;
+    }
+    if i == 91 {
+        return 5;
+    }
+    if i == 92 {
+        return 4;
+    }
+    if i == 93 {
+        return 5;
+    }
+    if i == 94 {
+        return 5;
+    }
+    if i == 95 {
+        return 2;
+    }
+    if i == 96 {
+        return 1;
+    }
+    if i == 97 {
+        return 2;
+    }
+    if i == 98 {
+        return 1;
+    }
+    if i == 99 {
+        return 3;
+    }
+    if i == 100 {
+        return 3;
+    }
+    if i == 101 {
+        return 5;
+    }
+    if i == 102 {
+        return 5;
+    }
+    if i == 103 {
+        return 1;
+    }
+    if i == 104 {
+        return 4;
+    }
+    if i == 105 {
+        return 9;
+    }
+    if i == 106 {
+        return 7;
+    }
+    if i == 107 {
+        return 8;
+    }
+    if i == 108 {
+        return 5;
+    }
+    if i == 109 {
+        return 9;
+    }
+    if i == 110 {
+        return 0;
+    }
+    if i == 111 {
+        return 0;
+    }
+    if i == 112 {
+        return 0;
+    }
+    if i == 113 {
+        return 1;
+    }
+    if i == 114 {
+        return 3;
+    }
+    if i == 115 {
+        return 0;
+    }
+    if i == 116 {
+        return 0;
+    }
+    if i == 117 {
+        return 2;
+    }
+    if i == 118 {
+        return 1;
+    }
+    if i == 119 {
+        return 1;
+    }
+    if i == 120 {
+        return 1;
+    }
+    if i == 121 {
+        return 2;
+    }
+    if i == 122 {
+        return 2;
+    }
+    if i == 123 {
+        return 2;
+    }
+    if i == 124 {
+        return 2;
+    }
+    if i == 125 {
+        return 2;
+    }
+    if i == 126 {
+        return 2;
+    }
+    if i == 127 {
+        return 2;
+    }
+    if i == 128 {
+        return 1;
+    }
+    if i == 129 {
+        return 1;
+    }
+    if i == 130 {
+        return 1;
+    }
+    if i == 131 {
+        return 2;
+    }
+    if i == 132 {
+        return 3;
+    }
+    if i == 133 {
+        return 2;
+    }
+    if i == 134 {
+        return 4;
+    }
+    if i == 135 {
+        return 3;
+    }
+    if i == 136 {
+        return 2;
+    }
+    if i == 137 {
+        return 1;
+    }
+    if i == 138 {
+        return 3;
+    }
+    if i == 139 {
+        return 3;
+    }
+    if i == 140 {
+        return 4;
+    }
+    if i == 141 {
+        return 2;
+    }
+    if i == 142 {
+        return 64;
+    }
+    if i == 143 {
+        return 64;
+    }
+    if i == 144 {
+        return 64;
+    }
+    if i == 145 {
+        return 320;
+    }
+    if i == 146 {
+        return 192;
+    }
+    if i == 147 {
+        return 7;
+    }
+    if i == 148 {
+        return 4;
+    }
+    if i == 149 {
+        return 7;
+    }
+    if i == 150 {
+        return 4;
+    }
+    if i == 151 {
+        return 9;
+    }
+    if i == 152 {
+        return 10;
+    }
+    if i == 153 {
+        return 8;
+    }
+    if i == 154 {
+        return 8;
+    }
+    if i == 155 {
+        return 9;
+    }
+    -1
+}
+
+// Runs every chunking of d and counts the runs whose text differs from want. Returns the number of runs in the high
+// part and the mismatches in the low part: runs * 1000000 + mismatches.
+fn sweep(d: borrow Bytes, want: borrow Bytes): Int {
+    let n = bytes_len(d);
+    var runs = 0;
+    var bad = 0;
+    var k = 0;
+    while k < 8 {
+        let c = csize(k, n);
+        runs = runs + 1;
+        if !same(rd(d, c, c, 4096, 1024, false), want) {
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    runs = runs + 2;
+    if !same(rd(d, 1, 1, 64, 32, false), want) {
+        bad = bad + 1;
+    }
+    if !same(rd(d, 7, 7, 64, 32, false), want) {
+        bad = bad + 1;
+    }
+    if n <= 80 {
+        var sp = 1;
+        while sp < n {
+            runs = runs + 1;
+            if !same(rd(d, sp, n, 4096, 1024, false), want) {
+                bad = bad + 1;
+            }
+            sp = sp + 1;
+        }
+    }
+    runs * 1000000 + bad
+}
+
+fn run_valid(): Int {
+    var docs = 0;
+    var runs = 0;
+    var bad = 0;
+    var notvalid = 0;
+    var i = 0;
+    while i < nv() {
+        let d = dec(vdoc(i));
+        if !js_valid(d) {
+            notvalid = notvalid + 1;
+        }
+        var want = io_w_new(64);
+        wk_doc(d, want);
+        let r = sweep(d, want);
+        runs = runs + r / 1000000;
+        bad = bad + r - (r / 1000000) * 1000000;
+        docs = docs + 1;
+        i = i + 1;
+    }
+    print("valid documents", docs, "chunkings", runs, "mismatches", bad, "js_valid refusals", notvalid);
+    if docs < 80 {
+        return 1;
+    }
+    bad + notvalid
+}
+
+fn run_invalid(): Int {
+    var docs = 0;
+    var runs = 0;
+    var bad = 0;
+    var accepted = 0;
+    var i = 0;
+    while i < ni() {
+        let d = dec(idoc(i));
+        if js_valid(d) {
+            accepted = accepted + 1;
+        }
+        let whole = rd(d, bytes_len(d) + 1, bytes_len(d) + 1, 4096, 1024, false);
+        if !ends_with(whole, err_text(icode(i), ioff(i))) {
+            bad = bad + 1;
+            print("expected", icode(i), ioff(i), "document", i);
+        }
+        let r = sweep(d, whole);
+        runs = runs + r / 1000000;
+        bad = bad + r - (r / 1000000) * 1000000;
+        docs = docs + 1;
+        i = i + 1;
+    }
+    print("invalid documents", docs, "chunkings", runs, "mismatches", bad, "js_valid acceptances", accepted);
+    if docs < 80 {
+        return 1;
+    }
+    bad + accepted
+}
+
+fn run_utf8(): Int {
+    var bad = 0;
+    var runs = 0;
+    var j = 0;
+    while j < 3 {
+        var d = bytes_with_cap(8);
+        bytes_push_be(d, 1, 34);
+        if j == 0 {
+            bytes_push_be(d, 2, 50089);
+        } else if j == 1 {
+            bytes_push_be(d, 3, 14844588);
+        } else {
+            bytes_push_be(d, 4, 4036991104);
+        }
+        bytes_push_be(d, 1, 34);
+        var want = io_w_new(16);
+        wk_doc(d, want);
+        var sp = 1;
+        while sp < bytes_len(d) {
+            runs = runs + 1;
+            if !same(rd(d, sp, 100, 64, 32, false), want) {
+                bad = bad + 1;
+            }
+            sp = sp + 1;
+        }
+        j = j + 1;
+    }
+    print("utf8 splits", runs, "mismatches", bad);
+    if runs != 3 + 4 + 5 {
+        return 1;
+    }
+    bad
+}
+
+test "valid documents: js_valid true, events equal the walker under every chunking" {
+    check run_valid() == 0;
+}
+
+test "invalid documents: js_valid false, error code and offset equal the corpus under every chunking" {
+    check run_invalid() == 0;
+}
+
+test "UTF-8 of 2, 3 and 4 bytes split at each inner boundary is accepted" {
+    check run_utf8() == 0;
+}
+
+pub fn main() {
+    print("mismatch total", run_valid() + run_invalid() + run_utf8());
+}

@@ -1,0 +1,319 @@
+// std/sync.cm: channel convenience wrappers (lane 006; STDLIB_LAYERS Layer 1). Channels are a core type; these are
+// plain functions over Channel[Int] and Channel[Bytes], the two element types a generic-free library can name.
+// A typed Channel[T] helper needs generics (lanes/done/006-FINDINGS.md). v1 shares state by an owner riverflow and a
+// channel: the mutex orders sections and protects no data. Published and Atomic are not in v1 (after shard stage S-A).
+// Policies: ch_int_new blocks on full (backpressure); ch_int_try_new rejects on full (send answers false).
+
+enum SyncErr { Full }
+
+// core: id=std.sync.ch_int_new cost=alloc alloc=yes syscalls=0 hot=none tune=none
+fn ch_int_new(capacity: Int): Channel[Int] {
+    channel(capacity, Block)
+}
+
+// core: id=std.sync.ch_int_try_new cost=alloc alloc=yes syscalls=0 hot=none tune=none
+fn ch_int_try_new(capacity: Int): Channel[Int] {
+    channel(capacity, Fail)
+}
+
+// core: id=std.sync.ch_bytes_new cost=alloc alloc=yes syscalls=0 hot=none tune=none
+fn ch_bytes_new(capacity: Int): Channel[Bytes] {
+    channel(capacity, Block)
+}
+
+// true when the channel took the value; false when a Fail channel was full.
+// core: id=std.sync.ch_send_int cost=O1 alloc=no syscalls=0 hot=none tune=may suspend the task
+fn ch_send_int(ch: Channel[Int], v: Int): Bool with Suspend {
+    match send(ch, v) {
+        Ok(u) => true,
+        Err(e) => false,
+    }
+}
+
+// core: id=std.sync.ch_send_bytes cost=O1 alloc=no syscalls=0 hot=none tune=may suspend the task
+fn ch_send_bytes(ch: Channel[Bytes], b: Bytes): Bool with Suspend {
+    match send(ch, b) {
+        Ok(u) => true,
+        Err(e) => false,
+    }
+}
+
+// One send for any counted T (a struct, Int, an enum): true when the channel took the value, false when a Fail channel
+// was full. A Channel[Bytes] still goes through ch_send_bytes (a unique Bytes has no impl for T).
+// core: id=std.sync.ch_send cost=O1 alloc=no syscalls=0 hot=none tune=may suspend the task
+fn ch_send[T](ch: Channel[T], v: T): Bool with Suspend {
+    match send(ch, v) {
+        Ok(u) => true,
+        Err(e) => false,
+    }
+}
+
+// Sends every element of the Int vector (std/data.cm layout); returns how many were accepted.
+// core: id=std.sync.ch_send_vec cost=On alloc=no syscalls=0 hot=none tune=loops over elements; may suspend the task
+fn ch_send_vec(ch: Channel[Int], v: borrow Bytes): Int with Suspend {
+    let n = bytes_len(v) / 8;
+    var sent = 0;
+    var i = 0;
+    while i < n {
+        if ch_send_int(ch, widen(bytes_get_i64(v, i * 8))) {
+            sent = sent + 1;
+        }
+        i = i + 1;
+    }
+    sent
+}
+
+// Receives n values and pushes them on the vector while it has room; returns how many it received.
+// core: id=std.sync.ch_recv_vec cost=On alloc=no syscalls=0 hot=none tune=loops over elements; may suspend the task
+fn ch_recv_vec(ch: Channel[Int], v: var Bytes, n: Int): Int with Suspend {
+    var got = 0;
+    while got < n {
+        let x = recv(ch);
+        if bytes_len(v) + 8 <= bytes_cap(v) {
+            bytes_push_be(v, 8, x);
+        }
+        got = got + 1;
+    }
+    got
+}
+
+// Receives n values and returns their sum.
+// core: id=std.sync.ch_recv_sum cost=On alloc=no syscalls=0 hot=none tune=loops over elements; may suspend the task
+fn ch_recv_sum(ch: Channel[Int], n: Int): Int with Suspend {
+    var s = 0;
+    var i = 0;
+    while i < n {
+        s = s + recv(ch);
+        i = i + 1;
+    }
+    s
+}
+
+// One request and its reply on a pair of channels.
+// core: id=std.sync.ch_call_int cost=O1 alloc=no syscalls=0 hot=none tune=may suspend the task
+fn ch_call_int(req: Channel[Int], rep: Channel[Int], v: Int): Int with Suspend {
+    discard send(req, v);
+    recv(rep)
+}
+
+// A pipeline stage: moves n values from a to b, adding k to each.
+// core: id=std.sync.ch_forward_add cost=On alloc=no syscalls=0 hot=none tune=loops over elements; may suspend the task
+fn ch_forward_add(a: Channel[Int], b: Channel[Int], n: Int, k: Int) with Suspend {
+    var i = 0;
+    while i < n {
+        let x = recv(a);
+        discard send(b, x + k);
+        i = i + 1;
+    }
+}
+
+// ======================= lane 016 additions =======================
+// Mutex, semaphore and wait group built only from the existing channel model (no shared memory exists to protect, so
+// a "lock" orders sections of riverflows): a lock is a channel that holds one token while the lock is free; taking
+// the lock receives the token (blocking while another riverflow holds it) and releasing it sends the token back.
+// All three are Channel[Int] values, so they are passed to spawned riverflows like any channel.
+// Rules the caller keeps: unlock only after lock (an extra unlock on a Block channel waits for room and can deadlock);
+// every wg_done pairs with one wg_wait receive.
+
+// ---------- mutex ----------
+
+// A free lock.
+// core: id=std.sync.mx_new cost=alloc alloc=yes syscalls=0 hot=none
+fn mx_new(): Channel[Int] with Suspend {
+    let m = channel(1, Block);
+    discard send(m, 1);
+    m
+}
+
+// Blocks until the lock is free, then holds it.
+// core: id=std.sync.mx_lock cost=O1 alloc=no syscalls=0 hot=none
+fn mx_lock(m: Channel[Int]) with Suspend {
+    discard recv(m);
+}
+
+// Releases a held lock.
+// core: id=std.sync.mx_unlock cost=O1 alloc=no syscalls=0 hot=none
+fn mx_unlock(m: Channel[Int]) with Suspend {
+    discard send(m, 1);
+}
+
+// ---------- semaphore ----------
+
+// A semaphore with n permits (n at least 1).
+// core: id=std.sync.sem_new cost=alloc alloc=yes syscalls=0 hot=none
+fn sem_new(n: Int): Channel[Int] with Suspend {
+    let s = channel(n, Block);
+    var i = 0;
+    while i < n {
+        discard send(s, 1);
+        i = i + 1;
+    }
+    s
+}
+
+// Takes a permit, blocking while none is free.
+// core: id=std.sync.sem_acquire cost=O1 alloc=no syscalls=0 hot=none
+fn sem_acquire(s: Channel[Int]) with Suspend {
+    discard recv(s);
+}
+
+// Returns a permit.
+// core: id=std.sync.sem_release cost=O1 alloc=no syscalls=0 hot=none
+fn sem_release(s: Channel[Int]) with Suspend {
+    discard send(s, 1);
+}
+
+// ---------- wait group ----------
+
+// A wait group for up to n finishers (n below 1 is treated as 1: a channel needs capacity at least 1).
+// core: id=std.sync.wg_new cost=alloc alloc=yes syscalls=0 hot=none
+fn wg_new(n: Int): Channel[Int] {
+    channel(if n < 1 { 1 } else { n }, Block)
+}
+
+// One finisher reports done.
+// core: id=std.sync.wg_done cost=O1 alloc=no syscalls=0 hot=none
+fn wg_done(w: Channel[Int]) with Suspend {
+    discard send(w, 1);
+}
+
+// Blocks until n finishers have reported.
+// core: id=std.sync.wg_wait cost=On alloc=no syscalls=0 hot=none
+fn wg_wait(w: Channel[Int], n: Int) with Suspend {
+    var i = 0;
+    while i < n {
+        discard recv(w);
+        i = i + 1;
+    }
+}
+
+// ---------- more channels ----------
+
+// Overflow policies other than Block and Fail: a full channel drops the new value (the send answers Ok).
+// core: id=std.sync.ch_int_drop_newest_new cost=alloc alloc=yes syscalls=0 hot=none
+fn ch_int_drop_newest_new(capacity: Int): Channel[Int] {
+    channel(capacity, DropNewest)
+}
+
+// A full channel drops its oldest value to make room for the new one.
+// core: id=std.sync.ch_int_drop_oldest_new cost=alloc alloc=yes syscalls=0 hot=none
+fn ch_int_drop_oldest_new(capacity: Int): Channel[Int] {
+    channel(capacity, DropOldest)
+}
+
+// A Bytes channel that answers false on a full channel instead of blocking.
+// core: id=std.sync.ch_bytes_try_new cost=alloc alloc=yes syscalls=0 hot=none
+fn ch_bytes_try_new(capacity: Int): Channel[Bytes] {
+    channel(capacity, Fail)
+}
+
+// Sends start, start+1, ... (n values); returns how many the channel accepted.
+// core: id=std.sync.ch_send_range cost=On alloc=no syscalls=0 hot=none
+fn ch_send_range(ch: Channel[Int], start: Int, n: Int): Int with Suspend {
+    var sent = 0;
+    var i = 0;
+    while i < n {
+        if ch_send_int(ch, start + i) {
+            sent = sent + 1;
+        }
+        i = i + 1;
+    }
+    sent
+}
+
+// Receives n values and returns the largest (the smallest Int when n is 0 or less).
+// core: id=std.sync.ch_recv_max cost=On alloc=no syscalls=0 hot=none
+fn ch_recv_max(ch: Channel[Int], n: Int): Int with Suspend {
+    var best = -9223372036854775807 - 1;
+    var i = 0;
+    while i < n {
+        let x = recv(ch);
+        if x > best {
+            best = x;
+        }
+        i = i + 1;
+    }
+    best
+}
+
+// Receives n values and returns how many were equal to x.
+// core: id=std.sync.ch_recv_count cost=On alloc=no syscalls=0 hot=none
+fn ch_recv_count(ch: Channel[Int], n: Int, x: Int): Int with Suspend {
+    var c = 0;
+    var i = 0;
+    while i < n {
+        if recv(ch) == x {
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    c
+}
+
+// A pipeline stage: moves n values from a to b,
+// forwarding only multiples of m (m at least 1); returns how many it forwarded.
+// core: id=std.sync.ch_forward_multiples cost=On alloc=no syscalls=0 hot=none
+fn ch_forward_multiples(a: Channel[Int], b: Channel[Int], n: Int, m: Int): Int with Suspend {
+    var kept = 0;
+    var i = 0;
+    while i < n {
+        let x = recv(a);
+        if x % m == 0 {
+            discard send(b, x);
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    kept
+}
+
+// Moves n Bytes values from a to b unchanged.
+// core: id=std.sync.ch_forward_bytes cost=On alloc=no syscalls=0 hot=none
+fn ch_forward_bytes(a: Channel[Bytes], b: Channel[Bytes], n: Int) with Suspend {
+    var i = 0;
+    while i < n {
+        let x = recv(a);
+        discard send(b, x);
+        i = i + 1;
+    }
+}
+
+// Receives n Bytes values and returns their total length.
+// core: id=std.sync.ch_recv_bytes_total cost=On alloc=no syscalls=0 hot=none
+fn ch_recv_bytes_total(ch: Channel[Bytes], n: Int): Int with Suspend {
+    var total = 0;
+    var i = 0;
+    while i < n {
+        let b = recv(ch);
+        total = total + bytes_len(b);
+        i = i + 1;
+    }
+    total
+}
+
+// Receives n Bytes values and appends them to w in arrival order; returns the bytes appended.
+// core: id=std.sync.ch_recv_bytes_into cost=On alloc=bounded syscalls=0 hot=none
+fn ch_recv_bytes_into(ch: Channel[Bytes], w: var Bytes, n: Int): Int with Suspend {
+    var total = 0;
+    var i = 0;
+    while i < n {
+        let b = recv(ch);
+        bytes_push_copy(w, b, 0, bytes_len(b));
+        total = total + bytes_len(b);
+        i = i + 1;
+    }
+    total
+}
+
+// Sends the text as a Bytes value; false when a Fail channel was full.
+// core: id=std.sync.ch_send_text cost=O1 alloc=yes syscalls=0 hot=none
+fn ch_send_text(ch: Channel[Bytes], s: Str): Bool with Suspend {
+    ch_send_bytes(ch, bytes_from_str(s))
+}
+
+// One request and its reply on a pair of Bytes channels.
+// core: id=std.sync.ch_call_bytes cost=O1 alloc=no syscalls=0 hot=none
+fn ch_call_bytes(req: Channel[Bytes], rep: Channel[Bytes], v: Bytes): Bytes with Suspend {
+    discard send(req, v);
+    recv(rep)
+}

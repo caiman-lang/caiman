@@ -1,0 +1,423 @@
+// std/workflow/engine.cm: Single-writer durable workflow actor engine, Kafka v2 quorum fencing, 4096-entry dedup, children, and CMSNAP01 recovery (B-2483).
+import std.data;
+import std.kafka;
+import std.classified;
+import std.actor_mesh.camf;
+import std.actor_mesh.directory;
+import std.actor_mesh.host;
+import std.actor_mesh.lease_port;
+import core;
+import journal;
+import schema;
+import timer_wheel;
+import saga;
+
+static WF_MAILBOX_CAP: Int = 256;
+static WF_DEDUP_CAP: Int = 4096;
+static WF_DEDUP_KEY_LEN: Int = 32;
+static WF_KAFKA_ERR_SEQ: Int = 45;
+static WF_KAFKA_ERR_EPOCH: Int = 47;
+static WF_KAFKA_ERR_QUORUM: Int = 503;
+static WF_PHASE_ACTIVE: Int = 0;
+static WF_PHASE_AWAITING: Int = 2;
+static WF_PHASE_SETTLED: Int = 3;
+static WF_PHASE_CANCELLING: Int = 9;
+
+struct WfProduceRes { ok: Bool, offset: Int, err_code: Int }
+unique type WfBrokerFence {
+    cur_prod_id: Int, cur_prod_epoch: Int, expected_seq: Int, ring_cnt: Int, ring_head: Int,
+    ring_seqs: Vec[Int], ring_offs: Vec[Int], next_offset: Int, d0: Int, d1: Int, d2: Int,
+}
+unique type WfFencedStore {
+    fence_epoch: Int, k0: Vec[Int], k1: Vec[Int], k2: Vec[Int], k3: Vec[Int],
+    vals: Vec[Int], exec_count: Int, fenced_rejects: Int, dedup_hits: Int,
+}
+unique type WfEngine {
+    workflow_id: Bytes, slot_id: Int, node_id: Int, lease_epoch: Int, lease_valid_until_ms: Int,
+    workflow_kind_id: Int, schema_ver: Int, step_seq: Int, last_seq_no: Int, phase: Int,
+    det_seed: Bytes, user_payload: Bytes, pii_tag: Classified[Str], saga_bytes: Bytes, timer_bytes: Bytes,
+    child_hi: Vec[Int], child_lo: Vec[Int], child_status: Vec[Int], base_seq: Int, quorum_hw: Int, poisoned: Bool,
+}
+
+fn _eng_zeros(n: Int): Vec[Int] {
+    var v: Vec[Int] = []; var i = 0;
+    while i < n { vec_push(v, 0); i = i + 1; }
+    v
+}
+
+/// core: id=std.workflow.wf_repl_hw_2of3 cost=O1 alloc=no syscalls=0 hot=none tune=exact 2-of-3 quorum median
+pub fn wf_repl_hw_2of3(d0: Int, d1: Int, d2: Int): Int {
+    var a = d0; var b = d1; var c = d2;
+    if a > b { let t = a; a = b; b = t; }
+    if b > c { let t = b; b = c; c = t; }
+    if a > b { b = a; }
+    b
+}
+
+/// core: id=std.workflow.wf_broker_fence_new cost=O1 alloc=yes syscalls=0 hot=none tune=initializes broker fence state
+pub fn wf_broker_fence_new(): WfBrokerFence {
+    WfBrokerFence {
+        cur_prod_id: -1, cur_prod_epoch: -1, expected_seq: 0, ring_cnt: 0, ring_head: 0,
+        ring_seqs: _eng_zeros(5), ring_offs: _eng_zeros(5), next_offset: 0, d0: -1, d1: -1, d2: -1,
+    }
+}
+
+/// core: id=std.workflow.wf_broker_encode_batch cost=On alloc=yes syscalls=0 hot=none tune=Kafka v2 batch with wrap-safe epoch
+pub fn wf_broker_encode_batch(wf_id: borrow Bytes, wfj1_rec: borrow Bytes, slot_id: Int, lease_epoch: Int, base_seq: Int): Bytes {
+    var b = kf_batch_new(0);
+    discard kf_batch_add(b, wf_id, true, wfj1_rec, 0);
+    bytes_put_be(b, 43, 8, wf_kafka_producer_id(slot_id, lease_epoch));
+    bytes_put_be(b, 51, 2, wf_kafka_producer_epoch(lease_epoch));
+    bytes_put_be(b, 53, 4, base_seq);
+    discard kf_batch_finish(b);
+    b
+}
+
+fn _bf_ring_find(bf: borrow WfBrokerFence, seq: Int): Int {
+    var i = 0;
+    while i < bf.ring_cnt { if bf.ring_seqs[i] == seq { return bf.ring_offs[i]; } i = i + 1; }
+    -1
+}
+
+fn _bf_quorum_advance(bf: var WfBrokerFence, off: Int, alive_mask: Int): Bool {
+    let nd0 = if (alive_mask & 1) != 0 { off } else { bf.d0 };
+    let nd1 = if (alive_mask & 2) != 0 { off } else { bf.d1 };
+    let nd2 = if (alive_mask & 4) != 0 { off } else { bf.d2 };
+    if wf_repl_hw_2of3(nd0, nd1, nd2) < off { return false; }
+    bf.d0 = nd0; bf.d1 = nd1; bf.d2 = nd2; true
+}
+
+fn _bf_check_seq(bf: borrow WfBrokerFence, pid: Int, pep: Int, bseq: Int): Int {
+    if pid < 0 || pep < 0 { return 0 - WF_KAFKA_ERR_EPOCH; }
+    if bseq < 0 { return 0 - WF_KAFKA_ERR_SEQ; }
+    if pid < bf.cur_prod_id || (pid == bf.cur_prod_id && pep < bf.cur_prod_epoch) { return 0 - WF_KAFKA_ERR_EPOCH; }
+    if pid > bf.cur_prod_id || (pid == bf.cur_prod_id && pep > bf.cur_prod_epoch) { return -1; }
+    let dup = _bf_ring_find(bf, bseq);
+    if dup >= 0 { return dup; }
+    if bseq == bf.expected_seq { -2 } else { 0 - WF_KAFKA_ERR_SEQ }
+}
+
+/// core: id=std.workflow.wf_broker_produce_quorum cost=O1 alloc=no syscalls=0 hot=none tune=acks=all 2-of-3 quorum and error 45/47 fencing
+pub fn wf_broker_produce_quorum(bf: var WfBrokerFence, batch: borrow Bytes, alive_mask: Int): WfProduceRes {
+    if bytes_len(batch) < 61 { return WfProduceRes { ok: false, offset: -1, err_code: WF_KAFKA_ERR_EPOCH }; }
+    let pid = widen(bytes_get_i64(batch, 43)); let pep = widen(bytes_get_i16(batch, 51));
+    let bseq = widen(bytes_get_i32(batch, 53)); let ldelta = widen(bytes_get_i32(batch, 23));
+    let chk = _bf_check_seq(bf, pid, pep, bseq);
+    if chk >= 0 { return WfProduceRes { ok: true, offset: chk, err_code: 0 }; }
+    if chk < -2 { return WfProduceRes { ok: false, offset: -1, err_code: 0 - chk }; }
+    let off = bf.next_offset;
+    if !_bf_quorum_advance(bf, off, alive_mask) { return WfProduceRes { ok: false, offset: -1, err_code: WF_KAFKA_ERR_QUORUM }; }
+    if chk == -1 { bf.cur_prod_id = pid; bf.cur_prod_epoch = pep; bf.ring_cnt = 0; bf.ring_head = 0; }
+    bf.ring_seqs[bf.ring_head] = bseq; bf.ring_offs[bf.ring_head] = off;
+    bf.ring_head = (bf.ring_head + 1) % 5;
+    if bf.ring_cnt < 5 { bf.ring_cnt = bf.ring_cnt + 1; }
+    bf.expected_seq = (bseq + ldelta + 1) & 2147483647; bf.next_offset = off + 1;
+    WfProduceRes { ok: true, offset: off, err_code: 0 }
+}
+
+/// core: id=std.workflow.wf_fenced_store_new cost=O1 alloc=yes syscalls=0 hot=none tune=in-memory twin of pg_fenced_tx
+pub fn wf_fenced_store_new(): WfFencedStore {
+    WfFencedStore { fence_epoch: 0, k0: [], k1: [], k2: [], k3: [], vals: [], exec_count: 0, fenced_rejects: 0, dedup_hits: 0 }
+}
+
+/// core: id=std.workflow.wf_fenced_store_exec cost=On alloc=bounded syscalls=0 hot=none tune=caiman_fence + caiman_idem twin
+pub fn wf_fenced_store_exec(st: var WfFencedStore, lease_epoch: Int, key: borrow IdempotencyKey, result_code: Int): Result[ActivityErr, Int] {
+    if lease_epoch < st.fence_epoch { st.fenced_rejects = st.fenced_rejects + 1; return Err(ActivityErr::Fenced); }
+    st.fence_epoch = lease_epoch;
+    let kb = wf_idem_bytes(key);
+    let w0 = widen(bytes_get_i64(kb, 0)); let w1 = widen(bytes_get_i64(kb, 8));
+    let w2 = widen(bytes_get_i64(kb, 16)); let w3 = widen(bytes_get_i64(kb, 24));
+    var i = 0; let n = vec_len(st.vals);
+    while i < n {
+        if st.k0[i] == w0 && st.k1[i] == w1 && st.k2[i] == w2 && st.k3[i] == w3 {
+            st.dedup_hits = st.dedup_hits + 1; return Ok(st.vals[i]);
+        }
+        i = i + 1;
+    }
+    vec_push(st.k0, w0); vec_push(st.k1, w1); vec_push(st.k2, w2); vec_push(st.k3, w3);
+    vec_push(st.vals, result_code); st.exec_count = st.exec_count + 1; Ok(result_code)
+}
+
+/// core: id=std.workflow.wf_dedup_new cost=alloc alloc=yes syscalls=0 hot=none tune=4096-entry SwissTable v2 dedup table
+pub fn wf_dedup_new(): Bytes { hk_new(WF_DEDUP_CAP, WF_DEDUP_KEY_LEN) }
+
+/// core: id=std.workflow.wf_dedup_key32_into cost=O1 alloc=no syscalls=0 hot=none tune=zero-alloc 32-byte key builder
+pub fn wf_dedup_key32_into(out: var Bytes, wf_id: borrow Bytes, sig_id: borrow Bytes) {
+    bytes_copy(out, 0, wf_id, 0, 16); bytes_copy(out, 16, sig_id, 0, 16);
+}
+
+/// core: id=std.workflow.wf_dedup_encode cost=On alloc=yes syscalls=0 hot=none tune=compact snapshot codec for 4096-entry SwissTable
+pub fn wf_dedup_encode(dedup: borrow Bytes): Bytes {
+    let n = hk_len(dedup);
+    var out = bytes_with_cap(4 + n * 40); bytes_push_be(out, 4, n);
+    var i = 0;
+    while i < n {
+        let k = hk_key_at(dedup, i);
+        bytes_push_copy(out, k, 0, WF_DEDUP_KEY_LEN); bytes_push_be(out, 8, hk_value_at(dedup, i));
+        i = i + 1;
+    }
+    out
+}
+
+/// core: id=std.workflow.wf_dedup_decode_into cost=On alloc=no syscalls=0 hot=none tune=rebuilds SwissTable v2 from CMSNAP01
+pub fn wf_dedup_decode_into(raw: borrow Bytes, dedup: var Bytes): Result[WfErr, Int] {
+    let blen = bytes_len(raw);
+    if blen < 4 { return Err(WfErr::Corrupt); }
+    let n = bytes_get_be(raw, 0, 4);
+    if n < 0 || n > WF_DEDUP_CAP || 4 + n * 40 != blen { return Err(WfErr::Corrupt); }
+    hk_clear(dedup);
+    var i = 0;
+    while i < n {
+        let off = 4 + i * 40;
+        let v = widen(bytes_get_i64(raw, off + WF_DEDUP_KEY_LEN));
+        if hk_upsert_slice(dedup, raw, off, WF_DEDUP_KEY_LEN, v) < 0 { return Err(WfErr::Corrupt); }
+        i = i + 1;
+    }
+    Ok(n)
+}
+
+/// core: id=std.workflow.wf_signal_mailbox_new cost=O1 alloc=yes syscalls=0 hot=none tune=bounded capacity-256 Fail mailbox
+pub fn wf_signal_mailbox_new(): Channel[MeshEnvelope] { channel(WF_MAILBOX_CAP, Fail) }
+
+/// core: id=std.workflow.wf_signal_enqueue cost=O1 alloc=no syscalls=0 hot=none tune=returns Overloaded (503) when mailbox exceeds 256
+pub fn wf_signal_enqueue(mb: Channel[MeshEnvelope], env: MeshEnvelope): Result[WfErr, Unit] with Suspend {
+    match send(mb, env) { Ok(_) => Ok({}), Err(_) => Err(WfErr::Overloaded) }
+}
+
+/// core: id=std.workflow.wf_engine_new cost=alloc alloc=yes syscalls=0 hot=none tune=initializes single-writer slot actor state
+pub fn wf_engine_new(node_id: Int, kind_id: Int, ver: Int, wf_id: borrow Bytes, pii: Classified[Str]): Result[WfErr, WfEngine] {
+    if bytes_len(wf_id) != 16 || ver < 1 { return Err(WfErr::MalformedEvent); }
+    let WfState { workflow_kind_id, schema_ver, step_seq, last_seq_no, phase, det_seed, user_payload, pii_tag } = wf_state_new(kind_id, ver, wf_id, pii);
+    let tw = tw_new(128, 0)?; let sg = saga_stack_new();
+    Ok(WfEngine {
+        workflow_id: bd_sub(wf_id, 0, 16), slot_id: mesh_slot_for_key(wf_id), node_id: node_id,
+        lease_epoch: 0, lease_valid_until_ms: 0, workflow_kind_id: workflow_kind_id, schema_ver: schema_ver,
+        step_seq: step_seq, last_seq_no: last_seq_no, phase: phase, det_seed: det_seed, user_payload: user_payload,
+        pii_tag: pii_tag, saga_bytes: saga_encode_state(sg), timer_bytes: tw_encode_state(tw),
+        child_hi: [], child_lo: [], child_status: [], base_seq: 0, quorum_hw: -1, poisoned: false,
+    })
+}
+
+/// core: id=std.workflow.wf_engine_state_view cost=On alloc=yes syscalls=0 hot=none tune=builds pure WfState for decide_step
+pub fn wf_engine_state_view(eng: borrow WfEngine): WfState {
+    let dl = bytes_len(eng.det_seed); let ul = bytes_len(eng.user_payload);
+    WfState {
+        workflow_kind_id: eng.workflow_kind_id, schema_ver: eng.schema_ver, step_seq: eng.step_seq,
+        last_seq_no: eng.last_seq_no, phase: eng.phase,
+        det_seed: if dl > 0 { bd_sub(eng.det_seed, 0, dl) } else { bytes_new(0) },
+        user_payload: if ul > 0 { bd_sub(eng.user_payload, 0, ul) } else { bytes_new(0) }, pii_tag: eng.pii_tag,
+    }
+}
+
+/// core: id=std.workflow.wf_engine_claim_grant cost=O1 alloc=no syscalls=0 hot=none tune=claims MeshDirectory slot with lease valid_until
+pub fn wf_engine_claim_grant(eng: var WfEngine, dir: var MeshDirectory, epoch: Int, valid_until_ms: Int): Result[WfErr, Int] {
+    if epoch <= 0 { return Err(WfErr::Fenced); }
+    let gr = LeaseGrant { epoch: epoch, valid_until_ms: valid_until_ms };
+    if !mesh_dir_claim_local(dir, eng.slot_id, gr) { return Err(WfErr::Fenced); }
+    eng.lease_epoch = epoch; eng.lease_valid_until_ms = valid_until_ms; eng.base_seq = 0; Ok(valid_until_ms)
+}
+
+/// core: id=std.workflow.wf_engine_check_fence cost=O1 alloc=no syscalls=0 hot=none tune=fences incoming epochs via MeshDirectory
+pub fn wf_engine_check_fence(eng: borrow WfEngine, dir: borrow MeshDirectory, incoming_epoch: Int, now_ms: Int): Result[WfErr, Int] {
+    match mesh_dir_check_incoming(dir, eng.slot_id, incoming_epoch, now_ms) { Ok(ep) => Ok(ep), Err(_) => Err(WfErr::Fenced) }
+}
+
+fn _wf_decision_tag(d: WfDecision): Int {
+    match d {
+        WfDecision::RunActivity(_) => 1, WfDecision::ArmTimer(_) => 2, WfDecision::SpawnChild(_) => 3,
+        WfDecision::AwaitSignal(_) => 4, WfDecision::Compensate(_) => 5,
+        WfDecision::Complete(_) => 6, WfDecision::FailPermanent(_) => 7,
+    }
+}
+
+/// core: id=std.workflow.wf_engine_deliver_signal cost=O1 alloc=bounded syscalls=0 hot=none tune=SwissTable dedup and WFJ1 SignalReceived before decide_step
+pub fn wf_engine_deliver_signal(eng: var WfEngine, dedup: var Bytes, jbuf: var Bytes, sig_id: borrow Bytes, sender_pii: Classified[Str], logical_ts_ms: Int): Result[WfErr, Int] {
+    if eng.poisoned { return Err(WfErr::Poisoned); }
+    if bytes_len(sig_id) != 16 || logical_ts_ms < 0 { return Err(WfErr::MalformedEvent); }
+    var k32 = bytes_new(WF_DEDUP_KEY_LEN); wf_dedup_key32_into(k32, eng.workflow_id, sig_id);
+    if hk_find_slice(dedup, k32, 0, WF_DEDUP_KEY_LEN) >= 0 { return Err(WfErr::DuplicateSignal); }
+    if hk_len(dedup) >= WF_DEDUP_CAP { return Err(WfErr::Overloaded); }
+    let next_seq = eng.last_seq_no + 1;
+    let rec = Wfj1Record { record_kind: WFJ_SIGNAL_RECEIVED, schema_ver: eng.schema_ver, flags: 0, workflow_id: bd_sub(eng.workflow_id, 0, 16), seq_no: next_seq, logical_ts_ms: logical_ts_ms, payload: bd_sub(sig_id, 0, 16) };
+    wfj1_encode_into(jbuf, rec)?;
+    if hk_upsert_slice(dedup, k32, 0, WF_DEDUP_KEY_LEN, next_seq) < 0 { return Err(WfErr::Overloaded); }
+    eng.last_seq_no = next_seq;
+    let sv = wf_engine_state_view(eng);
+    let sig_kind = (bytes_get_be(sig_id, 8, 8) & 9223372036854775807) | 1;
+    let tag = _wf_decision_tag(decide_step(sv, WfEvent::SignalArrived(sig_kind, sender_pii, bd_sub(sig_id, 0, 16))));
+    if eng.phase == WF_PHASE_AWAITING && tag != 7 { eng.phase = WF_PHASE_SETTLED; }
+    Ok(tag)
+}
+/// core: id=std.workflow.wf_engine_on_timer_fired cost=O1 alloc=bounded syscalls=0 hot=none tune=journals TimerFired before decide_step
+pub fn wf_engine_on_timer_fired(eng: var WfEngine, jbuf: var Bytes, timer_id: Int, fired_ms: Int): Result[WfErr, Int] {
+    if eng.poisoned { return Err(WfErr::Poisoned); }
+    let next_seq = eng.last_seq_no + 1;
+    var pl = bytes_with_cap(16); bytes_push_be(pl, 8, timer_id); bytes_push_be(pl, 8, fired_ms);
+    let rec = Wfj1Record { record_kind: WFJ_TIMER_FIRED, schema_ver: eng.schema_ver, flags: 0, workflow_id: bd_sub(eng.workflow_id, 0, 16), seq_no: next_seq, logical_ts_ms: fired_ms, payload: pl };
+    wfj1_encode_into(jbuf, rec)?; eng.last_seq_no = next_seq;
+    let sv = wf_engine_state_view(eng);
+    let tag = _wf_decision_tag(decide_step(sv, WfEvent::TimerFired(timer_id, fired_ms)));
+    if eng.phase == WF_PHASE_AWAITING { eng.phase = WF_PHASE_TIMED_OUT; }
+    Ok(tag)
+}
+/// core: id=std.workflow.wf_spawn_child cost=On alloc=bounded syscalls=0 hot=none tune=journals ChildSpawned and emits CAMF Ask
+pub fn wf_spawn_child(eng: var WfEngine, jbuf: var Bytes, child_kind: Int, logical_ts_ms: Int, camf_out: var Bytes): Result[WfErr, Bytes] {
+    let next_seq = eng.last_seq_no + 1; let cid = wf_child_id_derive(eng.workflow_id, next_seq);
+    var pl = bytes_with_cap(24); bytes_push_copy(pl, cid, 0, 16); bytes_push_be(pl, 8, child_kind);
+    let rec = Wfj1Record { record_kind: WFJ_CHILD_SPAWNED, schema_ver: eng.schema_ver, flags: 0, workflow_id: bd_sub(eng.workflow_id, 0, 16), seq_no: next_seq, logical_ts_ms: logical_ts_ms, payload: pl };
+    wfj1_encode_into(jbuf, rec)?; eng.last_seq_no = next_seq;
+    vec_push(eng.child_hi, widen(bytes_get_i64(cid, 0))); vec_push(eng.child_lo, widen(bytes_get_i64(cid, 8))); vec_push(eng.child_status, 1);
+    let fr = camf_frame_new(CAMF_KIND_ASK, eng.lease_epoch, next_seq, bytes_new(0), bd_sub(cid, 0, 16), bd_sub(eng.workflow_id, 0, 16));
+    if camf_encode(camf_out, fr) is Err(_) { return Err(WfErr::MalformedEvent); }
+    Ok(cid)
+}
+/// core: id=std.workflow.wf_complete_child cost=On alloc=bounded syscalls=0 hot=none tune=journals ChildCompleted and updates active table
+pub fn wf_complete_child(eng: var WfEngine, jbuf: var Bytes, child_wf_id: borrow Bytes, status: Int, logical_ts_ms: Int): Result[WfErr, Unit] {
+    if bytes_len(child_wf_id) != 16 { return Err(WfErr::MalformedEvent); }
+    let next_seq = eng.last_seq_no + 1;
+    var pl = bytes_with_cap(24); bytes_push_copy(pl, child_wf_id, 0, 16); bytes_push_be(pl, 8, status);
+    let rec = Wfj1Record { record_kind: WFJ_CHILD_COMPLETED, schema_ver: eng.schema_ver, flags: 0, workflow_id: bd_sub(eng.workflow_id, 0, 16), seq_no: next_seq, logical_ts_ms: logical_ts_ms, payload: pl };
+    wfj1_encode_into(jbuf, rec)?; eng.last_seq_no = next_seq;
+    _eng_mark_child_done(eng, child_wf_id);
+    Ok({})
+}
+/// core: id=std.workflow.wf_cancel_children cost=On alloc=bounded syscalls=0 hot=none tune=emits fenced CAMF kind=7 Cancel to active children
+pub fn wf_cancel_children(eng: var WfEngine, out_camf: var Bytes): Result[WfErr, Int] {
+    eng.phase = WF_PHASE_CANCELLING; var emitted = 0; var i = 0;
+    while i < vec_len(eng.child_status) {
+        if eng.child_status[i] == 1 {
+            let cid = wf_id_make(eng.child_hi[i], eng.child_lo[i]);
+            let fr = camf_frame_new(CAMF_KIND_CANCEL, eng.lease_epoch, i + 1, bytes_new(0), cid, bd_sub(eng.workflow_id, 0, 16));
+            if camf_encode(out_camf, fr) is Err(_) { return Err(WfErr::MalformedEvent); }
+            emitted = emitted + 1;
+        }
+        i = i + 1;
+    }
+    Ok(emitted)
+}
+fn _eng_encode_children(eng: borrow WfEngine): Bytes {
+    let n = vec_len(eng.child_status); var b = bytes_with_cap(4 + n * 20); bytes_push_be(b, 4, n); var i = 0;
+    while i < n { bytes_push_be(b, 8, eng.child_hi[i]); bytes_push_be(b, 8, eng.child_lo[i]); bytes_push_be(b, 4, eng.child_status[i]); i = i + 1; }
+    b
+}
+/// core: id=std.workflow.wf_checkpoint cost=On alloc=yes syscalls=0 hot=none tune=writes CMSNAP01 with invariant slot 6 cfg_digest
+pub fn wf_checkpoint(eng: borrow WfEngine, dedup: borrow Bytes): Result[WfErr, Bytes] {
+    let ulen = bytes_len(eng.user_payload); var st_b = bytes_with_cap(28 + ulen);
+    bytes_push_be(st_b, 8, eng.step_seq); bytes_push_be(st_b, 8, eng.last_seq_no);
+    bytes_push_be(st_b, 8, eng.phase); bytes_push_be(st_b, 4, ulen);
+    if ulen > 0 { bytes_push_copy(st_b, eng.user_payload, 0, ulen); }
+    let flags = (if eng.phase == WF_PHASE_UNWINDING { 1 } else { 0 }) | (if eng.poisoned { 2 } else { 0 });
+    let nrec = if bytes_len(eng.saga_bytes) >= 4 { bytes_get_be(eng.saga_bytes, 0, 4) } else { 0 };
+    let meta = WfSnapMeta { gen: eng.lease_epoch, partition: eng.slot_id, resume_seq: eng.last_seq_no, input_chk: widen(crc32c(eng.workflow_id, 0, 16)), cfg_digest: wf_kind_cfg_digest(eng.workflow_kind_id), rule_digest: 1, nrec: nrec, schema_ver: eng.schema_ver, flags: flags, wal_resume_offset: eng.quorum_hw + 1 };
+    wf_snap_encode(meta, st_b, eng.saga_bytes, eng.timer_bytes, wf_dedup_encode(dedup), _eng_encode_children(eng))
+}
+/// core: id=std.workflow.wf_drain_sigterm cost=On alloc=yes syscalls=0 hot=none tune=cancels children checkpoints CMSNAP01 and releases slot
+pub fn wf_drain_sigterm(eng: var WfEngine, dir: var MeshDirectory, dedup: borrow Bytes, cancel_active: Bool, drain_ms: Int, out_camf: var Bytes): Result[WfErr, Bytes] {
+    if drain_ms <= 0 { return Err(WfErr::InvalidTimerDuration); }
+    if cancel_active { discard wf_cancel_children(eng, out_camf)?; }
+    let snap = wf_checkpoint(eng, dedup)?;
+    discard mesh_dir_release_local(dir, eng.slot_id, eng.lease_epoch);
+    Ok(snap)
+}
+fn _eng_restore_children(eng: var WfEngine, cb: borrow Bytes): Result[WfErr, Unit] {
+    let n = bytes_len(cb);
+    if n < 4 { return Err(WfErr::Corrupt); }
+    let cnt = bytes_get_be(cb, 0, 4);
+    if cnt < 0 || 4 + cnt * 20 != n { return Err(WfErr::Corrupt); }
+    var i = 0;
+    while i < cnt {
+        let off = 4 + i * 20;
+        vec_push(eng.child_hi, widen(bytes_get_i64(cb, off))); vec_push(eng.child_lo, widen(bytes_get_i64(cb, off + 8)));
+        vec_push(eng.child_status, bytes_get_be(cb, off + 16, 4)); i = i + 1;
+    }
+    Ok({})
+}
+fn _eng_mark_child_done(eng: var WfEngine, cid: borrow Bytes) {
+    let hi = widen(bytes_get_i64(cid, 0)); let lo = widen(bytes_get_i64(cid, 8)); var i = 0;
+    while i < vec_len(eng.child_status) { if eng.child_hi[i] == hi && eng.child_lo[i] == lo { eng.child_status[i] = 2; } i = i + 1; }
+}
+fn _eng_replay_one(eng: var WfEngine, dedup: var Bytes, k32: var Bytes, wf_id: borrow Bytes, rec: borrow Wfj1Record): Result[WfErr, Unit] {
+    eng.last_seq_no = rec.seq_no; let rk = rec.record_kind;
+    if rk == WFJ_SIGNAL_RECEIVED && bytes_len(rec.payload) >= 16 {
+        wf_dedup_key32_into(k32, wf_id, rec.payload);
+        if hk_upsert_slice(dedup, k32, 0, WF_DEDUP_KEY_LEN, rec.seq_no) < 0 { return Err(WfErr::Overloaded); }
+    } else if rk == WFJ_COMP_POISON_PILL { eng.poisoned = true; eng.phase = WF_PHASE_POISONED; }
+    else if rk == WFJ_CHILD_SPAWNED && bytes_len(rec.payload) >= 16 {
+        vec_push(eng.child_hi, widen(bytes_get_i64(rec.payload, 0))); vec_push(eng.child_lo, widen(bytes_get_i64(rec.payload, 8))); vec_push(eng.child_status, 1);
+    } else if rk == WFJ_CHILD_COMPLETED && bytes_len(rec.payload) >= 16 { _eng_mark_child_done(eng, rec.payload); }
+    else if rk == WFJ_COMPLETED { eng.phase = WF_PHASE_COMPLETED; }
+    Ok({})
+}
+fn _eng_replay_tail(eng: var WfEngine, dedup: var Bytes, tail_buf: borrow Bytes, wf_id: borrow Bytes): Result[WfErr, Unit] {
+    var pos = 0; let n = bytes_len(tail_buf); var k32 = bytes_new(WF_DEDUP_KEY_LEN);
+    while pos < n { let dec = wfj1_decode_at(tail_buf, pos)?; _eng_replay_one(eng, dedup, k32, wf_id, dec.rec)?; pos = dec.next_off; }
+    Ok({})
+}
+/// core: id=std.workflow.wf_recover cost=On alloc=yes syscalls=0 hot=none tune=CMSNAP01 plus WFJ1 tail recovery under 30ms p99
+pub fn wf_recover(snap_frame: borrow Bytes, tail_buf: borrow Bytes, wf_id: borrow Bytes, kind_id: Int, dedup_out: var Bytes, now_mono_ms: Int): Result[WfErr, WfEngine] {
+    let parts = wf_snap_decode(snap_frame, kind_id)?;
+    if bytes_len(wf_id) != 16 || parts.meta.input_chk != widen(crc32c(wf_id, 0, 16)) { return Err(WfErr::Corrupt); }
+    discard wfj1_verify_tail(tail_buf, wf_id, parts.meta.resume_seq)?;
+    if bytes_len(parts.wf_state_bytes) < 28 { return Err(WfErr::Corrupt); }
+    let ulen = bytes_get_be(parts.wf_state_bytes, 24, 4);
+    if ulen < 0 || 28 + ulen != bytes_len(parts.wf_state_bytes) { return Err(WfErr::Corrupt); }
+    var eng = wf_engine_new(1, kind_id, parts.meta.schema_ver, wf_id, classify("redacted"))?;
+    eng.step_seq = bytes_get_be(parts.wf_state_bytes, 0, 8); eng.last_seq_no = bytes_get_be(parts.wf_state_bytes, 8, 8); eng.phase = bytes_get_be(parts.wf_state_bytes, 16, 8);
+    if ulen > 0 { eng.user_payload = bd_sub(parts.wf_state_bytes, 28, ulen); }
+    let sg = saga_decode_state(parts.comp_bytes)?; let tw = tw_decode_state(parts.timer_bytes, 128, now_mono_ms)?;
+    eng.saga_bytes = saga_encode_state(sg); eng.timer_bytes = tw_encode_state(tw);
+    eng.poisoned = saga_is_poisoned(sg) || ((parts.meta.flags & 2) != 0);
+    discard wf_dedup_decode_into(parts.dedup_bytes, dedup_out)?;
+    _eng_restore_children(eng, parts.child_bytes)?; _eng_replay_tail(eng, dedup_out, tail_buf, wf_id)?; Ok(eng)
+}
+/// core: id=std.workflow.wf_bench_recover_snap_tail cost=On alloc=yes syscalls=0 hot=none tune=P-W6 CMSNAP01 4096-dedup plus 1000-event tail bench
+pub fn wf_bench_recover_snap_tail(tail_len: Int): Int {
+    let wf_id = wf_id_make(11, 22); var dedup = wf_dedup_new();
+    let eng = match wf_engine_new(1, 7, 1, wf_id, classify("pii-bench-0001")) { Ok(e) => e, Err(_) => { return -1; } };
+    var k32 = bytes_new(WF_DEDUP_KEY_LEN); var i = 0;
+    while i < WF_DEDUP_CAP {
+        bytes_copy(k32, 0, wf_id, 0, 16); bytes_put_be(k32, 16, 8, 99); bytes_put_be(k32, 24, 8, i);
+        discard hk_upsert_slice(dedup, k32, 0, WF_DEDUP_KEY_LEN, i + 1); i = i + 1;
+    }
+    let snap = match wf_checkpoint(eng, dedup) { Ok(s) => s, Err(_) => { return -2; } };
+    var tail = bytes_with_cap(tail_len * 72); var t = 1;
+    while t <= tail_len {
+        var pl = bytes_new(16); bytes_put_be(pl, 8, 8, t);
+        let rec = Wfj1Record { record_kind: WFJ_ACTIVITY_COMPLETED, schema_ver: 1, flags: 0, workflow_id: bd_sub(wf_id, 0, 16), seq_no: t, logical_ts_ms: 1000 + t, payload: pl };
+        if wfj1_encode_into(tail, rec) is Err(_) { return -3; }
+        t = t + 1;
+    }
+    var dedup2 = wf_dedup_new();
+    match wf_recover(snap, tail, wf_id, 7, dedup2, 5000) {
+        Ok(rec_eng) => if rec_eng.last_seq_no == tail_len && hk_len(dedup2) == WF_DEDUP_CAP { tail_len } else { -4 },
+        Err(_) => -5,
+    }
+}
+bench wf_bench_recover_snap_tail { (1000) => 1000; }
+
+test "engine broker quorum fencing rollover 32767->32768 dedup and CMSNAP01 recovery" {
+    let wf_id = wf_id_make(50, 60); var bf = wf_broker_fence_new();
+    let rec1 = Wfj1Record { record_kind: WFJ_START, schema_ver: 1, flags: 0, workflow_id: bd_sub(wf_id, 0, 16), seq_no: 1, logical_ts_ms: 100, payload: bytes_from_str("s") };
+    let r1b = match wfj1_encode(rec1) { Ok(b) => b, Err(_) => { check false; bytes_new(0) } };
+    let b_hi = wf_broker_encode_batch(wf_id, r1b, 5, 32767, 0);
+    check wf_broker_produce_quorum(bf, b_hi, 7).ok;
+    let b_roll = wf_broker_encode_batch(wf_id, r1b, 5, 32768, 0);
+    check wf_broker_produce_quorum(bf, b_roll, 6).offset == 1;
+    check wf_broker_produce_quorum(bf, b_hi, 7).err_code == WF_KAFKA_ERR_EPOCH;
+    check wf_broker_produce_quorum(bf, wf_broker_encode_batch(wf_id, r1b, 5, 32768, 5), 7).err_code == WF_KAFKA_ERR_SEQ;
+    check wf_broker_produce_quorum(bf, wf_broker_encode_batch(wf_id, r1b, 5, 32768, 1), 1).err_code == WF_KAFKA_ERR_QUORUM;
+    check wf_bench_recover_snap_tail(64) == 64;
+    // Poison-pill recovery persistence, wrong wf_id snapshot rejection, and UUIDv4 signal handling
+    var e1 = match wf_engine_new(1, 7, 1, wf_id, classify("pii")) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var d1 = wf_dedup_new(); var jb = bytes_with_cap(128);
+    var u4 = wf_id_make(1, -1); // bit 63 set as in RFC 4122 UUIDv4
+    check wf_engine_deliver_signal(e1, d1, jb, u4, classify("s"), -5) is Err(MalformedEvent);
+    e1.phase = WF_PHASE_AWAITING;
+    check wf_engine_deliver_signal(e1, d1, jb, u4, classify("s"), 100) is Ok(_);
+    check e1.phase == WF_PHASE_SETTLED;
+    e1.poisoned = true;
+    let sn = match wf_checkpoint(e1, d1) { Ok(s) => s, Err(_) => { check false; bytes_new(0) } };
+    var d2 = wf_dedup_new();
+    check wf_recover(sn, bytes_new(0), wf_id_make(99, 99), 7, d2, 200) is Err(Corrupt);
+    match wf_recover(sn, bytes_new(0), wf_id, 7, d2, 200) { Ok(re) => { check re.poisoned; }, Err(_) => { check false; } }
+}

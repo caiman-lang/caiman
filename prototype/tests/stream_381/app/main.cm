@@ -1,0 +1,154 @@
+// Lane 381 (B-1088): the key of the keyed table hash comes from the std/crypto primitives. C backend only (--run-c): the
+// crypto functions have no interpreter stand-in. Prints booleans and fixed numbers only, so the output is deterministic.
+import std.crypto.crypto;
+import std.stream;
+
+fn cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 2, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn yes(b: Bool): Str { if b { "true" } else { "false" } }
+
+fn key_ok(k: borrow SeKey): Bool {
+    k.a1 >= 1 && k.a1 < 2147483629 && k.a2 >= 1 && k.a2 < 2147483629 && k.b >= 0 && k.b < 2147483629
+}
+
+fn same_key(a: borrow SeKey, b: borrow SeKey): Bool {
+    a.a1 == b.a1 && a.a2 == b.a2 && a.b == b.b
+}
+
+fn all_zero(b: borrow Bytes): Bool {
+    var i = 0;
+    while i < bytes_len(b) {
+        if bytes_get(b, i) != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// 24 random bytes from the system CSPRNG; an empty Bytes when it is unavailable (which se_key_from_bytes turns into an invalid key).
+fn draw(): Bytes with Foreign[Crypto] {
+    match random_bytes(24) {
+        Ok(b) => b,
+        Err(_) => bytes_new(0),
+    }
+}
+
+// The first 24 of the 32 bytes of hmac_sha256(master, label).
+fn derive(master: borrow Bytes, label: Str): Bytes with Foreign[Crypto] {
+    match hmac_sha256(master, bytes_from_str(label)) {
+        Ok(b) => b,
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// n seeded events through st. out slot 0 gets the number of alerts, slot 1 a checksum over the alert decisions (key and time
+// of each alert). The first `show` alerts are printed.
+fn run_events(c: borrow SeCfg, st: var Bytes, n: Int, out: var Bytes, show: Int) {
+    var s = 381;
+    var alerts = 0;
+    var sum = 0;
+    var i = 0;
+    while i < n {
+        s = lcg(s);
+        let r = s / 8;
+        var key = 1 + (r / 10) % 30;
+        if r % 10 == 0 {
+            key = 1000 + i;
+        }
+        let ev = Ev { key: key, ts: 1000000 + 1500 * i + (s / 4096) % 700, amount: 5 + (s / 65536) % 100 };
+        let o = se_apply(c, st, ev, i);
+        if o.cls == 1 {
+            let sc = se_decide_v1(c, o.feat);
+            if se_alert_ok_v1(c, o.feat, sc) {
+                se_mark_alert(st, ev.key, 0, ev.ts);
+                alerts = alerts + 1;
+                sum = (sum * 31 + ev.key * 7 + ev.ts + sc) % 1000000007;
+                if alerts <= show {
+                    print("alert key=" + int_str(ev.key) + " ts=" + int_str(ev.ts) + " score=" + int_str(sc));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    bytes_put_be(out, 0, 8, alerts);
+    bytes_put_be(out, 8, 8, sum);
+}
+
+fn crc(st: borrow Bytes): Int {
+    widen(crc32c(st, 0, bytes_len(st)))
+}
+
+pub fn main() with Foreign[Crypto] {
+    let c = cfg();
+    // random_bytes(24): two draws differ, both make valid keys, the buffer is all zero after wipe
+    var r1 = draw();
+    var r2 = draw();
+    check_len(r1);
+    let k1 = se_key_from_bytes(r1, 0);
+    let k2 = se_key_from_bytes(r2, 0);
+    print("random keys valid: " + yes(key_ok(k1) && key_ok(k2)));
+    print("random keys differ: " + yes(!same_key(k1, k2)));
+    wipe(r1);
+    wipe(r2);
+    print("random buffers wiped: " + yes(all_zero(r1) && all_zero(r2) && bytes_len(r1) == 24));
+    // hmac_sha256(master, label): the same secret and label give the same key, another label another key
+    let master = bytes_from_str("an operator secret of the deployment");
+    let h1 = derive(master, "stream table hash v1");
+    let h2 = derive(master, "stream table hash v1");
+    let h3 = derive(master, "stream table hash v2");
+    let ka = se_key_from_bytes(h1, 0);
+    let kb = se_key_from_bytes(h2, 0);
+    let kc = se_key_from_bytes(h3, 0);
+    print("hmac keys valid: " + yes(key_ok(ka) && key_ok(kb) && key_ok(kc)));
+    print("hmac keys equal for one label: " + yes(same_key(ka, kb)));
+    print("hmac keys differ for another label: " + yes(!same_key(ka, kc)));
+    // two keyed states from the hmac key fed the same 2,000 events: the same bytes, the same alerts
+    var sa = se_new_keyed(c, ka);
+    var sb = se_new_keyed(c, kb);
+    var oa = bytes_new(16);
+    var ob = bytes_new(16);
+    run_events(c, sa, 2000, oa, 3);
+    run_events(c, sb, 2000, ob, 0);
+    print("hmac states crc32c equal: " + yes(crc(sa) == crc(sb)));
+    print("hmac states bytes equal: " + yes(sa == sb));
+    print("alerts equal: " + yes(bytes_get_be(oa, 0, 8) == bytes_get_be(ob, 0, 8) && bytes_get_be(oa, 8, 8) == bytes_get_be(ob, 8, 8)));
+    print("alerts seen: " + yes(bytes_get_be(oa, 0, 8) > 0));
+    print("keyed state check: " + int_str(se_state_check(sa)));
+    // a random key: a keyed state is sound, and its alerts equal the unkeyed state's
+    var r3 = draw();
+    var sr = se_new_keyed(c, se_key_from_bytes(r3, 0));
+    wipe(r3);
+    var su = se_new(c);
+    var os = bytes_new(16);
+    var ou = bytes_new(16);
+    run_events(c, sr, 2000, os, 0);
+    run_events(c, su, 2000, ou, 0);
+    print("random-key state check: " + int_str(se_state_check(sr)));
+    print("keyed alerts equal unkeyed: " + yes(bytes_get_be(os, 0, 8) == bytes_get_be(ou, 0, 8) && bytes_get_be(os, 8, 8) == bytes_get_be(ou, 8, 8)));
+    print("keyed stat counters equal unkeyed: " + yes(counters_equal(sr, su)));
+    print("keyed bytes differ from unkeyed: " + yes(sr != su));
+}
+
+fn check_len(b: borrow Bytes) {
+    if bytes_len(b) != 24 {
+        print("random_bytes failed");
+    }
+}
+
+fn counters_equal(a: borrow Bytes, b: borrow Bytes): Bool {
+    var w = 0;
+    while w <= 10 {
+        if se_stat(a, w) != se_stat(b, w) {
+            return false;
+        }
+        w = w + 1;
+    }
+    se_keys(a) == se_keys(b)
+}

@@ -1,0 +1,387 @@
+// Lane 348 check C3, second part: every refusal gives the stated RlErr and leaves the log byte-identical (28 sequences),
+// rl_log_check finds the first violating record of 17 injected violations (and answers -1 on valid logs), and
+// acl_sod_check over rl_log_to_acl agrees with it on the separation-of-duties violations.
+import std.stream;
+import std.acl;
+import std.rules;
+
+enum Perm { ProposeRule, ApproveRule, ActivateRule, RollbackRule }
+
+impl Permission for Perm {
+    fn bit(self): Int {
+        match self {
+            Perm::ProposeRule => 0,
+            Perm::ApproveRule => 1,
+            Perm::ActivateRule => 2,
+            Perm::RollbackRule => 3,
+        }
+    }
+}
+
+fn policy(): Bytes {
+    var p = acl_policy_new();
+    discard acl_policy_allow(p, 0, 0);
+    discard acl_policy_allow(p, 1, 1);
+    discard acl_policy_allow(p, 2, 2);
+    discard acl_policy_allow(p, 3, 3);
+    p
+}
+
+fn perms(): RlPerms {
+    rl_perms(Perm::ProposeRule, Perm::ApproveRule, Perm::ActivateRule, Perm::RollbackRule)
+}
+
+fn pr(id: Int, roles: Int): Principal {
+    var t = acl_tab_new();
+    let s = bytes_from_str("p");
+    discard acl_tab_add(t, s, id, roles);
+    match acl_tab_find(t, s) {
+        Some(p) => p,
+        None => pr(id, roles),
+    }
+}
+
+fn author(): Principal { pr(11, 5) }
+fn approver(): Principal { pr(12, 2) }
+fn operator(): Principal { pr(13, 12) }
+
+fn text(w: var Bytes, s: Str) {
+    let b = bytes_from_str(s);
+    bytes_push_copy(w, b, 0, bytes_len(b));
+}
+
+fn table(version: Int): Bytes {
+    var w = bytes_new(0);
+    text(w, "ruleset version=");
+    var tmp = bytes_new(20);
+    let used = bytes_put_text_int(tmp, 0, version);
+    bytes_push_copy(w, tmp, 0, used);
+    text(w, " name=t threshold=10 cooldown_ms=0\nrule r weight=10 when amount > 0\nend\n");
+    var t = bytes_new(0);
+    discard rl_parse(w, 0, bytes_len(w), t);
+    t
+}
+
+fn code(r: Result[RlErr, Int]): Int {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            RlErr::NoPermission => 1,
+            RlErr::NoSuchRole => 2,
+            RlErr::BadPolicy => 3,
+            RlErr::SameDuty => 4,
+            RlErr::BadPrincipal => 5,
+            RlErr::BadTable => 6,
+            RlErr::BadLog => 7,
+            RlErr::BadOffset => 8,
+            RlErr::BadCount => 9,
+            RlErr::NotProposed => 10,
+            RlErr::ShadowRunning => 11,
+            RlErr::NoShadow => 12,
+            RlErr::ShadowTooShort => 13,
+            RlErr::NotApproved => 14,
+            RlErr::NothingToRollBack => 15,
+            RlErr::AlreadyActive => 16,
+        },
+    }
+}
+
+// A log of d1 taken to a stage: 0 empty, 1 proposed, 2 shadow running, 3 shadow stopped (1000 events), 4 approved,
+// 5 activated at offset 600. Offsets: 100, 100, 500, 500, 600.
+fn upto(stage: Int, events: Int, t1: borrow Bytes): Bytes {
+    let p = policy();
+    let pf = perms();
+    let d1 = rl_digest(t1);
+    var log = bytes_new(0);
+    if stage >= 1 { discard rl_propose(p, author(), pf, t1, 100, log); }
+    if stage >= 2 { discard rl_shadow_start(p, author(), pf, d1, 100, log); }
+    if stage >= 3 { discard rl_shadow_stop(p, author(), pf, d1, 500, events, 3, log); }
+    if stage >= 4 { discard rl_approve(p, approver(), pf, d1, 500, 100, log); }
+    if stage >= 5 { discard rl_activate(p, operator(), pf, d1, 600, log); }
+    log
+}
+
+fn same_bytes(a: borrow Bytes, b: borrow Bytes): Bool {
+    a == b
+}
+
+// One refusal: the stage, which attempt, and the expected error number (the numbers of `code`). The attempts are
+// numbered; the log must be identical before and after.
+fn attempt(which: Int, log: var Bytes, t1: borrow Bytes, t2: borrow Bytes): Int {
+    let p = policy();
+    let pf = perms();
+    let d1 = rl_digest(t1);
+    let d2 = rl_digest(t2);
+    let none = pr(14, 0);
+    let viewer = pr(15, 16);
+    let author_approver = pr(11, 7);
+    if which == 1 { return code(rl_propose(p, none, pf, t1, 100, log)); }
+    if which == 2 { return code(rl_propose(p, viewer, pf, t1, 100, log)); }
+    if which == 3 { return code(rl_propose(p, author(), pf, bytes_new(0), 100, log)); }
+    if which == 4 { return code(rl_propose(p, none, pf, t1, 100, log)); }
+    if which == 5 { return code(rl_propose(bytes_new(10), author(), pf, t1, 100, log)); }
+    if which == 6 { return code(rl_shadow_start(p, author(), pf, d1, 100, log)); }
+    if which == 7 { return code(rl_shadow_start(p, author(), pf, d1, 100, log)); }
+    if which == 8 { return code(rl_shadow_start(p, approver(), pf, d1, 100, log)); }
+    if which == 9 { return code(rl_shadow_stop(p, author(), pf, d1, 500, 10, 1, log)); }
+    if which == 10 { return code(rl_shadow_stop(p, author(), pf, d2, 500, 10, 1, log)); }
+    if which == 11 { return code(rl_shadow_stop(p, author(), pf, d1, 500, 10, 11, log)); }
+    if which == 12 { return code(rl_approve(p, author_approver, pf, d1, 500, 100, log)); }
+    if which == 13 { return code(rl_approve(p, approver(), pf, d1, 500, 100, log)); }
+    if which == 14 { return code(rl_approve(p, approver(), pf, d1, 500, 100, log)); }
+    if which == 15 { return code(rl_approve(p, approver(), pf, d1, 500, 100, log)); }
+    if which == 16 { return code(rl_approve(p, author(), pf, d1, 500, 100, log)); }
+    if which == 17 { return code(rl_approve(p, approver(), pf, d1, 500, 100, log)); }
+    if which == 18 { return code(rl_activate(p, operator(), pf, d1, 600, log)); }
+    if which == 19 { return code(rl_activate(p, operator(), pf, d2, 600, log)); }
+    if which == 20 { return code(rl_activate(p, approver(), pf, d1, 600, log)); }
+    if which == 21 { return code(rl_rollback(p, operator(), pf, 700, log)); }
+    if which == 22 { return code(rl_rollback(p, author(), pf, 700, log)); }
+    if which == 23 { return code(rl_rollback(p, none, pf, 700, log)); }
+    if which == 24 { return code(rl_approve(p, approver(), pf, d1, 400, 100, log)); }
+    if which == 25 { return code(rl_shadow_start(p, author(), pf, d1, -1, log)); }
+    if which == 26 { return code(rl_propose(p, author(), pf, t2, 900, log)); }
+    if which == 27 { return code(rl_propose(p, author(), pf, t2, 900, log)); }
+    if which == 28 { return code(rl_activate(p, operator(), pf, d1, 700, log)); }
+    -1
+}
+
+// (stage, extra events for the shadow stop, expected error number) of refusal i
+fn stage_of(i: Int): Int {
+    if i == 1 || i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 17 { 0 }
+    else if i == 8 || i == 9 || i == 13 || i == 25 { 1 }
+    else if i == 7 || i == 10 || i == 11 || i == 14 { 2 }
+    else if i == 12 || i == 15 || i == 16 || i == 18 || i == 24 || i == 26 || i == 27 { 3 }
+    else if i == 19 || i == 20 { 4 }
+    else { 5 }
+}
+
+fn want_of(i: Int): Int {
+    if i == 1 { 2 } else if i == 2 { 1 } else if i == 3 { 6 } else if i == 4 { 2 } else if i == 5 { 3 }
+    else if i == 6 { 10 } else if i == 7 { 11 } else if i == 8 { 1 } else if i == 9 { 12 } else if i == 10 { 12 }
+    else if i == 11 { 9 } else if i == 12 { 4 } else if i == 13 { 12 } else if i == 14 { 12 } else if i == 15 { 13 }
+    else if i == 16 { 1 } else if i == 17 { 10 } else if i == 18 { 14 } else if i == 19 { 14 } else if i == 20 { 1 }
+    else if i == 21 { 15 } else if i == 22 { 1 } else if i == 23 { 2 } else if i == 24 { 8 } else if i == 25 { 8 }
+    else if i == 26 { 7 } else if i == 27 { 7 } else { 16 }
+}
+
+test "28 refusals give the stated error and leave the log byte-identical" {
+    let t1 = table(1);
+    let t2 = table(2);
+    var wrong = 0;
+    var changed = 0;
+    for i in 1..29 {
+        var events = 1000;
+        if i == 15 { events = 50; }
+        var log = upto(stage_of(i), events, t1);
+        // 26: a torn tail (five bytes of a record); 27: a flipped byte in the first record
+        if i == 26 { for k in 0..5 { bytes_push_be(log, 1, 7); } }
+        if i == 27 { bytes_put_be(log, 40, 1, bytes_get_be(log, 40, 1) + 1 - 256 * (bytes_get_be(log, 40, 1) / 255)); }
+        var before = bytes_new(0);
+        bytes_push_copy(before, log, 0, bytes_len(log));
+        let got = attempt(i, log, t1, t2);
+        if got != want_of(i) {
+            wrong = wrong + 1;
+            print("refusal", i, "got", got, "want", want_of(i));
+        }
+        if !same_bytes(log, before) {
+            changed = changed + 1;
+            print("refusal", i, "changed the log");
+        }
+    }
+    print("refusals 28 wrong", wrong, "changed", changed);
+    check wrong == 0;
+    check changed == 0;
+}
+
+test "a refused transition after a refused one still works: the log is only changed by an accepted step" {
+    let t1 = table(1);
+    let p = policy();
+    let pf = rl_perms(Perm::ProposeRule, Perm::ApproveRule, Perm::ActivateRule, Perm::RollbackRule);
+    check pf.propose == 0 && pf.approve == 1 && pf.activate == 2 && pf.rollback == 3;
+    var log = bytes_new(0);
+    check code(rl_shadow_start(p, author(), pf, rl_digest(t1), 100, log)) == 10;
+    check bytes_len(log) == 0;
+    check code(rl_propose(p, author(), pf, t1, 100, log)) == 0;
+    check bytes_len(log) == 80;
+    check code(rl_shadow_start(p, author(), pf, rl_digest(t1), 100, log)) == 0;
+    check bytes_len(log) == 160;
+}
+
+test "approval is refused until a shadow stop with enough events exists, and then it passes" {
+    let t1 = table(1);
+    let p = policy();
+    let pf = perms();
+    let d1 = rl_digest(t1);
+    var log = upto(3, 99, t1);
+    check code(rl_approve(p, approver(), pf, d1, 500, 100, log)) == 13;
+    check code(rl_approve(p, approver(), pf, d1, 500, 99, log)) == 0;
+    check rl_log_check(log, 99) == -1;
+    check rl_log_check(log, 100) == 4;
+}
+
+// ---------- the checker over injected logs ----------
+
+fn put(log: var Bytes, seq: Int, kind: Int, who: Int, dig: Int, off: Int, events: Int, diffs: Int, prev: Int) {
+    rl_log_put(log, seq, kind, who, dig, 1, off, events, diffs, prev);
+}
+
+// Valid prefix: 1 propose d (11), 2 shadow start, 3 shadow stop (1000 events), 4 approve (12), 5 activate (13) at 600.
+fn base(log: var Bytes, n: Int) {
+    if n >= 1 { put(log, 1, 1, 11, 1001, 100, 0, 0, 0); }
+    if n >= 2 { put(log, 2, 2, 11, 1001, 100, 0, 0, 0); }
+    if n >= 3 { put(log, 3, 3, 11, 1001, 500, 1000, 3, 0); }
+    if n >= 4 { put(log, 4, 4, 12, 1001, 500, 0, 0, 0); }
+    if n >= 5 { put(log, 5, 5, 13, 1001, 600, 0, 0, 0); }
+}
+
+// The injected log i (0 to 14) and the first violating seq that rl_log_check must answer (min_shadow_events 100).
+fn inject(i: Int): Bytes {
+    var log = bytes_new(0);
+    if i == 0 {                       // a seq that does not increase (three proposals, the third repeats seq 2)
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 1, 11, 1002, 100, 0, 0, 0);
+        put(log, 2, 1, 11, 1003, 100, 0, 0, 0);
+    } else if i == 1 {                // a gap in seq
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 1, 11, 1002, 100, 0, 0, 0);
+        put(log, 4, 1, 11, 1003, 100, 0, 0, 0);
+    } else if i == 2 {                // an approve with no propose
+        put(log, 1, 4, 12, 1001, 100, 0, 0, 0);
+    } else if i == 3 {                // an activate with no approve
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 5, 13, 1001, 200, 0, 0, 0);
+    } else if i == 4 {                // the same principal as author and approver
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 2, 11, 1001, 100, 0, 0, 0);
+        put(log, 3, 3, 11, 1001, 500, 1000, 3, 0);
+        put(log, 4, 4, 11, 1001, 500, 0, 0, 0);
+    } else if i == 5 {                // an effective offset that decreases
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 2, 11, 1001, 50, 0, 0, 0);
+    } else if i == 6 {                // an approve with no shadow stop
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 4, 12, 1001, 100, 0, 0, 0);
+    } else if i == 7 {                // an approve after too few shadow events (50 of 100)
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 2, 11, 1001, 100, 0, 0, 0);
+        put(log, 3, 3, 11, 1001, 500, 50, 1, 0);
+        put(log, 4, 4, 12, 1001, 500, 0, 0, 0);
+    } else if i == 8 {                // a shadow stop with no shadow running
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 3, 11, 1001, 100, 10, 1, 0);
+    } else if i == 9 {                // a rollback with nothing to roll back to
+        base(log, 5);
+        put(log, 6, 6, 13, 1001, 700, 0, 0, 1001);
+    } else if i == 10 {               // a rollback to a digest that is not the previous one
+        base(log, 5);
+        put(log, 6, 1, 11, 1002, 650, 0, 0, 0);
+        put(log, 7, 2, 11, 1002, 650, 0, 0, 0);
+        put(log, 8, 3, 11, 1002, 700, 1000, 3, 0);
+        put(log, 9, 4, 12, 1002, 700, 0, 0, 0);
+        put(log, 10, 5, 13, 1002, 800, 0, 0, 1001);
+        put(log, 11, 6, 13, 1003, 900, 0, 0, 1002);
+    } else if i == 11 {               // an unknown kind
+        put(log, 1, 9, 11, 1001, 100, 0, 0, 0);
+    } else if i == 12 {               // a shadow start for a digest never proposed
+        put(log, 1, 2, 11, 1001, 100, 0, 0, 0);
+    } else if i == 13 {               // two shadows at once
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 1, 11, 1002, 100, 0, 0, 0);
+        put(log, 3, 2, 11, 1001, 100, 0, 0, 0);
+        put(log, 4, 2, 11, 1002, 100, 0, 0, 0);
+    } else if i == 14 {               // a shadow stop that reports more differences than events
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 2, 11, 1001, 100, 0, 0, 0);
+        put(log, 3, 3, 11, 1001, 500, 10, 11, 0);
+    } else if i == 15 {               // a seq of -1 on the first record (the position, 1, is answered)
+        put(log, -1, 1, 11, 1001, 100, 0, 0, 0);
+    } else if i == 16 {               // an activation of the digest that is already active
+        base(log, 5);
+        put(log, 6, 5, 13, 1001, 700, 0, 0, 1001);
+    } else {                          // a seq that repeats an earlier one (1, 2, 1): the third record is the violator
+        put(log, 1, 1, 11, 1001, 100, 0, 0, 0);
+        put(log, 2, 1, 11, 1002, 100, 0, 0, 0);
+        put(log, 1, 1, 11, 1003, 100, 0, 0, 0);
+    }
+    log
+}
+
+fn want_check(i: Int): Int {
+    if i == 0 { 3 } else if i == 1 { 3 } else if i == 2 { 1 } else if i == 3 { 2 } else if i == 4 { 4 }
+    else if i == 5 { 2 } else if i == 6 { 2 } else if i == 7 { 4 } else if i == 8 { 2 } else if i == 9 { 6 }
+    else if i == 10 { 11 } else if i == 11 { 1 } else if i == 12 { 1 } else if i == 13 { 4 } else if i == 14 { 3 }
+    else if i == 15 { 1 } else if i == 16 { 6 } else { 3 }
+}
+
+// The answer acl_sod_check gives over the projection: only the separation-of-duties violations count for it.
+fn want_sod(i: Int): Int {
+    if i == 0 { 2 } else if i == 2 { 1 } else if i == 3 { 2 } else if i == 4 { 4 } else if i == 10 { 11 } else if i == 15 { -2 } else if i == 17 { 1 } else { -1 }
+}
+
+test "rl_log_check finds the first violating record of 18 injected violations; acl_sod_check agrees on the SoD ones" {
+    var wrong = 0;
+    var sod_wrong = 0;
+    var relation = 0;
+    for i in 0..18 {
+        let log = inject(i);
+        check rl_log_scan(log) == 0;
+        let got = rl_log_check(log, 100);
+        if got != want_check(i) {
+            wrong = wrong + 1;
+            print("inject", i, "check got", got, "want", want_check(i));
+        }
+        var acl = bytes_new(0);
+        rl_log_to_acl(log, acl);
+        let sod = acl_sod_check(acl);
+        if sod != want_sod(i) {
+            sod_wrong = sod_wrong + 1;
+            print("inject", i, "sod got", sod, "want", want_sod(i));
+        }
+        // when acl finds a violation, the full check finds one at or before it (the logs 0, 1 and 17 repeat or skip a seq, so
+        // acl answers a record's own seq and rl_log_check its position: they are compared above, not here)
+        if sod >= 0 && i != 0 && i != 1 && i != 17 && (got < 0 || got > sod) {
+            relation = relation + 1;
+        }
+    }
+    print("injected 18 check wrong", wrong, "sod wrong", sod_wrong, "relation", relation);
+    check wrong == 0;
+    check sod_wrong == 0;
+    check relation == 0;
+}
+
+test "valid logs answer -1 from the checker and from acl_sod_check at every prefix" {
+    var n = 0;
+    var bad = 0;
+    for k in 0..6 {
+        var log = bytes_new(0);
+        base(log, k);
+        n = n + 1;
+        if rl_log_check(log, 100) != -1 { bad = bad + 1; }
+        var acl = bytes_new(0);
+        rl_log_to_acl(log, acl);
+        if acl_sod_check(acl) != -1 { bad = bad + 1; }
+    }
+    // two rule sets in a row with a rollback, written by the transitions
+    let t1 = table(1);
+    let t2 = table(2);
+    let p = policy();
+    let pf = perms();
+    var log = upto(5, 1000, t1);
+    let d2 = rl_digest(t2);
+    discard rl_propose(p, author(), pf, t2, 700, log);
+    discard rl_shadow_start(p, author(), pf, d2, 700, log);
+    discard rl_shadow_stop(p, author(), pf, d2, 800, 500, 5, log);
+    discard rl_approve(p, approver(), pf, d2, 800, 100, log);
+    discard rl_activate(p, operator(), pf, d2, 900, log);
+    discard rl_rollback(p, operator(), pf, 1000, log);
+    discard rl_rollback(p, operator(), pf, 1100, log);
+    check rl_log_state(log).active == d2;
+    check rl_log_state(log).previous == rl_digest(t1);
+    check rl_log_check(log, 100) == -1;
+    var acl = bytes_new(0);
+    rl_log_to_acl(log, acl);
+    check acl_sod_check(acl) == -1;
+    print("valid prefixes", n, "bad", bad);
+    check bad == 0;
+}

@@ -1,0 +1,123 @@
+// examples/cspark_1brc/main.cm: 1BRC-shaped benchmark/example running both raw Caiman and std.cspark DAG modes.
+import std.data;
+import std.io;
+import std.csv;
+import std.cspark.plan_proto;
+import std.cspark.column_batch;
+import std.cspark.ops;
+
+fn t(c: Bool, id: Int) { if !c { print("FAIL", id); } }
+
+fn write_sample_1brc(path: Str, nrows: Int) with Disk {
+    var w = io_w_new(nrows * 24);
+    var i = 0;
+    while i < nrows {
+        let st = i % 5;
+        if st == 0 { io_w_text(w, "Hamburg;"); }
+        else if st == 1 { io_w_text(w, "Tokyo;"); }
+        else if st == 2 { io_w_text(w, "Bogota;"); }
+        else if st == 3 { io_w_text(w, "Reykjavik;"); }
+        else { io_w_text(w, "Nairobi;"); }
+        let tenths = ((i * 37) % 400) - 100; // -10.0 .. +29.9 C
+        if tenths < 0 { io_w_text(w, "-"); io_w_int(w, (0 - tenths) / 10); io_w_text(w, "."); io_w_int(w, (0 - tenths) % 10); }
+        else { io_w_int(w, tenths / 10); io_w_text(w, "."); io_w_int(w, tenths % 10); }
+        io_w_byte(w, 10);
+        i = i + 1;
+    }
+    discard io_file_write_new(path, w);
+}
+
+fn parse_tenths(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    var i = 0; var neg = false;
+    if i < n && widen(bytes_get(b, 0)) == 45 { neg = true; i = 1; }
+    var v = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48); }
+        i = i + 1;
+    }
+    if neg { 0 - v } else { v }
+}
+
+fn run_raw_1brc(path: Str): Int with Disk {
+    let raw = match io_file_read_path(path, 1048576) { Ok(b) => b, Err(_) => { return -1; } };
+    var tbl = hk_new(16, 0);
+    var mins: Vec[Int] = []; var maxs: Vec[Int] = []; var sums: Vec[Int] = []; var cnts: Vec[Int] = [];
+    var pos = 0; let n = bytes_len(raw);
+    while pos < n {
+        let nl = io_line_end(raw, pos);
+        if nl < 0 { break; }
+        let semi = bd_find_byte(raw, pos, 59);
+        if semi > pos && semi < nl {
+            let temp_b = bd_sub(raw, semi + 1, nl - semi - 1);
+            let temp = parse_tenths(temp_b);
+            let e = hk_upsert_slice(tbl, raw, pos, semi - pos, 1);
+            if e >= vec_len(cnts) {
+                vec_push(mins, temp); vec_push(maxs, temp); vec_push(sums, temp); vec_push(cnts, 1);
+            } else {
+                if temp < mins[e] { mins[e] = temp; }
+                if temp > maxs[e] { maxs[e] = temp; }
+                sums[e] = sums[e] + temp;
+                cnts[e] = cnts[e] + 1;
+            }
+        }
+        pos = nl + 1;
+    }
+    var tot_cnt = 0; var i = 0;
+    while i < vec_len(cnts) { tot_cnt = tot_cnt + cnts[i]; i = i + 1; }
+    t(hk_len(tbl) == 5, 1);
+    tot_cnt
+}
+
+fn build_1brc_plan(in_path: Str, out_path: Str): CsparkPlan {
+    var p = csp_plan_new(bytes_from_str("1brc_v0"), PlanBudget {
+        memory_bytes: 67108864, batch_rows: 128, fanout_bits: 3, chunk_bytes: 1048576,
+    }, 10000);
+    let s_station = csp_plan_str(p, "station");
+    let s_temp = csp_plan_str(p, "temp");
+    let s_in = csp_plan_str(p, in_path);
+    let s_out = csp_plan_str(p, out_path);
+    let f0 = vec_len(p.fields);
+    vec_push(p.fields, FieldSpec { name_idx: s_station, col_type: ColType::UTF8, nullable: false, scale: 0 });
+    vec_push(p.fields, FieldSpec { name_idx: s_temp, col_type: ColType::DECIMAL64, nullable: false, scale: 1 });
+    vec_push(p.nodes, Node::Scan(ScanNode {
+        source: SourceKind::LocalPath(s_in), schema_ver: 1, field_off: f0, field_len: 2,
+        format: DataFormat::CSV, csv: CsvOptions { delimiter: 59, header: false, max_field: 128 },
+    }));
+    let gk = vec_len(p.int_pool); vec_push(p.int_pool, 0);
+    let ag = vec_len(p.agg_pool);
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::MIN, column: 1 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::MAX, column: 1 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::SUM, column: 1 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::COUNT, column: 1 });
+    vec_push(p.nodes, Node::Aggregate(AggNode { input: 0, key_off: gk, key_len: 1, agg_off: ag, agg_len: 4, phase: AggPhase::SINGLE }));
+    vec_push(p.nodes, Node::Sink(SinkNode { input: 1, target: SinkTarget::LocalPath(s_out), format: DataFormat::CSV }));
+    p.root = 2;
+    p
+}
+
+pub fn main() with Disk, Clock {
+    let in_path = "cspark_1brc_in.csv";
+    let out_path = "cspark_1brc_out.csv";
+    write_sample_1brc(in_path, 500);
+    let raw_cnt = run_raw_1brc(in_path);
+    let plan = build_1brc_plan(in_path, out_path);
+    match cspark_run_local(plan) {
+        Ok(st) => {
+            t(st.rows_in == 500 && raw_cnt == 500, 2);
+            t(st.rows_out == 5, 3);
+            match io_file_read_path(out_path, 65536) {
+                Ok(out_b) => {
+                    t(io_count_lines(out_b) == 5, 4);
+                    t(bd_find(out_b, bytes_from_str("Hamburg"), 0) >= 0, 5);
+                },
+                Err(_) => t(false, 6),
+            }
+        },
+        Err(_) => t(false, 7),
+    }
+    discard file_unlink(in_path);
+    discard file_unlink(out_path);
+    print("done");
+}

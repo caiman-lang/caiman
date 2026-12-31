@@ -1,0 +1,551 @@
+// std/kms_aws/kms_aws.cm: Layer-5 pooled AWS KMS client over std/httpsclient (H1/H2),
+// SigV4 + STS temporary credentials, EncryptionContext ct_equal binding, bounded
+// cooperative retry, deterministic KmsError mapping, and OPENSSL_cleanse wipe().
+import std.data;
+import std.io;
+import std.json;
+import std.crypto.crypto;
+import std.crypto.paseto_kdf;
+import std.httpsclient.hc_types;
+import std.httpsclient.client;
+import std.kms.kms;
+import sigv4;
+import credentials;
+
+unique type KmsAwsSealedEnvelope {
+    wrapped: WrappedDek,
+    encrypted: EncryptedPii,
+}
+
+unique type KmsAwsClient {
+    http: HttpsClient,
+    reused_ch: Channel[Bool],
+    endpoint_https: Str,
+    host_hdr: Str,
+    region: Str,
+    kek_arn: Str,
+    kek_id_hash: Bytes,
+    alg: KmsAlg,
+    ca_cert_path: Str,
+    deadline_ms: Int,
+    max_retries: Int,
+}
+
+fn _aws_alg_same(a: KmsAlg, b: KmsAlg): Bool {
+    match a {
+        KmsAlg::Aes256GcmHkdf => match b { KmsAlg::Aes256GcmHkdf => true, _ => false },
+        KmsAlg::XChaCha20Poly1305 => match b { KmsAlg::XChaCha20Poly1305 => true, _ => false },
+    }
+}
+
+fn _aws_contains_ci(hay: borrow Bytes, needle: Str): Bool {
+    let nb = bytes_from_str(needle);
+    let hn = bytes_len(hay);
+    let nn = bytes_len(nb);
+    if nn == 0 || nn > hn { return false; }
+    var i = 0;
+    while i + nn <= hn {
+        if bytes_eq(hay, i, nb, 0, nn) { return true; }
+        var j = 0;
+        var matched = true;
+        while j < nn && matched {
+            let ca = tx_lower(widen(bytes_get(hay, i + j)));
+            let cb = tx_lower(widen(bytes_get(nb, j)));
+            if ca != cb { matched = false; }
+            j = j + 1;
+        }
+        if matched { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+/// Maps an AWS KMS HTTP status and JSON error body to `KmsError`.
+pub fn kms_aws_map_http_error(status: Int, body: borrow Bytes): KmsError {
+    if status == 429 || _aws_contains_ci(body, "ThrottlingException")
+        || _aws_contains_ci(body, "ProvisionedThroughputExceededException") {
+        return KmsError::RateLimited;
+    }
+    if status == 401 || status == 403
+        || _aws_contains_ci(body, "AccessDeniedException")
+        || _aws_contains_ci(body, "ExpiredTokenException")
+        || _aws_contains_ci(body, "UnrecognizedClientException")
+        || _aws_contains_ci(body, "InvalidSignatureException") {
+        return KmsError::AuthFailed;
+    }
+    if status >= 500 || (status >= 300 && status < 400) {
+        return KmsError::BackendUnavailable;
+    }
+    if _aws_contains_ci(body, "KMSInvalidStateException")
+        || _aws_contains_ci(body, "DisabledException")
+        || _aws_contains_ci(body, "NotFoundException")
+        || _aws_contains_ci(body, "PendingDeletion") {
+        return KmsError::KeyShredded;
+    }
+    if _aws_contains_ci(body, "InvalidCiphertextException") {
+        return KmsError::IntegrityFailed;
+    }
+    KmsError::InvalidInput
+}
+
+/// Maps an `HttpsClient` transport error to `KmsError`.
+pub fn kms_aws_map_https_error(e: HttpsError): KmsError {
+    match e {
+        HttpsError::InvalidUrl => KmsError::InvalidInput,
+        _ => KmsError::BackendUnavailable,
+    }
+}
+
+fn _aws_is_retryable_http(status: Int, body: borrow Bytes): Bool {
+    if status == 429 || status == 500 || status == 502 || status == 503 || status == 504 {
+        return true;
+    }
+    _aws_contains_ci(body, "ThrottlingException")
+        || _aws_contains_ci(body, "ProvisionedThroughputExceededException")
+}
+
+struct _AwsOpenOpts {
+    endpoint_https: Str,
+    region: Str,
+    kek_arn: Str,
+    alg: KmsAlg,
+    ca_cert_path: Str,
+    deadline_ms: Int,
+}
+
+fn _aws_open_proto(
+    o: _AwsOpenOpts,
+    proto: HttpsProto
+): Result[KmsError, KmsAwsClient] with Foreign[Tls], Foreign[Crypto], Net, Suspend, Clock, Spawn {
+    if len(o.region) == 0 || len(o.region) > 128 || len(o.kek_arn) == 0 || len(o.kek_arn) > 1024 || o.deadline_ms <= 0 {
+        return Err(KmsError::InvalidInput);
+    }
+    let u = match https_parse_url(o.endpoint_https) {
+        Ok(parsed) => parsed,
+        Err(_) => { return Err(KmsError::InvalidInput); },
+    };
+    let kh = match sha256(bytes_from_str(o.kek_arn)) {
+        Ok(h) => h,
+        Err(_) => { return Err(KmsError::InternalError); },
+    };
+    let hcfg = HttpsConfig {
+        ca_path: o.ca_cert_path,
+        max_per_host: 4,
+        idle_ttl_ms: 60000,
+        max_body_bytes: 1048576,
+        follow_redirects: false,
+        proto: proto,
+    };
+    let http = match https_client_new(hcfg) {
+        Ok(c) => c,
+        Err(_) => { return Err(KmsError::BackendUnavailable); },
+    };
+    let rch: Channel[Bool] = channel(1, Block);
+    discard send(rch, false);
+    Ok(KmsAwsClient {
+        http: http,
+        reused_ch: rch,
+        endpoint_https: o.endpoint_https,
+        host_hdr: u.authority,
+        region: o.region,
+        kek_arn: o.kek_arn,
+        kek_id_hash: kh,
+        alg: o.alg,
+        ca_cert_path: o.ca_cert_path,
+        deadline_ms: o.deadline_ms,
+        max_retries: 2,
+    })
+}
+
+/// Opens a pooled HTTP/1.1 AWS KMS client targeting `https://kms.<region>.amazonaws.com`.
+pub fn kms_aws_client_open(
+    region: Str, kek_arn: Str, alg: KmsAlg, ca_cert_path: Str, deadline_ms: Int
+): Result[KmsError, KmsAwsClient] with Foreign[Tls], Foreign[Crypto], Net, Suspend, Clock, Spawn {
+    kms_aws_client_open_endpoint("https://kms." + region + ".amazonaws.com", region, kek_arn, alg, ca_cert_path, deadline_ms)
+}
+
+/// Opens a pooled HTTP/1.1 AWS KMS client targeting an explicit `https://` endpoint.
+pub fn kms_aws_client_open_endpoint(
+    endpoint_https: Str, region: Str, kek_arn: Str, alg: KmsAlg, ca_cert_path: Str, deadline_ms: Int
+): Result[KmsError, KmsAwsClient] with Foreign[Tls], Foreign[Crypto], Net, Suspend, Clock, Spawn {
+    _aws_open_proto(_AwsOpenOpts {
+        endpoint_https: endpoint_https, region: region, kek_arn: kek_arn,
+        alg: alg, ca_cert_path: ca_cert_path, deadline_ms: deadline_ms,
+    }, HttpsProto::Http11)
+}
+
+/// Opens a pooled HTTP/2 (`HttpsProto::H2`) AWS KMS client targeting an explicit `https://` endpoint.
+pub fn kms_aws_client_open_h2(
+    endpoint_https: Str, region: Str, kek_arn: Str, alg: KmsAlg, ca_cert_path: Str, deadline_ms: Int
+): Result[KmsError, KmsAwsClient] with Foreign[Tls], Foreign[Crypto], Net, Suspend, Clock, Spawn {
+    _aws_open_proto(_AwsOpenOpts {
+        endpoint_https: endpoint_https, region: region, kek_arn: kek_arn,
+        alg: alg, ca_cert_path: ca_cert_path, deadline_ms: deadline_ms,
+    }, HttpsProto::H2)
+}
+
+/// Closes the pooled `HttpsClient` (`tls_sessions_live() == 0`) and releases `KmsAwsClient`.
+pub fn kms_aws_client_close(client: KmsAwsClient) with Foreign[Tls], Net, Suspend {
+    let KmsAwsClient {
+        http, reused_ch, endpoint_https, host_hdr, region, kek_arn,
+        kek_id_hash, alg, ca_cert_path, deadline_ms, max_retries,
+    } = client;
+    discard endpoint_https; discard host_hdr; discard region; discard kek_arn;
+    discard kek_id_hash; discard alg; discard ca_cert_path; discard deadline_ms; discard max_retries;
+    discard try_recv(reused_ch);
+    https_client_close(http);
+}
+
+/// Returns whether the most recent completed KMS request reused a pooled keep-alive TLS connection.
+pub fn kms_aws_last_reused(client: borrow KmsAwsClient): Bool with Suspend {
+    match try_recv(client.reused_ch) {
+        Some(v) => { discard send(client.reused_ch, v); v },
+        None => false,
+    }
+}
+
+fn _aws_set_reused(client: borrow KmsAwsClient, val: Bool) with Suspend {
+    discard try_recv(client.reused_ch);
+    discard send(client.reused_ch, val);
+}
+
+fn _aws_build_signed_headers(
+    client: borrow KmsAwsClient,
+    creds: borrow AwsIamCredentials,
+    target: Str,
+    payload: borrow Bytes
+): Result[KmsError, Bytes] with Foreign[Crypto], Clock {
+    var sk = match secret_new(8192) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    var st = match secret_new(16384) { Ok(b) => b, Err(_) => { wipe(sk); return Err(KmsError::InternalError); } };
+    if !kms_aws_creds_copy_secrets_into(creds, sk, st) {
+        wipe(sk); wipe(st);
+        return Err(KmsError::InvalidInput);
+    }
+    let dt = kms_aws_amz_date_str(wall_clock_ms());
+    let ak = kms_aws_creds_access_key_id(creds);
+    let meta = AwsKmsSignMeta {
+        access_key_id: ak,
+        region: client.region,
+        service: "kms",
+        amz_date: dt,
+        method: "POST",
+        canonical_uri: "/",
+        canonical_query: "",
+        host: client.host_hdr,
+        content_type: "application/x-amz-json-1.1",
+        amz_target: target,
+    };
+    let auth_cap = 512 + len(ak) + len(client.region);
+    var auth_buf = match secret_new(auth_cap) {
+        Ok(b) => b,
+        Err(_) => { wipe(sk); wipe(st); return Err(KmsError::InternalError); },
+    };
+    let sr = kms_aws_sigv4_sign_kms_into(sk, st, meta, payload, auth_buf);
+    wipe(sk);
+    match sr {
+        Ok(_) => {},
+        Err(e) => { wipe(st); wipe(auth_buf); return Err(e); },
+    }
+    var hdrs = vb_new(256 + bytes_len(st) + bytes_len(auth_buf));
+    discard vb_push(hdrs, bytes_from_str("content-type"));
+    discard vb_push(hdrs, bytes_from_str("application/x-amz-json-1.1"));
+    discard vb_push(hdrs, bytes_from_str("x-amz-date"));
+    discard vb_push(hdrs, bytes_from_str(dt));
+    discard vb_push(hdrs, bytes_from_str("x-amz-target"));
+    discard vb_push(hdrs, bytes_from_str(target));
+    if bytes_len(st) > 0 {
+        discard vb_push(hdrs, bytes_from_str("x-amz-security-token"));
+        discard vb_push(hdrs, st);
+    }
+    discard vb_push(hdrs, bytes_from_str("authorization"));
+    discard vb_push(hdrs, auth_buf);
+    wipe(st);
+    wipe(auth_buf);
+    Ok(hdrs)
+}
+
+fn _aws_copy_payload_secret(src: borrow Bytes): Result[KmsError, Bytes] with Foreign[Crypto] {
+    let n = bytes_len(src);
+    if n == 0 { return Ok(bytes_new(0)); }
+    var out = match secret_new(n) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    discard secret_append(out, src);
+    Ok(out)
+}
+
+fn _aws_backoff_wait(t0: Int, deadline_ms: Int, attempt: Int): Bool with Clock, Suspend {
+    let rem = deadline_ms - (monotonic_ms() - t0);
+    if rem <= 2 { return false; }
+    let base_ms = if attempt == 0 { 10 } else { 25 };
+    let jit = (((monotonic_ms() & 65535) * 1103515245 + attempt * 12345) & 15);
+    var wait_ms = base_ms + jit;
+    if wait_ms >= rem { wait_ms = rem - 1; }
+    let tw0 = monotonic_ms();
+    while monotonic_ms() - tw0 < wait_ms {
+        yield();
+    }
+    true
+}
+
+fn _aws_http_once(
+    client: borrow KmsAwsClient,
+    creds: borrow AwsIamCredentials,
+    target: Str,
+    payload: borrow Bytes,
+    rem_ms: Int
+): Result[HttpsError, HttpsResponse] with Foreign[Crypto], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    var hdrs = match _aws_build_signed_headers(client, creds, target, payload) {
+        Ok(h) => h,
+        Err(_) => { return Err(HttpsError::ProtocolError); },
+    };
+    let bcopy = match _aws_copy_payload_secret(payload) {
+        Ok(b) => b,
+        Err(_) => { wipe(hdrs); return Err(HttpsError::ProtocolError); },
+    };
+    let req = https_req_with_body("POST", client.endpoint_https, hdrs, bcopy);
+    https_send(client.http, req, https_split_deadline(rem_ms))
+}
+
+fn _aws_is_retryable_err(e: HttpsError): Bool {
+    match e {
+        HttpsError::ResponseTimeout => true,
+        _ => false,
+    }
+}
+
+unique type _AwsStepOutcome {
+    done: Bool,
+    retry: Bool,
+    ok_body: Bytes,
+    err: KmsError,
+}
+
+fn _aws_step_from_resp(client: borrow KmsAwsClient, resp: HttpsResponse): _AwsStepOutcome with Foreign[Crypto], Suspend {
+    let HttpsResponse { status, headers, body, reused, proto } = resp;
+    discard headers; discard proto;
+    _aws_set_reused(client, reused);
+    var rbody = body;
+    if status == 200 {
+        return _AwsStepOutcome { done: true, retry: false, ok_body: rbody, err: KmsError::InternalError };
+    }
+    let mapped = kms_aws_map_http_error(status, rbody);
+    let retry = _aws_is_retryable_http(status, rbody);
+    wipe(rbody);
+    _AwsStepOutcome { done: false, retry: retry, ok_body: bytes_new(0), err: mapped }
+}
+
+fn _aws_attempt_once(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    target: Str, payload: borrow Bytes, rem_ms: Int
+): _AwsStepOutcome with Foreign[Crypto], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    match _aws_http_once(client, creds, target, payload, rem_ms) {
+        Ok(resp) => _aws_step_from_resp(client, resp),
+        Err(he) => _AwsStepOutcome {
+            done: false,
+            retry: _aws_is_retryable_err(he),
+            ok_body: bytes_new(0),
+            err: kms_aws_map_https_error(he),
+        },
+    }
+}
+
+fn _aws_kms_call(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    target: Str, payload: borrow Bytes
+): Result[KmsError, Bytes] with Foreign[Crypto], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let t0 = monotonic_ms();
+    var attempt = 0;
+    var last_err = KmsError::BackendUnavailable;
+    while attempt <= client.max_retries {
+        let rem = client.deadline_ms - (monotonic_ms() - t0);
+        if rem <= 0 { return Err(last_err); }
+        let _AwsStepOutcome { done, retry, ok_body, err } = _aws_attempt_once(client, creds, target, payload, rem);
+        if done { return Ok(ok_body); }
+        last_err = err;
+        if !retry || attempt >= client.max_retries { return Err(last_err); }
+        if !_aws_backoff_wait(t0, client.deadline_ms, attempt) { return Err(last_err); }
+        attempt = attempt + 1;
+    }
+    Err(last_err)
+}
+
+fn _aws_json_secret(body: borrow Bytes, key: Str): Option[Bytes] with Foreign[Crypto] {
+    let root = js_skip_ws(body, 0);
+    let vp = js_obj_get(body, root, bytes_from_str(key));
+    if vp < 0 { return None; }
+    var out = match secret_new(bytes_len(body) + 1) { Ok(b) => b, Err(_) => { return None; } };
+    if !js_str_into(body, vp, out) { wipe(out); return None; }
+    Some(out)
+}
+
+fn _aws_decode_pt_dek(
+    pt_b64_opt: Option[Bytes],
+    subject_key_id: borrow Bytes,
+    kek_hash: borrow Bytes,
+    alg: KmsAlg
+): Result[KmsError, Dek] with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt] {
+    var pt_b64 = match pt_b64_opt {
+        Some(b) => b,
+        None => { return Err(KmsError::IntegrityFailed); },
+    };
+    let dec_opt = kms_b64_decode_secret(pt_b64);
+    wipe(pt_b64);
+    var raw = match dec_opt {
+        Some(b) => b,
+        None => { return Err(KmsError::IntegrityFailed); },
+    };
+    kms_dek_from_bytes(raw, subject_key_id, kek_hash, alg)
+}
+
+fn _aws_decode_wrapped(
+    ct_b64_opt: Option[Bytes],
+    subject_key_id: borrow Bytes,
+    kek_hash: borrow Bytes,
+    alg: KmsAlg
+): Result[KmsError, WrappedDek] with Foreign[Crypto] {
+    var ct_b64 = match ct_b64_opt {
+        Some(b) => b,
+        None => { return Err(KmsError::BackendUnavailable); },
+    };
+    let ct_opt = kms_b64_decode(ct_b64);
+    wipe(ct_b64);
+    let ct = match ct_opt {
+        Some(b) => b,
+        None => { return Err(KmsError::BackendUnavailable); },
+    };
+    kms_wrapped_dek_new(subject_key_id, kek_hash, alg, ct)
+}
+
+fn _aws_gen_payload(kek_arn: borrow Str, subject_key_id: borrow Bytes): Bytes {
+    let shex = kms_aws_hex_lower(subject_key_id);
+    bytes_from_str("{\"KeyId\":\"" + kek_arn + "\",\"KeySpec\":\"AES_256\",\"EncryptionContext\":{\"subject_key_id\":\"" + shex + "\"}}")
+}
+
+/// Calls AWS KMS `GenerateDataKey`, writes the encoded `CMWDK1` wrapped DEK bytes into `out_wrapped_wire`,
+/// wipes the base64 `Plaintext` response buffer via `OPENSSL_cleanse`, and returns the Stage-F2 `Dek` handle.
+pub fn kms_aws_generate_data_key(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    subject_key_id: borrow Bytes, out_wrapped_wire: var Bytes
+): Result[KmsError, Dek]
+    with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn
+{
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let payload = _aws_gen_payload(client.kek_arn, subject_key_id);
+    var resp = _aws_kms_call(client, creds, "TrentService.GenerateDataKey", payload)?;
+    let ct_opt = _aws_json_secret(resp, "CiphertextBlob");
+    let pt_opt = _aws_json_secret(resp, "Plaintext");
+    wipe(resp);
+    let wrapped = match _aws_decode_wrapped(ct_opt, subject_key_id, client.kek_id_hash, client.alg) {
+        Ok(w) => w,
+        Err(e) => {
+            match pt_opt { Some(b) => { var x = b; wipe(x); }, None => {} }
+            return Err(e);
+        },
+    };
+    let wire = kms_wrapped_dek_encode(wrapped);
+    bytes_clear(out_wrapped_wire);
+    bytes_push_copy(out_wrapped_wire, wire, 0, bytes_len(wire));
+    _aws_decode_pt_dek(pt_opt, subject_key_id, client.kek_id_hash, client.alg)
+}
+
+/// Calls AWS KMS `GenerateDataKey` and returns the wrapped DEK metadata (`WrappedDek`).
+pub fn kms_aws_generate_wrapped_dek(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials, subject_key_id: borrow Bytes
+): Result[KmsError, WrappedDek]
+    with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn
+{
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let payload = _aws_gen_payload(client.kek_arn, subject_key_id);
+    var resp = _aws_kms_call(client, creds, "TrentService.GenerateDataKey", payload)?;
+    let ct_opt = _aws_json_secret(resp, "CiphertextBlob");
+    wipe(resp);
+    _aws_decode_wrapped(ct_opt, subject_key_id, client.kek_id_hash, client.alg)
+}
+
+/// Verifies `subject_key_id`, `kek_id_hash`, and `alg` in constant time, then calls AWS KMS `Decrypt`
+/// with `EncryptionContext` binding and wipes all intermediate `Plaintext` secret buffers.
+pub fn kms_aws_decrypt(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    wrapped: borrow WrappedDek, expected_subject_key_id: borrow Bytes
+): Result[KmsError, Dek]
+    with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn
+{
+    discard crypto_ext_ready();
+    if bytes_len(expected_subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    if !ct_equal(kms_wrapped_dek_subject_id(wrapped), expected_subject_key_id)
+        || !ct_equal(kms_wrapped_dek_kek_hash(wrapped), client.kek_id_hash)
+        || !_aws_alg_same(kms_wrapped_dek_alg(wrapped), client.alg) {
+        return Err(KmsError::IntegrityFailed);
+    }
+    let ct_b64 = kms_b64_encode(kms_wrapped_dek_ciphertext(wrapped));
+    let shex = kms_aws_hex_lower(expected_subject_key_id);
+    var body = bytes_with_cap(160 + len(client.kek_arn) + bytes_len(ct_b64) + 64);
+    io_w_text(body, "{\"KeyId\":\"" + client.kek_arn + "\",\"CiphertextBlob\":\"");
+    io_w_bytes(body, ct_b64);
+    io_w_text(body, "\",\"EncryptionContext\":{\"subject_key_id\":\"" + shex + "\"}}");
+    var resp = _aws_kms_call(client, creds, "TrentService.Decrypt", body)?;
+    let pt_opt = _aws_json_secret(resp, "Plaintext");
+    wipe(resp);
+    _aws_decode_pt_dek(pt_opt, expected_subject_key_id, client.kek_id_hash, client.alg)
+}
+
+/// Exports `dek` into a `secret_new` base64 buffer, calls AWS KMS `Encrypt` with `EncryptionContext`,
+/// and wipes all secret buffers unconditionally.
+pub fn kms_aws_encrypt(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    dek: borrow Dek, subject_key_id: borrow Bytes
+): Result[KmsError, WrappedDek]
+    with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn
+{
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    var b64 = match secret_new(44) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    match kms_dek_export_b64_into(dek, b64) { Ok(_) => {}, Err(e) => { wipe(b64); return Err(e); } }
+    let shex = kms_aws_hex_lower(subject_key_id);
+    var body = match secret_new(160 + len(client.kek_arn) + len(shex) + 44) {
+        Ok(b) => b,
+        Err(_) => { wipe(b64); return Err(KmsError::InternalError); },
+    };
+    discard secret_append(body, bytes_from_str("{\"KeyId\":\"" + client.kek_arn + "\",\"Plaintext\":\""));
+    discard secret_append(body, b64);
+    discard secret_append(body, bytes_from_str("\",\"EncryptionContext\":{\"subject_key_id\":\"" + shex + "\"}}"));
+    wipe(b64);
+    let r = _aws_kms_call(client, creds, "TrentService.Encrypt", body);
+    wipe(body);
+    var resp = r?;
+    let ct_opt = _aws_json_secret(resp, "CiphertextBlob");
+    wipe(resp);
+    _aws_decode_wrapped(ct_opt, subject_key_id, client.kek_id_hash, client.alg)
+}
+
+/// Generates a data key via AWS KMS, seals `plaintext` into `CMKMS1` under `context_aad`,
+/// and immediately cleanses the plaintext `Dek` handle via `with`.
+pub fn kms_aws_seal_envelope(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    subject_key_id: borrow Bytes, context_aad: borrow Bytes, plaintext: borrow Bytes
+): Result[KmsError, KmsAwsSealedEnvelope]
+    with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn
+{
+    var wire_out = bytes_with_cap(256);
+    with dek = kms_aws_generate_data_key(client, creds, subject_key_id, wire_out)? {
+        let wrapped = kms_wrapped_dek_decode(wire_out)?;
+        let enc = kms_seal_pii(dek, context_aad, plaintext)?;
+        Ok(KmsAwsSealedEnvelope { wrapped: wrapped, encrypted: enc })
+    }
+}
+
+/// Unwraps `wrapped` via AWS KMS `Decrypt` (`ct_equal` bound) and opens `env` into a Stage-F2 `PlaintextBytes`.
+pub fn kms_aws_open_envelope(
+    client: borrow KmsAwsClient, creds: borrow AwsIamCredentials,
+    wrapped: borrow WrappedDek, env: borrow EncryptedPii,
+    expected_subject_key_id: borrow Bytes, context_aad: borrow Bytes
+): Result[KmsError, PlaintextBytes]
+    with Foreign[Kms], Foreign[Crypto], Foreign[CryptoExt], Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn
+{
+    with dek = kms_aws_decrypt(client, creds, wrapped, expected_subject_key_id)? {
+        let res = kms_open_pii_bytes(dek, env, kms_aad_for(env, context_aad));
+        discard dek.close();
+        res
+    }
+}

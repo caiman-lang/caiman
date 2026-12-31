@@ -1,0 +1,1998 @@
+// std/http.cm: HTTP/1.1 message parser, writer and helpers in Caiman (lane 333; B-966, HTTP half; docs/design/HTTP_REST_DESIGN.md).
+// Pure code, run by both engines. The parser is a pull state machine whose whole state is ONE Bytes made by http_new: a header
+// of 8-byte fields, a table of header offsets (32 bytes per field line) and a window of unconsumed input. The caller feeds
+// chunks of any size with http_feed and pulls one event per http_next call; nothing else allocates (the _into accessors append
+// to a buffer of the caller). The body is never held: it is handed out in slices of the window by http_body_into.
+// Every byte read goes through _http_at, which answers -1 beyond the window, so no input can read outside the state: a parser
+// bug is a wrong answer and never a stop of the program (the fuzz test of lane 333 is how that is shown).
+// Events: 0 NEED_MORE, 1 START_LINE, 2 HEADER (one per field line), 3 HEAD_END, 4 BODY (a slice is ready), 5 MESSAGE_END,
+// -1 ERROR. The head is judged as a whole before START_LINE, so an error in the head gives -1 as the first event.
+// Errors (http_err, with the status to answer in http_err_status and the absolute offset of the offending byte in http_offset):
+// 1 request or status line, 2 method (CONNECT is 501), 3 target (414 when the line is too long), 4 version (505), 5 header or trailer field,
+// 6 head too large or too many fields (431), 7 both framing headers or Transfer-Encoding in an HTTP/1.0 message, 8 bad
+// Content-Length, 9 body too large (413), 10 bad chunk, 11 unsupported transfer coding (501), 12 Host, 13 bare CR or LF or a
+// control byte, 14 unexpected end, 15 bad argument (500), 16 trailer too large (431). After an error every http_next answers -1
+// and every http_feed answers 0. The rules, limits and offsets are in docs/spec/STD_HTTP.md.
+// allow: file_too_long reason="one parser state machine over one state buffer; the head, chunk and trailer scanners share the header accessors and the split into files waits for the import lane"
+import std.data;
+import std.text;
+import std.io;
+
+// State layout. Header fields are 8-byte big-endian ints at index * 8:
+// 0 window 1 max_head 2 max_headers 3 max_body 4 kind 5 request-line limit 6 response-to-HEAD 7 ended
+// 8 err 9 err status 10 err offset 11 base (absolute offset of window byte 0) 12 gap (bytes of body dropped from the window)
+// 13 wl (bytes in the window) 14 phase (0 head, 1 head events, 2 body, 3 message end) 15 scan (next byte to examine)
+// 16 ls (start of the line being scanned) 17 hs (start of the header block) 18 nf (field lines) 19 skipped (leading empty line)
+// 20 request line start 21 request line end 22 head_len 23 method code 24 method off 25 method len 26 target off 27 target len
+// 28 version 29 status 30 reason off 31 reason len 32 content-length 33 chunked 34 keep-alive 35 expect-continue
+// 36 framing (0 none, 1 length, 2 chunked, 3 until close) 37 event cursor 38 rs (next unread byte) 39 rem (bytes left in the
+// length or in the chunk) 40 chunk phase (0 size line, 1 data, 2 CRLF after data, 3 trailers) 41 total (body bytes handed out)
+// 42 trailer bytes 43 line state (0 before the request line, 1 in the header block) 44 offset of the Content-Length value
+// 45 off (dead bytes at the start of the physical window: http_reset moves the start of the window instead of the bytes, and
+// http_feed moves the live bytes down once, when they are in the way; kept by http_reset, not cleared per message).
+// 63 magic (333001, set by http_new).
+// The table of header fields starts at byte 512: name offset, name length, value offset, value length, 8 bytes each. The window
+// starts at 512 + 32 * max_headers + off and has one spare byte. All offsets in the table and the fields are window indexes.
+
+fn _http_g(s: borrow Bytes, k: Int): Int {
+    bytes_get_be(s, k * 8, 8)
+}
+
+fn _http_p(s: var Bytes, k: Int, v: Int) {
+    bytes_put_be(s, k * 8, 8, v);
+}
+
+fn _http_ok(s: borrow Bytes): Bool {
+    if bytes_len(s) < 512 {
+        return false;
+    }
+    if _http_g(s, 63) != 333001 {
+        return false;
+    }
+    let w = _http_g(s, 0);
+    let mh = _http_g(s, 1);
+    let mhs = _http_g(s, 2);
+    let mb = _http_g(s, 3);
+    let kind = _http_g(s, 4);
+    let wl = _http_g(s, 13);
+    let nf = _http_g(s, 18);
+    let off = _http_g(s, 45);
+    w >= 1024 && w <= 1048576 && mh >= 1 && mh <= 65536 && mhs >= 1 && mhs <= 256
+        && mb >= 0 && mb <= 16777216 && (kind == 0 || kind == 1)
+        && off >= 0 && off <= w && wl >= 0 && off + wl <= w && nf >= 0 && nf <= mhs
+        && bytes_len(s) >= 512 + 32 * mhs + w + 1
+}
+
+fn _http_slice_ok(s: borrow Bytes, off: Int, n: Int): Bool {
+    let wl = _http_g(s, 13);
+    off >= 0 && n >= 0 && off <= wl && n <= wl - off
+}
+
+fn _http_w0(s: borrow Bytes): Int {
+    512 + 32 * _http_g(s, 2) + _http_g(s, 45)
+}
+
+// The byte at window index i, or -1 when i is outside the bytes fed.
+fn _http_at(s: borrow Bytes, i: Int): Int {
+    if i >= 0 && i < _http_g(s, 13) {
+        widen(bytes_get(s, _http_w0(s) + i))
+    } else {
+        -1
+    }
+}
+
+fn _http_abs(s: borrow Bytes, idx: Int): Int {
+    _http_g(s, 11) + _http_g(s, 12) + idx
+}
+
+// Records the first error only; idx is a window index.
+fn _http_fail(s: var Bytes, code: Int, status: Int, idx: Int) {
+    if _http_g(s, 8) == 0 {
+        _http_p(s, 8, code);
+        _http_p(s, 9, status);
+        let at = _http_abs(s, idx);
+        _http_p(s, 10, at);
+    }
+}
+
+fn _http_lo(c: Int): Int {
+    if c >= 65 && c <= 90 {
+        c + 32
+    } else {
+        c
+    }
+}
+
+// The n bytes (at most 8) at window index off packed big-endian into an Int, ASCII letters folded to lower case when fold; -1
+// when a byte is outside the window or not ASCII (so it never equals a packed literal, and the product cannot overflow).
+fn _http_pk(s: borrow Bytes, off: Int, n: Int, fold: Bool): Int {
+    var v = 0;
+    var i = 0;
+    while i < n {
+        let c = _http_at(s, off + i);
+        if c < 0 || c > 127 {
+            return -1;
+        }
+        let cc = if fold { _http_lo(c) } else { c };
+        v = v * 256 + cc;
+        i = i + 1;
+    }
+    v
+}
+
+// True when the n bytes at off equal a lower-case literal of n bytes given as packed blocks of 8 (k1, k2, k3), ignoring case.
+fn _http_eq(s: borrow Bytes, off: Int, n: Int, k1: Int, k2: Int, k3: Int): Bool {
+    if _http_pk(s, off, if n < 8 { n } else { 8 }, true) != k1 {
+        return false;
+    }
+    if n > 8 && _http_pk(s, off + 8, if n < 16 { n - 8 } else { 8 }, true) != k2 {
+        return false;
+    }
+    if n > 16 && _http_pk(s, off + 16, n - 16, true) != k3 {
+        return false;
+    }
+    true
+}
+
+fn _http_tchar(c: Int): Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 33 || c == 35 || c == 36 || c == 37
+        || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124
+        || c == 126
+}
+
+fn _http_clear_msg(s: var Bytes) {
+    var k = 14;
+    while k <= 44 {
+        _http_p(s, k, 0);
+        k = k + 1;
+    }
+    _http_p(s, 32, -1);
+}
+
+// A new parser. kind 0 reads requests, 1 reads responses; window 1,024 to 1,048,576 bytes (the head and the unconsumed
+// body); max_head 1 to 65,536 bytes of header lines; max_headers 1 to 256; max_body 0 to 16,777,216; flags: bits 0 to 16 are
+// the request-line limit (0 means 8,192, else 16 to 65,536) and bit 20 says the responses are answers to HEAD requests (no
+// body). A bad argument gives a parser that is already in error 15.
+// core: id=std.http.http_new cost=O1 alloc=yes syscalls=0 hot=none
+fn http_new(kind: Int, window: Int, max_head: Int, max_headers: Int, max_body: Int, flags: Int): Bytes {
+    let rl = flags & 131071;
+    let ok = (kind == 0 || kind == 1) && window >= 1024 && window <= 1048576 && max_head >= 1 && max_head <= 65536
+        && max_headers >= 1 && max_headers <= 256 && max_body >= 0 && max_body <= 16777216 && flags >= 0
+        && flags < 2097152 && (flags & 917504) == 0 && rl <= 65536 && (rl == 0 || rl >= 16);
+    var k = 0;
+    var w = 1024;
+    var mh = 16384;
+    var mhs = 64;
+    var mb = 1048576;
+    var rlim = 8192;
+    var hr = 0;
+    if ok {
+        k = kind;
+        w = window;
+        mh = max_head;
+        mhs = max_headers;
+        mb = max_body;
+        if rl > 0 {
+            rlim = rl;
+        }
+        hr = (flags >> 20) & 1;
+    }
+    var s = bytes_new(512 + 32 * mhs + w + 1);
+    _http_p(s, 0, w);
+    _http_p(s, 1, mh);
+    _http_p(s, 2, mhs);
+    _http_p(s, 3, mb);
+    _http_p(s, 4, k);
+    _http_p(s, 5, rlim);
+    _http_p(s, 6, hr);
+    _http_p(s, 32, -1);
+    _http_p(s, 63, 333001);
+    if !ok {
+        _http_fail(s, 15, 500, 0);
+    }
+    s
+}
+
+// Moves the live bytes of the window down over the dead ones (field 45) and clears the count. http_feed does it, once, when the
+// space left at the end of the physical window is smaller than the bytes offered.
+fn _http_compact(s: var Bytes) {
+    let dead = _http_g(s, 45);
+    let wl = _http_g(s, 13);
+    let w0 = _http_w0(s);
+    let d0 = w0 - dead;
+    var j = 0;
+    while j + 8 <= wl {
+        bytes_put_be(s, d0 + j, 8, bytes_get_be(s, w0 + j, 8));
+        j = j + 8;
+    }
+    while j < wl {
+        bytes_put_be(s, d0 + j, 1, widen(bytes_get(s, w0 + j)));
+        j = j + 1;
+    }
+    _http_p(s, 45, 0);
+}
+
+// Copies up to n bytes of chunk from off into the window; answers how many it took (0 when the window is full, after
+// http_end, after an error, or for n 0). A bad off or n is error 15.
+// core: id=std.http.http_feed cost=On alloc=no syscalls=0 hot=none
+fn http_feed(s: var Bytes, chunk: borrow Bytes, off: Int, n: Int): Int {
+    if !_http_ok(s) || _http_g(s, 8) != 0 {
+        return 0;
+    }
+    let cl = bytes_len(chunk);
+    if off < 0 || n < 0 || off > cl || n > cl - off {
+        let at = _http_g(s, 13);
+        _http_fail(s, 15, 500, at);
+        return 0;
+    }
+    if _http_g(s, 7) != 0 || n == 0 {
+        return 0;
+    }
+    let w = _http_g(s, 0);
+    var wl = _http_g(s, 13);
+    let dead = _http_g(s, 45);
+    if dead > 0 && w - dead - wl < n {
+        _http_compact(s);
+    }
+    let w0 = _http_w0(s);
+    let ph = _http_g(s, 14);
+    let hl = _http_g(s, 22);
+    let rs = _http_g(s, 38);
+    if w - wl < n && ph >= 1 && rs > hl {
+        // drop the consumed body bytes: move the unread bytes down to the end of the head
+        let k = rs - hl;
+        let len = wl - rs;
+        var i = 0;
+        while i + 8 <= len {
+            bytes_put_be(s, w0 + hl + i, 8, bytes_get_be(s, w0 + rs + i, 8));
+            i = i + 8;
+        }
+        while i < len {
+            bytes_put_be(s, w0 + hl + i, 1, widen(bytes_get(s, w0 + rs + i)));
+            i = i + 1;
+        }
+        _http_p(s, 38, hl);
+        let gap = _http_g(s, 12) + k;
+        _http_p(s, 12, gap);
+        wl = wl - k;
+        if _http_g(s, 36) == 2 && _http_g(s, 40) == 3 {
+            let sc = _http_g(s, 15) - k;
+            let l0 = _http_g(s, 16) - k;
+            _http_p(s, 15, sc);
+            _http_p(s, 16, l0);
+        }
+    }
+    var take = n;
+    if w - wl < take {
+        take = w - wl;
+    }
+    if take > 0 {
+        bytes_copy(s, w0 + wl, chunk, off, take);
+        wl = wl + take;
+    }
+    _http_p(s, 13, wl);
+    take
+}
+
+// Says that no more input will come: a message that is not complete is then error 14, and a response without length ends.
+// core: id=std.http.http_end cost=O1 alloc=no syscalls=0 hot=none
+fn http_end(s: var Bytes) {
+    if _http_ok(s) {
+        _http_p(s, 7, 1);
+    }
+}
+
+// ---------- the head ----------
+
+// allow: too_long reason="the request line has one rule per element and each reports its own offset; splitting would repeat the scan of the line"
+// Parses the request line [ls, e). 0 when it is good, -1 after recording an error.
+fn _http_reqline(s: var Bytes, ls: Int, e: Int): Int {
+    var sp1 = -1;
+    var i = ls;
+    while i < e && sp1 < 0 {
+        if _http_at(s, i) == 32 {
+            sp1 = i;
+        }
+        i = i + 1;
+    }
+    if sp1 < 0 {
+        _http_fail(s, 1, 400, e);
+        return -1;
+    }
+    let ml = sp1 - ls;
+    if ml == 0 {
+        _http_fail(s, 2, 400, ls);
+        return -1;
+    }
+    var k = 0;
+    while k < ml {
+        if k >= 32 {
+            _http_fail(s, 2, 400, ls + 32);
+            return -1;
+        }
+        if !_http_tchar(_http_at(s, ls + k)) {
+            _http_fail(s, 2, 400, ls + k);
+            return -1;
+        }
+        k = k + 1;
+    }
+    let mp = if ml <= 8 { _http_pk(s, ls, ml, false) } else { -1 };
+    var method = 0;
+    if ml == 3 && mp == 4670804 {
+        method = 1;
+    } else if ml == 4 && mp == 1212498244 {
+        method = 2;
+    } else if ml == 4 && mp == 1347375956 {
+        method = 3;
+    } else if ml == 3 && mp == 5264724 {
+        method = 4;
+    } else if ml == 6 && mp == 75064423044165 {
+        method = 5;
+    } else if ml == 5 && mp == 344693424968 {
+        method = 6;
+    } else if ml == 7 && mp == 22324846097550931 {
+        method = 7;
+    } else if ml == 7 && mp == 18946021178819412 {
+        _http_fail(s, 2, 501, ls);
+        return -1;
+    }
+    let ts = sp1 + 1;
+    var sp2 = -1;
+    i = ts;
+    while i < e && sp2 < 0 {
+        if _http_at(s, i) == 32 {
+            sp2 = i;
+        }
+        i = i + 1;
+    }
+    if sp2 < 0 {
+        _http_fail(s, 1, 400, e);
+        return -1;
+    }
+    if sp2 == ts {
+        _http_fail(s, 1, 400, ts);
+        return -1;
+    }
+    let tl = sp2 - ts;
+    i = ts;
+    while i < sp2 {
+        let c = _http_at(s, i);
+        if c < 33 || c > 126 || c == 35 {
+            _http_fail(s, 3, 400, i);
+            return -1;
+        }
+        i = i + 1;
+    }
+    let c0 = _http_at(s, ts);
+    var form_ok = false;
+    var auth = -1;
+    if c0 == 47 {
+        form_ok = true;
+    } else if tl == 1 && c0 == 42 {
+        form_ok = method == 7;
+    } else if tl > 7 && _http_eq(s, ts, 7, 29401441025797935, 0, 0) {
+        form_ok = _http_at(s, ts + 7) != 47 && _http_at(s, ts + 7) != 63;
+        auth = ts + 7;
+    } else if tl > 8 && _http_eq(s, ts, 8, 7526768903561293615, 0, 0) {
+        form_ok = _http_at(s, ts + 8) != 47 && _http_at(s, ts + 8) != 63;
+        auth = ts + 8;
+    }
+    if !form_ok {
+        _http_fail(s, 3, 400, ts);
+        return -1;
+    }
+    // B-1175: the authority of an absolute-form target (up to the first "/" or "?") holds no userinfo.
+    i = auth;
+    while auth >= 0 && i < sp2 && _http_at(s, i) != 47 && _http_at(s, i) != 63 {
+        if _http_at(s, i) == 64 {
+            _http_fail(s, 3, 400, i);
+            return -1;
+        }
+        i = i + 1;
+    }
+    if auth >= 0 {
+        let bad = _http_host_ok(s, auth, i - auth);
+        if bad >= 0 {
+            _http_fail(s, 3, 400, bad);
+            return -1;
+        }
+    }
+    let vo = sp2 + 1;
+    let ver = _http_version_at(s, vo, e);
+    if ver == 0 || e - vo != 8 {
+        _http_fail(s, 1, 400, vo);
+        return -1;
+    }
+    if ver < 0 {
+        _http_fail(s, 4, 505, vo);
+        return -1;
+    }
+    _http_p(s, 23, method);
+    _http_p(s, 24, ls);
+    _http_p(s, 25, ml);
+    _http_p(s, 26, ts);
+    _http_p(s, 27, tl);
+    _http_p(s, 28, ver);
+    0
+}
+
+// The version text "HTTP/d.d" that starts at vo in a line that ends at e: 10 or 11, -1 for another well-formed version, 0
+// when the text is not a version (the text must end at e for a request, the caller checks the rest for a response).
+fn _http_version_at(s: borrow Bytes, vo: Int, e: Int): Int {
+    if e - vo < 8 || _http_pk(s, vo, 5, false) != 310652457007 {
+        return 0;
+    }
+    let a = _http_at(s, vo + 5);
+    let dot = _http_at(s, vo + 6);
+    let b = _http_at(s, vo + 7);
+    if a < 48 || a > 57 || dot != 46 || b < 48 || b > 57 {
+        return 0;
+    }
+    if a == 49 && b == 48 {
+        return 10;
+    }
+    if a == 49 && b == 49 {
+        return 11;
+    }
+    -1
+}
+
+// Parses the status line [ls, e). 0 when it is good, -1 after recording an error.
+fn _http_statline(s: var Bytes, ls: Int, e: Int): Int {
+    let ver = _http_version_at(s, ls, e);
+    if ver == 0 {
+        _http_fail(s, 1, 400, ls);
+        return -1;
+    }
+    if ver < 0 {
+        _http_fail(s, 4, 505, ls);
+        return -1;
+    }
+    if _http_at(s, ls + 8) != 32 {
+        _http_fail(s, 1, 400, if ls + 8 < e { ls + 8 } else { e });
+        return -1;
+    }
+    var st = 0;
+    var k = 0;
+    while k < 3 {
+        let pos = ls + 9 + k;
+        let c = _http_at(s, pos);
+        if pos >= e || c < 48 || c > 57 {
+            _http_fail(s, 1, 400, pos);
+            return -1;
+        }
+        st = st * 10 + (c - 48);
+        k = k + 1;
+    }
+    if st < 100 || st > 599 {
+        _http_fail(s, 1, 400, ls + 9);
+        return -1;
+    }
+    var ro = e;
+    if ls + 12 < e {
+        if _http_at(s, ls + 12) != 32 {
+            _http_fail(s, 1, 400, ls + 12);
+            return -1;
+        }
+        ro = ls + 13;
+    }
+    _http_p(s, 28, ver);
+    _http_p(s, 29, st);
+    _http_p(s, 30, ro);
+    _http_p(s, 31, e - ro);
+    0
+}
+
+// Parses the header field line [ls, e) and stores it in the table. 0 when it is good, -1 after recording an error.
+fn _http_field(s: var Bytes, ls: Int, e: Int): Int {
+    if _http_g(s, 18) >= _http_g(s, 2) {
+        _http_fail(s, 6, 431, ls);
+        return -1;
+    }
+    _http_fline(s, ls, e, true)
+}
+
+// The field-line rules of the line [ls, e), shared by header lines (store true: the line also goes into the table) and trailer
+// lines (store false: checked, not kept; RFC 9112 7.1.2 makes the trailer section field lines). A name of token bytes and
+// at most 256 of them (431 beyond), a colon straight after it (no space, no fold, no colon-less line: 400), a trimmed value of at
+// most 8,192 bytes (431). 0 when it is good, -1 after recording an error.
+fn _http_fline(s: var Bytes, ls: Int, e: Int, store: Bool): Int {
+    var i = ls;
+    var colon = -1;
+    while i < e && colon < 0 {
+        let c = _http_at(s, i);
+        if c == 58 {
+            colon = i;
+        } else if i - ls >= 256 {
+            _http_fail(s, 6, 431, i);
+            return -1;
+        } else if !_http_tchar(c) {
+            _http_fail(s, 5, 400, i);
+            return -1;
+        }
+        i = i + 1;
+    }
+    if colon < 0 {
+        _http_fail(s, 5, 400, e);
+        return -1;
+    }
+    if colon == ls {
+        _http_fail(s, 5, 400, ls);
+        return -1;
+    }
+    var vs = colon + 1;
+    while vs < e && (_http_at(s, vs) == 32 || _http_at(s, vs) == 9) {
+        vs = vs + 1;
+    }
+    var ve = e;
+    while ve > vs && (_http_at(s, ve - 1) == 32 || _http_at(s, ve - 1) == 9) {
+        ve = ve - 1;
+    }
+    if ve - vs > 8192 {
+        _http_fail(s, 6, 431, vs + 8192);
+        return -1;
+    }
+    if store {
+        let nf = _http_g(s, 18);
+        let t = 512 + 32 * nf;
+        bytes_put_be(s, t, 8, ls);
+        bytes_put_be(s, t + 8, 8, colon - ls);
+        bytes_put_be(s, t + 16, 8, vs);
+        bytes_put_be(s, t + 24, 8, ve - vs);
+        _http_p(s, 18, nf + 1);
+    }
+    0
+}
+
+// The line [ls, e) is complete (its CRLF is at e). 0 to go on, 1 when it was the empty line that ends the head, -1 on error.
+fn _http_line(s: var Bytes, ls: Int, e: Int): Int {
+    let st = _http_g(s, 43);
+    if ls == e {
+        if st == 1 {
+            _http_p(s, 22, e + 2);
+            return 1;
+        }
+        if _http_g(s, 4) == 0 && _http_g(s, 19) == 0 {
+            _http_p(s, 19, 1);
+            return 0;
+        }
+        _http_fail(s, 1, 400, ls);
+        return -1;
+    }
+    if st == 0 {
+        var r = 0;
+        if _http_g(s, 4) == 0 {
+            r = _http_reqline(s, ls, e);
+        } else {
+            r = _http_statline(s, ls, e);
+        }
+        if r < 0 {
+            return -1;
+        }
+        _http_p(s, 20, ls);
+        _http_p(s, 21, e);
+        _http_p(s, 43, 1);
+        _http_p(s, 17, e + 2);
+        return 0;
+    }
+    _http_field(s, ls, e)
+}
+
+// allow: too_long reason="one byte scanner whose line, limit and error cases share the scan position; splitting would hide the order of the checks"
+// allow: too_deep reason="one byte scanner whose line, limit and error cases share the scan position; splitting would hide the order of the checks"
+// Scans the bytes fed since the last call. 1 when the head is complete, 0 when more bytes are needed, -1 on error.
+fn _http_scan(s: var Bytes): Int {
+    let wl = _http_g(s, 13);
+    let rlmax = _http_g(s, 5);
+    let mh = _http_g(s, 1);
+    var i = _http_g(s, 15);
+    var ls = _http_g(s, 16);
+    var r = 0;
+    while i < wl && r == 0 {
+        let c = _http_at(s, i);
+        let st = _http_g(s, 43);
+        let hs = _http_g(s, 17);
+        if c == 13 {
+            if st == 1 && ((ls != i && i - hs >= mh - 1) || i - hs > mh) {
+                _http_fail(s, 6, 431, hs + mh);
+                r = -1;
+            } else if i + 1 >= wl {
+                break;
+            } else if _http_at(s, i + 1) != 10 {
+                _http_fail(s, 13, 400, i);
+                r = -1;
+            } else {
+                let lr = _http_line(s, ls, i);
+                if lr < 0 {
+                    r = -1;
+                } else {
+                    i = i + 2;
+                    ls = i;
+                    if lr == 1 {
+                        r = 1;
+                    }
+                }
+            }
+        } else if c == 10 || (c < 32 && c != 9) || c == 127 {
+            _http_fail(s, 13, 400, i);
+            r = -1;
+        } else if st == 0 && i - ls >= rlmax {
+            var has_sp = false;
+            var j = ls;
+            while j < i {
+                if _http_at(s, j) == 32 {
+                    has_sp = true;
+                }
+                j = j + 1;
+            }
+            if has_sp && _http_g(s, 4) == 0 {
+                _http_fail(s, 3, 414, i);
+            } else {
+                _http_fail(s, 1, 400, i);
+            }
+            r = -1;
+        } else if st == 1 && i - hs >= mh {
+            _http_fail(s, 6, 431, hs + mh);
+            r = -1;
+        } else {
+            i = i + 1;
+        }
+    }
+    _http_p(s, 15, i);
+    _http_p(s, 16, ls);
+    r
+}
+
+// True when c is an RFC 3986 unreserved or sub-delims byte other than '.' and '%'.
+fn _http_reg_char(c: Int): Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 38 && c <= 45) || c == 33
+        || c == 36 || c == 59 || c == 61 || c == 95 || c == 126
+}
+
+// -1 when [lo, hi) is a valid decimal port in 0..=65535 (1 to 5 ASCII digits), else the offending index.
+fn _http_port_ok(s: borrow Bytes, lo: Int, hi: Int): Int {
+    if lo >= hi {
+        return lo;
+    }
+    var val = 0;
+    var k = lo;
+    while k < hi {
+        let c = _http_at(s, k);
+        if c < 48 || c > 57 || k - lo >= 5 {
+            return k;
+        }
+        val = val * 10 + (c - 48);
+        if val > 65535 {
+            return k;
+        }
+        k = k + 1;
+    }
+    -1
+}
+
+// -1 when [lo, hi) is an RFC 3986 IPv4address (four dotted decimal octets 0..=255, no leading zeros), else the offending index.
+fn _http_ipv4_ok(s: borrow Bytes, lo: Int, hi: Int): Int {
+    var i = lo;
+    var octets = 0;
+    while octets < 4 {
+        if i >= hi {
+            return hi;
+        }
+        let start = i;
+        var val = 0;
+        var len = 0;
+        while i < hi {
+            let c = _http_at(s, i);
+            if c == 46 {
+                break;
+            }
+            if c < 48 || c > 57 || len >= 3 || (len == 1 && val == 0) {
+                return i;
+            }
+            val = val * 10 + (c - 48);
+            if val > 255 {
+                return i;
+            }
+            len = len + 1;
+            i = i + 1;
+        }
+        if len == 0 {
+            return start;
+        }
+        octets = octets + 1;
+        if octets < 4 {
+            if i >= hi || _http_at(s, i) != 46 {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    if i < hi { i } else { -1 }
+}
+
+// -1 when [lo, hi) is 1 to 4 hex digits, else the offending index.
+fn _http_h16_ok(s: borrow Bytes, lo: Int, hi: Int): Int {
+    if lo >= hi {
+        return lo;
+    }
+    var k = lo;
+    while k < hi {
+        if tx_hex_val(_http_at(s, k)) < 0 || k - lo >= 4 {
+            return k;
+        }
+        k = k + 1;
+    }
+    -1
+}
+
+// -1 when [lo, hi) is an RFC 3986 IPv6address, else the offending index.
+fn _http_ipv6_ok(s: borrow Bytes, lo: Int, hi: Int): Int {
+    var i = lo;
+    var groups = 0;
+    var dcolon = false;
+    if _http_at(s, i) == 58 {
+        if i + 1 >= hi || _http_at(s, i + 1) != 58 {
+            return i;
+        }
+        dcolon = true;
+        i = i + 2;
+    }
+    while i < hi {
+        var j = i;
+        while j < hi && _http_at(s, j) != 58 && _http_at(s, j) != 46 {
+            j = j + 1;
+        }
+        if j < hi && _http_at(s, j) == 46 {
+            let v4 = _http_ipv4_ok(s, i, hi);
+            if v4 >= 0 {
+                return v4;
+            }
+            groups = groups + 2;
+            break;
+        }
+        let h = _http_h16_ok(s, i, j);
+        if h >= 0 {
+            return h;
+        }
+        groups = groups + 1;
+        if groups > 8 {
+            return i;
+        }
+        if j == hi {
+            break;
+        }
+        if j + 1 >= hi {
+            return j;
+        }
+        if _http_at(s, j + 1) == 58 {
+            if dcolon {
+                return j;
+            }
+            dcolon = true;
+            i = j + 2;
+        } else {
+            i = j + 1;
+        }
+    }
+    if (!dcolon && groups != 8) || (dcolon && groups > 7) {
+        return hi;
+    }
+    -1
+}
+
+// -1 when [lo, hi) is an RFC 3986 reg-name without empty labels (no leading '.', no '..'), else the offending index.
+fn _http_regname_ok(s: borrow Bytes, lo: Int, hi: Int): Int {
+    var i = lo;
+    while i < hi {
+        let c = _http_at(s, i);
+        if c == 46 {
+            if i == lo || _http_at(s, i - 1) == 46 {
+                return i;
+            }
+            i = i + 1;
+        } else if c == 37 {
+            if i + 2 >= hi {
+                return i;
+            }
+            if tx_hex_val(_http_at(s, i + 1)) < 0 {
+                return i + 1;
+            }
+            if tx_hex_val(_http_at(s, i + 2)) < 0 {
+                return i + 2;
+            }
+            i = i + 3;
+        } else if _http_reg_char(c) {
+            i = i + 1;
+        } else {
+            return i;
+        }
+    }
+    -1
+}
+
+// B-1635: -1 when the Host value [vo, vo + vl) matches RFC 9110 Host = uri-host [ ":" port ] (empty, bracketed IPv6 literal +
+// optional port 0..=65535, or reg-name without empty labels + optional port 0..=65535), else the offending index.
+fn _http_host_ok(s: borrow Bytes, vo: Int, vl: Int): Int {
+    if vl == 0 {
+        return -1;
+    }
+    let end = vo + vl;
+    if _http_at(s, vo) == 91 {
+        var rb = vo + 1;
+        while rb < end && _http_at(s, rb) != 93 {
+            if _http_at(s, rb) == 91 {
+                return rb;
+            }
+            rb = rb + 1;
+        }
+        if rb >= end {
+            return end;
+        }
+        let v6 = _http_ipv6_ok(s, vo + 1, rb);
+        if v6 >= 0 {
+            return v6;
+        }
+        if rb + 1 == end {
+            return -1;
+        }
+        if _http_at(s, rb + 1) != 58 {
+            return rb + 1;
+        }
+        return _http_port_ok(s, rb + 2, end);
+    }
+    var colon = vo;
+    while colon < end && _http_at(s, colon) != 58 {
+        colon = colon + 1;
+    }
+    if colon == vo {
+        return vo;
+    }
+    let reg = _http_regname_ok(s, vo, colon);
+    if reg >= 0 {
+        return reg;
+    }
+    if colon < end {
+        return _http_port_ok(s, colon + 1, end);
+    }
+    -1
+}
+
+// The Connection tokens of the value [vo, vo + vl): 1 when "close" is in it, 2 for "keep-alive", 3 for both.
+fn _http_conn(s: borrow Bytes, vo: Int, vl: Int): Int {
+    var r = 0;
+    var i = vo;
+    let e = vo + vl;
+    while i < e {
+        let c = _http_at(s, i);
+        if c == 32 || c == 9 || c == 44 {
+            i = i + 1;
+        } else {
+            var j = i;
+            while j < e && _http_at(s, j) != 44 {
+                j = j + 1;
+            }
+            var k = j;
+            while k > i && (_http_at(s, k - 1) == 32 || _http_at(s, k - 1) == 9) {
+                k = k - 1;
+            }
+            if k - i == 5 && _http_eq(s, i, 5, 427021005669, 0, 0) {
+                r = r | 1;
+            } else if k - i == 10 && _http_eq(s, i, 10, 7738703067178167401, 30309, 0) {
+                r = r | 2;
+            }
+            i = j;
+        }
+    }
+    r
+}
+
+fn _http_ci_eq(s: borrow Bytes, a: Int, alen: Int, b: Int, blen: Int): Bool {
+    if alen != blen {
+        return false;
+    }
+    var i = 0;
+    while i < alen {
+        if _http_lo(_http_at(s, a + i)) != _http_lo(_http_at(s, b + i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The whole head is in: the framing and connection rules. 0 when it is good, -1 after recording an error.
+// allow: too_long reason="one pass over the field table that applies every framing, Host and Connection rule in field order, so the first offending field is the one reported"
+// allow: too_complex reason="one pass over the field table that applies every framing, Host and Connection rule in field order, so the first offending field is the one reported"
+fn _http_head_done(s: var Bytes): Int {
+    let nf = _http_g(s, 18);
+    let ver = _http_g(s, 28);
+    let kind = _http_g(s, 4);
+    var abs_auth = -1;
+    var abs_len = 0;
+    if kind == 0 {
+        let ts = _http_g(s, 26);
+        let tl = _http_g(s, 27);
+        if tl > 7 && _http_eq(s, ts, 7, 29401441025797935, 0, 0) {
+            abs_auth = ts + 7;
+        } else if tl > 8 && _http_eq(s, ts, 8, 7526768903561293615, 0, 0) {
+            abs_auth = ts + 8;
+        }
+        if abs_auth >= 0 {
+            var ae = abs_auth;
+            while ae < ts + tl && _http_at(s, ae) != 47 && _http_at(s, ae) != 63 {
+                ae = ae + 1;
+            }
+            abs_len = ae - abs_auth;
+        }
+    }
+    var cl_seen = false;
+    var te_seen = false;
+    var host_n = 0;
+    var cl = -1;
+    var cl_off = 0;
+    var conn = 0;
+    var expect = false;
+    var i = 0;
+    while i < nf {
+        let t = 512 + 32 * i;
+        let no = bytes_get_be(s, t, 8);
+        let nl = bytes_get_be(s, t + 8, 8);
+        let vo = bytes_get_be(s, t + 16, 8);
+        let vl = bytes_get_be(s, t + 24, 8);
+        if nl == 14 && _http_eq(s, no, 14, 7165066978366747693, 119182899770472, 0) {
+            if cl_seen {
+                _http_fail(s, 8, 400, no);
+                return -1;
+            }
+            if te_seen {
+                _http_fail(s, 7, 400, no);
+                return -1;
+            }
+            cl_seen = true;
+            if vl == 0 {
+                _http_fail(s, 8, 400, vo);
+                return -1;
+            }
+            var v = 0;
+            var j = 0;
+            while j < vl {
+                let c = _http_at(s, vo + j);
+                if c < 48 || c > 57 || j >= 18 {
+                    _http_fail(s, 8, 400, vo + j);
+                    return -1;
+                }
+                v = v * 10 + (c - 48);
+                j = j + 1;
+            }
+            cl = v;
+            cl_off = vo;
+        } else if nl == 17 && _http_eq(s, no, 17, 8390876182755042674, 3271142077704202606, 103) {
+            if te_seen {
+                _http_fail(s, 11, 501, no);
+                return -1;
+            }
+            if cl_seen || ver == 10 {
+                _http_fail(s, 7, 400, no);
+                return -1;
+            }
+            te_seen = true;
+            if vl != 7 || !_http_eq(s, vo, 7, 27980876267349348, 0, 0) {
+                _http_fail(s, 11, 501, vo);
+                return -1;
+            }
+        } else if nl == 4 && _http_eq(s, no, 4, 1752134516, 0, 0) {
+            host_n = host_n + 1;
+            if host_n > 1 && kind == 0 && ver == 11 {
+                _http_fail(s, 12, 400, no);
+                return -1;
+            }
+            let bad = if kind == 0 { _http_host_ok(s, vo, vl) } else { -1 };
+            if bad >= 0 {
+                _http_fail(s, 12, 400, bad);
+                return -1;
+            }
+            if abs_auth >= 0 && !_http_ci_eq(s, abs_auth, abs_len, vo, vl) {
+                _http_fail(s, 12, 400, vo);
+                return -1;
+            }
+        } else if nl == 10 && _http_eq(s, no, 10, 7165066952596223081, 28526, 0) {
+            conn = conn | _http_conn(s, vo, vl);
+        } else if nl == 6 && _http_eq(s, no, 6, 111567956173684, 0, 0) {
+            if vl == 12 && _http_eq(s, vo, 12, 3544385878240489076, 1768846693, 0) {
+                expect = true;
+            }
+        }
+        i = i + 1;
+    }
+    if kind == 0 && ver == 11 && host_n == 0 {
+        let at = _http_g(s, 22) - 2;
+        _http_fail(s, 12, 400, at);
+        return -1;
+    }
+    var framing = 0;
+    if kind == 1 {
+        let st = _http_g(s, 29);
+        if _http_g(s, 6) == 1 || st < 200 || st == 204 || st == 304 {
+            framing = 0;
+        } else if te_seen {
+            framing = 2;
+        } else if cl_seen {
+            framing = if cl == 0 { 0 } else { 1 };
+        } else {
+            framing = 3;
+        }
+    } else if te_seen {
+        framing = 2;
+    } else if cl > 0 {
+        framing = 1;
+    }
+    if framing == 1 && cl > _http_g(s, 3) {
+        _http_fail(s, 9, 413, cl_off);
+        return -1;
+    }
+    var keep = 0;
+    if ver == 11 {
+        keep = if (conn & 1) == 0 { 1 } else { 0 };
+    } else {
+        keep = if conn == 2 { 1 } else { 0 };
+    }
+    if framing == 3 {
+        keep = 0;
+    }
+    _http_p(s, 32, cl);
+    _http_p(s, 33, if te_seen { 1 } else { 0 });
+    _http_p(s, 34, keep);
+    _http_p(s, 35, if expect && kind == 0 && ver == 11 { 1 } else { 0 });
+    _http_p(s, 36, framing);
+    _http_p(s, 44, cl_off);
+    let hl = _http_g(s, 22);
+    _http_p(s, 38, hl);
+    _http_p(s, 39, if framing == 1 { cl } else { 0 });
+    _http_p(s, 14, 1);
+    _http_p(s, 37, 0);
+    0
+}
+
+// ---------- the body ----------
+
+// Bytes of body that can be handed out now (0 outside the body, or when the next bytes are framing).
+fn _http_ready(s: borrow Bytes): Int {
+    if _http_g(s, 14) != 2 {
+        return 0;
+    }
+    let avail = _http_g(s, 13) - _http_g(s, 38);
+    let f = _http_g(s, 36);
+    var lim = 0;
+    if f == 1 || (f == 2 && _http_g(s, 40) == 1) {
+        lim = _http_g(s, 39);
+    } else if f == 3 {
+        lim = _http_g(s, 3) - _http_g(s, 41);
+    }
+    if avail < lim {
+        avail
+    } else {
+        lim
+    }
+}
+
+// More bytes are needed: 0, or -1 after error 14 (the input has ended) or error 6 (the window holds no room for them).
+fn _http_need(s: var Bytes): Int {
+    let wl = _http_g(s, 13);
+    if _http_g(s, 7) != 0 {
+        _http_fail(s, 14, 400, wl);
+        return -1;
+    }
+    if _http_g(s, 0) - wl + (_http_g(s, 38) - _http_g(s, 22)) <= 0 {
+        _http_fail(s, 6, 431, wl);
+        return -1;
+    }
+    0
+}
+
+// allow: too_long reason="the chunk-size line is one grammar (digits, extension, CRLF) and each rule reports its own offset"
+// The chunk-size line at rs. 1 when it is parsed (rs moved past it), 0 when more bytes are needed, -1 on error.
+fn _http_chunk_line(s: var Bytes): Int {
+    let rs = _http_g(s, 38);
+    var i = rs;
+    var v = 0;
+    var nd = 0;
+    while true {
+        let c = _http_at(s, i);
+        if c < 0 {
+            return 0;
+        }
+        let h = tx_hex_val(c);
+        if h < 0 {
+            break;
+        }
+        if nd >= 16 || v >= 288230376151711744 {
+            _http_fail(s, 10, 400, i);
+            return -1;
+        }
+        v = v * 16 + h;
+        nd = nd + 1;
+        i = i + 1;
+    }
+    if nd == 0 {
+        _http_fail(s, 10, 400, i);
+        return -1;
+    }
+    if _http_at(s, i) == 59 {
+        var ext = 0;
+        while true {
+            let c = _http_at(s, i);
+            if c < 0 {
+                return 0;
+            }
+            if c == 13 {
+                break;
+            }
+            if c == 10 || (c < 32 && c != 9) || c == 127 {
+                _http_fail(s, 10, 400, i);
+                return -1;
+            }
+            ext = ext + 1;
+            if ext > 128 {
+                _http_fail(s, 10, 400, i);
+                return -1;
+            }
+            i = i + 1;
+        }
+    }
+    if _http_at(s, i) != 13 {
+        _http_fail(s, 10, 400, i);
+        return -1;
+    }
+    let c1 = _http_at(s, i + 1);
+    if c1 < 0 {
+        return 0;
+    }
+    if c1 != 10 {
+        _http_fail(s, 10, 400, i + 1);
+        return -1;
+    }
+    if v == 0 {
+        _http_p(s, 38, i + 2);
+        _http_p(s, 40, 3);
+        _http_p(s, 15, i + 2);
+        _http_p(s, 16, i + 2);
+        _http_p(s, 42, 0);
+        return 1;
+    }
+    if _http_g(s, 41) + v > _http_g(s, 3) {
+        _http_fail(s, 9, 413, rs);
+        return -1;
+    }
+    _http_p(s, 38, i + 2);
+    _http_p(s, 39, v);
+    _http_p(s, 40, 1);
+    1
+}
+
+// The CRLF after the data of a chunk. 1 when it is read, 0 when more bytes are needed, -1 on error.
+fn _http_chunk_crlf(s: var Bytes): Int {
+    let rs = _http_g(s, 38);
+    let c0 = _http_at(s, rs);
+    if c0 < 0 {
+        return 0;
+    }
+    if c0 != 13 {
+        _http_fail(s, 10, 400, rs);
+        return -1;
+    }
+    let c1 = _http_at(s, rs + 1);
+    if c1 < 0 {
+        return 0;
+    }
+    if c1 != 10 {
+        _http_fail(s, 10, 400, rs + 1);
+        return -1;
+    }
+    _http_p(s, 38, rs + 2);
+    _http_p(s, 40, 0);
+    1
+}
+
+// True when the field line at ls (already a good field line) is named Content-Length or Transfer-Encoding, the whole name, any case.
+fn _http_framing_name(s: borrow Bytes, ls: Int): Bool {
+    (_http_at(s, ls + 14) == 58 && _http_eq(s, ls, 14, 7165066978366747693, 119182899770472, 0))
+        || (_http_at(s, ls + 17) == 58 && _http_eq(s, ls, 17, 8390876182755042674, 3271142077704202606, 103))
+}
+
+// The trailer lines after the last chunk, each checked with the field-line rules of a header line (_http_fline) and then dropped:
+// a line that is not name, colon, value (a request line, no colon, a space before the colon, a fold) is error 5, as in the head
+// (RFC 9112 7.1.2, h11 and llhttp refuse it too), and so is a line named Content-Length or Transfer-Encoding (lane 413, B-1171; error 5 at
+// the first byte of the name; other names, including Host, are dropped without a value check or duplicate count, B-1638). 1 when the
+// empty line that ends the message is read, 0 when more bytes are needed, -1 on error. A trailer over 4,096 bytes is error 16.
+fn _http_trailer(s: var Bytes): Int {
+    var i = _http_g(s, 15);
+    var ls = _http_g(s, 16);
+    var trail = _http_g(s, 42);
+    var r = 0;
+    while r == 0 {
+        let c = _http_at(s, i);
+        if c < 0 {
+            break;
+        }
+        if c == 13 {
+            let c1 = _http_at(s, i + 1);
+            if c1 < 0 {
+                break;
+            }
+            if c1 != 10 {
+                _http_fail(s, 10, 400, i + 1);
+                r = -1;
+            } else if ls == i {
+                ls = i + 2;
+                i = i + 2;
+                r = 1;
+            } else if _http_fline(s, ls, i, false) < 0 {
+                r = -1;
+            } else if _http_framing_name(s, ls) {
+                _http_fail(s, 5, 400, ls);
+                r = -1;
+            } else {
+                trail = trail + (i - ls) + 2;
+                i = i + 2;
+                ls = i;
+            }
+        } else if c == 10 || (c < 32 && c != 9) || c == 127 {
+            _http_fail(s, 10, 400, i);
+            r = -1;
+        } else if trail + (i - ls) + 3 > 4096 {
+            _http_fail(s, 16, 431, i);
+            r = -1;
+        } else {
+            i = i + 1;
+        }
+    }
+    _http_p(s, 15, i);
+    _http_p(s, 16, ls);
+    _http_p(s, 42, trail);
+    _http_p(s, 38, ls);
+    r
+}
+
+fn _http_body_next(s: var Bytes): Int {
+    let f = _http_g(s, 36);
+    if f == 0 {
+        _http_p(s, 14, 3);
+        return 5;
+    }
+    if f == 1 {
+        if _http_g(s, 39) == 0 {
+            _http_p(s, 14, 3);
+            return 5;
+        }
+        if _http_ready(s) > 0 {
+            return 4;
+        }
+        return _http_need(s);
+    }
+    if f == 3 {
+        if _http_ready(s) > 0 {
+            return 4;
+        }
+        if _http_g(s, 13) > _http_g(s, 38) {
+            let at = _http_g(s, 38);
+            _http_fail(s, 9, 413, at);
+            return -1;
+        }
+        if _http_g(s, 7) != 0 {
+            _http_p(s, 14, 3);
+            return 5;
+        }
+        return _http_need(s);
+    }
+    while true {
+        let cp = _http_g(s, 40);
+        var r = 0;
+        if cp == 0 {
+            r = _http_chunk_line(s);
+        } else if cp == 1 {
+            if _http_ready(s) > 0 {
+                return 4;
+            }
+            return _http_need(s);
+        } else if cp == 2 {
+            r = _http_chunk_crlf(s);
+        } else {
+            r = _http_trailer(s);
+            if r > 0 {
+                _http_p(s, 14, 3);
+                return 5;
+            }
+        }
+        if r < 0 {
+            return -1;
+        }
+        if r == 0 {
+            return _http_need(s);
+        }
+    }
+    -1
+}
+
+// The next event. Valid messages give START_LINE, one HEADER per field line, HEAD_END, BODY (any number of times, each
+// followed by http_body_into) and MESSAGE_END; MESSAGE_END is answered again until http_reset.
+// core: id=std.http.http_next cost=On alloc=no syscalls=0 hot=none
+fn http_next(s: var Bytes): Int {
+    if !_http_ok(s) || _http_g(s, 8) != 0 {
+        return -1;
+    }
+    if _http_g(s, 14) == 0 {
+        let r = _http_scan(s);
+        if r < 0 {
+            return -1;
+        }
+        if r == 0 {
+            let wl = _http_g(s, 13);
+            if _http_g(s, 7) != 0 {
+                if wl == 0 {
+                    return 0;
+                }
+                _http_fail(s, 14, 400, wl);
+                return -1;
+            }
+            if wl >= _http_g(s, 0) {
+                _http_fail(s, 6, 431, wl);
+                return -1;
+            }
+            return 0;
+        }
+        if _http_head_done(s) < 0 {
+            return -1;
+        }
+    }
+    let ph = _http_g(s, 14);
+    if ph == 1 {
+        let ev = _http_g(s, 37);
+        let nf = _http_g(s, 18);
+        if ev == 0 {
+            _http_p(s, 37, 1);
+            return 1;
+        }
+        if ev <= nf {
+            _http_p(s, 37, ev + 1);
+            return 2;
+        }
+        _http_p(s, 37, ev + 1);
+        _http_p(s, 14, 2);
+        return 3;
+    }
+    if ph == 2 {
+        return _http_body_next(s);
+    }
+    5
+}
+
+// Appends the body slice that the last BODY event announced to out, consumes it and answers its length (0 when no slice is
+// ready). out grows as needed; the total over a message never exceeds max_body.
+// core: id=std.http.http_body_into cost=On alloc=no syscalls=0 hot=none
+fn http_body_into(s: var Bytes, out: var Bytes): Int {
+    if !_http_ok(s) || _http_g(s, 8) != 0 {
+        return 0;
+    }
+    let n = _http_ready(s);
+    if n <= 0 {
+        return 0;
+    }
+    let rs = _http_g(s, 38);
+    if !_http_slice_ok(s, rs, n) {
+        return 0;
+    }
+    bytes_push_copy(out, s, _http_w0(s) + rs, n);
+    _http_p(s, 38, rs + n);
+    let tot = _http_g(s, 41) + n;
+    _http_p(s, 41, tot);
+    let f = _http_g(s, 36);
+    if f == 1 {
+        let rem = _http_g(s, 39) - n;
+        _http_p(s, 39, rem);
+    } else if f == 2 {
+        let rem = _http_g(s, 39) - n;
+        _http_p(s, 39, rem);
+        if rem == 0 {
+            _http_p(s, 40, 2);
+        }
+    }
+    n
+}
+
+// Starts the next message after MESSAGE_END, keeping the bytes that follow the message (a pipelined request). It does nothing
+// before MESSAGE_END or after an error. It moves no byte: the start of the window moves past the message (field 45) and
+// http_feed moves the live bytes down, once, when the space at the end is too small for the bytes offered.
+// core: id=std.http.http_reset cost=O1 alloc=no syscalls=0 hot=none
+fn http_reset(s: var Bytes) {
+    if _http_ok(s) && _http_g(s, 8) == 0 && _http_g(s, 14) == 3 {
+        let rs = _http_g(s, 38);
+        let len = _http_g(s, 13) - rs;
+        let base = _http_g(s, 11) + _http_g(s, 12) + rs;
+        _http_p(s, 11, base);
+        _http_p(s, 12, 0);
+        _http_p(s, 13, len);
+        // no copy: the window now starts rs bytes further on (nothing is left to keep when the tail is empty)
+        let dead = if len == 0 { 0 } else { _http_g(s, 45) + rs };
+        _http_p(s, 45, dead);
+        _http_clear_msg(s);
+    }
+}
+
+// Sets whether the next response parsed by s (when kind is 1) is the answer to a HEAD request (no body).
+// core: id=std.http.http_set_head_request cost=O1 alloc=no syscalls=0 hot=none
+fn http_set_head_request(s: var Bytes, is_head: Bool) {
+    if _http_ok(s) && _http_g(s, 4) == 1 {
+        _http_p(s, 6, if is_head { 1 } else { 0 });
+    }
+}
+
+// ---------- accessors ----------
+
+// The error code of the stream, 0 when there is none (see the header of this file); 15 for a buffer that is not an http_new state.
+// core: id=std.http.http_err cost=O1 alloc=no syscalls=0 hot=none
+fn http_err(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 15;
+    }
+    _http_g(s, 8)
+}
+
+// The status to answer for the error: 400, 413, 414, 431, 500, 501 or 505; 0 when there is no error (500 for a non-state buffer).
+// core: id=std.http.http_err_status cost=O1 alloc=no syscalls=0 hot=none
+fn http_err_status(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 500;
+    }
+    _http_g(s, 9)
+}
+
+// The absolute offset in the stream (counted from the first byte fed) of the byte that made the stream invalid; the length
+// fed when it ended inside a message. 0 when there is no error (or for a non-state buffer).
+// core: id=std.http.http_offset cost=O1 alloc=no syscalls=0 hot=none
+fn http_offset(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 0;
+    }
+    _http_g(s, 10)
+}
+
+// How many bytes http_feed can take now: the free space of the window, counting the consumed body bytes that a feed would drop.
+// A reader that asks for at most this many bytes from a socket never holds bytes the parser has not taken (0 after an error,
+// http_end, or for a non-state buffer).
+// core: id=std.http.http_room cost=O1 alloc=no syscalls=0 hot=none
+fn http_room(s: borrow Bytes): Int {
+    if !_http_ok(s) || _http_g(s, 8) != 0 || _http_g(s, 7) != 0 {
+        return 0;
+    }
+    var room = _http_g(s, 0) - _http_g(s, 13);
+    if _http_g(s, 14) >= 1 {
+        room = room + (_http_g(s, 38) - _http_g(s, 22));
+    }
+    room
+}
+
+// Bytes fed and not yet consumed by the message in progress (the whole window while the head is incomplete; 0 for a non-state buffer).
+// core: id=std.http.http_buffered cost=O1 alloc=no syscalls=0 hot=none
+fn http_buffered(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 0;
+    }
+    if _http_g(s, 14) == 0 {
+        _http_g(s, 13)
+    } else {
+        _http_g(s, 13) - _http_g(s, 38)
+    }
+}
+
+// The request method: 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 DELETE, 6 PATCH, 7 OPTIONS, 0 any other token (and before START_LINE or for a non-state buffer).
+// core: id=std.http.http_method cost=O1 alloc=no syscalls=0 hot=none
+fn http_method(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 0;
+    }
+    _http_g(s, 23)
+}
+
+// Appends the method token of the request to out (nothing for a non-state buffer).
+// core: id=std.http.http_method_into cost=On alloc=no syscalls=0 hot=none
+fn http_method_into(s: borrow Bytes, out: var Bytes) {
+    if _http_ok(s) {
+        let off = _http_g(s, 24);
+        let len = _http_g(s, 25);
+        if _http_slice_ok(s, off, len) {
+            bytes_push_copy(out, s, _http_w0(s) + off, len);
+        }
+    }
+}
+
+// Appends the request target (as sent, still percent-encoded) to out (nothing for a non-state buffer).
+// core: id=std.http.http_target_into cost=On alloc=no syscalls=0 hot=none
+fn http_target_into(s: borrow Bytes, out: var Bytes) {
+    if _http_ok(s) {
+        let off = _http_g(s, 26);
+        let len = _http_g(s, 27);
+        if _http_slice_ok(s, off, len) {
+            bytes_push_copy(out, s, _http_w0(s) + off, len);
+        }
+    }
+}
+
+// 10 or 11; 0 before START_LINE (or for a non-state buffer).
+// core: id=std.http.http_version cost=O1 alloc=no syscalls=0 hot=none
+fn http_version(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 0;
+    }
+    _http_g(s, 28)
+}
+
+// The status code of a response (100 to 599); 0 for a request (or for a non-state buffer).
+// core: id=std.http.http_status cost=O1 alloc=no syscalls=0 hot=none
+fn http_status(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 0;
+    }
+    _http_g(s, 29)
+}
+
+// Appends the reason phrase of a response to out (empty when the line has none or for a non-state buffer).
+// core: id=std.http.http_reason_into cost=On alloc=no syscalls=0 hot=none
+fn http_reason_into(s: borrow Bytes, out: var Bytes) {
+    if _http_ok(s) {
+        let off = _http_g(s, 30);
+        let len = _http_g(s, 31);
+        if _http_slice_ok(s, off, len) {
+            bytes_push_copy(out, s, _http_w0(s) + off, len);
+        }
+    }
+}
+
+// The number of header field lines of the message (0 for a non-state buffer).
+// core: id=std.http.http_header_count cost=O1 alloc=no syscalls=0 hot=none
+fn http_header_count(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return 0;
+    }
+    _http_g(s, 18)
+}
+
+// Appends the name and the value (trimmed) of field line i, from 0, to nm and vl; false when i is out of range (or for a non-state buffer).
+// core: id=std.http.http_header_at_into cost=On alloc=no syscalls=0 hot=none
+fn http_header_at_into(s: borrow Bytes, i: Int, nm: var Bytes, vl: var Bytes): Bool {
+    if !_http_ok(s) || i < 0 || i >= _http_g(s, 18) {
+        return false;
+    }
+    let t = 512 + 32 * i;
+    let no = bytes_get_be(s, t, 8);
+    let nl = bytes_get_be(s, t + 8, 8);
+    let vo = bytes_get_be(s, t + 16, 8);
+    let vl_len = bytes_get_be(s, t + 24, 8);
+    if !_http_slice_ok(s, no, nl) || !_http_slice_ok(s, vo, vl_len) {
+        return false;
+    }
+    let w0 = _http_w0(s);
+    bytes_push_copy(nm, s, w0 + no, nl);
+    bytes_push_copy(vl, s, w0 + vo, vl_len);
+    true
+}
+
+// True when the field name at window index off, n bytes long, equals name ignoring case.
+fn _http_name_is(s: borrow Bytes, off: Int, n: Int, name: borrow Bytes): Bool {
+    if n != bytes_len(name) {
+        return false;
+    }
+    var k = 0;
+    while k < n {
+        if _http_lo(_http_at(s, off + k)) != _http_lo(widen(bytes_get(name, k))) {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+// Appends the value of the first field line called name (ignoring case) to out; false when there is none (or for a non-state buffer).
+// core: id=std.http.http_header_get cost=On alloc=no syscalls=0 hot=none
+fn http_header_get(s: borrow Bytes, name: borrow Bytes, out: var Bytes): Bool {
+    if !_http_ok(s) {
+        return false;
+    }
+    let nf = _http_g(s, 18);
+    var i = 0;
+    while i < nf {
+        let t = 512 + 32 * i;
+        let no = bytes_get_be(s, t, 8);
+        let nl = bytes_get_be(s, t + 8, 8);
+        let vo = bytes_get_be(s, t + 16, 8);
+        let vl = bytes_get_be(s, t + 24, 8);
+        if _http_slice_ok(s, no, nl) && _http_slice_ok(s, vo, vl) && _http_name_is(s, no, nl, name) {
+            bytes_push_copy(out, s, _http_w0(s) + vo, vl);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// The Content-Length of the message, -1 when it has none (or for a non-state buffer).
+// core: id=std.http.http_content_length cost=O1 alloc=no syscalls=0 hot=none
+fn http_content_length(s: borrow Bytes): Int {
+    if !_http_ok(s) {
+        return -1;
+    }
+    _http_g(s, 32)
+}
+
+// True when the body is chunked.
+// core: id=std.http.http_chunked cost=O1 alloc=no syscalls=0 hot=none
+fn http_chunked(s: borrow Bytes): Bool {
+    _http_ok(s) && _http_g(s, 33) == 1
+}
+
+// True when the connection may carry another message after this one (HTTP/1.1 without "Connection: close", HTTP/1.0 with
+// "Connection: keep-alive", and not a response that ends at the close).
+// core: id=std.http.http_keep_alive cost=O1 alloc=no syscalls=0 hot=none
+fn http_keep_alive(s: borrow Bytes): Bool {
+    _http_ok(s) && _http_g(s, 34) == 1
+}
+
+// True for an HTTP/1.1 request with "Expect: 100-continue".
+// core: id=std.http.http_expect_continue cost=O1 alloc=no syscalls=0 hot=none
+fn http_expect_continue(s: borrow Bytes): Bool {
+    _http_ok(s) && _http_g(s, 35) == 1
+}
+
+// ---------- the writer ----------
+
+// Appends the reason phrase of a status code to w (the phrases of RFC 9110 as remembered by the lane; nothing for a code that
+// has none here).
+// allow: too_long reason="a flat table of reason phrases; there are no function values or static tables of Str to index"
+// allow: too_complex reason="a flat table of reason phrases; there are no function values or static tables of Str to index"
+// core: id=std.http.http_reason cost=O1 alloc=no syscalls=0 hot=none
+fn http_reason(w: var Bytes, status: Int) {
+    if status == 100 {
+        io_w_text(w, "Continue");
+    } else if status == 101 {
+        io_w_text(w, "Switching Protocols");
+    } else if status == 200 {
+        io_w_text(w, "OK");
+    } else if status == 201 {
+        io_w_text(w, "Created");
+    } else if status == 202 {
+        io_w_text(w, "Accepted");
+    } else if status == 204 {
+        io_w_text(w, "No Content");
+    } else if status == 206 {
+        io_w_text(w, "Partial Content");
+    } else if status == 301 {
+        io_w_text(w, "Moved Permanently");
+    } else if status == 302 {
+        io_w_text(w, "Found");
+    } else if status == 303 {
+        io_w_text(w, "See Other");
+    } else if status == 304 {
+        io_w_text(w, "Not Modified");
+    } else if status == 307 {
+        io_w_text(w, "Temporary Redirect");
+    } else if status == 308 {
+        io_w_text(w, "Permanent Redirect");
+    } else if status == 400 {
+        io_w_text(w, "Bad Request");
+    } else if status == 401 {
+        io_w_text(w, "Unauthorized");
+    } else if status == 403 {
+        io_w_text(w, "Forbidden");
+    } else if status == 404 {
+        io_w_text(w, "Not Found");
+    } else if status == 405 {
+        io_w_text(w, "Method Not Allowed");
+    } else if status == 408 {
+        io_w_text(w, "Request Timeout");
+    } else if status == 409 {
+        io_w_text(w, "Conflict");
+    } else if status == 411 {
+        io_w_text(w, "Length Required");
+    } else if status == 413 {
+        io_w_text(w, "Content Too Large");
+    } else if status == 414 {
+        io_w_text(w, "URI Too Long");
+    } else if status == 415 {
+        io_w_text(w, "Unsupported Media Type");
+    } else if status == 417 {
+        io_w_text(w, "Expectation Failed");
+    } else if status == 422 {
+        io_w_text(w, "Unprocessable Content");
+    } else if status == 429 {
+        io_w_text(w, "Too Many Requests");
+    } else if status == 431 {
+        io_w_text(w, "Request Header Fields Too Large");
+    } else if status == 500 {
+        io_w_text(w, "Internal Server Error");
+    } else if status == 501 {
+        io_w_text(w, "Not Implemented");
+    } else if status == 502 {
+        io_w_text(w, "Bad Gateway");
+    } else if status == 503 {
+        io_w_text(w, "Service Unavailable");
+    } else if status == 504 {
+        io_w_text(w, "Gateway Timeout");
+    } else if status == 505 {
+        io_w_text(w, "HTTP Version Not Supported");
+    }
+}
+
+// Appends the status line "HTTP/1.1 200 OK" and CRLF. version is 10 or 11 and status 100 to 599; anything else writes nothing
+// and answers false.
+// core: id=std.http.http_w_status cost=O1 alloc=no syscalls=0 hot=none
+fn http_w_status(w: var Bytes, version: Int, status: Int): Bool {
+    if (version != 10 && version != 11) || status < 100 || status > 599 {
+        return false;
+    }
+    if version == 10 {
+        io_w_text(w, "HTTP/1.0 ");
+    } else {
+        io_w_text(w, "HTTP/1.1 ");
+    }
+    io_w_int(w, status);
+    io_w_text(w, " ");
+    http_reason(w, status);
+    io_w_text(w, "\r\n");
+    true
+}
+
+// Appends "name: value" and CRLF and answers true. It writes nothing and answers false (header injection refused) when the
+// name is empty or holds a byte that is not a token character, or the value holds CR, LF, NUL or another control byte except
+// a horizontal tab.
+// core: id=std.http.http_w_header cost=On alloc=no syscalls=0 hot=none
+fn http_w_header(w: var Bytes, name: borrow Bytes, value: borrow Bytes): Bool {
+    let nn = bytes_len(name);
+    if nn == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < nn {
+        if !_http_tchar(widen(bytes_get(name, i))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let nv = bytes_len(value);
+    i = 0;
+    while i < nv {
+        let c = widen(bytes_get(value, i));
+        if (c < 32 && c != 9) || c == 127 {
+            return false;
+        }
+        i = i + 1;
+    }
+    io_w_bytes(w, name);
+    io_w_text(w, ": ");
+    io_w_bytes(w, value);
+    io_w_text(w, "\r\n");
+    true
+}
+
+// Appends "Content-Length: n" and CRLF; false and nothing for a negative n.
+// core: id=std.http.http_w_content_length cost=O1 alloc=no syscalls=0 hot=none
+fn http_w_content_length(w: var Bytes, n: Int): Bool {
+    if n < 0 {
+        return false;
+    }
+    io_w_text(w, "Content-Length: ");
+    io_w_int(w, n);
+    io_w_text(w, "\r\n");
+    true
+}
+
+// Appends the empty line that ends a head.
+// core: id=std.http.http_w_head_end cost=O1 alloc=no syscalls=0 hot=none
+fn http_w_head_end(w: var Bytes) {
+    io_w_text(w, "\r\n");
+}
+
+fn _http_fdiv(a: Int, b: Int): Int {
+    let q = a / b;
+    if a % b != 0 && a < 0 {
+        q - 1
+    } else {
+        q
+    }
+}
+
+// Appends the HTTP date (IMF-fixdate, for example "Sun, 06 Nov 1994 08:49:37 GMT") of ms milliseconds since the Unix epoch.
+// Years 1 to 9999 are written; any other instant writes nothing and answers false. Milliseconds are cut, not rounded.
+// core: id=std.http.http_w_date cost=O1 alloc=no syscalls=0 hot=none
+fn http_w_date(w: var Bytes, ms: Int): Bool {
+    if ms < -62135596800000 || ms > 253402300799999 {
+        return false;
+    }
+    let secs = _http_fdiv(ms, 1000);
+    let days = _http_fdiv(secs, 86400);
+    let sod = secs - days * 86400;
+    let wd = days + 4 - 7 * _http_fdiv(days + 4, 7);
+    let z = days + 719468;
+    let era = _http_fdiv(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    _http_w_dayname(w, wd);
+    io_w_text(w, ", ");
+    io_w_int_zpad(w, d, 2);
+    io_w_text(w, " ");
+    _http_w_monthname(w, m);
+    io_w_text(w, " ");
+    io_w_int_zpad(w, y, 4);
+    io_w_text(w, " ");
+    io_w_int_zpad(w, sod / 3600, 2);
+    io_w_text(w, ":");
+    io_w_int_zpad(w, (sod % 3600) / 60, 2);
+    io_w_text(w, ":");
+    io_w_int_zpad(w, sod % 60, 2);
+    io_w_text(w, " GMT");
+    true
+}
+
+fn _http_w_dayname(w: var Bytes, wd: Int) {
+    if wd == 0 {
+        io_w_text(w, "Sun");
+    } else if wd == 1 {
+        io_w_text(w, "Mon");
+    } else if wd == 2 {
+        io_w_text(w, "Tue");
+    } else if wd == 3 {
+        io_w_text(w, "Wed");
+    } else if wd == 4 {
+        io_w_text(w, "Thu");
+    } else if wd == 5 {
+        io_w_text(w, "Fri");
+    } else {
+        io_w_text(w, "Sat");
+    }
+}
+
+// allow: too_long reason="a flat table of the twelve month names"
+// allow: too_complex reason="a flat table of the twelve month names"
+fn _http_w_monthname(w: var Bytes, m: Int) {
+    if m == 1 {
+        io_w_text(w, "Jan");
+    } else if m == 2 {
+        io_w_text(w, "Feb");
+    } else if m == 3 {
+        io_w_text(w, "Mar");
+    } else if m == 4 {
+        io_w_text(w, "Apr");
+    } else if m == 5 {
+        io_w_text(w, "May");
+    } else if m == 6 {
+        io_w_text(w, "Jun");
+    } else if m == 7 {
+        io_w_text(w, "Jul");
+    } else if m == 8 {
+        io_w_text(w, "Aug");
+    } else if m == 9 {
+        io_w_text(w, "Sep");
+    } else if m == 10 {
+        io_w_text(w, "Oct");
+    } else if m == 11 {
+        io_w_text(w, "Nov");
+    } else {
+        io_w_text(w, "Dec");
+    }
+}
+
+fn _http_w_hex(w: var Bytes, n: Int) {
+    var k = 1;
+    while k <= 15 && (n >> (4 * k)) > 0 {
+        k = k + 1;
+    }
+    while k > 0 {
+        k = k - 1;
+        let d = (n >> (4 * k)) & 15;
+        io_w_byte(w, if d < 10 { 48 + d } else { 87 + d });
+    }
+}
+
+// Appends one chunk of a chunked body: the size in lower-case hex, CRLF, the n bytes of data from off, CRLF. n 0 writes nothing
+// (the zero chunk ends the body: http_w_chunk_end); a bad off or n writes nothing and answers false.
+// core: id=std.http.http_w_chunk cost=On alloc=no syscalls=0 hot=none
+fn http_w_chunk(w: var Bytes, data: borrow Bytes, off: Int, n: Int): Bool {
+    let dl = bytes_len(data);
+    if off < 0 || n < 0 || off > dl || n > dl - off {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    _http_w_hex(w, n);
+    io_w_text(w, "\r\n");
+    bytes_push_copy(w, data, off, n);
+    io_w_text(w, "\r\n");
+    true
+}
+
+// Appends the last chunk and the empty trailer of a chunked body.
+// core: id=std.http.http_w_chunk_end cost=O1 alloc=no syscalls=0 hot=none
+fn http_w_chunk_end(w: var Bytes) {
+    io_w_text(w, "0\r\n\r\n");
+}
+
+// ---------- helpers ----------
+
+// Appends the percent-decoded bytes of src[off, off + n) to out and answers true. A '%' that is not followed by two hex digits,
+// a decoded NUL (%00) and a bad range give false and write nothing. '+' stays '+' (no form decoding).
+// core: id=std.http.http_pct_decode cost=On alloc=no syscalls=0 hot=none
+fn http_pct_decode(src: borrow Bytes, off: Int, n: Int, out: var Bytes): Bool {
+    let sl = bytes_len(src);
+    if off < 0 || n < 0 || off > sl || n > sl - off {
+        return false;
+    }
+    let e = off + n;
+    var i = off;
+    while i < e {
+        if widen(bytes_get(src, i)) == 37 {
+            if i + 2 >= e {
+                return false;
+            }
+            let h = tx_hex_val(widen(bytes_get(src, i + 1)));
+            let l = tx_hex_val(widen(bytes_get(src, i + 2)));
+            if h < 0 || l < 0 || h * 16 + l == 0 {
+                return false;
+            }
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+    i = off;
+    while i < e {
+        let c = widen(bytes_get(src, i));
+        if c == 37 {
+            bytes_push_be(out, 1, tx_hex_val(widen(bytes_get(src, i + 1))) * 16 + tx_hex_val(widen(bytes_get(src, i + 2))));
+            i = i + 3;
+        } else {
+            bytes_push_be(out, 1, c);
+            i = i + 1;
+        }
+    }
+    true
+}
+
+// Appends the percent-decoded value of the first query parameter called name (compared with the decoded key, case-sensitive)
+// of the request target to out and answers true. A parameter without '=' has the empty value. false (and nothing written) when
+// there is no query, no such parameter, or the value is not valid percent-encoding. Pairs whose key is not valid
+// percent-encoding are skipped.
+// core: id=std.http.http_query_get cost=On alloc=yes syscalls=0 hot=none
+fn http_query_get(target: borrow Bytes, name: borrow Bytes, out: var Bytes): Bool {
+    let tl = bytes_len(target);
+    var q = 0;
+    while q < tl && widen(bytes_get(target, q)) != 63 {
+        q = q + 1;
+    }
+    var a = q + 1;
+    while q < tl && a <= tl {
+        var b = a;
+        while b < tl && widen(bytes_get(target, b)) != 38 {
+            b = b + 1;
+        }
+        var eq = a;
+        while eq < b && widen(bytes_get(target, eq)) != 61 {
+            eq = eq + 1;
+        }
+        if b > a {
+            var key = bytes_with_cap(eq - a + 1);
+            if http_pct_decode(target, a, eq - a, key) && bytes_len(key) == bytes_len(name)
+                && bytes_eq(key, 0, name, 0, bytes_len(key)) {
+                if eq >= b {
+                    return true;
+                }
+                return http_pct_decode(target, eq + 1, b - eq - 1, out);
+            }
+        }
+        a = b + 1;
+    }
+    false
+}

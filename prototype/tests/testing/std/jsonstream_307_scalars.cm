@@ -1,0 +1,939 @@
+// Lane 307: scalar reads and several top-level values of std/jsonstream.cm (C3). Every KEY, STRING and NUMBER token of the
+// valid corpus is read through the stream reader and compared with js_str_get, js_int_at and js_float_at on a copy of the
+// raw token; the multi rows give the expected event text and error of each input; 1000 generated lines (an LCG seeded
+// 307) give 1000 VALUE_END events and the same sums as the whole-document reader on each line. Rows 49 to 52 of the valid
+// corpus were lone-surrogate escapes that js_valid accepted; lane 355 (B-1016) made them the boundary escapes U+D7FF, U+E000,
+// U+10000 and U+10FFFF, and the lone ones are invalid rows of jsonstream_307_equiv.cm.
+import std.json;
+import std.jsonstream;
+import std.data;
+import std.io;
+
+// ---------- helpers shared by the lane 307 test files (each file carries its own copy) ----------
+
+// Bytes of a text where #hh stands for the byte hh (so the corpus below is plain ASCII).
+fn dec(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var out = bytes_with_cap(bytes_len(b) + 1);
+    var i = 0;
+    while i < bytes_len(b) {
+        let c = widen(bytes_get(b, i));
+        if c == 35 {
+            bytes_push_be(out, 1, tx_hex_val(widen(bytes_get(b, i + 1))) * 16 + tx_hex_val(widen(bytes_get(b, i + 2))));
+            i = i + 3;
+        } else {
+            bytes_push_be(out, 1, c);
+            i = i + 1;
+        }
+    }
+    out
+}
+
+// ---------- the walker: the event text of a valid document, made with the whole-document reader js_* ----------
+
+fn wk_str(b: borrow Bytes, pos: Int, tag: Str, out: var Bytes) {
+    var t = bytes_with_cap(16);
+    io_w_text(out, tag);
+    if js_str_into(b, pos, t) {
+        io_w_bytes(out, t);
+    } else {
+        io_w_text(out, "?");
+    }
+    io_w_text(out, ";");
+}
+
+fn wk_val(b: borrow Bytes, pos: Int, out: var Bytes): Int {
+    let c = widen(bytes_get(b, pos));
+    if c == 123 {
+        io_w_text(out, "{ ");
+        var p = js_skip_ws(b, pos + 1);
+        if widen(bytes_get(b, p)) == 125 {
+            io_w_text(out, "} ");
+            return p + 1;
+        }
+        while true {
+            wk_str(b, p, "K", out);
+            p = js_skip_ws(b, js_str_end(b, p));
+            p = js_skip_ws(b, p + 1);
+            p = js_skip_ws(b, wk_val(b, p, out));
+            if widen(bytes_get(b, p)) == 125 {
+                io_w_text(out, "} ");
+                return p + 1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 91 {
+        io_w_text(out, "[ ");
+        var p = js_skip_ws(b, pos + 1);
+        if widen(bytes_get(b, p)) == 93 {
+            io_w_text(out, "] ");
+            return p + 1;
+        }
+        while true {
+            p = js_skip_ws(b, wk_val(b, p, out));
+            if widen(bytes_get(b, p)) == 93 {
+                io_w_text(out, "] ");
+                return p + 1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 34 {
+        wk_str(b, pos, "S", out);
+        return js_str_end(b, pos);
+    }
+    if c == 116 {
+        io_w_text(out, "T ");
+        return pos + 4;
+    }
+    if c == 102 {
+        io_w_text(out, "F ");
+        return pos + 5;
+    }
+    if c == 110 {
+        io_w_text(out, "Z ");
+        return pos + 4;
+    }
+    let e = js_num_end(b, pos);
+    io_w_text(out, "N");
+    bytes_push_copy(out, b, pos, e - pos);
+    io_w_text(out, ";");
+    e
+}
+
+// The walker text of a document that js_valid accepts, then END.
+fn wk_doc(b: borrow Bytes, out: var Bytes) {
+    discard wk_val(b, js_skip_ws(b, 0), out);
+    io_w_text(out, "END");
+}
+
+// ---------- the stream side: the same text from jsr_ events, with the input cut as the caller says ----------
+
+fn rd_ev(s: borrow Bytes, ev: Int, out: var Bytes) {
+    if ev == 1 {
+        io_w_text(out, "{ ");
+    } else if ev == 2 {
+        io_w_text(out, "} ");
+    } else if ev == 3 {
+        io_w_text(out, "[ ");
+    } else if ev == 4 {
+        io_w_text(out, "] ");
+    } else if ev == 5 || ev == 6 {
+        var t = bytes_with_cap(16);
+        io_w_text(out, if ev == 5 { "K" } else { "S" });
+        if jsr_str_into(s, t) {
+            io_w_bytes(out, t);
+        } else {
+            io_w_text(out, "?");
+        }
+        io_w_text(out, ";");
+    } else if ev == 7 {
+        io_w_text(out, "N");
+        discard jsr_raw_into(s, out);
+        io_w_text(out, ";");
+    } else if ev == 8 {
+        io_w_text(out, "T ");
+    } else if ev == 9 {
+        io_w_text(out, "F ");
+    } else if ev == 10 {
+        io_w_text(out, "Z ");
+    } else if ev == 12 {
+        io_w_text(out, "V ");
+    }
+}
+
+// Reads d to the end: the first feed is `first` bytes, later feeds `chunk` bytes. The text is the events, then END or
+// "ERR code@offset" (STUCK if jsr_feed took nothing while jsr_next wanted input).
+fn rd(d: borrow Bytes, first: Int, chunk: Int, win: Int, mt: Int, multi: Bool): Bytes {
+    var s = jsr_new(win, mt, multi);
+    var out = bytes_with_cap(256);
+    var pos = 0;
+    var step = first;
+    var guard = 0;
+    var fin = false;
+    while !fin && guard < 200000 {
+        guard = guard + 1;
+        let ev = jsr_next(s);
+        if ev == 0 {
+            if pos < bytes_len(d) {
+                var k = bytes_len(d) - pos;
+                if k > step {
+                    k = step;
+                }
+                let t = jsr_feed(s, d, pos, k);
+                if t == 0 {
+                    io_w_text(out, "STUCK");
+                    fin = true;
+                }
+                pos = pos + t;
+                step = chunk;
+            } else {
+                jsr_end(s);
+            }
+        } else if ev == -1 {
+            io_w_text(out, "ERR ");
+            io_w_int(out, jsr_err(s));
+            io_w_text(out, "@");
+            io_w_int(out, jsr_offset(s));
+            fin = true;
+        } else if ev == 11 {
+            io_w_text(out, "END");
+            fin = true;
+        } else {
+            rd_ev(s, ev, out);
+        }
+    }
+    if !fin {
+        io_w_text(out, "GUARD");
+    }
+    out
+}
+
+// The chunk sizes of the test: 1, 2, 3, 5, 7, 13, 64 and the whole document.
+fn csize(k: Int, n: Int): Int {
+    if k == 0 {
+        1
+    } else if k == 1 {
+        2
+    } else if k == 2 {
+        3
+    } else if k == 3 {
+        5
+    } else if k == 4 {
+        7
+    } else if k == 5 {
+        13
+    } else if k == 6 {
+        64
+    } else if n < 1 {
+        1
+    } else {
+        n
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn ends_with(a: borrow Bytes, w: borrow Bytes): Bool {
+    let la = bytes_len(a);
+    let lw = bytes_len(w);
+    la >= lw && bytes_eq(a, la - lw, w, 0, lw)
+}
+
+fn err_text(code: Int, off: Int): Bytes {
+    var w = io_w_new(16);
+    io_w_text(w, "ERR ");
+    io_w_int(w, code);
+    io_w_text(w, "@");
+    io_w_int(w, off);
+    w
+}
+
+fn nv(): Int {
+    93
+}
+
+fn vdoc(i: Int): Str {
+    if i == 0 {
+        return "null";
+    }
+    if i == 1 {
+        return "true";
+    }
+    if i == 2 {
+        return "false";
+    }
+    if i == 3 {
+        return "0";
+    }
+    if i == 4 {
+        return "-0";
+    }
+    if i == 5 {
+        return "1";
+    }
+    if i == 6 {
+        return "-1";
+    }
+    if i == 7 {
+        return "12";
+    }
+    if i == 8 {
+        return "123456789";
+    }
+    if i == 9 {
+        return "9223372036854775807";
+    }
+    if i == 10 {
+        return "-9223372036854775808";
+    }
+    if i == 11 {
+        return "9223372036854775808";
+    }
+    if i == 12 {
+        return "-9223372036854775809";
+    }
+    if i == 13 {
+        return "123456789012345678901234567890";
+    }
+    if i == 14 {
+        return "1.5";
+    }
+    if i == 15 {
+        return "-0.5";
+    }
+    if i == 16 {
+        return "0.0";
+    }
+    if i == 17 {
+        return "0.25";
+    }
+    if i == 18 {
+        return "1e5";
+    }
+    if i == 19 {
+        return "1E5";
+    }
+    if i == 20 {
+        return "1e+5";
+    }
+    if i == 21 {
+        return "1e-5";
+    }
+    if i == 22 {
+        return "1.25e10";
+    }
+    if i == 23 {
+        return "-1.5E-3";
+    }
+    if i == 24 {
+        return "0e0";
+    }
+    if i == 25 {
+        return "0.1e1";
+    }
+    if i == 26 {
+        return "100";
+    }
+    if i == 27 {
+        return "1.0";
+    }
+    if i == 28 {
+        return "10e-2";
+    }
+    if i == 29 {
+        return "-12.5e+3";
+    }
+    if i == 30 {
+        return "\"\"";
+    }
+    if i == 31 {
+        return "\"a\"";
+    }
+    if i == 32 {
+        return "\"abc def\"";
+    }
+    if i == 33 {
+        return "\"say \\\"hi\\\"\"";
+    }
+    if i == 34 {
+        return "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"";
+    }
+    if i == 35 {
+        return "\"\\u0041\"";
+    }
+    if i == 36 {
+        return "\"\\u00e9\"";
+    }
+    if i == 37 {
+        return "\"\\u20ac\"";
+    }
+    if i == 38 {
+        return "\"\\ud83d\\ude00\"";
+    }
+    if i == 39 {
+        return "\"\\u0000\"";
+    }
+    if i == 40 {
+        return "\"a\\u0042c\"";
+    }
+    if i == 41 {
+        return "\"~ #7f\"";
+    }
+    if i == 42 {
+        return "\"#c3#a9\"";
+    }
+    if i == 43 {
+        return "\"#e2#82#ac\"";
+    }
+    if i == 44 {
+        return "\"#f0#9f#98#80\"";
+    }
+    if i == 45 {
+        return "\"a#c3#a9#e2#82#ac#f0#9f#98#80z\"";
+    }
+    if i == 46 {
+        return "\"#df#bf#e0#a0#80#ef#bf#bf#f0#90#80#80#f4#8f#bf#bf\"";
+    }
+    if i == 47 {
+        return "\"#ed#9f#bf\"";
+    }
+    if i == 48 {
+        return "\"#ee#80#80\"";
+    }
+    if i == 49 {
+        return "\"\\ud7ff\"";
+    }
+    if i == 50 {
+        return "\"\\ue000\"";
+    }
+    if i == 51 {
+        return "\"\\udbff\\udc00\"";
+    }
+    if i == 52 {
+        return "\"\\udbff\\udfff\"";
+    }
+    if i == 53 {
+        return " 1 ";
+    }
+    if i == 54 {
+        return "#091";
+    }
+    if i == 55 {
+        return "#0a1#0d#0a";
+    }
+    if i == 56 {
+        return " #09#0d#0a[ #09#0d#0a1 #09#0d#0a, #09#0d#0a2 #09#0d#0a] #09#0d#0a";
+    }
+    if i == 57 {
+        return " { \"a\" : 1 , \"b\" : [ ] } ";
+    }
+    if i == 58 {
+        return "[ ]";
+    }
+    if i == 59 {
+        return "{ }";
+    }
+    if i == 60 {
+        return "[#0a]";
+    }
+    if i == 61 {
+        return "[]";
+    }
+    if i == 62 {
+        return "{}";
+    }
+    if i == 63 {
+        return "[[]]";
+    }
+    if i == 64 {
+        return "[{}]";
+    }
+    if i == 65 {
+        return "{\"a\":[]}";
+    }
+    if i == 66 {
+        return "{\"a\":{}}";
+    }
+    if i == 67 {
+        return "[1,2,3]";
+    }
+    if i == 68 {
+        return "[\"a\",\"b\"]";
+    }
+    if i == 69 {
+        return "{\"a\":1}";
+    }
+    if i == 70 {
+        return "{\"a\":1,\"b\":2}";
+    }
+    if i == 71 {
+        return "{\"a\":{\"b\":{\"c\":null}}}";
+    }
+    if i == 72 {
+        return "[true,false,null]";
+    }
+    if i == 73 {
+        return "[1,[2,[3,[4]]]]";
+    }
+    if i == 74 {
+        return "{\"\":1}";
+    }
+    if i == 75 {
+        return "{\"a\":1,\"a\":2}";
+    }
+    if i == 76 {
+        return "[[[[1]]]]";
+    }
+    if i == 77 {
+        return "{\"a\\nb\":1}";
+    }
+    if i == 78 {
+        return "{\"\\u00e9\":\"\\u00e9\"}";
+    }
+    if i == 79 {
+        return "[null,null]";
+    }
+    if i == 80 {
+        return "[{\"a\":[1,{\"b\":[]}]},[{}]]";
+    }
+    if i == 81 {
+        return "{\"id\":1,\"name\":\"x\",\"tags\":[\"a\",\"b\"],\"amount\":1.5}";
+    }
+    if i == 82 {
+        return "[1.5,-2,3e2,\"s\",true,null,{},[]]";
+    }
+    if i == 83 {
+        return "[[],[],[]]";
+    }
+    if i == 84 {
+        return "{\"a\":[],\"b\":{},\"c\":\"\"}";
+    }
+    if i == 85 {
+        return "{\"#c3#a9\":\"#e2#82#ac\",\"k\":[\"#f0#9f#98#80\"]}";
+    }
+    if i == 86 {
+        return "[[[1]]]";
+    }
+    if i == 87 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 88 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 89 {
+        return "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]";
+    }
+    if i == 90 {
+        return "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}";
+    }
+    if i == 91 {
+        return "[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":1}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]";
+    }
+    if i == 92 {
+        return "[[[{\"a\":[{\"b\":[{}]}]}]]]";
+    }
+    ""
+}
+
+// ---------- C3: scalar reads and several top-level values ----------
+
+fn eq_int(a: Option[Int], b: Option[Int]): Bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x == y,
+            None => false,
+        },
+        None => match b {
+            Some(y) => false,
+            None => true,
+        },
+    }
+}
+
+// Equal values, and the same sign for a zero (a bit-for-bit check for the values of a text number).
+fn eq_flt(a: Option[Float], b: Option[Float]): Bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x == y && (x != 0.0 || 1.0 / x == 1.0 / y),
+            None => false,
+        },
+        None => match b {
+            Some(y) => false,
+            None => true,
+        },
+    }
+}
+
+// Reads d in chunks of `chunk` and compares every token with the whole-document readers on a copy of the raw token.
+// Returns the number of tokens compared in the high part and the mismatches in the low part (tokens * 1000000 + bad).
+fn tokens_of(d: borrow Bytes, chunk: Int): Int {
+    var s = jsr_new(4096, 1024, false);
+    var pos = 0;
+    var toks = 0;
+    var bad = 0;
+    var guard = 0;
+    var fin = false;
+    while !fin && guard < 100000 {
+        guard = guard + 1;
+        let ev = jsr_next(s);
+        if ev == 0 {
+            if pos < bytes_len(d) {
+                var k = bytes_len(d) - pos;
+                if k > chunk {
+                    k = chunk;
+                }
+                pos = pos + jsr_feed(s, d, pos, k);
+            } else {
+                jsr_end(s);
+            }
+        } else if ev == -1 || ev == 11 {
+            fin = true;
+        } else if ev == 5 || ev == 6 {
+            var raw = bytes_with_cap(16);
+            discard jsr_raw_into(s, raw);
+            var got = bytes_with_cap(16);
+            let ok = jsr_str_into(s, got);
+            let want = js_str_get(raw, 0);
+            toks = toks + 1;
+            if ok {
+                if !same(got, want) {
+                    bad = bad + 1;
+                }
+            } else if bytes_len(want) != 0 || bytes_len(got) != 0 {
+                bad = bad + 1;
+            }
+            if !eq_int(jsr_int(s), None) || !eq_flt(jsr_float(s), None) {
+                bad = bad + 1;
+            }
+        } else if ev == 7 {
+            var raw = bytes_with_cap(16);
+            discard jsr_raw_into(s, raw);
+            toks = toks + 1;
+            if !eq_int(jsr_int(s), js_int_at(raw, 0)) {
+                bad = bad + 1;
+            }
+            if !eq_flt(jsr_float(s), js_float_at(raw, 0)) {
+                bad = bad + 1;
+            }
+            var t = bytes_with_cap(4);
+            if jsr_str_into(s, t) {
+                bad = bad + 1;
+            }
+        } else {
+            var t = bytes_with_cap(4);
+            if jsr_str_into(s, t) || jsr_raw_into(s, t) || !eq_int(jsr_int(s), None) {
+                bad = bad + 1;
+            }
+        }
+    }
+    tokens_of_pack(toks, bad)
+}
+
+fn tokens_of_pack(toks: Int, bad: Int): Int {
+    toks * 1000000 + bad
+}
+
+fn run_tokens(): Int {
+    var toks = 0;
+    var bad = 0;
+    var i = 0;
+    while i < nv() {
+        let d = dec(vdoc(i));
+        var k = 0;
+        while k < 3 {
+            let r = tokens_of(d, if k == 0 { 1 } else if k == 1 { 5 } else { bytes_len(d) + 1 });
+            toks = toks + r / 1000000;
+            bad = bad + r - (r / 1000000) * 1000000;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    print("valid documents", nv(), "tokens compared (3 chunkings)", toks, "mismatches", bad);
+    bad
+}
+
+fn int_row(text: Str, has: Bool, v: Int): Int {
+    let d = bytes_from_str(text);
+    var s = jsr_new(64, 32, false);
+    discard jsr_feed(s, d, 0, bytes_len(d));
+    jsr_end(s);
+    if jsr_next(s) != 7 {
+        return 1;
+    }
+    let want = if has { Some(v) } else { None };
+    if !eq_int(jsr_int(s), want) {
+        return 1;
+    }
+    0
+}
+
+fn run_int_rows(): Int {
+    var bad = 0;
+    bad = bad + int_row("0", true, 0);
+    bad = bad + int_row("-0", true, 0);
+    bad = bad + int_row("12", true, 12);
+    bad = bad + int_row("-12", true, -12);
+    bad = bad + int_row("9223372036854775807", true, 9223372036854775807);
+    bad = bad + int_row("9223372036854775808", false, 0);
+    bad = bad + int_row("-9223372036854775808", true, -9223372036854775807 - 1);
+    bad = bad + int_row("-9223372036854775809", false, 0);
+    bad = bad + int_row("99999999999999999999", false, 0);
+    bad = bad + int_row("1.5", false, 0);
+    bad = bad + int_row("1.0", false, 0);
+    bad = bad + int_row("1e5", false, 0);
+    bad = bad + int_row("1E+2", false, 0);
+    bad = bad + int_row("-1.5e-3", false, 0);
+    // jsr_float reads the exponent and fraction forms
+    let d = bytes_from_str("[2.5,1e2,-0.5,0.1e1,7]");
+    var s = jsr_new(64, 32, false);
+    discard jsr_feed(s, d, 0, bytes_len(d));
+    jsr_end(s);
+    discard jsr_next(s);
+    var sum = 0.0;
+    var n = 0;
+    var ev = jsr_next(s);
+    while ev == 7 {
+        match jsr_float(s) {
+            Some(x) => {
+                sum = sum + x;
+                n = n + 1;
+            },
+            None => {
+                bad = bad + 1;
+            },
+        }
+        ev = jsr_next(s);
+    }
+    if n != 5 || sum != 110.0 || ev != 4 {
+        bad = bad + 1;
+    }
+    print("integer rows and float row, mismatches", bad);
+    bad
+}
+
+// ----- several top-level values -----
+
+fn multi_row(text: Str, want: Str): Int {
+    var bad = 0;
+    var k = 0;
+    while k < 3 {
+        let d = bytes_from_str(text);
+        let c = if k == 0 { 1 } else if k == 1 { 2 } else { 100 };
+        let got = rd(d, c, c, 64, 32, true);
+        if !same(got, bytes_from_str(want)) {
+            bad = bad + 1;
+            print("multi row", text, "chunk", c);
+        }
+        k = k + 1;
+    }
+    bad
+}
+
+fn run_multi_rows(): Int {
+    var bad = 0;
+    bad = bad + multi_row("1 2", "N1;V N2;V END");
+    bad = bad + multi_row("1 2 ", "N1;V N2;V END");
+    bad = bad + multi_row("[1][2]", "[ N1;] V [ N2;] V END");
+    bad = bad + multi_row("{}{}", "{ } V { } V END");
+    bad = bad + multi_row("12", "N12;V END");
+    bad = bad + multi_row("\"a\"\"b\"", "Sa;V Sb;V END");
+    bad = bad + multi_row("true false", "T V F V END");
+    bad = bad + multi_row("[1]2", "[ N1;] V N2;V END");
+    bad = bad + multi_row("\"a\"1", "Sa;V N1;V END");
+    bad = bad + multi_row("{\"a\":1}\n{\"a\":2}\n", "{ Ka;N1;} V { Ka;N2;} V END");
+    bad = bad + multi_row("", "END");
+    bad = bad + multi_row(" \n\t ", "END");
+    bad = bad + multi_row("truefalse", "T V ERR 1@4");
+    bad = bad + multi_row("1 x", "N1;V ERR 1@2");
+    bad = bad + multi_row("1x", "N1;V ERR 1@1");
+    bad = bad + multi_row("[1]x", "[ N1;] V ERR 1@3");
+    bad = bad + multi_row("1[2]", "N1;V ERR 1@1");
+    bad = bad + multi_row("1\"a\"", "N1;V ERR 1@1");
+    bad = bad + multi_row("nullnull", "Z V ERR 1@4");
+    bad = bad + multi_row("[1,2", "[ N1;N2;ERR 2@4");
+    bad = bad + multi_row("{\"a\":1}\n{\"a\"", "{ Ka;N1;} V { Ka;ERR 2@12");
+    bad = bad + multi_row("1 [", "N1;V [ ERR 2@3");
+    bad = bad + multi_row("-", "ERR 2@1");
+    bad = bad + multi_row("1 2 01", "N1;V N2;V ERR 3@5");
+    // a stream of one value in single mode is the same document; a second value there is code 8
+    bad = bad + single_row("1 2", "N1;ERR 8@2");
+    bad = bad + single_row("[1][2]", "[ N1;] ERR 8@3");
+    print("multi rows, mismatches", bad);
+    bad
+}
+
+fn single_row(text: Str, want: Str): Int {
+    let d = bytes_from_str(text);
+    var bad = 0;
+    if !same(rd(d, 1, 1, 64, 32, false), bytes_from_str(want)) {
+        bad = bad + 1;
+    }
+    if !same(rd(d, 100, 100, 64, 32, false), bytes_from_str(want)) {
+        bad = bad + 1;
+    }
+    bad
+}
+
+fn lcg(x: Int): Int {
+    (x * 1103515245 + 12345) % 2147483648
+}
+
+// Line i of the generated stream, from the LCG state x.
+fn gen_line(i: Int, x: Int, w: var Bytes) {
+    io_w_text(w, "{\"id\":");
+    io_w_int(w, i);
+    io_w_text(w, ",\"xs\":[");
+    io_w_int(w, x % 1000 - 500);
+    io_w_text(w, ",");
+    io_w_int(w, (x / 1000) % 1000 - 500);
+    io_w_text(w, ",");
+    io_w_int(w, (x / 1000000) % 1000 - 500);
+    io_w_text(w, "],\"name\":\"n");
+    io_w_int(w, x % 97);
+    if i % 7 == 0 {
+        io_w_text(w, "\\u00e9\\n");
+    }
+    io_w_text(w, "\",\"amt\":");
+    io_w_int(w, x % 1000);
+    io_w_text(w, ".");
+    io_w_int_zpad(w, (x / 7) % 100, 2);
+    io_w_text(w, "}");
+}
+
+// The per-line answers of the whole-document reader on one line: id + xs sum, amt, name length.
+fn line_ints(line: borrow Bytes): Int {
+    let id = match js_int_at(line, js_obj_get(line, 0, bytes_from_str("id"))) { Some(v) => v, None => 0 };
+    let xs = js_obj_get(line, 0, bytes_from_str("xs"));
+    var sum = id;
+    var k = 0;
+    while k < js_arr_len(line, xs) {
+        sum = sum + match js_int_at(line, js_arr_item(line, xs, k)) { Some(v) => v, None => 0 };
+        k = k + 1;
+    }
+    sum
+}
+
+fn line_amt(line: borrow Bytes): Float {
+    match js_float_at(line, js_obj_get(line, 0, bytes_from_str("amt"))) { Some(v) => v, None => 0.0 }
+}
+
+fn line_name_len(line: borrow Bytes): Int {
+    bytes_len(js_str_get(line, js_obj_get(line, 0, bytes_from_str("name"))))
+}
+
+struct Orc { chk: Int, names: Int, amt: Float }
+
+// Builds n lines into all and answers the whole-document reader's totals over the lines.
+fn build(n: Int, last_newline: Bool, all: var Bytes): Orc {
+    var x = 307;
+    var chk_a = 0;
+    var amt_a = 0.0;
+    var names_a = 0;
+    var i = 0;
+    while i < n {
+        x = lcg(x);
+        var w = io_w_new(96);
+        gen_line(i, x, w);
+        chk_a = (chk_a * 31 + line_ints(w)) % 1000000007;
+        amt_a = amt_a + line_amt(w);
+        names_a = names_a + line_name_len(w);
+        bytes_push_copy(all, w, 0, bytes_len(w));
+        if i + 1 < n || last_newline {
+            bytes_push_be(all, 1, 10);
+        }
+        i = i + 1;
+    }
+    Orc { chk: chk_a, names: names_a, amt: amt_a }
+}
+
+fn run_stream(all: borrow Bytes, o: Orc, n: Int, chunk: Int): Int {
+    // the stream side
+    var s = jsr_new(256, 128, true);
+    var pos = 0;
+    var values = 0;
+    var cur = 0;
+    var chk_b = 0;
+    var amt_b = 0.0;
+    var names_b = 0;
+    var in_amt = false;
+    var in_name = false;
+    var guard = 0;
+    var fin = false;
+    var bad = 0;
+    while !fin && guard < 10000000 {
+        guard = guard + 1;
+        let ev = jsr_next(s);
+        if ev == 0 {
+            if pos < bytes_len(all) {
+                var k = bytes_len(all) - pos;
+                if k > chunk {
+                    k = chunk;
+                }
+                pos = pos + jsr_feed(s, all, pos, k);
+            } else {
+                jsr_end(s);
+            }
+        } else if ev == 5 {
+            var t = bytes_with_cap(8);
+            discard jsr_str_into(s, t);
+            in_amt = t == bytes_from_str("amt");
+            in_name = t == bytes_from_str("name");
+        } else if ev == 6 {
+            if in_name {
+                var t = bytes_with_cap(8);
+                discard jsr_str_into(s, t);
+                names_b = names_b + bytes_len(t);
+            }
+        } else if ev == 7 {
+            if in_amt {
+                amt_b = amt_b + match jsr_float(s) { Some(v) => v, None => 0.0 };
+            } else {
+                cur = cur + match jsr_int(s) { Some(v) => v, None => 0 };
+            }
+        } else if ev == 12 {
+            values = values + 1;
+            chk_b = (chk_b * 31 + cur) % 1000000007;
+            cur = 0;
+        } else if ev == 11 {
+            fin = true;
+        } else if ev == -1 {
+            bad = bad + 1;
+            fin = true;
+        }
+    }
+    if values != n || o.chk != chk_b || o.amt != amt_b || o.names != names_b {
+        bad = bad + 1;
+    }
+    print("stream of", n, "lines, chunk", chunk, "VALUE_END events", values, "checksum equal", o.chk == chk_b, "float sum equal", o.amt == amt_b, "name bytes equal", o.names == names_b, "stream bytes", bytes_len(all));
+    bad
+}
+
+// 1000 lines, the last one without a newline, read in chunks of 4096 bytes.
+fn run_stream_1000(): Int {
+    var all = bytes_with_cap(70000);
+    let o = build(1000, false, all);
+    run_stream(all, o, 1000, 4096)
+}
+
+// Smaller streams read in chunks of 13 and 1 byte (and 7 bytes with a final newline).
+fn run_stream_small(): Int {
+    var all = bytes_with_cap(20000);
+    let o = build(250, false, all);
+    var bad = run_stream(all, o, 250, 13);
+    var all1 = bytes_with_cap(8000);
+    let o1 = build(100, false, all1);
+    bad = bad + run_stream(all1, o1, 100, 1);
+    var all2 = bytes_with_cap(8000);
+    let o2 = build(100, true, all2);
+    bad + run_stream(all2, o2, 100, 7)
+}
+
+test "string, key and number tokens equal the whole-document readers on the corpus" {
+    check run_tokens() == 0;
+}
+
+test "jsr_int and jsr_float: overflow, fraction and exponent rows" {
+    check run_int_rows() == 0;
+}
+
+test "several top-level values: one event list per row, errors with code and offset" {
+    check run_multi_rows() == 0;
+}
+
+test "1000 generated lines: 1000 VALUE_END events and the same sums as the whole-document reader" {
+    check run_stream_1000() == 0;
+}
+
+test "smaller generated streams read in chunks of 13, 1 and 7 bytes" {
+    check run_stream_small() == 0;
+}
+
+pub fn main() {
+    print("mismatch total", run_tokens() + run_int_rows() + run_multi_rows() + run_stream_1000() + run_stream_small());
+}

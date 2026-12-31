@@ -1,0 +1,429 @@
+// std/actor_mesh/rebalance.cm: HRW rendezvous hashing, fixed 3-voter vs elastic compute scaling,
+// CAMF_KIND_HANDOFF_PREP = 9 wire wrapper, and cooperative <=8-slot/100ms wave handoffs.
+import std.data;
+import camf;
+import lease_port;
+import directory;
+import host;
+import failover;
+
+static CAMF_KIND_HANDOFF_PREP: Int = 9;
+static REBALANCE_SLOTS: Int = 256;
+static REBALANCE_WAVE_MAX_SLOTS: Int = 8;
+static REBALANCE_WAVE_PERIOD_MS: Int = 100;
+static REBALANCE_HANDOFF_P99_MS: Int = 50;
+
+static _RK0: Int = -7046029254386353131;
+static _RK1: Int = -4417276706812531889;
+static _RK2: Int = 1609587929392839161;
+static _RF1: Int = -49064778989728563;
+static _RF2: Int = -4265267296055464877;
+
+struct HandoffPrepMsg { slot_id: Int, prev_epoch: Int, snap_offset: Int }
+struct VoterQuorumSet { v0: Int, v1: Int, v2: Int, quorum: Int }
+struct WavePlan { total_migrations: Int, wave_count: Int, max_wave_size: Int }
+unique type HandoffSnap { slot_id: Int, snap: Bytes }
+unique type WaveBatch {
+    slots_be8: Bytes,
+    snaps_vb: Bytes,
+    offset: Int,
+    wave_limit: Int,
+    wave_period_ms: Int,
+}
+
+fn _hrw_fmix(h0: Int): Int {
+    var h = h0 ^ u64_shr(h0, 33);
+    h = wrap_mul(h, _RF1);
+    h = h ^ u64_shr(h, 33);
+    h = wrap_mul(h, _RF2);
+    h ^ u64_shr(h, 33)
+}
+
+fn _hrw_score_pair(slot_id: Int, node_id: Int): Int {
+    var h = _RK2 ^ wrap_mul(16, _RK0);
+    h = wrap_mul(u64_rotl(h ^ wrap_mul(slot_id, _RK1), 31), _RK0);
+    h = wrap_mul(u64_rotl(h ^ wrap_mul(node_id, _RK1), 31), _RK0);
+    _hrw_fmix(h)
+}
+
+pub fn rebalance_voters_default(): VoterQuorumSet {
+    VoterQuorumSet { v0: 1001, v1: 1002, v2: 1003, quorum: 2 }
+}
+
+pub fn rebalance_pods_new(cap: Int): Bytes {
+    let n = if cap < 1 { 1 } else { cap };
+    bytes_with_cap(n * 16)
+}
+
+pub fn rebalance_pods_add(pods: var Bytes, count: var Int, node_id: Int, active: Int): Bool {
+    if bytes_len(pods) + 16 > bytes_cap(pods) { return false; }
+    bytes_push_be(pods, 8, node_id);
+    bytes_push_be(pods, 8, if active != 0 { 1 } else { 0 });
+    count = count + 1;
+    true
+}
+
+pub fn rebalance_pods_set_active(pods: var Bytes, count: Int, node_id: Int, active: Int): Bool {
+    var i = 0;
+    while i < count && (i + 1) * 16 <= bytes_len(pods) {
+        if widen(bytes_get_i64(pods, i * 16)) == node_id {
+            bytes_put_be(pods, i * 16 + 8, 8, if active != 0 { 1 } else { 0 });
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn mesh_hrw_owner(slot_id: Int, pods: borrow Bytes, count: Int): Int {
+    var best_nid = 0;
+    var best_score = 0;
+    var has_best = false;
+    var i = 0;
+    while i < count && (i + 1) * 16 <= bytes_len(pods) {
+        let nid = widen(bytes_get_i64(pods, i * 16));
+        let act = widen(bytes_get_i64(pods, i * 16 + 8));
+        if act != 0 {
+            let sc = _hrw_score_pair(slot_id, nid);
+            if !has_best || sc > best_score || (sc == best_score && nid < best_nid) {
+                best_nid = nid;
+                best_score = sc;
+                has_best = true;
+            }
+        }
+        i = i + 1;
+    }
+    best_nid
+}
+
+struct _HrwTop3 { n0: Int, s0: Int, n1: Int, s1: Int, n2: Int, s2: Int, found: Int }
+
+fn _hrw_insert_top3(t: _HrwTop3, nid: Int, sc: Int): _HrwTop3 {
+    let nf = if t.found < 3 { t.found + 1 } else { 3 };
+    if t.found < 1 || sc > t.s0 || (sc == t.s0 && nid < t.n0) {
+        return _HrwTop3 { n0: nid, s0: sc, n1: t.n0, s1: t.s0, n2: t.n1, s2: t.s1, found: nf };
+    }
+    if t.found < 2 || sc > t.s1 || (sc == t.s1 && nid < t.n1) {
+        return _HrwTop3 { n0: t.n0, s0: t.s0, n1: nid, s1: sc, n2: t.n1, s2: t.s1, found: nf };
+    }
+    if t.found < 3 || sc > t.s2 || (sc == t.s2 && nid < t.n2) {
+        return _HrwTop3 { n0: t.n0, s0: t.s0, n1: t.n1, s1: t.s1, n2: nid, s2: sc, found: nf };
+    }
+    t
+}
+
+pub fn mesh_hrw_ranked_owners(slot_id: Int, pods: borrow Bytes, count: Int, out_ranks: var Bytes): Int {
+    bytes_clear(out_ranks);
+    var top = _HrwTop3 { n0: 0, s0: 0, n1: 0, s1: 0, n2: 0, s2: 0, found: 0 };
+    var i = 0;
+    while i < count && (i + 1) * 16 <= bytes_len(pods) {
+        let nid = widen(bytes_get_i64(pods, i * 16));
+        let act = widen(bytes_get_i64(pods, i * 16 + 8));
+        if act != 0 {
+            top = _hrw_insert_top3(top, nid, _hrw_score_pair(slot_id, nid));
+        }
+        i = i + 1;
+    }
+    if top.found >= 1 && bytes_cap(out_ranks) >= 8 { bytes_push_be(out_ranks, 8, top.n0); }
+    if top.found >= 2 && bytes_cap(out_ranks) >= 16 { bytes_push_be(out_ranks, 8, top.n1); }
+    if top.found >= 3 && bytes_cap(out_ranks) >= 24 { bytes_push_be(out_ranks, 8, top.n2); }
+    top.found
+}
+
+// ---------- CAMF_KIND_HANDOFF_PREP = 9 wire wrapper (over CAMF_KIND_DELTA_PUSH = 8) ----------
+
+pub fn rebalance_handoff_wrap_wire(
+    out: var Bytes, slot_epoch: Int, corr_id: Int, msg: borrow HandoffPrepMsg
+): Result[MeshError, Int] {
+    if msg.slot_id < 0 || msg.slot_id >= REBALANCE_SLOTS { return Err(MeshError::BadFrame); }
+    var body = bytes_with_cap(19);
+    bytes_push_be(body, 1, CAMF_KIND_HANDOFF_PREP);
+    bytes_push_be(body, 2, msg.slot_id);
+    bytes_push_be(body, 8, msg.prev_epoch);
+    bytes_push_be(body, 8, msg.snap_offset);
+    let f = camf_frame_new(CAMF_KIND_DELTA_PUSH, slot_epoch, corr_id, bytes_new(0), lease_slot_key(msg.slot_id), body);
+    camf_encode(out, f)
+}
+
+pub fn rebalance_handoff_unwrap_wire(frame: borrow CamfFrame): Result[MeshError, HandoffPrepMsg] {
+    if frame.kind != CAMF_KIND_DELTA_PUSH || bytes_len(frame.body) != 19 {
+        return Err(MeshError::BadFrame);
+    }
+    if widen(bytes_get(frame.body, 0)) != CAMF_KIND_HANDOFF_PREP {
+        return Err(MeshError::BadFrame);
+    }
+    let sid = bytes_get_be(frame.body, 1, 2);
+    if sid < 0 || sid >= REBALANCE_SLOTS { return Err(MeshError::BadFrame); }
+    Ok(HandoffPrepMsg {
+        slot_id: sid,
+        prev_epoch: widen(bytes_get_i64(frame.body, 3)),
+        snap_offset: widen(bytes_get_i64(frame.body, 11)),
+    })
+}
+
+// ---------- Cooperative Wave Handoff Planner & Executor ----------
+
+pub fn rebalance_compute_migrations(
+    owners: borrow Bytes, pods: borrow Bytes, pod_count: Int, slots_n: Int, out_slots: var Bytes
+): Int {
+    bytes_clear(out_slots);
+    var s = 0;
+    var cnt = 0;
+    while s < slots_n && (s + 1) * 8 <= bytes_len(owners) {
+        let cur = widen(bytes_get_i64(owners, s * 8));
+        let want = mesh_hrw_owner(s, pods, pod_count);
+        if want != 0 && want != cur && bytes_len(out_slots) + 8 <= bytes_cap(out_slots) {
+            bytes_push_be(out_slots, 8, s);
+            cnt = cnt + 1;
+        }
+        s = s + 1;
+    }
+    cnt
+}
+
+pub fn rebalance_plan_waves(migrations: Int): WavePlan {
+    if migrations <= 0 {
+        return WavePlan { total_migrations: 0, wave_count: 0, max_wave_size: 0 };
+    }
+    let waves = (migrations + REBALANCE_WAVE_MAX_SLOTS - 1) / REBALANCE_WAVE_MAX_SLOTS;
+    let mx = if migrations < REBALANCE_WAVE_MAX_SLOTS { migrations } else { REBALANCE_WAVE_MAX_SLOTS };
+    WavePlan { total_migrations: migrations, wave_count: waves, max_wave_size: mx }
+}
+
+pub fn rebalance_handoff_slot(
+    lp: var LeasePort,
+    dir_old: var MeshDirectory,
+    dir_new: var MeshDirectory,
+    lg: var Bytes,
+    hsnap: borrow HandoffSnap,
+    idem_new: var ActorIdem
+): Result[MeshError, TakeoverResult] with Clock {
+    let sid = hsnap.slot_id;
+    let old_id = mesh_dir_self_id(dir_old);
+    let new_id = mesh_dir_self_id(dir_new);
+    let old_ep = match mesh_dir_get(dir_old, sid) {
+        Some(e) => if e.self_owned { e.epoch } else { return Err(MeshError::NotOwner(e.owner_id, e.epoch)); },
+        None => { return Err(MeshError::BadFrame); },
+    };
+    let prep = HandoffPrepMsg { slot_id: sid, prev_epoch: old_ep, snap_offset: failover_ledger_hw(lg, sid) };
+    var wire = bytes_with_cap(96);
+    discard rebalance_handoff_wrap_wire(wire, old_ep, sid + 1, prep)?;
+    let frame = camf_decode(wire, 0)?;
+    discard rebalance_handoff_unwrap_wire(frame)?;
+    discard mesh_dir_release_local(dir_old, sid, old_ep);
+    if lease_release(lp, lease_slot_key(sid), old_id, old_ep) is Err(_) {
+        return Err(MeshError::Fenced);
+    }
+    let g_new = match lease_acquire(lp, lease_slot_key(sid), new_id, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(g) => g,
+        Err(_) => { return Err(MeshError::Fenced); },
+    };
+    let tr = failover_takeover_slot(dir_new, lg, sid, g_new, hsnap.snap, idem_new)?;
+    var gwire = bytes_with_cap(32);
+    if camf_encode_gossip_entry(gwire, sid, new_id, g_new.epoch) is Ok(_) {
+        discard mesh_dir_on_gossip(dir_old, gwire);
+    }
+    Ok(tr)
+}
+
+pub fn rebalance_wave_out_new(cap_slots: Int): Bytes {
+    let n = if cap_slots < 1 { 1 } else { cap_slots };
+    var b = bytes_with_cap(24 + n * 8);
+    bytes_push_be(b, 8, 0);
+    bytes_push_be(b, 8, 0);
+    bytes_push_be(b, 8, 0);
+    b
+}
+
+pub fn rebalance_wave_migrated(b: borrow Bytes): Int {
+    if bytes_len(b) < 24 { 0 } else { widen(bytes_get_i64(b, 0)) }
+}
+
+pub fn rebalance_wave_count(b: borrow Bytes): Int {
+    if bytes_len(b) < 24 { 0 } else { widen(bytes_get_i64(b, 8)) }
+}
+
+pub fn rebalance_wave_max_ms(b: borrow Bytes): Int {
+    if bytes_len(b) < 24 { 0 } else { widen(bytes_get_i64(b, 16)) }
+}
+
+pub fn rebalance_wave_sample_ms(b: borrow Bytes, i: Int): Int {
+    let off = 24 + i * 8;
+    if off + 8 > bytes_len(b) { 0 } else { widen(bytes_get_i64(b, off)) }
+}
+
+pub fn rebalance_wave_sleep(ms: Int) with Suspend, Clock {
+    yield();
+    if ms <= 0 { return {}; }
+    let target = monotonic_ms() + ms;
+    while monotonic_ms() < target {}
+}
+
+fn _rebalance_record_ms(out_buf: var Bytes, ms_in: Int) {
+    let ms = if ms_in < 0 { 0 } else { ms_in };
+    let cur_m = widen(bytes_get_i64(out_buf, 0)) + 1;
+    let cur_mx = widen(bytes_get_i64(out_buf, 16));
+    bytes_put_be(out_buf, 0, 8, cur_m);
+    if ms > cur_mx { bytes_put_be(out_buf, 16, 8, ms); }
+    bytes_push_be(out_buf, 8, ms);
+}
+
+fn _rebalance_run_one_slot(
+    lp: var LeasePort,
+    dir_old: var MeshDirectory,
+    dir_new: var MeshDirectory,
+    lg: var Bytes,
+    hs: borrow HandoffSnap,
+    idem: var ActorIdem
+): Result[MeshError, Int] with Clock {
+    let t0 = monotonic_ms();
+    discard rebalance_handoff_slot(lp, dir_old, dir_new, lg, hs, idem)?;
+    let dt = monotonic_ms() - t0;
+    Ok(if dt < 0 { 0 } else { dt })
+}
+
+fn _rebalance_batch_snap(batch: borrow WaveBatch, k: Int): Bytes {
+    if bytes_len(batch.snaps_vb) >= 8 && k < vb_len(batch.snaps_vb) {
+        vb_get(batch.snaps_vb, k)
+    } else {
+        bytes_new(0)
+    }
+}
+
+fn _rebalance_run_wave_chunk(
+    lp: var LeasePort,
+    dir_old: var MeshDirectory,
+    dir_new: var MeshDirectory,
+    lg: var Bytes,
+    batch: borrow WaveBatch,
+    out_buf: var Bytes
+): Result[MeshError, Int] with Clock {
+    var idem = actor_idem_new(4096);
+    let total = bytes_len(batch.slots_be8) / 8;
+    let cap_w = if batch.wave_limit > 0 && batch.wave_limit < REBALANCE_WAVE_MAX_SLOTS {
+        batch.wave_limit
+    } else {
+        REBALANCE_WAVE_MAX_SLOTS
+    };
+    let end_w = if batch.offset + cap_w < total { batch.offset + cap_w } else { total };
+    var k = batch.offset;
+    while k < end_w {
+        let sid = widen(bytes_get_i64(batch.slots_be8, k * 8));
+        let hs = HandoffSnap { slot_id: sid, snap: _rebalance_batch_snap(batch, k) };
+        let ms = _rebalance_run_one_slot(lp, dir_old, dir_new, lg, hs, idem)?;
+        _rebalance_record_ms(out_buf, ms);
+        k = k + 1;
+    }
+    bytes_put_be(out_buf, 8, 8, widen(bytes_get_i64(out_buf, 8)) + 1);
+    Ok(end_w)
+}
+
+pub fn rebalance_handoff_wave(
+    lp: var LeasePort,
+    dir_old: var MeshDirectory,
+    dir_new: var MeshDirectory,
+    lg: var Bytes,
+    batch: borrow WaveBatch,
+    out_buf: var Bytes
+): Result[MeshError, Int] with Suspend, Clock {
+    let total = bytes_len(batch.slots_be8) / 8;
+    var pos = if batch.offset < 0 { 0 } else { batch.offset };
+    var w_done = 0;
+    while pos < total {
+        let w0 = monotonic_ms();
+        let wb = WaveBatch {
+            slots_be8: bd_sub(batch.slots_be8, 0, bytes_len(batch.slots_be8)),
+            snaps_vb: if bytes_len(batch.snaps_vb) > 0 { bd_sub(batch.snaps_vb, 0, bytes_len(batch.snaps_vb)) } else { bytes_new(0) },
+            offset: pos, wave_limit: batch.wave_limit, wave_period_ms: batch.wave_period_ms,
+        };
+        pos = _rebalance_run_wave_chunk(lp, dir_old, dir_new, lg, wb, out_buf)?;
+        w_done = w_done + 1;
+        if pos < total && batch.wave_period_ms > 0 {
+            let rem = batch.wave_period_ms - (monotonic_ms() - w0);
+            rebalance_wave_sleep(if rem > 0 { rem } else { 0 });
+        }
+    }
+    Ok(w_done)
+}
+
+test "HRW 0-alloc bit-identical CH64, top-3 ranks, CAMF_KIND_HANDOFF_PREP=9 wire wrap, and wave handoff" {
+    var buf16 = bytes_new(16);
+    bytes_put_be(buf16, 0, 8, 17);
+    bytes_put_be(buf16, 8, 8, 9001);
+    check _hrw_score_pair(17, 9001) == ch64(buf16, 0, 16);
+
+    var pods = rebalance_pods_new(10);
+    var pcnt = 0;
+    check rebalance_pods_add(pods, pcnt, 101, 1);
+    check rebalance_pods_add(pods, pcnt, 202, 1);
+    check rebalance_pods_add(pods, pcnt, 303, 1);
+    check pcnt == 3;
+
+    var ranks = bytes_with_cap(24);
+    let a0 = runtime_stat(1);
+    let w_own = mesh_hrw_owner(17, pods, pcnt);
+    let rcnt = mesh_hrw_ranked_owners(17, pods, pcnt, ranks);
+    let a1 = runtime_stat(1);
+    check a1 == a0;
+    check rcnt == 3 && widen(bytes_get_i64(ranks, 0)) == w_own;
+    let r1 = widen(bytes_get_i64(ranks, 8));
+    let r2 = widen(bytes_get_i64(ranks, 16));
+    check w_own != r1 && r1 != r2 && w_own != r2;
+
+    let voters = rebalance_voters_default();
+    check voters.quorum == 2;
+    let wp = rebalance_plan_waves(25);
+    check wp.wave_count == 4 && wp.max_wave_size == 8;
+
+    // Cooperative handoff with CAMF_KIND_HANDOFF_PREP = 9 + CMSNAP01 + lease_release + 0ms acquire
+    var lp = lease_port_new();
+    var d_old = mesh_dir_new(101);
+    var d_new = mesh_dir_new(202);
+    var lg = failover_ledger_new();
+    let g1 = match lease_acquire(lp, lease_slot_key(5), 101, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(x) => x, Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+    };
+    check mesh_dir_claim_local(d_old, 5, g1);
+    check failover_ledger_produce(lg, 5, g1.epoch, 1, 2, 77) is FenceOutcome::Ok(0);
+
+    var idem_old = actor_idem_new(4096);
+    var ik = bytes_new(16); bytes_put_be(ik, 8, 8, 9);
+    var rv = bytes_new(8); bytes_put_be(rv, 0, 8, 555);
+    check actor_idem_insert(idem_old, ik, rv);
+    var snap = bytes_with_cap(512);
+    let meta = ActorSnapMeta {
+        gen: 1, slot_id: 5, epoch: g1.epoch, input_chk: 0, cfg_digest: 0, rule_digest: 0,
+        idem_count: 1, actor_state_off: 0, actor_state_len: 0,
+    };
+    check actor_idem_snapshot_encode(snap, idem_old, meta, bytes_from_str("OK")) is Ok(_);
+
+    var idem_new = actor_idem_new(4096);
+    let hs = HandoffSnap { slot_id: 5, snap: snap };
+    match rebalance_handoff_slot(lp, d_old, d_new, lg, hs, idem_new) {
+        Ok(tr) => {
+            check tr.epoch == 2 && tr.replayed_events == 1 && tr.barrier_offset == 1;
+            check tr.replay_ms >= 0;
+        },
+        Err(_) => { check false; },
+    }
+    check mesh_dir_check_incoming(d_new, 5, 2, 0) == Ok(2);
+    check mesh_dir_check_incoming(d_old, 5, 2, 0) is Err(NotOwner(202, 2));
+
+    var wslots = bytes_with_cap(80);
+    var wsnaps = vb_new(512);
+    var s = 10;
+    while s < 20 {
+        let sg = match lease_acquire(lp, lease_slot_key(s), 101, LEASE_TTL_MS, LEASE_DELTA_MS) {
+            Ok(x) => x, Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+        };
+        check mesh_dir_claim_local(d_old, s, sg);
+        bytes_push_be(wslots, 8, s);
+        vb_push(wsnaps, bytes_new(0));
+        s = s + 1;
+    }
+    let wb = WaveBatch { slots_be8: wslots, snaps_vb: wsnaps, offset: 0, wave_limit: 8, wave_period_ms: REBALANCE_WAVE_PERIOD_MS };
+    var wout = rebalance_wave_out_new(10);
+    check rebalance_handoff_wave(lp, d_old, d_new, lg, wb, wout) == Ok(2);
+    check rebalance_wave_migrated(wout) == 10 && rebalance_wave_count(wout) == 2;
+    check bytes_len(wout) == 24 + 10 * 8;
+}

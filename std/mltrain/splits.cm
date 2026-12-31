@@ -1,0 +1,351 @@
+// std/mltrain/splits.cm: Opaque split firewall (TrainSplit, CalSplit, HoldoutSplit), overflow-safe PRNG,
+// and bit-exact IEEE-754 Float -> ASCII serializer verified against bytes_parse_float.
+import std.io;
+
+enum TrainError {
+    InvalidShape,
+    EmptySplit,
+    InvalidParam,
+    NonFinite,
+    Numerical,
+    Serialize,
+}
+
+impl Error for TrainError { code: "E_MLTRAIN", retryable: false, personal: false }
+
+unique type TrainSplit { rows: Vec[Int], n_rows: Int, seed: Int, tag: Int }
+unique type CalSplit { rows: Vec[Int], n_rows: Int, seed: Int, tag: Int }
+unique type HoldoutSplit { rows: Vec[Int], n_rows: Int, seed: Int, tag: Int }
+unique type SplitBundle { train: TrainSplit, cal: CalSplit, holdout: HoldoutSplit }
+
+// ---------- Overflow-safe 32-bit Xorshift PRNG ----------
+
+// core: id=std.splits.mlt_rng_seed cost=O1 alloc=no syscalls=0 hot=none tune=folds 64-bit seed into [1, 4294967295]
+pub fn mlt_rng_seed(seed: Int): Int {
+    let lo = seed & 2147483647;
+    let mid = (seed >> 31) & 2147483647;
+    let hi = (seed >> 62) & 3;
+    var s = (lo ^ mid ^ hi) & 4294967295;
+    if s <= 0 {
+        s = 2463534242;
+    }
+    s
+}
+
+// core: id=std.splits.mlt_rng_next cost=O1 alloc=no syscalls=0 hot=hot tune=32-bit xorshift with 45-bit max intermediate
+pub fn mlt_rng_next(state: Int): Int {
+    var x = state & 4294967295;
+    if x <= 0 {
+        x = 2463534242;
+    }
+    x = (x ^ ((x << 13) & 4294967295)) & 4294967295;
+    x = (x ^ (x >> 17)) & 4294967295;
+    x = (x ^ ((x << 5) & 4294967295)) & 4294967295;
+    if x <= 0 {
+        x = 2463534242;
+    }
+    x
+}
+
+// core: id=std.splits.mlt_rng_float01 cost=O1 alloc=no syscalls=0 hot=hot tune=uniform [0, 1) from 32-bit state
+pub fn mlt_rng_float01(state: Int): Float {
+    var x = state & 4294967295;
+    if x < 0 {
+        x = 0;
+    }
+    float(x) / 4294967296.0
+}
+
+// ---------- Split firewall & deterministic partition ----------
+
+fn _mlt_pct_count(n_rows: Int, pct: Int): Int {
+    (n_rows / 100) * pct + ((n_rows % 100) * pct) / 100
+}
+
+fn _mlt_slice_rows(perm: borrow Vec[Int], lo: Int, hi: Int): Vec[Int] {
+    var out: Vec[Int] = [];
+    var i = lo;
+    while i < hi {
+        vec_push(out, perm[i]);
+        i = i + 1;
+    }
+    out
+}
+
+// core: id=std.splits.split_partition cost=On alloc=yes syscalls=0 hot=none tune=deterministic Fisher-Yates split
+pub fn split_partition(n_rows: Int, train_pct: Int, cal_pct: Int, seed: Int): Result[TrainError, SplitBundle] {
+    if n_rows < 3 || n_rows > 1000000000 || train_pct < 1 || cal_pct < 1 || train_pct + cal_pct >= 100 {
+        return Err(TrainError::InvalidParam);
+    }
+    let n_train = _mlt_pct_count(n_rows, train_pct);
+    let n_cal = _mlt_pct_count(n_rows, cal_pct);
+    let n_hold = n_rows - n_train - n_cal;
+    if n_train < 1 || n_cal < 1 || n_hold < 1 {
+        return Err(TrainError::EmptySplit);
+    }
+    var perm: Vec[Int] = [];
+    var i = 0;
+    while i < n_rows {
+        vec_push(perm, i);
+        i = i + 1;
+    }
+    var st = mlt_rng_seed(seed);
+    i = n_rows - 1;
+    while i > 0 {
+        st = mlt_rng_next(st);
+        let j = st % (i + 1);
+        let tmp = perm[i];
+        perm[i] = perm[j];
+        perm[j] = tmp;
+        i = i - 1;
+    }
+    let tr_rows = _mlt_slice_rows(perm, 0, n_train);
+    let ca_rows = _mlt_slice_rows(perm, n_train, n_train + n_cal);
+    let ho_rows = _mlt_slice_rows(perm, n_train + n_cal, n_rows);
+    let tr = TrainSplit { rows: tr_rows, n_rows: n_rows, seed: seed, tag: 1 };
+    let ca = CalSplit { rows: ca_rows, n_rows: n_rows, seed: seed, tag: 2 };
+    let ho = HoldoutSplit { rows: ho_rows, n_rows: n_rows, seed: seed, tag: 3 };
+    Ok(SplitBundle { train: tr, cal: ca, holdout: ho })
+}
+
+// core: id=std.splits.split_train_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn split_train_len(s: borrow TrainSplit): Int {
+    vec_len(s.rows)
+}
+
+// core: id=std.splits.split_cal_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn split_cal_len(s: borrow CalSplit): Int {
+    vec_len(s.rows)
+}
+
+// core: id=std.splits.split_holdout_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn split_holdout_len(s: borrow HoldoutSplit): Int {
+    vec_len(s.rows)
+}
+
+// core: id=std.splits.split_train_row cost=O1 alloc=no syscalls=0 hot=hot tune=bounds-checked row lookup
+pub fn split_train_row(s: borrow TrainSplit, idx: Int): Int {
+    if idx < 0 || idx >= vec_len(s.rows) {
+        return -1;
+    }
+    s.rows[idx]
+}
+
+// core: id=std.splits.split_cal_row cost=O1 alloc=no syscalls=0 hot=hot tune=bounds-checked row lookup
+pub fn split_cal_row(s: borrow CalSplit, idx: Int): Int {
+    if idx < 0 || idx >= vec_len(s.rows) {
+        return -1;
+    }
+    s.rows[idx]
+}
+
+// core: id=std.splits.split_holdout_row cost=O1 alloc=no syscalls=0 hot=none tune=bounds-checked row lookup
+pub fn split_holdout_row(s: borrow HoldoutSplit, idx: Int): Int {
+    if idx < 0 || idx >= vec_len(s.rows) {
+        return -1;
+    }
+    s.rows[idx]
+}
+
+// ---------- Exact IEEE-754 Float -> ASCII serializer ----------
+
+fn _mlt_fmt_sci(buf: var Bytes, m: Int, e10: Int) {
+    bytes_clear(buf);
+    var dig = bytes_new(20);
+    let n = bytes_put_text_int(dig, 0, m);
+    bytes_push_be(buf, 1, widen(bytes_get(dig, 0)));
+    bytes_push_be(buf, 1, 46);
+    bytes_push_copy(buf, dig, 1, n - 1);
+    if e10 != 0 {
+        bytes_push_be(buf, 1, 101);
+        io_w_int(buf, e10);
+    }
+}
+
+fn _mlt_scale_down(ax: Float, st: var Vec[Int]): Float {
+    var s = ax;
+    var e10 = 16;
+    if s >= 1e217 {
+        s = s / 1e200;
+        e10 = e10 + 200;
+    }
+    if s >= 1e117 {
+        s = s / 1e100;
+        e10 = e10 + 100;
+    }
+    while s >= 1e39 {
+        s = s / 1e22;
+        e10 = e10 + 22;
+    }
+    while s >= 1e27 {
+        s = s / 1e10;
+        e10 = e10 + 10;
+    }
+    while s >= 1e17 {
+        s = s / 10.0;
+        e10 = e10 + 1;
+    }
+    st[0] = e10;
+    s
+}
+
+fn _mlt_scale_up(ax: Float, st: var Vec[Int]): Float {
+    var s = ax;
+    var e10 = 16;
+    if s < 1e-184 {
+        s = s * 1e200;
+        e10 = e10 - 200;
+    }
+    if s < 1e-84 {
+        s = s * 1e100;
+        e10 = e10 - 100;
+    }
+    while s < 1e-6 {
+        s = s * 1e22;
+        e10 = e10 - 22;
+    }
+    while s < 1e6 {
+        s = s * 1e10;
+        e10 = e10 - 10;
+    }
+    while s < 1e16 {
+        s = s * 10.0;
+        e10 = e10 - 1;
+    }
+    st[0] = e10;
+    s
+}
+
+fn _mlt_norm_mant(st: var Vec[Int]) {
+    while st[1] >= 100000000000000000 {
+        st[1] = st[1] / 10;
+        st[0] = st[0] + 1;
+    }
+    while st[1] < 10000000000000000 {
+        st[1] = st[1] * 10;
+        st[0] = st[0] - 1;
+    }
+}
+
+fn _mlt_step_delta(ax: Float, parsed: Option[Float], m: Int): Int {
+    match parsed {
+        None => -1,
+        Some(p) => {
+            if p - p != 0.0 {
+                return -1;
+            }
+            if p == ax {
+                return 0;
+            }
+            let diff = (ax - p) / ax;
+            let scaled = float(m) * diff;
+            if scaled - scaled != 0.0 || scaled > 500.0 { return 500; }
+            if scaled < -500.0 { return -500; }
+            var d = to_int(scaled);
+            if d == 0 {
+                if p < ax { return 1; }
+                return -1;
+            }
+            d
+        }
+    }
+}
+
+// core: id=std.splits.mlt_write_float cost=O1 alloc=bounded syscalls=0 hot=none tune=bytes_parse_float verified exact decimal output
+pub fn mlt_write_float(w: var Bytes, x: Float): Bool {
+    if x != x || x - x != 0.0 {
+        return false;
+    }
+    if x == 0.0 {
+        if 1.0 / x < 0.0 { io_w_text(w, "-0.0"); } else { io_w_text(w, "0.0"); }
+        return true;
+    }
+    if abs(x) < 4503599627370496.0 && x == float(to_int(x)) {
+        io_w_int(w, to_int(x));
+        io_w_text(w, ".0");
+        return true;
+    }
+    let ax = abs(x);
+    var st: Vec[Int] = [16, 0];
+    var s = ax;
+    if s >= 1e17 { s = _mlt_scale_down(ax, st); } else if s < 1e16 { s = _mlt_scale_up(ax, st); }
+    st[1] = to_int(floor(s + 0.5));
+    _mlt_norm_mant(st);
+    var buf = bytes_with_cap(32);
+    var iter = 0;
+    while iter < 64 {
+        _mlt_fmt_sci(buf, st[1], st[0]);
+        let d = _mlt_step_delta(ax, bytes_parse_float(buf, 0, bytes_len(buf)), st[1]);
+        if d == 0 { break; }
+        st[1] = st[1] + d;
+        _mlt_norm_mant(st);
+        iter = iter + 1;
+    }
+    if x < 0.0 { bytes_push_be(w, 1, 45); }
+    io_w_bytes(w, buf);
+    true
+}
+
+test "split partition deterministic and disjoint" {
+    let r1 = split_partition(10, 60, 20, 42);
+    check r1 is Ok(_);
+    match r1 {
+        Ok(b1) => {
+            let SplitBundle { train, cal, holdout } = b1;
+            check split_train_len(train) == 6;
+            check split_cal_len(cal) == 2;
+            check split_holdout_len(holdout) == 2;
+            check split_train_row(train, -1) == -1;
+            check split_train_row(train, 6) == -1;
+            check split_cal_row(cal, 2) == -1;
+            check split_holdout_row(holdout, 2) == -1;
+        }
+        Err(_) => { check false; }
+    }
+    check split_partition(2, 50, 25, 1) is Err(InvalidParam);
+    check split_partition(5, 90, 20, 1) is Err(InvalidParam);
+    check split_partition(10, 5, 50, 1) is Err(EmptySplit);
+    let s0 = mlt_rng_seed(0);
+    let smin = mlt_rng_seed(-9223372036854775807 - 1);
+    let smax = mlt_rng_seed(9223372036854775807);
+    check s0 > 0 && smin > 0 && smax > 0;
+    let n1 = mlt_rng_next(s0);
+    let u = mlt_rng_float01(n1);
+    check n1 > 0 && u >= 0.0 && u < 1.0;
+}
+
+test "mlt_write_float exact round-trip including extremes" {
+    let vals: Vec[Float] = [
+        0.0, -0.0, 1.0, -1.0, 0.1, 0.3, -123.45678901234567,
+        4503599627370495.0, 4503599627370496.0,
+        4.9406564584124654e-324, 2.225073858507201e-308, 2.2250738585072014e-308,
+        1.7976931348623157e308, -1.7976931348623157e308
+    ];
+    var i = 0;
+    while i < vec_len(vals) {
+        var b = bytes_new(0);
+        check mlt_write_float(b, vals[i]);
+        match bytes_parse_float(b, 0, bytes_len(b)) {
+            Some(p) => {
+                check p == vals[i];
+                if vals[i] == 0.0 { check (1.0 / p < 0.0) == (1.0 / vals[i] < 0.0); }
+            }
+            None => { check false; }
+        }
+        i = i + 1;
+    }
+    var b_nan = bytes_new(0);
+    check !mlt_write_float(b_nan, 0.0 / 0.0);
+    check !mlt_write_float(b_nan, 1.0 / 0.0);
+    check !mlt_write_float(b_nan, 0.0 - 1.0 / 0.0);
+    check bytes_len(b_nan) == 0;
+}
+
+fn _sp_bench_rng(n: Int): Int {
+    var st = mlt_rng_seed(42);
+    var i = 0;
+    while i < n { st = mlt_rng_next(st); i = i + 1; }
+    st
+}
+
+bench _sp_bench_rng { (100); (1000); }

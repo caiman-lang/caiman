@@ -1,0 +1,124 @@
+diff --git a/prototype/src/cgen.rs b/prototype/src/cgen.rs
+index a2fdd892..1dd46f7e 100644
+--- a/prototype/src/cgen.rs
++++ b/prototype/src/cgen.rs
+@@ -491,6 +491,15 @@ thread_local! {
+ }
+ 
+ /// Turns the `restrict` qualifier on `var` parameters off (`--no-restrict`) or back on. Per thread.
++thread_local! {
++    static STATIC_FNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Lane 142 measurement port of lane 030 `--facts=static`: internal linkage for generated functions (one-file output).
++pub fn set_static_fns(on: bool) {
++    STATIC_FNS.with(|c| c.set(on));
++}
++
+ pub fn set_no_restrict(off: bool) {
+     NO_RESTRICT.with(|c| c.set(off));
+ }
+@@ -5365,6 +5374,7 @@ impl<'a> Cg<'a> {
+     }
+ 
+     fn assemble(mut self) -> R<Parts> {
++        let sp = if STATIC_FNS.with(|c| c.get()) { "RT_FN " } else { "" };
+         let outs = std::mem::take(&mut self.outs);
+         let chan_flags = self.chan_local()?;
+         // `RT_CHLOC_<n>_` is a macro, not a text marker: a user string literal that contains the same characters is not touched.
+@@ -5408,11 +5418,11 @@ impl<'a> Cg<'a> {
+                     .join(", ")
+             };
+             if !o.sm {
+-                let proto = format!("{} {}({});\n", ret_c, cn, plist);
++                let proto = format!("{}{} {}({});\n", sp, ret_c, cn, plist);
+                 protos.push_str(&proto);
+                 fn_decls.insert(fi, FnDecl { sm: false, proto, frame: String::new(), new_proto: String::new(), step_proto: String::new() });
+                 let inl = if self.fns[fi].inl { "inline __attribute__((always_inline)) " } else { "" };
+-                let mut s = format!("{}{}{} {}({}) {{\n", ld, inl, ret_c, cn, plist);
++                let mut s = format!("{}{}{}{} {}({}) {{\n", ld, sp, inl, ret_c, cn, plist);
+                 for (c, n) in &decl_cs {
+                     s.push_str(&format!("    {} {} = {{0}};\n    (void){};\n", c, n, n));
+                 }
+@@ -5445,16 +5455,17 @@ impl<'a> Cg<'a> {
+                 }
+                 let frame = format!("typedef struct {i}_frame {{\n{f}}} {i}_frame;\n", i = cn, f = fields);
+                 frames.push_str(&frame);
+-                let new_proto = format!("{i}_frame* {i}_new({p});\n", i = cn, p = plist);
+-                let step_proto = format!("int {i}_step(rt_fhdr* hh);\nvoid {i}_drop(rt_fhdr* hh);\n", i = cn);
++                let new_proto = format!("{sp}{i}_frame* {i}_new({p});\n", sp = sp, i = cn, p = plist);
++                let step_proto = format!("{sp}int {i}_step(rt_fhdr* hh);\n{sp}void {i}_drop(rt_fhdr* hh);\n", sp = sp, i = cn);
+                 protos.push_str(&new_proto);
+                 protos.push_str(&step_proto);
+                 fn_decls.insert(fi, FnDecl { sm: true, proto: String::new(), frame, new_proto, step_proto });
+                 let mut newf = format!(
+-                    "{ld}{c}_frame* {c}_new({p}) {{\n    {c}_frame* f = ({c}_frame*)rt_frame_alloc(sizeof({c}_frame), {zo}, {zn});\n    f->h.fn = {i};\n    f->h.state = 0;\n    f->h.ret = &f->ret;\n    f->h.retsz = sizeof f->ret;\n",
++                    "{ld}{sp}{c}_frame* {c}_new({p}) {{\n    {c}_frame* f = ({c}_frame*)rt_frame_alloc(sizeof({c}_frame), {zo}, {zn});\n    f->h.fn = {i};\n    f->h.state = 0;\n    f->h.ret = &f->ret;\n    f->h.retsz = sizeof f->ret;\n",
+                     i = fi,
+                     c = cn,
+                     ld = ld,
++                    sp = sp,
+                     p = plist,
+                     zo = zo,
+                     zn = zn
+@@ -5464,8 +5475,9 @@ impl<'a> Cg<'a> {
+                 }
+                 newf.push_str("    return f;\n}\n");
+                 let mut step = format!(
+-                    "{ld}int {c}_step(rt_fhdr* hh) {{\n    {c}_frame* f = ({c}_frame*)hh;\n    switch (f->h.state) {{\n        case 0: break;\n",
++                    "{ld}{sp}int {c}_step(rt_fhdr* hh) {{\n    {c}_frame* f = ({c}_frame*)hh;\n    switch (f->h.state) {{\n        case 0: break;\n",
+                     c = cn,
++                    sp = sp,
+                     ld = ld
+                 );
+                 for k in &o.resumes {
+@@ -5474,7 +5486,7 @@ impl<'a> Cg<'a> {
+                 step.push_str("    }\n");
+                 step.push_str(&body);
+                 step.push_str("}\n");
+-                let mut drop = format!("void {c}_drop(rt_fhdr* hh) {{\n    {c}_frame* f = ({c}_frame*)hh;\n    (void)f;\n", c = cn);
++                let mut drop = format!("{sp}void {c}_drop(rt_fhdr* hh) {{\n    {c}_frame* f = ({c}_frame*)hh;\n    (void)f;\n", sp = sp, c = cn);
+                 for place in &o.drops {
+                     drop.push_str(&format!("    {}\n", release(place)));
+                 }
+@@ -5527,6 +5539,9 @@ impl<'a> Cg<'a> {
+         let mut helper_decls: BTreeMap<String, String> = BTreeMap::new();
+         while let Some((kind, name, t)) = self.helper_queue.pop() {
+             let (p, d) = self.gen_helper(kind, &name, &t)?;
++            // The glue of a recursive node type (`rc_drop_S_`, `rc_share_S_`) is forward-declared with external linkage next to its descriptor.
++            let sp = if p.contains(" rc_drop_S_") || p.contains(" rc_share_S_") { "" } else { sp };
++            let (p, d) = (format!("{}{}", sp, p), format!("{}{}", sp, d));
+             helper_protos.push_str(&p);
+             helper_defs.push_str(&d);
+             helper_decls.insert(name, p);
+diff --git a/prototype/src/main.rs b/prototype/src/main.rs
+index 2d07700b..e1ca8bbf 100644
+--- a/prototype/src/main.rs
++++ b/prototype/src/main.rs
+@@ -709,10 +709,11 @@ fn main() -> ExitCode {
+     let mut unchecked = Vec::new();
+     while args.len() >= 3
+         && matches!(args[1].as_str(), "--emit-c" | "--emit-c-split" | "--run-c")
+-        && matches!(args[2].as_str(), "--no-restrict" | "--no-line" | "--no-checks" | "--no-overflow-checks" | "--no-bounds-checks")
++        && matches!(args[2].as_str(), "--no-restrict" | "--no-line" | "--no-checks" | "--no-overflow-checks" | "--no-bounds-checks" | "--facts=static")
+     {
+         match args[2].as_str() {
+             "--no-restrict" => cgen::set_no_restrict(true),
++            "--facts=static" => cgen::set_static_fns(true),
+             "--no-line" => cgen::set_no_line(true),
+             "--no-overflow-checks" => {
+                 cgen::set_no_overflow_checks(true);
+diff --git a/runtime/rt_types.h b/runtime/rt_types.h
+index 3e66599c..8d4f3900 100644
+--- a/runtime/rt_types.h
++++ b/runtime/rt_types.h
+@@ -9,6 +9,9 @@
+ #include <string.h>
+ #include <setjmp.h>
+ 
++/* Lane 142 measurement port of lane 030 RT_FN: internal linkage for a generated function (--facts=static). */
++#define RT_FN static __attribute__((unused))
++
+ typedef unsigned char rt_unit;
+ typedef struct { const char* p; size_t n; } rt_str;
+ typedef struct { uint8_t* p; int64_t n; } rt_bytes;

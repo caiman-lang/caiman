@@ -1,0 +1,205 @@
+import std.onnx.onnx;
+import std.classified;
+
+fn expect(what: Str, ok: Bool) {
+    if ok { print("ok", what); } else { print("FAIL", what); }
+}
+
+fn approx(a: Float, b: Float): Bool {
+    abs(a - b) < 0.001
+}
+
+fn make_f32_input(a: Float, b: Float, c: Float, d: Float): Bytes with Foreign[Onnx] {
+    var buf = bytes_new(16);
+    discard onnx_f32_set(buf, 0, a);
+    discard onnx_f32_set(buf, 1, b);
+    discard onnx_f32_set(buf, 2, c);
+    discard onnx_f32_set(buf, 3, d);
+    buf
+}
+
+// Structural + arithmetic checksum validator for float32 outputs:
+// requires 4 float32s [v0, v1, v2, sum], v2 >= min_conf, and |v0 + v1 + v2 - sum| < 0.01.
+struct F32ChecksumValidator {
+    min_conf: Float,
+}
+
+impl CascadeValidator for F32ChecksumValidator {
+    fn accepts(borrow self, out: borrow Bytes): Bool {
+        if bytes_len(out) != 16 {
+            return false;
+        }
+        let v0 = onnx_f32_get(out, 0);
+        let v1 = onnx_f32_get(out, 1);
+        let v2 = onnx_f32_get(out, 2);
+        let v3 = onnx_f32_get(out, 3);
+        if v2 < self.min_conf {
+            return false;
+        }
+        abs((v0 + v1 + v2) - v3) < 0.01
+    }
+}
+
+// Structural prefix validator for OCR byte outputs: requires prefix "OK:".
+struct OcrOkPrefixValidator {
+    min_len: Int,
+}
+
+impl CascadeValidator for OcrOkPrefixValidator {
+    fn accepts(borrow self, out: borrow Bytes): Bool {
+        if bytes_len(out) < self.min_len {
+            return false;
+        }
+        bytes_eq(out, 0, bytes_from_str("OK:"), 0, 3)
+    }
+}
+
+pub fn main() with Foreign[Onnx], Suspend {
+    let f32_v = F32ChecksumValidator { min_conf: 0.5 };
+    let ocr_v = OcrOkPrefixValidator { min_len: 4 };
+
+    match onnx_session_open("f32_primary.onnx") {
+        Ok(p_f32) => {
+            match onnx_session_open("f32_fallback.onnx") {
+                Ok(fb_f32) => {
+                    // Case 1: primary accepted ([2, 3, 4, 0] -> [4.0, 4.0, 2.0, 10.0])
+                    let in_ok = make_f32_input(2.0, 3.0, 4.0, 0.0);
+                    match onnx_run_cascade(p_f32, fb_f32, in_ok, 1, 4, f32_v) {
+                        Ok(out) => {
+                            expect("cascade f32 primary accepted",
+                                approx(onnx_f32_get(out, 0), 4.0) &&
+                                approx(onnx_f32_get(out, 1), 4.0) &&
+                                approx(onnx_f32_get(out, 2), 2.0) &&
+                                approx(onnx_f32_get(out, 3), 10.0));
+                        },
+                        Err(_) => print("FAIL f32 primary"),
+                    }
+
+                    // Case 2: primary abstains (x0 = -1.0 -> c=0.0 < min_conf 0.5) -> fallback ([9.0, 23.0, 0.99, 32.99])
+                    let in_fb = make_f32_input(-1.0, 3.0, 4.0, 0.0);
+                    match onnx_run_cascade(p_f32, fb_f32, in_fb, 1, 4, f32_v) {
+                        Ok(out) => {
+                            expect("cascade f32 fallback invoked",
+                                approx(onnx_f32_get(out, 0), 9.0) &&
+                                approx(onnx_f32_get(out, 1), 23.0) &&
+                                approx(onnx_f32_get(out, 2), 0.99));
+                        },
+                        Err(_) => print("FAIL f32 fallback"),
+                    }
+
+                    // Direct zero-alloc into buffer
+                    var into_buf = bytes_new(16);
+                    match onnx_run_f32_into(p_f32, in_ok, 1, 4, into_buf) {
+                        Ok(n) => expect("run_f32_into wrote 16 bytes", n == 16 && approx(onnx_f32_get(into_buf, 0), 4.0)),
+                        Err(_) => print("FAIL run_f32_into"),
+                    }
+
+                    // Both primary and fallback abstain -> RunFailed
+                    let strict_v = F32ChecksumValidator { min_conf: 5.0 };
+                    let both_abstain = onnx_run_cascade(p_f32, fb_f32, in_ok, 1, 4, strict_v);
+                    expect("both abstain f32 cascade is RunFailed", both_abstain is Err(OnnxError::RunFailed));
+                    expect("both abstain sets last_error", len(onnx_last_error(fb_f32)) > 0);
+
+                    // Exercise onnx_ocr_run_f32 (encodes ASCII byte values as float32s: "OK" -> [79.0, 75.0, 0.0, 0.0])
+                    let ocr_f32_in = make_f32_input(39.5, 74.0, 0.0, 0.0);
+                    match onnx_ocr_run_f32(p_f32, ocr_f32_in, 1, 4) {
+                        Ok(raw_f32_ocr) => {
+                            let ch_tmp: Channel[RevealEntry] = channel(1, Block);
+                            match onnx_redact_pii(raw_f32_ocr, ch_tmp.clone(), 1, 2, 3) {
+                                Ok(red_f32) => expect("ocr_run_f32 decoded OK", onnx_redacted_text(red_f32) == "OK"),
+                                Err(_) => print("FAIL redact ocr_run_f32"),
+                            }
+                            discard recv(ch_tmp);
+                        },
+                        Err(_) => print("FAIL ocr_run_f32"),
+                    }
+
+                    discard fb_f32.close();
+                },
+                Err(_) => print("FAIL open f32_fallback"),
+            }
+            discard p_f32.close();
+        },
+        Err(_) => print("FAIL open f32_primary"),
+    }
+
+    // OCR cascade + Classified[Str] + audited PII redaction -> opaque RedactedOcrText
+    let audit_block: Channel[RevealEntry] = channel(4, Block);
+    let audit_fail: Channel[RevealEntry] = channel(1, Fail);
+    discard send(audit_fail, RevealEntry { principal: 1, kind: 1, object: 1, reason: 1 });
+
+    match onnx_session_open("u8_ocr_primary.onnx") {
+        Ok(p_ocr) => {
+            match onnx_session_open("u8_ocr_fallback.onnx") {
+                Ok(fb_ocr) => {
+                    var in_primary = bytes_new(8);
+                    bytes_set(in_primary, 0, 2);
+                    match onnx_ocr_run_cascade_u8(p_ocr, fb_ocr, in_primary, 1, 8, ocr_v) {
+                        Ok(raw) => {
+                            // Full Fail channel must refuse without releasing anything.
+                            let refused = onnx_redact_pii(raw, audit_fail.clone(), 101, 501, 9);
+                            expect("full Fail audit channel refuses", refused is Err(OnnxError::AuditRefused));
+
+                            // Block channel succeeds and emits RevealEntry + RedactedOcrText.
+                            match onnx_redact_pii(raw, audit_block.clone(), 101, 501, 9) {
+                                Ok(red) => {
+                                    print("ocr primary redacted", onnx_redacted_count(red), onnx_redacted_text(red));
+                                },
+                                Err(_) => print("FAIL redact primary"),
+                            }
+                        },
+                        Err(_) => print("FAIL ocr primary"),
+                    }
+
+                    var in_abstain = bytes_new(8);
+                    bytes_set(in_abstain, 0, 1);
+                    match onnx_ocr_run_cascade_u8(p_ocr, fb_ocr, in_abstain, 1, 8, ocr_v) {
+                        Ok(raw_fb) => {
+                            match onnx_redact_pii(raw_fb, audit_block.clone(), 102, 502, 10) {
+                                Ok(red_fb) => {
+                                    print("ocr fallback redacted", onnx_redacted_count(red_fb), onnx_redacted_text(red_fb));
+                                },
+                                Err(_) => print("FAIL redact fallback"),
+                            }
+                        },
+                        Err(_) => print("FAIL ocr fallback"),
+                    }
+
+                    // Both primary and fallback OCR abstain -> RunFailed
+                    var in_both = bytes_new(8);
+                    bytes_set(in_both, 0, 3);
+                    let ocr_both = onnx_ocr_run_cascade_u8(p_ocr, fb_ocr, in_both, 1, 8, ocr_v);
+                    expect("both abstain ocr cascade is RunFailed", ocr_both is Err(OnnxError::RunFailed));
+
+                    // Exercise onnx_run_u8_into
+                    var u8_into = bytes_new(64);
+                    match onnx_run_u8_into(p_ocr, in_primary, 1, 8, u8_into) {
+                        Ok(n) => expect("run_u8_into wrote bytes", n > 0 && n <= 64),
+                        Err(_) => print("FAIL run_u8_into"),
+                    }
+
+                    discard fb_ocr.close();
+                },
+                Err(_) => print("FAIL open u8_ocr_fallback"),
+            }
+            discard p_ocr.close();
+        },
+        Err(_) => print("FAIL open u8_ocr_primary"),
+    }
+
+    let e1 = recv(audit_block);
+    let e2 = recv(audit_block);
+    expect("audit entries recorded", e1.principal == 101 && e1.object == 501 && e2.principal == 102 && e2.object == 502);
+
+    match onnx_session_open("bad_utf8_ocr.onnx") {
+        Ok(bad_u) => {
+            let dummy = bytes_new(8);
+            let r = onnx_ocr_run_u8(bad_u, dummy, 1, 8);
+            expect("bad utf8 OCR output is RunFailed", r is Err(OnnxError::RunFailed));
+            discard bad_u.close();
+        },
+        Err(_) => print("FAIL open bad_utf8_ocr"),
+    }
+
+    print("live end", onnx_live());
+}

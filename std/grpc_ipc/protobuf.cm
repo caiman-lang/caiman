@@ -1,0 +1,503 @@
+// std/grpc_ipc/protobuf.cm: Pure-Caiman zero-copy proto3 wire codec with lexical arena helpers.
+import std.data;
+
+static PROTO_WIRE_VARINT: Int = 0;
+static PROTO_WIRE_I64: Int = 1;
+static PROTO_WIRE_LEN: Int = 2;
+static PROTO_WIRE_SGROUP: Int = 3;
+static PROTO_WIRE_EGROUP: Int = 4;
+static PROTO_WIRE_I32: Int = 5;
+static PROTO_MAX_DEPTH: Int = 64;
+static _U32_MAX: Int = 4294967295;
+static _U32_MOD: Int = 4294967296;
+
+enum ProtoError {
+    Truncated,
+    OverlongVarint,
+    Overflow,
+    InvalidTag,
+    InvalidWireType,
+    NestingLimit,
+    LengthMismatch,
+    InvalidUtf8,
+    BufferTooSmall,
+}
+
+impl Error for ProtoError { code: "E_PROTO", retryable: false, personal: false }
+
+struct ProtoU64 { hi: Int, lo: Int }
+struct ProtoVarintRes { hi: Int, lo: Int, next_pos: Int }
+struct ProtoIntRes { val: Int, next_pos: Int }
+struct ProtoTag { field_num: Int, wire_type: Int, next_pos: Int }
+struct ProtoSpan { off: Int, len: Int, next_pos: Int }
+struct ProtoFixed64Res { hi: Int, lo: Int, next_pos: Int }
+
+fn _u32_ok(v: Int): Bool {
+    v >= 0 && v <= _U32_MAX
+}
+
+/// Encodes an unsigned 64-bit integer split as (hi, lo) 32-bit halves as proto3 varint.
+pub fn proto_encode_varint64(out: var Bytes, hi: Int, lo: Int): Bool {
+    if !_u32_ok(hi) || !_u32_ok(lo) { return false; }
+    var h = hi;
+    var l = lo;
+    while h > 0 || l >= 128 {
+        bytes_push_be(out, 1, (l & 127) | 128);
+        l = ((l >> 7) | ((h & 127) << 25)) & _U32_MAX;
+        h = h >> 7;
+    }
+    bytes_push_be(out, 1, l & 127);
+    true
+}
+
+fn _vr64_step_hi(i: Int, d: Int, hi: Int): Result[ProtoError, Int] {
+    if i == 9 && d > 1 { return Err(ProtoError::Overflow); }
+    let shift = i * 7 - 32;
+    Ok(hi | ((d << shift) & _U32_MAX))
+}
+
+/// Decodes a proto3 varint (up to 10 bytes) into split (hi, lo), rejecting truncated and overlong inputs.
+pub fn proto_decode_varint64(buf: borrow Bytes, pos: Int): Result[ProtoError, ProtoVarintRes] {
+    let n = bytes_len(buf);
+    if pos < 0 || pos >= n { return Err(ProtoError::Truncated); }
+    var hi = 0;
+    var lo = 0;
+    var i = 0;
+    while i < 10 {
+        if pos + i >= n { return Err(ProtoError::Truncated); }
+        let b = widen(bytes_get(buf, pos + i));
+        let d = b & 127;
+        if i == 9 && (b & 128) != 0 { return Err(ProtoError::OverlongVarint); }
+        if i < 4 {
+            lo = lo | (d << (i * 7));
+        } else if i == 4 {
+            lo = lo | ((d & 15) << 28);
+            hi = hi | (d >> 4);
+        } else {
+            hi = _vr64_step_hi(i, d, hi)?;
+        }
+        if (b & 128) == 0 {
+            return Ok(ProtoVarintRes { hi: hi, lo: lo, next_pos: pos + i + 1 });
+        }
+        i = i + 1;
+    }
+    Err(ProtoError::OverlongVarint)
+}
+
+/// Splits a signed 64-bit Int into unsigned 32-bit (hi, lo) halves.
+pub fn proto_i64_to_u64(v: Int): ProtoU64 {
+    ProtoU64 { hi: (v >> 32) & _U32_MAX, lo: v & _U32_MAX }
+}
+
+/// Combines unsigned 32-bit (hi, lo) halves into a signed 64-bit Int.
+pub fn proto_u64_to_i64(hi: Int, lo: Int): Int {
+    if hi >= 2147483648 {
+        (hi - _U32_MOD) * _U32_MOD + lo
+    } else {
+        hi * _U32_MOD + lo
+    }
+}
+
+/// Encodes a signed 64-bit Int as a proto3 varint (two's complement for negative values).
+pub fn proto_encode_varint_i64(out: var Bytes, v: Int): Bool {
+    let u = proto_i64_to_u64(v);
+    proto_encode_varint64(out, u.hi, u.lo)
+}
+
+/// Decodes a proto3 varint into a signed 64-bit Int.
+pub fn proto_decode_varint_i64(buf: borrow Bytes, pos: Int): Result[ProtoError, ProtoIntRes] {
+    let r = proto_decode_varint64(buf, pos)?;
+    Ok(ProtoIntRes { val: proto_u64_to_i64(r.hi, r.lo), next_pos: r.next_pos })
+}
+
+/// ZigZag-encodes a signed 32-bit integer into [0, 2^32 - 1].
+pub fn proto_zigzag32(n: Int): Result[ProtoError, Int] {
+    if n < -2147483648 || n > 2147483647 { return Err(ProtoError::Overflow); }
+    if n >= 0 { Ok(n * 2) } else { Ok((0 - n) * 2 - 1) }
+}
+
+/// ZigZag-decodes an unsigned 32-bit integer back to signed 32-bit range.
+pub fn proto_unzigzag32(z: Int): Result[ProtoError, Int] {
+    if !_u32_ok(z) { return Err(ProtoError::Overflow); }
+    if (z & 1) == 0 { Ok(z / 2) } else { Ok(0 - (z + 1) / 2) }
+}
+
+/// ZigZag-encodes a signed 64-bit Int into split unsigned (hi, lo).
+pub fn proto_zigzag64(n: Int): ProtoU64 {
+    let u = proto_i64_to_u64(n);
+    let mask = if n < 0 { _U32_MAX } else { 0 };
+    let sh_lo = (u.lo << 1) & _U32_MAX;
+    let sh_hi = ((u.hi << 1) | (u.lo >> 31)) & _U32_MAX;
+    ProtoU64 { hi: sh_hi ^ mask, lo: sh_lo ^ mask }
+}
+
+/// ZigZag-decodes split unsigned (hi, lo) back to a signed 64-bit Int.
+pub fn proto_unzigzag64(hi: Int, lo: Int): Int {
+    let mask = if (lo & 1) != 0 { _U32_MAX } else { 0 };
+    let r_lo = ((lo >> 1) | ((hi & 1) << 31)) & _U32_MAX;
+    let r_hi = (hi >> 1) & _U32_MAX;
+    proto_u64_to_i64(r_hi ^ mask, r_lo ^ mask)
+}
+
+fn _push_le4(out: var Bytes, v: Int) {
+    bytes_push_be(out, 1, v & 255);
+    bytes_push_be(out, 1, (v >> 8) & 255);
+    bytes_push_be(out, 1, (v >> 16) & 255);
+    bytes_push_be(out, 1, (v >> 24) & 255);
+}
+
+fn _get_le4(buf: borrow Bytes, pos: Int): Int {
+    let b0 = widen(bytes_get(buf, pos));
+    let b1 = widen(bytes_get(buf, pos + 1));
+    let b2 = widen(bytes_get(buf, pos + 2));
+    let b3 = widen(bytes_get(buf, pos + 3));
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Appends a 4-byte little-endian fixed32 value.
+pub fn proto_encode_fixed32(out: var Bytes, v: Int): Bool {
+    if !_u32_ok(v) { return false; }
+    _push_le4(out, v);
+    true
+}
+
+/// Decodes a 4-byte little-endian fixed32 value at pos.
+pub fn proto_decode_fixed32(buf: borrow Bytes, pos: Int): Result[ProtoError, ProtoIntRes] {
+    if pos < 0 || pos + 4 > bytes_len(buf) { return Err(ProtoError::Truncated); }
+    Ok(ProtoIntRes { val: _get_le4(buf, pos), next_pos: pos + 4 })
+}
+
+/// Appends an 8-byte little-endian fixed64 value from split (hi, lo).
+pub fn proto_encode_fixed64(out: var Bytes, hi: Int, lo: Int): Bool {
+    if !_u32_ok(hi) || !_u32_ok(lo) { return false; }
+    _push_le4(out, lo);
+    _push_le4(out, hi);
+    true
+}
+
+/// Decodes an 8-byte little-endian fixed64 value at pos into split (hi, lo).
+pub fn proto_decode_fixed64(buf: borrow Bytes, pos: Int): Result[ProtoError, ProtoFixed64Res] {
+    if pos < 0 || pos + 8 > bytes_len(buf) { return Err(ProtoError::Truncated); }
+    let lo = _get_le4(buf, pos);
+    let hi = _get_le4(buf, pos + 4);
+    Ok(ProtoFixed64Res { hi: hi, lo: lo, next_pos: pos + 8 })
+}
+
+/// Encodes a proto3 field tag (field_num in 1..536870911, wire_type in 0..5).
+pub fn proto_encode_tag(out: var Bytes, field_num: Int, wire_type: Int): Bool {
+    if field_num < 1 || field_num > 536870911 || wire_type < 0 || wire_type > 5 { return false; }
+    proto_encode_varint64(out, 0, (field_num << 3) | wire_type)
+}
+
+/// Decodes a proto3 field tag, rejecting field_num <= 0 or invalid wire types 6 and 7.
+pub fn proto_decode_tag(buf: borrow Bytes, pos: Int): Result[ProtoError, ProtoTag] {
+    let vr = proto_decode_varint64(buf, pos)?;
+    if vr.hi != 0 || vr.lo > _U32_MAX { return Err(ProtoError::InvalidTag); }
+    let wt = vr.lo & 7;
+    let fn_num = vr.lo >> 3;
+    if fn_num < 1 { return Err(ProtoError::InvalidTag); }
+    if wt > 5 { return Err(ProtoError::InvalidWireType); }
+    Ok(ProtoTag { field_num: fn_num, wire_type: wt, next_pos: vr.next_pos })
+}
+
+/// Appends a length-delimited Bytes field with tag (field_num, LEN).
+pub fn proto_encode_bytes(out: var Bytes, field_num: Int, data: borrow Bytes): Bool {
+    if !proto_encode_tag(out, field_num, PROTO_WIRE_LEN) { return false; }
+    let n = bytes_len(data);
+    if !proto_encode_varint64(out, 0, n) { return false; }
+    bytes_push_copy(out, data, 0, n);
+    true
+}
+
+/// Appends a length-delimited UTF-8 Str field with tag (field_num, LEN).
+pub fn proto_encode_str(out: var Bytes, field_num: Int, s: Str): Bool {
+    let b = bytes_from_str(s);
+    proto_encode_bytes(out, field_num, b)
+}
+
+/// Decodes a length-delimited span without copying payload bytes.
+pub fn proto_decode_len_span(buf: borrow Bytes, pos: Int): Result[ProtoError, ProtoSpan] {
+    let vr = proto_decode_varint64(buf, pos)?;
+    if vr.hi != 0 || vr.lo > 2147483647 { return Err(ProtoError::LengthMismatch); }
+    let end = vr.next_pos + vr.lo;
+    if end > bytes_len(buf) { return Err(ProtoError::Truncated); }
+    Ok(ProtoSpan { off: vr.next_pos, len: vr.lo, next_pos: end })
+}
+
+/// Zero-copy slice view of [off, off + len) inside buf (empty slice when out of bounds).
+pub fn proto_span_slice(buf: borrow Bytes, off: Int, len: Int): borrow[buf] Slice {
+    if off < 0 || len < 0 || off + len > bytes_len(buf) {
+        return slice(buf, 0, 0);
+    }
+    slice(buf, off, len)
+}
+
+/// Decodes and validates a UTF-8 Str from [off, off + len) inside buf.
+pub fn proto_decode_str(buf: borrow Bytes, off: Int, len: Int): Result[ProtoError, Str] {
+    if off < 0 || len < 0 || off + len > bytes_len(buf) { return Err(ProtoError::Truncated); }
+    let sub = bd_sub(buf, off, len);
+    match str_from_bytes(sub) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(ProtoError::InvalidUtf8),
+    }
+}
+
+/// Encodes a vi_ Int vector as a packed repeated varint field.
+pub fn proto_encode_packed_varints(out: var Bytes, field_num: Int, vals: borrow Bytes): Bool {
+    let cnt = vi_len(vals);
+    var body = bytes_with_cap(cnt * 2 + 8);
+    var i = 0;
+    while i < cnt {
+        if !proto_encode_varint_i64(body, vi_get(vals, i)) { return false; }
+        i = i + 1;
+    }
+    proto_encode_bytes(out, field_num, body)
+}
+
+/// Decodes packed varints from [off, off + len) into vi_ Int vector out_vi, returning element count.
+pub fn proto_decode_packed_varints(buf: borrow Bytes, off: Int, len: Int, out_vi: var Bytes): Result[ProtoError, Int] {
+    if off < 0 || len < 0 || off + len > bytes_len(buf) { return Err(ProtoError::Truncated); }
+    vi_clear(out_vi);
+    var p = off;
+    let end = off + len;
+    var count = 0;
+    while p < end {
+        let vr = proto_decode_varint_i64(buf, p)?;
+        if vr.next_pos > end { return Err(ProtoError::LengthMismatch); }
+        if !vi_push(out_vi, vr.val) { return Err(ProtoError::BufferTooSmall); }
+        p = vr.next_pos;
+        count = count + 1;
+    }
+    Ok(count)
+}
+
+/// Returns the 0-based index of field_num in candidates (a vi_ vector), or -1 if absent.
+pub fn proto_oneof_match_field(field_num: Int, candidates: borrow Bytes): Int {
+    match vi_index_of(candidates, field_num) {
+        Some(idx) => idx,
+        None => -1,
+    }
+}
+
+/// Applies proto3 last-one-wins semantics for a oneof branch index (returns idx when valid, else prev).
+pub fn proto_oneof_select_last(prev_idx: Int, idx: Int): Int {
+    if idx >= 0 { idx } else { prev_idx }
+}
+
+fn _skip_group(buf: borrow Bytes, pos: Int, depth: Int): Result[ProtoError, Int] {
+    if depth >= PROTO_MAX_DEPTH { return Err(ProtoError::NestingLimit); }
+    var p = pos;
+    let n = bytes_len(buf);
+    while p < n {
+        let tag = proto_decode_tag(buf, p)?;
+        if tag.wire_type == PROTO_WIRE_EGROUP { return Ok(tag.next_pos); }
+        p = proto_skip_field(buf, tag.next_pos, tag.wire_type, depth + 1)?;
+    }
+    Err(ProtoError::Truncated)
+}
+
+/// Skips one encoded field at pos given wire_type, enforcing nesting depth <= 64.
+pub fn proto_skip_field(buf: borrow Bytes, pos: Int, wire_type: Int, depth: Int): Result[ProtoError, Int] {
+    if depth > PROTO_MAX_DEPTH { return Err(ProtoError::NestingLimit); }
+    if wire_type == PROTO_WIRE_VARINT {
+        let vr = proto_decode_varint64(buf, pos)?;
+        return Ok(vr.next_pos);
+    }
+    if wire_type == PROTO_WIRE_I64 {
+        return if pos + 8 > bytes_len(buf) { Err(ProtoError::Truncated) } else { Ok(pos + 8) };
+    }
+    if wire_type == PROTO_WIRE_LEN {
+        let sp = proto_decode_len_span(buf, pos)?;
+        return Ok(sp.next_pos);
+    }
+    if wire_type == PROTO_WIRE_I32 {
+        return if pos + 4 > bytes_len(buf) { Err(ProtoError::Truncated) } else { Ok(pos + 4) };
+    }
+    if wire_type == PROTO_WIRE_SGROUP {
+        let r = _skip_group(buf, pos, depth)?;
+        return Ok(r);
+    }
+    Err(ProtoError::InvalidWireType)
+}
+
+/// Enters a nested submessage length-delimited span, rejecting nesting depth >= 64.
+pub fn proto_enter_submessage(buf: borrow Bytes, pos: Int, depth: Int): Result[ProtoError, ProtoSpan] {
+    if depth >= PROTO_MAX_DEPTH { return Err(ProtoError::NestingLimit); }
+    proto_decode_len_span(buf, pos)
+}
+
+/// Validates a nested proto3 message chain where LEN fields descend, rejecting depth > 64.
+pub fn proto_validate_nested_chain(buf: borrow Bytes, off: Int, len: Int, depth: Int): Result[ProtoError, Int] {
+    if depth > PROTO_MAX_DEPTH { return Err(ProtoError::NestingLimit); }
+    if off < 0 || len < 0 || off + len > bytes_len(buf) { return Err(ProtoError::Truncated); }
+    var p = off;
+    let end = off + len;
+    while p < end {
+        let tag = proto_decode_tag(buf, p)?;
+        if tag.wire_type == PROTO_WIRE_LEN {
+            let sp = proto_decode_len_span(buf, tag.next_pos)?;
+            if sp.next_pos > end { return Err(ProtoError::LengthMismatch); }
+            discard proto_validate_nested_chain(buf, sp.off, sp.len, depth + 1)?;
+            p = sp.next_pos;
+        } else {
+            p = proto_skip_field(buf, tag.next_pos, tag.wire_type, depth)?;
+            if p > end { return Err(ProtoError::LengthMismatch); }
+        }
+    }
+    Ok(1)
+}
+
+/// Checks remaining room in a caller-owned (or lexical arena) Bytes buffer without growing it.
+pub fn proto_arena_reserve(out: var Bytes, need: Int): Result[ProtoError, Int] {
+    if need < 0 { return Err(ProtoError::LengthMismatch); }
+    let rem = bytes_cap(out) - bytes_len(out);
+    if need > rem { return Err(ProtoError::BufferTooSmall); }
+    Ok(rem)
+}
+
+/// Decodes a length-delimited field into a pre-allocated buffer (e.g., from bytes_new_in) without growth.
+pub fn proto_arena_decode_bytes(buf: borrow Bytes, pos: Int, out: var Bytes): Result[ProtoError, Int] {
+    let sp = proto_decode_len_span(buf, pos)?;
+    if sp.len > bytes_cap(out) { return Err(ProtoError::BufferTooSmall); }
+    bytes_clear(out);
+    bytes_push_copy(out, buf, sp.off, sp.len);
+    Ok(sp.next_pos)
+}
+
+examples proto_zigzag32 {
+    (0) => Ok(0);
+    (-1) => Ok(1);
+    (1) => Ok(2);
+    (-2) => Ok(3);
+}
+
+examples proto_unzigzag32 {
+    (0) => Ok(0);
+    (1) => Ok(-1);
+    (2) => Ok(1);
+    (3) => Ok(-2);
+}
+
+test "truncated and overlong (>10-byte) proto3 varints rejected without panic" {
+    let empty = bytes_new(0);
+    check proto_decode_varint64(empty, 0) is Err(Truncated);
+
+    var trunc = bytes_new(2);
+    bytes_put_be(trunc, 0, 1, 0x80);
+    bytes_put_be(trunc, 1, 1, 0x80);
+    check proto_decode_varint64(trunc, 0) is Err(Truncated);
+
+    var overlong = bytes_new(11);
+    var i = 0;
+    while i < 10 {
+        bytes_put_be(overlong, i, 1, 0x80);
+        i = i + 1;
+    }
+    bytes_put_be(overlong, 10, 1, 0x01);
+    check proto_decode_varint64(overlong, 0) is Err(OverlongVarint);
+
+    var ov10 = bytes_new(10);
+    var j = 0;
+    while j < 9 { bytes_put_be(ov10, j, 1, 0xff); j = j + 1; }
+    bytes_put_be(ov10, 9, 1, 0x02);
+    check proto_decode_varint64(ov10, 0) is Err(Overflow);
+}
+
+test "proto3 nesting depth > 64 rejected deterministically" {
+    var cur = bytes_new(0);
+    var lvl = 0;
+    while lvl < 65 {
+        var next = bytes_with_cap(bytes_len(cur) + 12);
+        bytes_push_be(next, 1, 0x0a);
+        check proto_encode_varint64(next, 0, bytes_len(cur));
+        bytes_push_copy(next, cur, 0, bytes_len(cur));
+        cur = next;
+        lvl = lvl + 1;
+    }
+    check proto_validate_nested_chain(cur, 0, bytes_len(cur), 0) is Err(NestingLimit);
+    check proto_enter_submessage(cur, 1, 64) is Err(NestingLimit);
+
+    // Depth 64 (exactly at limit) succeeds
+    var ok64 = bytes_new(0);
+    var k = 0;
+    while k < 64 {
+        var nxt = bytes_with_cap(bytes_len(ok64) + 12);
+        bytes_push_be(nxt, 1, 0x0a);
+        check proto_encode_varint64(nxt, 0, bytes_len(ok64));
+        bytes_push_copy(nxt, ok64, 0, bytes_len(ok64));
+        ok64 = nxt;
+        k = k + 1;
+    }
+    check proto_validate_nested_chain(ok64, 0, bytes_len(ok64), 0) == Ok(1);
+}
+
+test "varint64 zigzag fixed32/64 packed oneof and lexical arena zero-copy" {
+    var b = bytes_with_cap(128);
+    check proto_encode_varint_i64(b, -1);
+    check proto_encode_varint_i64(b, -9223372036854775807 - 1);
+    check proto_encode_varint_i64(b, 9223372036854775807);
+    let r1 = proto_decode_varint_i64(b, 0);
+    check r1 == Ok(ProtoIntRes { val: -1, next_pos: 10 });
+    let r2 = proto_decode_varint_i64(b, 10);
+    check r2 == Ok(ProtoIntRes { val: -9223372036854775807 - 1, next_pos: 20 });
+    let r3 = proto_decode_varint_i64(b, 20);
+    check r3 == Ok(ProtoIntRes { val: 9223372036854775807, next_pos: 29 });
+
+    let zz = proto_zigzag64(-9223372036854775807 - 1);
+    check zz == ProtoU64 { hi: 4294967295, lo: 4294967295 };
+    check proto_unzigzag64(zz.hi, zz.lo) == -9223372036854775807 - 1;
+    check proto_zigzag32(-1) == Ok(1);
+    check proto_unzigzag32(1) == Ok(-1);
+
+    var fb = bytes_with_cap(32);
+    check proto_encode_fixed32(fb, 305419896);
+    check proto_encode_fixed64(fb, 287454020, 1432778632);
+    check proto_decode_fixed32(fb, 0) == Ok(ProtoIntRes { val: 305419896, next_pos: 4 });
+    check proto_decode_fixed64(fb, 4) == Ok(ProtoFixed64Res { hi: 287454020, lo: 1432778632, next_pos: 12 });
+
+    var vals = vi_new(4);
+    check vi_push(vals, 10);
+    check vi_push(vals, -5);
+    check vi_push(vals, 300);
+    var pk = bytes_with_cap(64);
+    check proto_encode_packed_varints(pk, 4, vals);
+    let ptag = proto_decode_tag(pk, 0);
+    check ptag == Ok(ProtoTag { field_num: 4, wire_type: PROTO_WIRE_LEN, next_pos: 1 });
+    let pspan = proto_decode_len_span(pk, 1);
+    check pspan is Ok(_);
+    var out_v = vi_new(4);
+    match pspan {
+        Ok(sp) => {
+            check proto_decode_packed_varints(pk, sp.off, sp.len, out_v) == Ok(3);
+            check vi_get(out_v, 0) == 10 && vi_get(out_v, 1) == -5 && vi_get(out_v, 2) == 300;
+        },
+        Err(_) => { check false; },
+    }
+
+    var cand = vi_new(3);
+    check vi_push(cand, 2);
+    check vi_push(cand, 5);
+    check proto_oneof_match_field(5, cand) == 1;
+    check proto_oneof_select_last(0, 1) == 1;
+
+    arena a budget 512 {
+        var abuf = bytes_new_in(a, 64);
+        bytes_clear(abuf);
+        check proto_arena_reserve(abuf, 16) == Ok(64);
+        check proto_encode_str(abuf, 1, "hello-arena");
+        let t = proto_decode_tag(abuf, 0);
+        check t == Ok(ProtoTag { field_num: 1, wire_type: PROTO_WIRE_LEN, next_pos: 1 });
+        let sp = proto_decode_len_span(abuf, 1);
+        match sp {
+            Ok(s) => {
+                let zview = proto_span_slice(abuf, s.off, s.len);
+                check bytes_len(zview) == 11;
+                check proto_decode_str(abuf, s.off, s.len) == Ok("hello-arena");
+            },
+            Err(_) => { check false; },
+        }
+        var scratch = bytes_new_in(a, 32);
+        check proto_arena_decode_bytes(abuf, 1, scratch) == Ok(13);
+        check bytes_eq_str(scratch, "hello-arena");
+    }
+}

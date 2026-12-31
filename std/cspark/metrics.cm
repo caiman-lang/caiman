@@ -1,0 +1,114 @@
+// std/cspark/metrics.cm: std.obs metric registry and /metrics + /drain HTTP server.
+import std.data;
+import std.io;
+import std.obs;
+import std.http;
+import std.httpnet;
+import std.sync;
+
+struct _MetricsBus { upd: Channel[Int], reply: Channel[Bytes], mx: Channel[Int], drain: Channel[Int], ctl: Channel[Int] }
+
+/// Creates a std.obs registry with the 5 standard caiman_etl_* HPA/monitoring metrics.
+pub fn cspark_metrics_new(): Bytes {
+    var reg = obs_reg_new(8);
+    discard obs_gauge(reg, "caiman_etl_pending_chunks");
+    discard obs_gauge(reg, "caiman_etl_lag_bytes");
+    discard obs_counter(reg, "caiman_etl_committed_chunks_total");
+    discard obs_counter(reg, "caiman_etl_spill_bytes_total");
+    discard obs_counter(reg, "caiman_etl_fenced_total");
+    reg
+}
+
+/// Sets caiman_etl_pending_chunks gauge (id 0).
+pub fn cspark_metrics_set_pending(reg: var Bytes, n: Int) { obs_set(reg, 0, n); }
+/// Sets caiman_etl_lag_bytes gauge (id 1).
+pub fn cspark_metrics_set_lag(reg: var Bytes, bytes: Int) { obs_set(reg, 1, bytes); }
+/// Increments caiman_etl_committed_chunks_total counter (id 2).
+pub fn cspark_metrics_inc_committed(reg: var Bytes, n: Int) { obs_add(reg, 2, n); }
+/// Increments caiman_etl_spill_bytes_total counter (id 3).
+pub fn cspark_metrics_inc_spill(reg: var Bytes, bytes: Int) { obs_add(reg, 3, bytes); }
+/// Increments caiman_etl_fenced_total counter (id 4).
+pub fn cspark_metrics_inc_fenced(reg: var Bytes, n: Int) { obs_add(reg, 4, n); }
+
+/// Renders reg in Prometheus 0.0.4 text format.
+pub fn cspark_metrics_render(reg: borrow Bytes): Bytes {
+    var w = io_w_new(obs_metrics_room(reg));
+    discard obs_w_metrics(w, reg);
+    w
+}
+
+fn _csp_handle(c: borrow Conn, st: borrow Bytes, lim: var Bytes, bus: _MetricsBus): Bool with Net, Suspend, Clock {
+    var h = bytes_with_cap(128); var out = bytes_with_cap(128); var status = 200; var tg = bytes_with_cap(64);
+    http_target_into(st, tg);
+    let q = bd_find_byte(tg, 0, 63);
+    let path = bd_sub(tg, 0, if q < 0 { bytes_len(tg) } else { q });
+    if bytes_eq_str(path, "/metrics") {
+        discard http_w_header(h, bytes_from_str("Content-Type"), bytes_from_str("text/plain; version=0.0.4; charset=utf-8"));
+        mx_lock(bus.mx); out = obs_snapshot(bus.upd, bus.reply); mx_unlock(bus.mx);
+    } else if bytes_eq_str(path, "/health") {
+        discard http_w_header(h, bytes_from_str("Content-Type"), bytes_from_str("application/json"));
+        io_w_text(out, "{\"status\":\"ok\"}");
+    } else if bytes_eq_str(path, "/drain") {
+        io_w_text(out, "draining"); discard send(bus.drain, 1); discard send(bus.ctl, 1); hn_lim_close(lim);
+    } else { status = 404; io_w_text(out, "not found"); }
+    discard hn_respond(c, st, lim, status, h, out);
+    hn_keep_going(st, lim)
+}
+
+fn _csp_serve_conn(c: Conn, permits: Channel[Int], bus: _MetricsBus) with Net, Suspend, Clock {
+    var st = http_new(0, 16384, 16384, 64, 1048576, 0);
+    var body = bytes_with_cap(256);
+    var lim = hn_lim_new(5000, 10000, 5000, 10000, 10000, 100);
+    var go = true;
+    while go {
+        let r = hn_read_request(c, st, body, lim);
+        if r == 1 { go = _csp_handle(c, st, lim, bus); }
+        else { go = false; }
+    }
+    discard c.close();
+    discard send(permits, 1);
+}
+
+fn _csp_accept(l: Listener, permits: Channel[Int], bus: _MetricsBus) with Net, Suspend, Spawn, Clock {
+    while true {
+        match tcp_accept(l) {
+            Ok(c) => {
+                discard recv(permits);
+                let b2 = _MetricsBus { upd: bus.upd.clone(), reply: bus.reply.clone(), mx: bus.mx.clone(), drain: bus.drain.clone(), ctl: bus.ctl.clone() };
+                discard spawn _csp_serve_conn(c, permits.clone(), b2);
+            },
+            Err(_) => yield(),
+        }
+    }
+    discard l.close();
+}
+
+/// Serves Prometheus /metrics, /health, and /drain from live obs_serve channels until /drain is hit.
+pub fn cspark_serve_http_live(port: Int, upd: Channel[Int], reply: Channel[Bytes], drain_flag: Channel[Int]): Int with Net, Suspend, Spawn, Clock {
+    match tcp_listen_at("0.0.0.0", port) {
+        Err(_) => -1,
+        Ok(l) => {
+            let permits = hn_permits_new(16);
+            let ctl = channel(4, Block);
+            let bus = _MetricsBus { upd: upd, reply: reply, mx: mx_new(), drain: drain_flag, ctl: ctl.clone() };
+            let a = spawn _csp_accept(l, permits.clone(), bus);
+            discard recv(ctl);
+            cancel(a);
+            var i = 0;
+            while i < 16 { discard recv(permits); i = i + 1; }
+            0
+        },
+    }
+}
+
+/// Serves /metrics and /drain over HTTP using a snapshot copy of reg until /drain is requested.
+pub fn cspark_serve_http(port: Int, reg: borrow Bytes, drain_flag: Channel[Int]): Int with Net, Suspend, Spawn, Clock {
+    var reg_copy = bytes_new(bytes_len(reg));
+    bytes_copy(reg_copy, 0, reg, 0, bytes_len(reg));
+    let upd = ch_int_try_new(64);
+    let reply = ch_bytes_new(1);
+    discard spawn obs_serve(upd.clone(), reply.clone(), reg_copy);
+    let rc = cspark_serve_http_live(port, upd.clone(), reply, drain_flag);
+    obs_stop(upd);
+    rc
+}

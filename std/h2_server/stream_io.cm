@@ -1,0 +1,449 @@
+// std/h2_server/stream_io.cm: Configuration, stream RX/TX queues, reset token bucket, SSE delegation, and write coalescing.
+import std.data;
+import std.io;
+import std.tls.tls;
+import std.h2.frame;
+import std.h2.fsm;
+import std.h2.hpack;
+import std.h2.h2_sse;
+
+static H2_SRV_DEFAULT_MAX_CONNS: Int = 4096;
+static H2_SRV_DEFAULT_MAX_GLOBAL_STREAMS: Int = 16384;
+static H2_SRV_DEFAULT_CONN_WINDOW: Int = 1048576;
+static H2_SRV_DEFAULT_STREAM_WINDOW: Int = 65535;
+static H2_SRV_DEFAULT_STALL_MS: Int = 15000;
+static H2_SRV_DEFAULT_DRAIN_MS: Int = 25000;
+
+static H2_RST_WEIGHT_COALESCED: Int = 1000;
+static H2_RST_WEIGHT_EARLY: Int = 1000;
+static H2_RST_WEIGHT_LATE: Int = 250;
+static H2_RST_EARLY_MS: Int = 50;
+
+enum H2TransportMode { TlsAlpnH2, MtlsSpiffe, CleartextTrustedMesh }
+
+enum H2ServerErr {
+    BadCfg, BindFailed, TlsHandshakeFailed, AlpnNotH2, UnauthorizedPeer,
+    BadPreface, ProtocolError, FlowControlError, RapidResetCalmed,
+    FrameSizeError, CompressionError, Closed, TimedOut,
+}
+
+impl Error for H2ServerErr { code: "E_H2_SERVER", retryable: false, personal: false }
+
+struct H2ServerCfg {
+    transport_mode: H2TransportMode,
+    max_conns: Int,
+    max_global_streams: Int,
+    max_concurrent_streams: Int,
+    init_conn_window: Int,
+    init_stream_window: Int,
+    max_frame_size: Int,
+    max_dyn_table_bytes: Int,
+    max_header_list_bytes: Int,
+    rapid_reset_capacity: Int,
+    rapid_reset_refill_per_s: Int,
+    stream_write_stall_ms: Int,
+    drain_budget_ms: Int,
+    io_timeout_ms: Int,
+    tls_profile: TlsProfile,
+}
+
+struct H2DrainStats {
+    active_at_start: Int,
+    phase1_ping_rtt_ms: Int,
+    phase2_last_peer_sid: Int,
+    completed_cleanly: Bool,
+}
+
+struct H2ConnTelemetry {
+    open_streams: Int,
+    rapid_resets_dropped: Int,
+    stalled_evicted: Int,
+    goaway_sent: Bool,
+    last_peer_sid: Int,
+    caiman_h2_rapid_reset_goaway_total: Int,
+}
+
+struct H2ResetBucket {
+    tokens_milli: Int,
+    last_refill_ms: Int,
+    burst_cap: Int,
+    rate_per_s: Int,
+    trip_count: Int,
+}
+
+unique type H2StreamRx {
+    stream_id: Int,
+    data_ch: Channel[Bytes],
+    credit_ch: Channel[Int],
+    state_ch: Channel[Int],
+    init_stream_window: Int,
+}
+
+unique type H2StreamTx {
+    stream_id: Int,
+    tx_ch: Channel[Bytes],
+    state_ch: Channel[Int],
+}
+
+unique type H2StreamReq {
+    stream_id: Int,
+    headers_vb: Bytes,
+    rx: H2StreamRx,
+    tx: H2StreamTx,
+    is_sse: Bool,
+    peer_spiffe_id: Bytes,
+}
+
+/// Converts a `Vec[UInt8]` buffer into an owned `Bytes` copy.
+pub fn h2_v2b(src: borrow Vec[UInt8]): Bytes {
+    let n = vec_len(src);
+    var out = bytes_with_cap(if n > 0 { n } else { 1 });
+    var i = 0;
+    while i < n { bytes_push_be(out, 1, widen(src[i])); i = i + 1; }
+    out
+}
+
+/// Overwrites `dst` with the bytes of `src`.
+pub fn h2_b2v(src: borrow Bytes, dst: var Vec[UInt8]) {
+    vec_clear(dst);
+    let n = bytes_len(src);
+    var i = 0;
+    while i < n { vec_push(dst, bytes_get(src, i)); i = i + 1; }
+}
+
+/// Returns a production-default `H2ServerCfg` for `mode`.
+pub fn h2_server_cfg_default(mode: H2TransportMode): H2ServerCfg {
+    H2ServerCfg {
+        transport_mode: mode, max_conns: H2_SRV_DEFAULT_MAX_CONNS,
+        max_global_streams: H2_SRV_DEFAULT_MAX_GLOBAL_STREAMS, max_concurrent_streams: 128,
+        init_conn_window: H2_SRV_DEFAULT_CONN_WINDOW, init_stream_window: H2_SRV_DEFAULT_STREAM_WINDOW,
+        max_frame_size: H2_DEFAULT_MAX_FRAME_SIZE, max_dyn_table_bytes: 4096,
+        max_header_list_bytes: 16384, rapid_reset_capacity: 100, rapid_reset_refill_per_s: 50,
+        stream_write_stall_ms: H2_SRV_DEFAULT_STALL_MS, drain_budget_ms: H2_SRV_DEFAULT_DRAIN_MS,
+        io_timeout_ms: 5000, tls_profile: TlsProfile::HighThroughput,
+    }
+}
+
+fn _cfg_limits_ok(cfg: borrow H2ServerCfg): Bool {
+    if cfg.max_conns < 1 || cfg.max_conns > 65536 { return false; }
+    if cfg.max_global_streams < 1 || cfg.max_global_streams > 262144 { return false; }
+    if cfg.max_concurrent_streams < 1 || cfg.max_concurrent_streams > 4096 { return false; }
+    if cfg.init_stream_window < 1 || cfg.init_stream_window > H2_MAX_WINDOW { return false; }
+    cfg.init_conn_window >= H2_DEFAULT_INIT_WINDOW && cfg.init_conn_window <= H2_MAX_WINDOW
+}
+
+fn _cfg_framing_ok(cfg: borrow H2ServerCfg): Bool {
+    if cfg.max_frame_size < H2_DEFAULT_MAX_FRAME_SIZE || cfg.max_frame_size > H2_MAX_FRAME_SIZE_CAP { return false; }
+    if cfg.max_dyn_table_bytes < 0 || cfg.max_dyn_table_bytes > 65536 { return false; }
+    if cfg.max_header_list_bytes < 256 || cfg.rapid_reset_capacity < 1 || cfg.rapid_reset_refill_per_s < 0 { return false; }
+    cfg.stream_write_stall_ms >= 1 && cfg.drain_budget_ms >= 1 && cfg.io_timeout_ms >= 1
+}
+
+/// Validates server configuration invariants before listener creation.
+pub fn h2_server_cfg_valid(cfg: borrow H2ServerCfg): Bool { _cfg_limits_ok(cfg) && _cfg_framing_ok(cfg) }
+
+/// Creates a 40-byte fixed-state Rapid Reset token bucket (`0` heap allocations).
+pub fn h2_reset_bucket_new(capacity: Int, refill_per_s: Int, now_ms: Int): H2ResetBucket {
+    let cap = if capacity < 1 { 1 } else { capacity };
+    let rate = if refill_per_s < 0 { 0 } else { refill_per_s };
+    H2ResetBucket { tokens_milli: cap * 1000, last_refill_ms: now_ms, burst_cap: cap, rate_per_s: rate, trip_count: 0 }
+}
+
+/// Refills integer milli-tokens and debits `weight_milli`; returns false when exhausted.
+pub fn h2_reset_bucket_take(b: var H2ResetBucket, weight_milli: Int, now_ms: Int): Bool {
+    let cap_milli = b.burst_cap * 1000;
+    if now_ms > b.last_refill_ms {
+        let dt = now_ms - b.last_refill_ms;
+        if b.rate_per_s > 0 {
+            let add = if dt > 1000000000 { cap_milli } else { dt * b.rate_per_s };
+            let next = b.tokens_milli + add;
+            b.tokens_milli = if next > cap_milli { cap_milli } else { next };
+        }
+        b.last_refill_ms = now_ms;
+    }
+    if weight_milli <= 0 { return true; }
+    if b.tokens_milli < weight_milli {
+        b.tokens_milli = 0;
+        b.trip_count = b.trip_count + 1;
+        return false;
+    }
+    b.tokens_milli = b.tokens_milli - weight_milli;
+    true
+}
+
+/// Creates an inbound stream receiver handle with bounded `data_ch` (`cap` clamped to `1..256`).
+pub fn h2_stream_rx_new(stream_id: Int, cap: Int, init_stream_window: Int): H2StreamRx with Suspend {
+    let c = cv_clamp(cap, 1, 256);
+    let st: Channel[Int] = channel(1, Block);
+    discard send(st, 0);
+    H2StreamRx { stream_id: stream_id, data_ch: channel(c, Fail), credit_ch: channel(c, DropNewest), state_ch: st, init_stream_window: init_stream_window }
+}
+
+/// Creates an outbound stream transmitter handle sharing `tx_ch`.
+pub fn h2_stream_tx_new(stream_id: Int, tx_ch: Channel[Bytes]): H2StreamTx with Suspend {
+    let st: Channel[Int] = channel(1, Block);
+    discard send(st, 0);
+    H2StreamTx { stream_id: stream_id, tx_ch: tx_ch, state_ch: st }
+}
+
+/// Returns true when `rx` has reached `END_STREAM` / `RST_STREAM`.
+pub fn h2_stream_rx_is_closed(rx: borrow H2StreamRx): Bool with Suspend {
+    let v = recv(rx.state_ch); discard send(rx.state_ch, v); (v & 1) != 0
+}
+
+/// Returns current unacknowledged drained bytes pending `WINDOW_UPDATE` on `rx`.
+pub fn h2_stream_rx_unacked(rx: borrow H2StreamRx): Int with Suspend {
+    let v = recv(rx.state_ch); discard send(rx.state_ch, v); v >> 1
+}
+
+/// Updates `rx` unacked credit / closed bit and returns any threshold credit to emit (`>= init_stream_window / 2`).
+pub fn h2_stream_rx_record_pull(rx: borrow H2StreamRx, bytes_pulled: Int, eof: Bool): Int with Suspend {
+    let v = recv(rx.state_ch);
+    let closed = (v & 1) | (if eof { 1 } else { 0 });
+    var unacked = (v >> 1) + (if bytes_pulled > 0 { bytes_pulled } else { 0 });
+    var emit = 0;
+    let thresh = rx.init_stream_window / 2;
+    if unacked >= thresh && unacked > 0 { emit = unacked; unacked = 0; }
+    discard send(rx.state_ch, (unacked << 1) | closed);
+    emit
+}
+
+/// Returns true when decoded `vb_` header pairs contain `accept` mentioning `text/event-stream`.
+pub fn h2_headers_want_sse(headers_vb: borrow Bytes): Bool {
+    let n = vb_len(headers_vb);
+    let needle = bytes_from_str("text/event-stream");
+    var i = 0;
+    while i + 1 < n {
+        if bytes_eq_str(tx_to_lower(vb_get(headers_vb, i)), "accept") {
+            if bd_find(tx_to_lower(vb_get(headers_vb, i + 1)), needle, 0) >= 0 { return true; }
+        }
+        i = i + 2;
+    }
+    false
+}
+
+/// Looks up a header value by case-insensitive `name` inside `headers_vb`.
+pub fn h2_req_header(headers_vb: borrow Bytes, name: borrow Str): Option[Bytes] {
+    let want = tx_to_lower(bytes_from_str(name));
+    let n = vb_len(headers_vb);
+    var i = 0;
+    while i + 1 < n {
+        let k = tx_to_lower(vb_get(headers_vb, i));
+        if bytes_len(k) == bytes_len(want) && bytes_eq(k, 0, want, 0, bytes_len(want)) { return Some(vb_get(headers_vb, i + 1)); }
+        i = i + 2;
+    }
+    None
+}
+
+fn _tx_hdr_flags(first: Bool, last: Bool, end_stream: Bool): Int {
+    let f1 = if last { H2_FLAG_END_HEADERS } else { 0 };
+    if first && end_stream { f1 | H2_FLAG_END_STREAM } else { f1 }
+}
+
+fn _tx_try_close(tx: borrow H2StreamTx, mark_closed: Bool): Bool with Suspend {
+    let closed = recv(tx.state_ch);
+    if closed != 0 { discard send(tx.state_ch, closed); return false; }
+    discard send(tx.state_ch, if mark_closed { 1 } else { 0 });
+    true
+}
+
+/// Appends an HTTP/2 `HEADERS` frame (with `CONTINUATION` if larger than `16,384` B) into `out_wire`.
+pub fn h2_stream_tx_send_headers(tx: borrow H2StreamTx, hdr_block: borrow Bytes, end_stream: Bool, out_wire: var Bytes): Bool with Suspend {
+    if tx.stream_id <= 0 || !_tx_try_close(tx, end_stream) { return false; }
+    let n = bytes_len(hdr_block);
+    var off = 0; var first = true;
+    while first || off < n {
+        let rem = n - off;
+        let chunk = if rem > H2_DEFAULT_MAX_FRAME_SIZE { H2_DEFAULT_MAX_FRAME_SIZE } else { rem };
+        let ftype = if first { H2_HEADERS } else { H2_CONTINUATION };
+        let flags = _tx_hdr_flags(first, off + chunk >= n, end_stream);
+        if !h2_frame_encode_header(out_wire, chunk, ftype, flags, tx.stream_id) { return false; }
+        if chunk > 0 { bytes_push_copy(out_wire, hdr_block, off, chunk); }
+        off = off + chunk; first = false;
+    }
+    true
+}
+
+/// Appends `DATA` frames for `data` into `out_wire`, splitting across `16,384` B max frame boundaries.
+pub fn h2_stream_tx_send_data(tx: borrow H2StreamTx, data: borrow Bytes, end_stream: Bool, out_wire: var Bytes): Bool with Suspend {
+    if tx.stream_id <= 0 || !_tx_try_close(tx, end_stream) { return false; }
+    let n = bytes_len(data);
+    if n == 0 {
+        if end_stream { return h2_frame_encode_header(out_wire, 0, H2_DATA, H2_FLAG_END_STREAM, tx.stream_id); }
+        return true;
+    }
+    var off = 0;
+    while off < n {
+        let rem = n - off;
+        let chunk = if rem > H2_DEFAULT_MAX_FRAME_SIZE { H2_DEFAULT_MAX_FRAME_SIZE } else { rem };
+        let flags = if off + chunk >= n && end_stream { H2_FLAG_END_STREAM } else { 0 };
+        if !h2_frame_encode_header(out_wire, chunk, H2_DATA, flags, tx.stream_id) { return false; }
+        bytes_push_copy(out_wire, data, off, chunk);
+        off = off + chunk;
+    }
+    true
+}
+
+/// Appends an empty `DATA(END_STREAM)` frame into `out_wire` and marks `tx` closed.
+pub fn h2_stream_tx_end_stream(tx: borrow H2StreamTx, out_wire: var Bytes): Bool with Suspend {
+    if tx.stream_id <= 0 || !_tx_try_close(tx, true) { return false; }
+    h2_frame_encode_header(out_wire, 0, H2_DATA, H2_FLAG_END_STREAM, tx.stream_id)
+}
+
+/// Encodes response `HEADERS` and optional `DATA` frames for `stream_id` into `h2_tx`.
+pub fn h2_send_response_parts(stream_id: Int, hdr_block: borrow Bytes, body: borrow Bytes, end_stream: Bool, h2_tx: var Bytes): Bool with Suspend {
+    if stream_id <= 0 { return false; }
+    let blen = bytes_len(body);
+    let dummy_ch: Channel[Bytes] = channel(1, Fail);
+    let tx = h2_stream_tx_new(stream_id, dummy_ch);
+    if !h2_stream_tx_send_headers(tx, hdr_block, end_stream && blen == 0, h2_tx) { return false; }
+    if blen > 0 { return h2_stream_tx_send_data(tx, body, end_stream, h2_tx); }
+    true
+}
+
+/// Enqueues encoded outbound wire bytes from a worker riverflow onto `tx.tx_ch`.
+pub fn h2_stream_tx_push_wire(tx: borrow H2StreamTx, wire: Bytes): Bool with Suspend {
+    if bytes_len(wire) == 0 { return true; }
+    send(tx.tx_ch, wire) is Ok(_)
+}
+
+/// Pulls the next inbound data chunk from `rx.data_ch` and returns its byte payload if present.
+pub fn h2_stream_rx_try_recv(rx: borrow H2StreamRx): Option[Bytes] with Suspend {
+    match try_recv(rx.data_ch) {
+        None => None,
+        Some(chunk) => {
+            let n = bytes_len(chunk);
+            let emit = h2_stream_rx_record_pull(rx, n, n == 0);
+            if emit > 0 { discard send(rx.credit_ch, emit); }
+            if n > 0 { Some(chunk) } else { None }
+        },
+    }
+}
+
+fn _sse_copy_hdrs(headers_vb: borrow Bytes, names: var Bytes, vals: var Bytes) {
+    let np = vb_len(headers_vb);
+    var has_m = false; var has_s = false; var has_p = false;
+    var i = 0;
+    while i + 1 < np {
+        let k = vb_get(headers_vb, i);
+        if bytes_eq_str(k, ":method") { has_m = true; }
+        if bytes_eq_str(k, ":scheme") { has_s = true; }
+        if bytes_eq_str(k, ":path") { has_p = true; }
+        discard vb_push(names, k); discard vb_push(vals, vb_get(headers_vb, i + 1));
+        i = i + 2;
+    }
+    if !has_m { discard vb_push(names, bytes_from_str(":method")); discard vb_push(vals, bytes_from_str("GET")); }
+    if !has_s { discard vb_push(names, bytes_from_str(":scheme")); discard vb_push(vals, bytes_from_str("https")); }
+    if !has_p { discard vb_push(names, bytes_from_str(":path")); discard vb_push(vals, bytes_from_str("/events")); }
+}
+
+/// Delegates an `accept: text/event-stream` request to `std/h2/h2_sse.cm::H2SseMux`.
+pub fn h2_sse_delegate_request(mux: var H2SseMux, sse_fsm: var Bytes, req: borrow H2StreamReq, now_ms: Int, out_wire: var Bytes): Result[H2ServerErr, Int] {
+    var names = vb_new(128); var vals = vb_new(128);
+    _sse_copy_hdrs(req.headers_vb, names, vals);
+    var enc = hpack_table_new(0, 8192);
+    var hblk = bytes_with_cap(64);
+    if !hpack_encode_headers(enc, names, vals, hblk) { return Err(H2ServerErr::CompressionError); }
+    let hdr = H2FrameHeader { length: bytes_len(hblk), frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, stream_id: req.stream_id };
+    match h2_sse_on_frame(mux, sse_fsm, hdr, hblk, now_ms, out_wire) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(H2ServerErr::ProtocolError),
+    }
+}
+
+/// Flushes a `vb_`-packed vector of HTTP/2 frames over cleartext TCP via `io_tcp_write_parts`.
+pub fn h2_flush_cleartext_parts(c: borrow Conn, parts_vb: borrow Bytes, deadline_ms: Int): Result[H2ServerErr, Int] with Net, Suspend, Clock {
+    match io_tcp_write_parts(c, parts_vb, deadline_ms) {
+        Ok(n) => Ok(n),
+        Err(IoErr::Closed) => Err(H2ServerErr::Closed),
+        Err(_) => Err(H2ServerErr::TimedOut),
+    }
+}
+
+/// Flushes a coalesced plaintext buffer over `TlsSession` in single-record (`<= 16,384` B) writes.
+pub fn h2_flush_tls_record(c: borrow Conn, s: borrow TlsSession, coalesced: borrow Bytes, deadline_ms: Int): Result[H2ServerErr, Int] with Foreign[Tls], Net, Suspend, Clock {
+    let total = bytes_len(coalesced);
+    if total == 0 { return Ok(0); }
+    let t0 = monotonic_ms();
+    var sent = 0;
+    while sent < total {
+        let left = deadline_ms - (monotonic_ms() - t0);
+        if left <= 0 { return Err(H2ServerErr::TimedOut); }
+        let want = if total - sent > 16384 { 16384 } else { total - sent };
+        match tls_send(c, s, coalesced, sent, want, left) {
+            Ok(w) => { if w <= 0 { return Err(H2ServerErr::Closed); } sent = sent + w; },
+            Err(TlsError::Timeout) => { return Err(H2ServerErr::TimedOut); },
+            Err(TlsError::Closed) => { return Err(H2ServerErr::Closed); },
+            Err(_) => { return Err(H2ServerErr::ProtocolError); },
+        }
+    }
+    Ok(sent)
+}
+
+/// Maps a lower-layer `std/h2` FSM error to `H2ServerErr`.
+pub fn h2_map_err(e: H2Error): H2ServerErr {
+    match e {
+        H2Error::FlowControlError => H2ServerErr::FlowControlError,
+        H2Error::FrameSizeError => H2ServerErr::FrameSizeError,
+        H2Error::CompressionError => H2ServerErr::CompressionError,
+        H2Error::EnhanceYourCalm => H2ServerErr::RapidResetCalmed,
+        _ => H2ServerErr::ProtocolError,
+    }
+}
+
+/// Returns true when `xs` contains `v`.
+pub fn h2_vec_contains_int(xs: borrow Vec[Int], v: Int): Bool {
+    let n = vec_len(xs);
+    var i = 0;
+    while i < n { if xs[i] == v { return true; } i = i + 1; }
+    false
+}
+
+/// Aborts stream `sid` inside `fsm` via a synthetic `RST_STREAM`.
+pub fn h2_abort_fsm_stream(fsm: var Bytes, sid: Int) {
+    let rh = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: sid };
+    discard h2_fsm_on_frame(fsm, rh, bytes_new(4));
+}
+
+/// Computes `(start << 24) | dlen` for a `HEADERS` frame payload, stripping optional padding and priority fields.
+pub fn h2_hfrag_bounds(hdr: borrow H2FrameHeader, pay: borrow Bytes): Result[H2ServerErr, Int] {
+    let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+    if has_pad && hdr.length < 1 { return Err(H2ServerErr::ProtocolError); }
+    let pad_len = if has_pad { widen(bytes_get(pay, 0)) } else { 0 };
+    let start = (if has_pad { 1 } else { 0 }) + (if (hdr.flags & H2_FLAG_PRIORITY) != 0 { 5 } else { 0 });
+    let dlen = hdr.length - start - pad_len;
+    if dlen < 0 || start + dlen > bytes_len(pay) { return Err(H2ServerErr::ProtocolError); }
+    Ok((start << 24) | dlen)
+}
+
+test "reset bucket 40B weights and refill" {
+    var b = h2_reset_bucket_new(2, 10, 1000);
+    check h2_reset_bucket_take(b, 1000, 1000);
+    check h2_reset_bucket_take(b, 1000, 1000);
+    check !h2_reset_bucket_take(b, 1000, 1000);
+    check b.trip_count == 1;
+    check h2_reset_bucket_take(b, 1000, 1100);
+    check !h2_reset_bucket_take(b, 250, 1100);
+    check h2_reset_bucket_take(b, 0, 1100);
+}
+
+test "headers sse detection and response parts framing" {
+    var hv = vb_new(128);
+    check vb_push(hv, bytes_from_str("Accept"));
+    check vb_push(hv, bytes_from_str("text/event-stream, */*"));
+    check h2_headers_want_sse(hv);
+    var out = bytes_with_cap(128);
+    check h2_send_response_parts(1, bytes_from_str("hdr"), bytes_from_str("body"), true, out);
+    let h1 = h2_frame_decode(out, 0, H2_DEFAULT_MAX_FRAME_SIZE);
+    check h1 is Ok(_);
+    check h2_frame_decode(out, 12, H2_DEFAULT_MAX_FRAME_SIZE) is Ok(_);
+}
+
+test "stream_rx data_ch is non-blocking Fail policy" {
+    let rx = h2_stream_rx_new(1, 4, 65535);
+    check send(rx.data_ch, bytes_from_str("a")) is Ok(_);
+    check send(rx.data_ch, bytes_from_str("b")) is Ok(_);
+    check send(rx.data_ch, bytes_from_str("c")) is Ok(_);
+    check send(rx.data_ch, bytes_from_str("d")) is Ok(_);
+    check send(rx.data_ch, bytes_from_str("e")) is Err(_);
+}

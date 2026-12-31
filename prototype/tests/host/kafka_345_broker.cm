@@ -1,0 +1,194 @@
+// Lane 345, C3 (a) and (b): std/kafkanet.cm against a broker on the loopback address, the Caiman broker (broker/broker.cm) or the Rust
+// reference (kafka-subset). C backend only (sockets). arg(0) is the port; arg(1) is a label that is printed back. It prints one
+// `CHECK <name> OK|FAIL <detail>` line per check and a last `SUMMARY` line; prototype/tests/kafka_345.rs reads them.
+import std.data;
+import std.io;
+import std.kafka;
+import std.kafkanet;
+
+fn value(i: Int): Bytes {
+    let n = 8 + i % 13;
+    var v = bytes_new(n);
+    bytes_put_be(v, 0, 8, i);
+    var k = 8;
+    while k < n {
+        bytes_put_be(v, k, 1, i * 5 + k);
+        k = k + 1;
+    }
+    v
+}
+
+fn key(i: Int): Bytes {
+    var k = bytes_new(8);
+    bytes_put_be(k, 0, 8, i * 3);
+    k
+}
+
+fn batch(first: Int, n: Int): Bytes {
+    var b = kf_batch_new(1700000000000 + first);
+    var i = first;
+    while i < first + n {
+        if i % 4 == 0 {
+            discard kf_batch_add(b, key(i), true, value(i), i - first);
+        } else {
+            discard kf_batch_add(b, bytes_new(0), false, value(i), i - first);
+        }
+        i = i + 1;
+    }
+    discard kf_batch_finish(b);
+    b
+}
+
+fn report(acc: var Bytes, name: Str, ok: Bool, detail: Int) {
+    var n = bytes_get_be(acc, 0, 8) + 1;
+    bytes_put_be(acc, 0, 8, n);
+    if ok {
+        print("CHECK", name, "OK", detail);
+    } else {
+        bytes_put_be(acc, 8, 8, bytes_get_be(acc, 8, 8) + 1);
+        print("CHECK", name, "FAIL", detail);
+    }
+}
+
+fn events(): Bytes {
+    bytes_from_str("events")
+}
+
+fn control(c: borrow Conn, st: var Bytes, acc: var Bytes) with Net, Suspend, Clock {
+    var req = bytes_with_cap(64);
+    var resp = bytes_with_cap(64);
+    discard kf_req_api_versions(req, kn_next_corr(st), bytes_from_str("kn"));
+    let n = kn_call(c, req, resp, 65536, 5000);
+    var r = kf_res_new();
+    let rc = kf_api_versions_parse(r, resp, 0, n);
+    report(acc, "apiversions", n > 0 && rc == 0 && kf_av_error(r) == 0 && kf_av_count(r) == 4, n);
+    report(acc, "apiversions ranges", kf_api_min(r, resp, 0) == 3 && kf_api_max(r, resp, 0) == 3 && kf_api_min(r, resp, 1) == 4 && kf_api_max(r, resp, 1) == 4 && kf_api_min(r, resp, 3) == 1 && kf_api_max(r, resp, 3) == 1 && kf_api_min(r, resp, 18) == 0 && kf_api_max(r, resp, 18) == 0, kf_av_count(r));
+    bytes_clear(req);
+    discard kf_req_metadata(req, kn_next_corr(st), bytes_from_str("kn"), events());
+    let m = kn_call(c, req, resp, 65536, 5000);
+    var r2 = kf_res_new();
+    let rc2 = kf_metadata_parse(r2, resp, 0, m);
+    report(acc, "metadata events partition 0", m > 0 && rc2 == 0 && kf_md_topics(r2) == 1 && kf_md_topic_error(r2) == 0 && kf_md_partitions(r2) == 1 && kf_md_p0_error(r2) == 0 && kf_md_leader(r2) == 0, m);
+}
+
+fn produce_all(c: borrow Conn, st: var Bytes, acc: var Bytes) with Net, Suspend, Clock {
+    var wrong = 0;
+    var k = 0;
+    while k < 100 {
+        let b = batch(k * 100, 100);
+        let base = kn_produce(c, st, events(), 0, b, -1, 10000);
+        if base != k * 100 {
+            wrong = wrong + 1;
+        }
+        k = k + 1;
+    }
+    report(acc, "produce 100 batches of 100, base offsets 0 100 200 ...", wrong == 0, wrong);
+}
+
+// Reads every record from offset 0 with max_bytes mb. Counts records right and wrong, fetches, and ends inside a batch.
+fn fetch_all(c: borrow Conn, st: var Bytes, acc: var Bytes, mb: Int, total: Int) with Net, Suspend, Clock {
+    var next = 0;
+    var fetches = 0;
+    var partials = 0;
+    var wrong = 0;
+    var stalled = 0;
+    var out = bytes_with_cap(1024);
+    var kb = bytes_with_cap(16);
+    var vb = bytes_with_cap(64);
+    while next < total && stalled == 0 {
+        let n = kn_fetch(c, st, events(), 0, next, mb, 10000, out);
+        fetches = fetches + 1;
+        if n <= 0 {
+            stalled = 1;
+        } else {
+            var s = kf_rec_new(out, 0, n, true);
+            while kf_rec_next(s) == 1 {
+                discard kf_rec_key_into(s, kb);
+                discard kf_rec_value_into(s, vb);
+                let want = value(next);
+                var ok = kf_rec_offset(s) == next && bytes_len(vb) == bytes_len(want) && bytes_eq(vb, 0, want, 0, bytes_len(want));
+                if next % 4 == 0 {
+                    ok = ok && kf_rec_has_key(s) && bytes_get_be(kb, 0, 8) == next * 3;
+                } else {
+                    ok = ok && !kf_rec_has_key(s);
+                }
+                if !ok {
+                    wrong = wrong + 1;
+                }
+                next = next + 1;
+            }
+            if kf_rec_err(s) != 0 {
+                wrong = wrong + 1;
+                stalled = 1;
+            }
+            if kf_rec_partial(s) {
+                partials = partials + 1;
+            }
+        }
+    }
+    print("FETCH max_bytes", mb, "records", next, "fetches", fetches, "partial ends", partials, "wrong", wrong, "stalled", stalled);
+    report(acc, "fetch all 10000 in order, values and keys equal", next == total && wrong == 0 && stalled == 0, next);
+}
+
+fn edges(c: borrow Conn, st: var Bytes, acc: var Bytes) with Net, Suspend, Clock {
+    var out = bytes_with_cap(64);
+    let at_hw = kn_fetch(c, st, events(), 0, 10000, 1048576, 5000, out);
+    report(acc, "fetch at the high watermark is 0 bytes", at_hw == 0 && kn_last_hw(st) == 10000, at_hw);
+    let other = kn_fetch(c, st, bytes_from_str("nope"), 0, 0, 65536, 5000, out);
+    print("CODE fetch other topic", other);
+    let pother = kn_produce(c, st, bytes_from_str("nope"), 0, batch(0, 1), -1, 5000);
+    print("CODE produce other topic", pother);
+    let part = kn_fetch(c, st, events(), 7, 0, 65536, 5000, out);
+    print("CODE fetch partition 7", part);
+    let past = kn_fetch(c, st, events(), 0, 20000, 65536, 5000, out);
+    print("CODE fetch past the end", past);
+    report(acc, "errors are -1000 minus the broker code", other == -1003 && pother == -1003 && part == -1003 && past <= -1001 && past >= -1100, past);
+}
+
+fn no_ack(c: borrow Conn, st: var Bytes, acc: var Bytes) with Net, Suspend, Clock {
+    let r = kn_produce(c, st, events(), 0, batch(10000, 100), 0, 5000);
+    report(acc, "acks 0 returns 0 without a response", r == 0, r);
+    var out = bytes_with_cap(1024);
+    let n = kn_fetch(c, st, events(), 0, 10000, 1048576, 5000, out);
+    var s = kf_rec_new(out, 0, n, true);
+    var count = 0;
+    var wrong = 0;
+    while kf_rec_next(s) == 1 {
+        if kf_rec_offset(s) != 10000 + count {
+            wrong = wrong + 1;
+        }
+        count = count + 1;
+    }
+    report(acc, "acks 0 records are fetchable afterwards", n > 0 && count == 100 && wrong == 0 && kn_last_hw(st) == 10100, count);
+}
+
+fn suite(c: borrow Conn, acc: var Bytes) with Net, Suspend, Clock {
+    var st = kn_state_new();
+    control(c, st, acc);
+    produce_all(c, st, acc);
+    fetch_all(c, st, acc, 1024, 10000);
+    fetch_all(c, st, acc, 65536, 10000);
+    fetch_all(c, st, acc, 1048576, 10000);
+    edges(c, st, acc);
+    no_ack(c, st, acc);
+}
+
+pub fn main() with Net, Suspend, Clock {
+    var port = 0;
+    match parse_int(arg(0)) {
+        Ok(p) => { port = p; },
+        Err(_) => { print("bad port"); },
+    }
+    var acc = bytes_new(16);
+    match kn_connect("127.0.0.1", port) {
+        Ok(c) => {
+            suite(c, acc);
+            discard c.close();
+        },
+        Err(_) => {
+            print("CHECK connect FAIL 0");
+            bytes_put_be(acc, 8, 8, 1);
+        },
+    }
+    print("SUMMARY", arg(1), "checks", bytes_get_be(acc, 0, 8), "failed", bytes_get_be(acc, 8, 8));
+}

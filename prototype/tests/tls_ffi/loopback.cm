@@ -1,0 +1,243 @@
+// Lane 335 (DECISIONS 117.335), check C1: the in-process loopback. A client session and a server session live in one program;
+// the ciphertext moves between them through Bytes in pieces of 1, 7, 64 and 16,384 bytes. No socket, no packet, no clock.
+// The test (tls_ffi.rs) makes cert.pem and key.pem (a test CA's server certificate for localhost) and ca.pem in the run folder.
+import std.tls.tls;
+
+fn err_name(e: TlsError): Str {
+    match e {
+        TlsError::Io => "Io",
+        TlsError::Timeout => "Timeout",
+        TlsError::Verify => "Verify",
+        TlsError::Handshake => "Handshake",
+        TlsError::Protocol => "Protocol",
+        TlsError::Closed => "Closed",
+        TlsError::Truncated => "Truncated",
+        _ => "other",
+    }
+}
+
+fn pattern(n: Int, seed: Int): Bytes {
+    var b = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(b, i, 1, (i * 131 + i / 251 + seed) % 256);
+        i = i + 1;
+    }
+    b
+}
+
+fn fold(h0: Int, b: borrow Bytes, off: Int, n: Int): Int {
+    var h = h0;
+    var i = off;
+    while i < off + n {
+        h = (h * 31 + widen(bytes_get(b, i))) % 2147483647;
+        i = i + 1;
+    }
+    h
+}
+
+fn ctx_id(r: Result[TlsError, Int]): Int {
+    match r {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+}
+
+// Moves at most `max` bytes of ciphertext from one session to the other; the count moved.
+fn move_some(from: borrow TlsSession, to: borrow TlsSession, buf: var Bytes, max: Int): Int with Foreign[Tls] {
+    let n = tls_mem_out(from, buf, max);
+    if n > 0 {
+        discard tls_mem_feed(to, buf, 0, n);
+    }
+    n
+}
+
+// Runs both handshakes, `piece` bytes at a time in each direction. The rounds used, or -1 (client error), -2 (server error), -3 (too long).
+fn handshake(c: borrow TlsSession, s: borrow TlsSession, piece: Int): Int with Foreign[Tls] {
+    var buf = bytes_new(16384);
+    var cd = false;
+    var sd = false;
+    var round = 0;
+    while round < 400000 {
+        if !cd {
+            match tls_mem_handshake(c, false) {
+                Ok(done) => { cd = done; },
+                Err(_) => { return -1; },
+            }
+        }
+        if !sd {
+            match tls_mem_handshake(s, false) {
+                Ok(done) => { sd = done; },
+                Err(_) => { return -2; },
+            }
+        }
+        if cd && sd {
+            return round;
+        }
+        discard move_some(c, s, buf, piece);
+        discard move_some(s, c, buf, piece);
+        round = round + 1;
+    }
+    -3
+}
+
+// Sends `n` bytes of `data` from `a` to `b`, `piece` bytes of ciphertext at a time, reading at `b` after every piece.
+// The fold of what `b` received, or -1 on an error or a wrong count.
+fn transfer(a: borrow TlsSession, b: borrow TlsSession, data: borrow Bytes, n: Int, piece: Int): Int with Foreign[Tls] {
+    var ob = bytes_new(16384);
+    var rb = bytes_new(16384);
+    var sent = 0;
+    var got = 0;
+    var h = 0;
+    while sent < n {
+        let want = if n - sent > 16384 { 16384 } else { n - sent };
+        match tls_mem_send(a, data, sent, want) {
+            Ok(k) => {
+                if k != want {
+                    return -1;
+                }
+                sent = sent + k;
+            },
+            Err(_) => { return -1; },
+        }
+        var moved = 1;
+        while moved > 0 {
+            moved = move_some(a, b, ob, piece);
+            var more = true;
+            while more {
+                match tls_mem_recv(b, rb, false) {
+                    Ok(r) => {
+                        if r > 0 {
+                            h = fold(h, rb, 0, r);
+                            got = got + r;
+                        } else {
+                            more = false;
+                        }
+                    },
+                    Err(_) => { return -1; },
+                }
+            }
+        }
+    }
+    if got == n { h } else { -1 }
+}
+
+fn one_piece(srv: Int, cli: Int, piece: Int, d1: borrow Bytes, d2: borrow Bytes, n: Int, h1: Int, h2: Int) with Foreign[Tls] {
+    match tls_session_new(cli, "localhost") {
+        Some(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    let r = handshake(c, s, piece);
+                    if r < 0 {
+                        print("piece", piece, "handshake failed", r);
+                    } else {
+                        let up = transfer(c, s, d1, n, piece);
+                        let down = transfer(s, c, d2, n, piece);
+                        print("piece", piece, "version", tls_version(c), "up", n, up == h1, "down", n, down == h2);
+                    }
+                    discard s.close();
+                },
+                None => print("piece", piece, "no server session"),
+            }
+            discard c.close();
+        },
+        None => print("piece", piece, "no client session"),
+    }
+}
+
+// A close_notify from one side is Err(Closed) at the other; an end of the byte stream without one is Err(Truncated).
+fn endings(srv: Int, cli: Int) with Foreign[Tls] {
+    var buf = bytes_new(16384);
+    var rb = bytes_new(64);
+    let hello = bytes_from_str("hello");
+    match tls_session_new(cli, "localhost") {
+        Some(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    discard handshake(c, s, 16384);
+                    discard tls_mem_send(c, hello, 0, 5);
+                    discard move_some(c, s, buf, 16384);
+                    match tls_mem_recv(s, rb, false) { Ok(k) => print("data before the end", k), Err(e) => print("data before the end", err_name(e)), }
+                    match tls_mem_recv(s, rb, false) { Ok(k) => print("no input yet", k), Err(e) => print("no input yet", err_name(e)), }
+                    match tls_mem_recv(s, rb, true) { Ok(k) => print("end of stream without close_notify", k), Err(e) => print("end of stream without close_notify", err_name(e)), }
+                    discard s.close();
+                },
+                None => print("no server session"),
+            }
+            discard c.close();
+        },
+        None => print("no client session"),
+    }
+    match tls_session_new(cli, "localhost") {
+        Some(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    discard handshake(c, s, 16384);
+                    discard tls_mem_send(c, hello, 0, 5);
+                    discard tls_mem_shutdown(c);
+                    discard move_some(c, s, buf, 16384);
+                    match tls_mem_recv(s, rb, false) { Ok(k) => print("data before close_notify", k), Err(e) => print("data before close_notify", err_name(e)), }
+                    match tls_mem_recv(s, rb, false) { Ok(k) => print("after close_notify", k), Err(e) => print("after close_notify", err_name(e)), }
+                    discard s.close();
+                },
+                None => print("no server session"),
+            }
+            discard c.close();
+        },
+        None => print("no client session"),
+    }
+}
+
+// A session closed by hand and then cancelled with its holder is closed once; a session held open at a cancel is closed by the unwind.
+fn held(cli: Int): Int with Foreign[Tls], Suspend {
+    match tls_session_new(cli, "localhost") {
+        Some(c) => {
+            yield();
+            print("not reached");
+            discard c.close();
+            1
+        },
+        None => 0,
+    }
+}
+
+fn closed_early(cli: Int): Int with Foreign[Tls], Suspend {
+    match tls_session_new(cli, "localhost") {
+        Some(c) => {
+            discard c.close();
+            yield();
+            print("not reached");
+            1
+        },
+        None => 0,
+    }
+}
+
+pub fn main() with Foreign[Tls], Spawn, Suspend {
+    let srv = ctx_id(tls_ctx_server("cert.pem", "key.pem"));
+    let cli = ctx_id(tls_ctx_client("ca.pem"));
+    print("contexts", srv, cli);
+    let n = 1048576;
+    let d1 = pattern(n, 1);
+    let d2 = pattern(n, 2);
+    let h1 = fold(0, d1, 0, n);
+    let h2 = fold(0, d2, 0, n);
+    one_piece(srv, cli, 1, d1, d2, n, h1, h2);
+    one_piece(srv, cli, 7, d1, d2, n, h1, h2);
+    one_piece(srv, cli, 64, d1, d2, n, h1, h2);
+    one_piece(srv, cli, 16384, d1, d2, n, h1, h2);
+    endings(srv, cli);
+    let before = tls_sessions_live();
+    let a = spawn held(cli);
+    yield();
+    print("live while held", tls_sessions_live() - before);
+    cancel(a);
+    yield();
+    print("live after the cancel", tls_sessions_live() - before);
+    let b = spawn closed_early(cli);
+    yield();
+    cancel(b);
+    yield();
+    print("live after close then cancel", tls_sessions_live() - before);
+    print("sessions live", tls_sessions_live());
+}

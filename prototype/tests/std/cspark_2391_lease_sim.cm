@@ -1,0 +1,140 @@
+// expect: ok
+import std.data;
+import std.cspark.plan_proto;
+import std.cspark.lease;
+
+fn t(c: Bool, id: Int) {
+    if !c {
+        print("FAIL", id);
+    }
+}
+
+fn check_msg_roundtrip(m: LeaseMsg, expected_kind: Int, id: Int) {
+    t(lease_msg_kind(m) == expected_kind, id * 10);
+    var w = bytes_with_cap(128);
+    lease_msg_encode(m, w);
+    match lease_msg_decode(w, 0) {
+        Ok(d) => t(lease_msg_kind(d) == expected_kind, id * 10 + 1),
+        Err(_) => t(false, id * 10 + 2),
+    }
+}
+
+fn check_lease_wire_and_fencing() {
+    check_msg_roundtrip(LeaseMsg::Prepare(LeasePrepare { chunk: 3, epoch: 7 }), 16, 1);
+    check_msg_roundtrip(LeaseMsg::Promise(LeasePromise {
+        chunk: 3, epoch: 7, ok: true, promised: 7, acc_epoch: 6, acc_holder: 2, com_epoch: 0, com_digest: 0,
+    }), 17, 2);
+    check_msg_roundtrip(LeaseMsg::Accept(LeaseAccept { chunk: 3, epoch: 7, holder: 1, ttl_ms: 10000 }), 18, 3);
+    check_msg_roundtrip(LeaseMsg::Accepted(LeaseAccepted { chunk: 3, epoch: 7, ok: true, promised: 7 }), 19, 4);
+    check_msg_roundtrip(LeaseMsg::Renew(LeaseRenew { chunk: 3, epoch: 7, holder: 1 }), 20, 5);
+    check_msg_roundtrip(LeaseMsg::Commit(LeaseCommit { chunk: 3, epoch: 7, digest: 424242 }), 21, 6);
+    check_msg_roundtrip(LeaseMsg::Committed(LeaseCommitted { chunk: 3, epoch: 7, ok: true, promised: 7, digest: 424242 }), 22, 7);
+    check_msg_roundtrip(LeaseMsg::Release(LeaseRelease { chunk: 3, epoch: 7, holder: 1 }), 23, 8);
+
+    // Self-fencing bound: t_send + TTL*(1-rho) - delta = t_send + 9400 < TTL*(1+rho) = 10100
+    let vu = lease_client_valid_until(1000, 10000);
+    t(vu == 10400, 90);
+    t(lease_client_is_valid(10399, vu), 91);
+    t(!lease_client_is_valid(10400, vu), 92);
+}
+
+fn check_voter_rules_and_persistence() with Disk {
+    var v = lease_voter_new(4);
+    // Prepare epoch 1 -> Promise ok
+    match lease_voter_step(v, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 1 }), 100) {
+        Some(LeaseMsg::Promise(p)) => t(p.ok && p.promised == 1, 100),
+        _ => t(false, 101),
+    }
+    // Accept epoch 1 -> Accepted ok
+    match lease_voter_step(v, LeaseMsg::Accept(LeaseAccept { chunk: 0, epoch: 1, holder: 10, ttl_ms: 10000 }), 105) {
+        Some(LeaseMsg::Accepted(a)) => t(a.ok && a.promised == 1, 102),
+        _ => t(false, 103),
+    }
+    // Prepare epoch 2 before TTL*(1+rho) = 10100 ms -> Nack (ok == false)
+    match lease_voter_step(v, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 2 }), 10100) {
+        Some(LeaseMsg::Promise(p)) => t(!p.ok && p.promised == 1, 104),
+        _ => t(false, 105),
+    }
+    // Prepare epoch 2 at 105 + 10100 = 10205 ms -> Promise ok
+    match lease_voter_step(v, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 2 }), 10205) {
+        Some(LeaseMsg::Promise(p)) => t(p.ok && p.promised == 2, 106),
+        _ => t(false, 107),
+    }
+    // Stale Accept epoch 1 -> Nack
+    match lease_voter_step(v, LeaseMsg::Accept(LeaseAccept { chunk: 0, epoch: 1, holder: 10, ttl_ms: 10000 }), 10210) {
+        Some(LeaseMsg::Accepted(a)) => t(!a.ok && a.promised == 2, 108),
+        _ => t(false, 109),
+    }
+    // Persist & reload voter log with CRC check
+    match lease_voter_persist("cspark_voter_0.log", v) {
+        Ok(sz) => t(sz > 0, 110),
+        Err(_) => t(false, 111),
+    }
+    match lease_voter_load("cspark_voter_0.log", 4) {
+        Ok(loaded) => {
+            var v2 = loaded;
+            // Release epoch 2 after Accept
+            match lease_voter_step(v2, LeaseMsg::Accept(LeaseAccept { chunk: 0, epoch: 2, holder: 20, ttl_ms: 10000 }), 10215) {
+                Some(LeaseMsg::Accepted(a)) => t(a.ok, 112),
+                _ => t(false, 113),
+            }
+            discard lease_voter_step(v2, LeaseMsg::Release(LeaseRelease { chunk: 0, epoch: 2, holder: 20 }), 10220);
+            // Immediate Prepare epoch 3 succeeds after Release
+            match lease_voter_step(v2, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 3 }), 10225) {
+                Some(LeaseMsg::Promise(p)) => t(p.ok && p.promised == 3, 114),
+                _ => t(false, 115),
+            }
+        },
+        Err(_) => t(false, 116),
+    }
+}
+
+fn check_partition_simulation() {
+    let r1 = lease_sim_partition(42, 6, 100);
+    let r2 = lease_sim_partition(42, 6, 100);
+    t(r1.committed_chunks == 6, 120);
+    t(r1.total_rows == 600, 121);
+    t(r1.minority_commits_after_cut == 0, 122);
+    t(r1.majority_commits > 0, 123);
+    t(r1.lost_rows == 0, 124);
+    t(r1.dup_rows == 0, 125);
+    t(r1.fenced_events > 0, 126);
+    t(r1.final_digest == r2.final_digest, 127);
+    t(r1.committed_chunks == r2.committed_chunks && r1.fenced_events == r2.fenced_events, 128);
+
+    // Regression: voter tracks committed epoch in Promise so readers select only .e<com_epoch>.cms
+    var vt = lease_voter_new(2);
+    discard lease_voter_step(vt, LeaseMsg::Prepare(LeasePrepare { chunk: 1, epoch: 65 }), 100);
+    discard lease_voter_step(vt, LeaseMsg::Accept(LeaseAccept { chunk: 1, epoch: 65, holder: 2, ttl_ms: 10000 }), 105);
+    match lease_voter_step(vt, LeaseMsg::Commit(LeaseCommit { chunk: 1, epoch: 65, digest: 909 }), 110) {
+        Some(LeaseMsg::Committed(cm)) => t(cm.ok && cm.digest == 909, 130),
+        _ => t(false, 131),
+    }
+    match lease_voter_step(vt, LeaseMsg::Prepare(LeasePrepare { chunk: 1, epoch: 0 }), 120) {
+        Some(LeaseMsg::Promise(pr)) => t(pr.com_epoch == 65 && pr.com_digest == 909, 132),
+        _ => t(false, 133),
+    }
+
+    // Regression: HPA partial commit (1 voter committed while other voters lost/drained) preserves com_epoch and blocks lower-epoch overwrite
+    var va = lease_voter_new(2); var vb = lease_voter_new(2);
+    discard lease_voter_step(va, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 69 }), 100);
+    discard lease_voter_step(vb, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 69 }), 100);
+    discard lease_voter_step(va, LeaseMsg::Accept(LeaseAccept { chunk: 0, epoch: 69, holder: 4, ttl_ms: 3000 }), 105);
+    discard lease_voter_step(vb, LeaseMsg::Accept(LeaseAccept { chunk: 0, epoch: 69, holder: 4, ttl_ms: 3000 }), 105);
+    // Worker killed after Commit reaches va only (vb never sees Commit(69))
+    match lease_voter_step(va, LeaseMsg::Commit(LeaseCommit { chunk: 0, epoch: 69, digest: 777 }), 120) {
+        Some(LeaseMsg::Committed(cm)) => t(cm.ok && cm.digest == 777, 134),
+        _ => t(false, 135),
+    }
+    match lease_voter_step(va, LeaseMsg::Prepare(LeasePrepare { chunk: 0, epoch: 0 }), 130) {
+        Some(LeaseMsg::Promise(pr)) => t(pr.com_epoch == 69 && pr.com_digest == 777, 136),
+        _ => t(false, 137),
+    }
+}
+
+pub fn main() with Disk {
+    check_lease_wire_and_fencing();
+    check_voter_rules_and_persistence();
+    check_partition_simulation();
+    print("done");
+}

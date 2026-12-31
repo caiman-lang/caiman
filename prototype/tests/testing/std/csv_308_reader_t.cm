@@ -1,0 +1,413 @@
+// Lane 308 (B-963): std/csv.cm reader conformance. Every input is read under every chunking and the events are rendered
+// as text: [x] an unquoted field, {x} a quoted field (LF written \n, CR written \r, backslash doubled), then
+// "<record>@<line>;" at the end of a record, and "!E<code>@<offset>" when the reader stops with an error. The expected text is
+// written by hand from the dialect of docs/spec/STD_CSV.md (D2 of the lane). Chunkings: sizes 1, 2, 3, 5, 7, 13, 64 and the whole input, and
+// every single split point of an input of 80 bytes or fewer into two chunks.
+import std.data;
+import std.io;
+import std.csv;
+
+fn piece(pos: Int, len: Int, csz: Int, split: Int): Int {
+    if split >= 0 {
+        if pos < split {
+            split - pos
+        } else {
+            len - pos
+        }
+    } else if csz == 0 || len - pos < csz {
+        len - pos
+    } else {
+        csz
+    }
+}
+
+fn put_esc(out: var Bytes, f: borrow Bytes) {
+    var i = 0;
+    while i < bytes_len(f) {
+        let c = widen(bytes_get(f, i));
+        if c == 10 {
+            io_w_text(out, "\\n");
+        } else if c == 13 {
+            io_w_text(out, "\\r");
+        } else if c == 92 {
+            io_w_text(out, "\\\\");
+        } else {
+            io_w_byte(out, c);
+        }
+        i = i + 1;
+    }
+}
+
+fn drive(delim: Int, flags: Int, maxf: Int, maxn: Int, input: borrow Bytes, csz: Int, split: Int): Bytes {
+    var s = csv_new(delim, 4096, maxf, maxn, flags);
+    var out = io_w_new(64);
+    var fld = io_w_new(16);
+    var pos = 0;
+    var ended = false;
+    var nf = 0;
+    var guard = 0;
+    let len = bytes_len(input);
+    while guard < 100000 {
+        guard = guard + 1;
+        let e = csv_next(s);
+        if e == 0 {
+            if ended {
+                io_w_text(out, "!stuck");
+                break;
+            }
+            if pos >= len {
+                csv_end(s);
+                ended = true;
+            } else {
+                let t = csv_feed(s, input, pos, piece(pos, len, csz, split));
+                if t == 0 {
+                    io_w_text(out, "!full");
+                    break;
+                }
+                pos = pos + t;
+            }
+        } else if e == 1 {
+            let ok = csv_field_into(s, fld);
+            if !ok {
+                io_w_text(out, "!nofield");
+            }
+            let q = csv_field_quoted(s);
+            if q {
+                io_w_text(out, "{");
+            } else {
+                io_w_text(out, "[");
+            }
+            put_esc(out, fld);
+            if q {
+                io_w_text(out, "}");
+            } else {
+                io_w_text(out, "]");
+            }
+            if csv_col(s) != nf {
+                io_w_text(out, "!c");
+                io_w_int(out, csv_col(s));
+            }
+            nf = nf + 1;
+        } else if e == 2 {
+            io_w_int(out, csv_record(s));
+            io_w_text(out, "@");
+            io_w_int(out, csv_line(s));
+            io_w_text(out, ";");
+            nf = 0;
+        } else if e == 3 {
+            if csv_next(s) != 3 {
+                io_w_text(out, "!notsticky");
+            }
+            break;
+        } else {
+            io_w_text(out, "!E");
+            io_w_int(out, csv_err(s));
+            io_w_text(out, "@");
+            io_w_int(out, csv_offset(s));
+            if csv_next(s) != -1 || csv_feed(s, input, 0, 1) != 0 {
+                io_w_text(out, "!notsticky");
+            }
+            break;
+        }
+    }
+    if guard >= 100000 {
+        io_w_text(out, "!loop");
+    }
+    out
+}
+
+fn size_of(k: Int): Int {
+    if k == 0 {
+        1
+    } else if k == 1 {
+        2
+    } else if k == 2 {
+        3
+    } else if k == 3 {
+        5
+    } else if k == 4 {
+        7
+    } else if k == 5 {
+        13
+    } else if k == 6 {
+        64
+    } else {
+        0
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn tadd(t: var Bytes, k: Int, v: Int) {
+    bytes_put_be(t, k * 8, 8, bytes_get_be(t, k * 8, 8) + v);
+}
+
+fn show(b: borrow Bytes): Str {
+    match str_from_bytes(b) {
+        Ok(s) => s,
+        Err(_) => "(not text)",
+    }
+}
+
+// Reads `input` under every chunking and compares with `expect`. t counts inputs, chunkings and mismatches.
+fn cs(t: var Bytes, delim: Int, flags: Int, maxf: Int, maxn: Int, input: borrow Bytes, want: borrow Bytes) {
+    tadd(t, 0, 1);
+    var k = 0;
+    while k < 8 {
+        let got = drive(delim, flags, maxf, maxn, input, size_of(k), -1);
+        tadd(t, 1, 1);
+        if !same(got, want) {
+            tadd(t, 2, 1);
+            if bytes_get_be(t, 16, 8) < 12 {
+                print("MISMATCH chunk", size_of(k), "input", show(input), "want", show(want), "got", show(got));
+            }
+        }
+        k = k + 1;
+    }
+    let len = bytes_len(input);
+    if len <= 80 {
+        var sp = 1;
+        while sp < len {
+            let got = drive(delim, flags, maxf, maxn, input, 0, sp);
+            tadd(t, 1, 1);
+            if !same(got, want) {
+                tadd(t, 2, 1);
+                if bytes_get_be(t, 16, 8) < 12 {
+                    print("MISMATCH split", sp, "input", show(input), "want", show(want), "got", show(got));
+                }
+            }
+            sp = sp + 1;
+        }
+    }
+}
+
+// Default dialect: comma, no flags, generous limits.
+fn v(t: var Bytes, input: Str, expect: Str) {
+    cs(t, 44, 0, 1024, 64, bytes_from_str(input), bytes_from_str(expect));
+}
+
+fn vf(t: var Bytes, flags: Int, input: Str, expect: Str) {
+    cs(t, 44, flags, 1024, 64, bytes_from_str(input), bytes_from_str(expect));
+}
+
+fn vd(t: var Bytes, delim: Int, input: Str, expect: Str) {
+    cs(t, delim, 0, 1024, 64, bytes_from_str(input), bytes_from_str(expect));
+}
+
+fn ve(t: var Bytes, flags: Int, maxf: Int, maxn: Int, input: Str, expect: Str) {
+    cs(t, 44, flags, maxf, maxn, bytes_from_str(input), bytes_from_str(expect));
+}
+
+fn hexval(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else {
+        -1
+    }
+}
+
+// "61 C3 28" -> the three bytes.
+fn hex(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var out = io_w_new(8);
+    var i = 0;
+    var hi = -1;
+    while i < bytes_len(b) {
+        let d = hexval(widen(bytes_get(b, i)));
+        if d >= 0 {
+            if hi < 0 {
+                hi = d;
+            } else {
+                io_w_byte(out, hi * 16 + d);
+                hi = -1;
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn vx(t: var Bytes, flags: Int, hexin: Str, expect: Str) {
+    cs(t, 44, flags, 1024, 64, hex(hexin), bytes_from_str(expect));
+}
+
+// The three bytes of a UTF-8 byte order mark, then the text.
+fn bom(rest: Str): Bytes {
+    bd_cat(hex("EF BB BF"), bytes_from_str(rest))
+}
+
+fn vbom(t: var Bytes, flags: Int, input: borrow Bytes, expect: borrow Bytes) {
+    cs(t, 44, flags, 1024, 64, input, expect);
+}
+
+fn report(t: borrow Bytes, what: Str) {
+    print(what, "inputs", bytes_get_be(t, 0, 8), "chunkings", bytes_get_be(t, 8, 8), "mismatches", bytes_get_be(t, 16, 8));
+}
+
+test "valid corpus: RFC 4180 examples, empty fields, quoting, line breaks" {
+    var t = bytes_new(24);
+    v(t, "a,b,c\n", "[a][b][c]0@1;");
+    v(t, "a,b,c", "[a][b][c]0@1;");
+    v(t, "a,b\nc,d\n", "[a][b]0@1;[c][d]1@2;");
+    v(t, "a,b\r\nc,d\r\n", "[a][b]0@1;[c][d]1@2;");
+    v(t, "a,b\r\nc,d", "[a][b]0@1;[c][d]1@2;");
+    v(t, "aaa,bbb,ccc\nzzz,yyy,xxx\n", "[aaa][bbb][ccc]0@1;[zzz][yyy][xxx]1@2;");
+    v(t, "field_name,field_name,field_name\r\naaa,bbb,ccc\r\nzzz,yyy,xxx\r\n", "[field_name][field_name][field_name]0@1;[aaa][bbb][ccc]1@2;[zzz][yyy][xxx]2@3;");
+    v(t, "\"aaa\",\"bbb\",\"ccc\"\r\nzzz,yyy,xxx", "{aaa}{bbb}{ccc}0@1;[zzz][yyy][xxx]1@2;");
+    v(t, "\"aaa\",\"b\r\nbb\",\"ccc\"\r\nzzz,yyy,xxx", "{aaa}{b\\r\\nbb}{ccc}0@1;[zzz][yyy][xxx]1@3;");
+    v(t, "\"aaa\",\"b\"\"bb\",\"ccc\"", "{aaa}{b\"bb}{ccc}0@1;");
+    v(t, "a,,c\n", "[a][][c]0@1;");
+    v(t, ",\n", "[][]0@1;");
+    v(t, ",,\n", "[][][]0@1;");
+    v(t, "a,b,\n", "[a][b][]0@1;");
+    v(t, "a,b,", "[a][b][]0@1;");
+    v(t, ",a\n", "[][a]0@1;");
+    v(t, "\"a,b\",c\n", "{a,b}[c]0@1;");
+    v(t, "\"a\nb\",c\n", "{a\\nb}[c]0@1;");
+    v(t, "\"a\r\nb\"\n", "{a\\r\\nb}0@1;");
+    v(t, "\"a\rb\"\n", "{a\\rb}0@1;");
+    v(t, "\"\"\"\"\n", "{\"}0@1;");
+    v(t, "\"\",a\n", "{}[a]0@1;");
+    v(t, "a,\"\"", "[a]{}0@1;");
+    v(t, "a\"b,c\n", "[a\"b][c]0@1;");
+    v(t, "ab\",c\n", "[ab\"][c]0@1;");
+    v(t, "a\rb,c\n", "[a\\rb][c]0@1;");
+    v(t, "a,b\r", "[a][b\\r]0@1;");
+    v(t, "a\r,b\n", "[a\\r][b]0@1;");
+    v(t, "a\r\nb\nc\r\n", "[a]0@1;[b]1@2;[c]2@3;");
+    v(t, "\r", "[\\r]0@1;");
+    v(t, "\r\r\n", "[\\r]0@1;");
+    v(t, "a\n\nb\n", "[a]0@1;[b]1@3;");
+    v(t, "a\r\n\r\nb\r\n", "[a]0@1;[b]1@3;");
+    v(t, "\n\na\n", "[a]0@3;");
+    v(t, "a\n\n\n", "[a]0@1;");
+    v(t, "\n\n", "");
+    v(t, "\r\n", "");
+    v(t, "", "");
+    vf(t, 4, "a\n\nb\n", "[a]0@1;[]1@2;[b]2@3;");
+    vf(t, 4, "a\r\n\r\nb", "[a]0@1;[]1@2;[b]2@3;");
+    vf(t, 4, "a\n\n", "[a]0@1;[]1@2;");
+    vf(t, 4, "\n", "[]0@1;");
+    vf(t, 4, "", "");
+    vbom(t, 0, bom("a,b\n"), bytes_from_str("[a][b]0@1;"));
+    vbom(t, 0, bd_cat(bytes_from_str("a\n"), bom("b\n")), bd_cat(bytes_from_str("[a]0@1;["), bd_cat(hex("EF BB BF"), bytes_from_str("b]1@2;"))));
+    vbom(t, 0, bom("\"a\"\n"), bytes_from_str("{a}0@1;"));
+    vbom(t, 0, bom(""), bytes_new(0));
+    v(t, "é,ü\n", "[é][ü]0@1;");
+    vf(t, 1, "é,ü,€,😀\n", "[é][ü][€][😀]0@1;");
+    vbom(t, 1, bom("a\n"), bytes_from_str("[a]0@1;"));
+    vd(t, 9, "a\tb\tc\n", "[a][b][c]0@1;");
+    vd(t, 9, "a,b\tc\n", "[a,b][c]0@1;");
+    vd(t, 59, "a;b;\"c;d\"\n", "[a][b]{c;d}0@1;");
+    vd(t, 124, "a|b||c\n", "[a][b][][c]0@1;");
+    v(t, "a\nb\nc\n", "[a]0@1;[b]1@2;[c]2@3;");
+    v(t, "id,name\n", "[id][name]0@1;");
+    v(t, "id,name", "[id][name]0@1;");
+    v(t, "x", "[x]0@1;");
+    v(t, "\"a\"\n\"b\"\n", "{a}0@1;{b}1@2;");
+    v(t, " a , b \n", "[ a ][ b ]0@1;");
+    v(t, " \"a\",b\n", "[ \"a\"][b]0@1;");
+    v(t, "\"he said \"\"hi, there\"\"\",x\n", "{he said \"hi, there\"}[x]0@1;");
+    v(t, "a\n\"x\n\ny\",b\nc\n", "[a]0@1;{x\\n\\ny}[b]1@2;[c]2@5;");
+    v(t, "a,b,c\nd\ne,f\n", "[a][b][c]0@1;[d]1@2;[e][f]2@3;");
+    v(t, "\",\"\n", "{,}0@1;");
+    v(t, "\"\r\n\"\r\n", "{\\r\\n}0@1;");
+    v(t, "a\r\n", "[a]0@1;");
+    v(t, "a,\"b\"", "[a]{b}0@1;");
+    v(t, "\"\"\"\"\"\"\n", "{\"\"}0@1;");
+    v(t, "1,\"two\",3,\"fo\"\"ur\"\n", "[1]{two}[3]{fo\"ur}0@1;");
+    vf(t, 2, "\"a\",b\n", "{a}[b]0@1;");
+    vbom(t, 7, bom("\"a\",b\n\nc\n"), bytes_from_str("{a}[b]0@1;[]1@2;[c]2@3;"));
+    ve(t, 0, 1024, 2, "\"a,b,c\",d\n", "{a,b,c}[d]0@1;");
+    ve(t, 0, 4, 2, "abcd,ef\n", "[abcd][ef]0@1;");
+    v(t, "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgggggggggg,x\n", "[aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgggggggggg][x]0@1;");
+    report(t, "valid corpus");
+    check bytes_get_be(t, 0, 8) >= 60;
+    check bytes_get_be(t, 16, 8) == 0;
+}
+
+test "malformed corpus: error code and offset" {
+    var t = bytes_new(24);
+    // error 1: junk after a closing quote (offset of the junk byte)
+    v(t, "\"a\"b,c\n", "!E1@3");
+    v(t, "x,\"a\"b\n", "[x]!E1@5");
+    v(t, "\"a\" ,b\n", "!E1@3");
+    v(t, "\"a\"\rb\n", "!E1@3");
+    v(t, "\"a\"\r", "!E1@3");
+    v(t, "\"\"\"\"x", "!E1@4");
+    v(t, "a\n\"b\"c\n", "[a]0@1;!E1@5");
+    // error 2: unterminated quote at the end of input (offset of the opening quote)
+    v(t, "\"abc", "!E2@0");
+    v(t, "x,\"abc\n", "[x]!E2@2");
+    v(t, "a\n\"b\nc\n", "[a]0@1;!E2@2");
+    v(t, "\"", "!E2@0");
+    v(t, "\"a\"\"", "!E2@0");
+    vbom(t, 0, bom("\"a"), bytes_from_str("!E2@3"));
+    // error 3: a quote inside an unquoted field, strict quotes (flag 2)
+    vf(t, 2, "a\"b\n", "!E3@1");
+    vf(t, 2, "x,ab\"\n", "[x]!E3@4");
+    vf(t, 2, " \"a\"\n", "!E3@1");
+    vf(t, 2, "a,b\nc\"\n", "[a][b]0@1;!E3@5");
+    // error 4: a field longer than max_field (offset of the first byte that does not fit)
+    ve(t, 0, 4, 64, "abcde\n", "!E4@4");
+    ve(t, 0, 4, 64, "a,abcde,f\n", "[a]!E4@6");
+    ve(t, 0, 3, 64, "\"abcd\"\n", "!E4@4");
+    ve(t, 0, 3, 64, "\"ab\"\"c\"", "!E4@5");
+    ve(t, 0, 2, 64, "\"ab\"\"c\"", "!E4@3");
+    ve(t, 0, 3, 64, "\"abcdef", "!E4@4");
+    ve(t, 0, 1, 64, "ab", "!E4@1");
+    // error 5: more than max_fields fields in one record (offset of the delimiter that starts the extra field)
+    ve(t, 0, 1024, 2, "a,b,c\n", "[a]!E5@3");
+    ve(t, 0, 1024, 2, "a,b,\n", "[a]!E5@3");
+    ve(t, 0, 1024, 1, "a,b\n", "!E5@1");
+    ve(t, 0, 1024, 3, "x\na,b,c,d\n", "[x]0@1;[a][b]!E5@7");
+    ve(t, 0, 1024, 2, "a,b\nc,d,e\n", "[a][b]0@1;[c]!E5@7");
+    // error 6: invalid UTF-8 under flag 1 (offset of the first byte of the ill-formed sequence)
+    vx(t, 1, "61 C3 28", "!E6@1");
+    vx(t, 1, "C0 80", "!E6@0");
+    vx(t, 1, "61 2C E0 80 80", "[a]!E6@2");
+    vx(t, 1, "ED A0 80", "!E6@0");
+    vx(t, 1, "61 2C C3", "[a]!E6@2");
+    vx(t, 1, "80", "!E6@0");
+    vx(t, 1, "F5 80 80 80", "!E6@0");
+    vx(t, 1, "F0 9F 98", "!E6@0");
+    vx(t, 1, "F4 90 80 80", "!E6@0");
+    vx(t, 1, "FF", "!E6@0");
+    vx(t, 1, "22 C3 22", "!E6@1");
+    vx(t, 1, "61 0A 62 2C E2 82", "[a]0@1;[b]!E6@4");
+    report(t, "malformed corpus");
+    check bytes_get_be(t, 0, 8) >= 30;
+    check bytes_get_be(t, 16, 8) == 0;
+}
+
+test "invalid UTF-8 is data when the flag is off" {
+    // the bytes are not checked and not changed
+    let got = drive(44, 0, 1024, 64, hex("61 C3 28 2C FF"), 3, -1);
+    check got == hex("5B 61 C3 28 5D 5B FF 5D 30 40 31 3B");
+}
+
+test "csv_record, csv_line and csv_col are read straight from the reader" {
+    var s = csv_new(44, 64, 16, 8, 0);
+    let input = bytes_from_str("a,b\n\n\"x\ny\",z\n");
+    check csv_feed(s, input, 0, bytes_len(input)) == bytes_len(input);
+    csv_end(s);
+    check csv_next(s) == 1;
+    check csv_record(s) == 0 && csv_line(s) == 1 && csv_col(s) == 0;
+    check csv_next(s) == 1;
+    check csv_record(s) == 0 && csv_line(s) == 1 && csv_col(s) == 1;
+    check csv_next(s) == 2;
+    check csv_record(s) == 0 && csv_line(s) == 1;
+    check csv_next(s) == 1;
+    check csv_record(s) == 1 && csv_line(s) == 3 && csv_col(s) == 0 && csv_field_quoted(s);
+    check csv_next(s) == 1;
+    check csv_record(s) == 1 && csv_line(s) == 3 && csv_col(s) == 1 && !csv_field_quoted(s);
+    check csv_next(s) == 2;
+    check csv_next(s) == 3;
+    check csv_next(s) == 3;
+}

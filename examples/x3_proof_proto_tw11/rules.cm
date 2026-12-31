@@ -1,0 +1,226 @@
+// Deterministic state and rules engine for the X3 metering core.
+// Uses std.stream (se_new_keyed, se_apply, se_sweep, se_advance, se_state_check), static Registry dispatch,
+// and closed-world devirtualized dyn OutputSink emission.
+import std.stream;
+import std.data;
+import types;
+import codec;
+
+pub fn default_se_cfg(max_keys: Int): SeCfg {
+    SeCfg {
+        window_ms: 60000,
+        bucket_ms: 10000,
+        lateness_ms: 60000,
+        idle_ms: 120000,
+        max_ahead_ms: 3600000,
+        max_keys: max_keys,
+        sweep_every: if max_keys > 8 { max_keys } else { 8 },
+        vel_n: 5,
+        out_min_events: 5,
+        out_min_amount: 20000,
+        out_factor: 5,
+        cooldown_ms: 10000,
+    }
+}
+
+pub fn default_policy_snap(version: Int, digest: Int): PolicySnap {
+    PolicySnap {
+        version: version,
+        digest: digest,
+        rate_limit: 5,
+        quota_cap: 10000,
+        velocity_n: 5,
+        outlier_min_amt: 20000,
+    }
+}
+
+// Deterministic key-to-shard mixer (process-independent, 0 <= result < num_shards).
+pub fn shard_for_tenant(tenant_key: Int, num_shards: Int): Int {
+    if num_shards <= 1 {
+        return 0;
+    }
+    let k = if tenant_key < 0 { 0 - tenant_key } else { tenant_key };
+    let mixed = ((k * 1103515245 + 12345) / 65536) ^ (k * 2654435761 % 2147483647);
+    let pos = if mixed < 0 { 0 - mixed } else { mixed };
+    pos % num_shards
+}
+
+// Allocates one flat keyed sliding-window state from 24 deterministic or CSPRNG key bytes.
+pub fn new_shard_state(cfg: borrow SeCfg, key_bytes: borrow Bytes): Bytes {
+    let key = se_key_from_bytes(key_bytes, 0);
+    se_new_keyed(cfg, key)
+}
+
+// Policy 1: standard window quota + per-window event rate limit.
+fn policy_standard_quota(cfg: borrow SeCfg, f: borrow SeFeat, snap: borrow PolicySnap): PolicyVerdict {
+    if f.wsum > snap.quota_cap {
+        return PolicyVerdict::QuotaExceeded(f.wsum, snap.quota_cap);
+    }
+    if f.wcount > snap.rate_limit {
+        return PolicyVerdict::Throttled(cfg.cooldown_ms, snap.rate_limit);
+    }
+    PolicyVerdict::Allowed(f.wsum)
+}
+
+// Policy 2: strict velocity burst guard combining window count and cooldown.
+fn policy_strict_velocity(cfg: borrow SeCfg, f: borrow SeFeat, snap: borrow PolicySnap): PolicyVerdict {
+    if f.wcount >= snap.velocity_n && f.since_a >= cfg.cooldown_ms {
+        return PolicyVerdict::Throttled(cfg.cooldown_ms, snap.velocity_n);
+    }
+    if f.wsum > snap.quota_cap {
+        return PolicyVerdict::QuotaExceeded(f.wsum, snap.quota_cap);
+    }
+    PolicyVerdict::Allowed(f.wsum)
+}
+
+// Policy 3: outlier spike guard using std.stream's se_decide_v1 + saturating arithmetic.
+fn policy_outlier_guard(cfg: borrow SeCfg, f: borrow SeFeat, snap: borrow PolicySnap): PolicyVerdict {
+    let score = se_decide_v1(cfg, f);
+    if f.pcount >= cfg.out_min_events && f.amount >= snap.outlier_min_amt
+        && se_sat_mul(f.amount, f.pcount) > se_sat_mul(cfg.out_factor, f.psum) {
+        return PolicyVerdict::QuotaExceeded(f.amount, snap.outlier_min_amt);
+    }
+    if score >= 50 && f.since_a >= cfg.cooldown_ms {
+        return PolicyVerdict::Throttled(cfg.cooldown_ms, snap.velocity_n);
+    }
+    PolicyVerdict::Allowed(f.wsum)
+}
+
+// Policy 4: shadow-observe profile (computes v1 score without blocking traffic).
+fn policy_shadow_observe(cfg: borrow SeCfg, f: borrow SeFeat, snap: borrow PolicySnap): PolicyVerdict {
+    let _score = se_decide_v1(cfg, f);
+    PolicyVerdict::Allowed(f.wsum)
+}
+
+// Static compile-time dispatch table for metering policies (lowered to C switch of direct calls).
+registry EVENT_POLICIES: Registry[Int, fn(borrow SeCfg, borrow SeFeat, borrow PolicySnap): PolicyVerdict] {
+    1 => policy_standard_quota,
+    2 => policy_strict_velocity,
+    3 => policy_outlier_guard,
+    4 => policy_shadow_observe,
+};
+
+pub fn eval_policy_profile(profile_id: Int, cfg: borrow SeCfg, feat: borrow SeFeat, snap: borrow PolicySnap): PolicyVerdict {
+    match EVENT_POLICIES.call(profile_id, cfg, feat, snap) {
+        Some(v) => v,
+        None => PolicyVerdict::Rejected(99),
+    }
+}
+
+fn should_emit_sink(v: PolicyVerdict): Bool {
+    match v {
+        PolicyVerdict::Allowed(_) => false,
+        PolicyVerdict::Throttled(_, _) => true,
+        PolicyVerdict::QuotaExceeded(_, _) => true,
+        PolicyVerdict::Rejected(_) => false,
+    }
+}
+
+// Applies one MeterEvent to shard state `st`, evaluates its policy via EVENT_POLICIES, and emits anomalies to `sink`.
+pub fn eval_event(
+    cfg: borrow SeCfg,
+    st: var Bytes,
+    snap: borrow PolicySnap,
+    ev: borrow MeterEvent,
+    resume: Int,
+    sink: borrow dyn OutputSink,
+    sink_store: var Bytes,
+    rec_scratch: var Bytes
+): Result[SvcErr, ShardReply] {
+    let o = se_apply(cfg, st, Ev { key: ev.tenant_key, ts: ev.ts_ms, amount: ev.units }, resume);
+    if o.cls != 1 {
+        let rej = PolicyVerdict::Rejected(o.cls);
+        return Ok(ShardReply {
+            status: verdict_http_status(rej),
+            verdict: rej,
+            wcount: 0,
+            wsum: 0,
+            watermark_ms: se_watermark(st),
+        });
+    }
+    let verdict = eval_policy_profile(ev.profile_id, cfg, o.feat, snap);
+    if should_emit_sink(verdict) {
+        se_mark_alert(st, ev.tenant_key, 0, ev.ts_ms);
+        encode_sink_record(ev.tenant_key, ev.ts_ms, ev.units, verdict_tag(verdict), o.feat.wcount, o.feat.wsum, rec_scratch);
+        discard sink.write_sink(rec_scratch, sink_store)?;
+    }
+    if se_sweep_due(st) {
+        discard se_sweep(cfg, st);
+    }
+    Ok(ShardReply {
+        status: verdict_http_status(verdict),
+        verdict: verdict,
+        wcount: o.feat.wcount,
+        wsum: o.feat.wsum,
+        watermark_ms: se_watermark(st),
+    })
+}
+
+pub fn advance_watermark(cfg: borrow SeCfg, st: var Bytes, to_ts: Int, resume: Int): Int {
+    se_advance(cfg, st, to_ts, resume)
+}
+
+pub fn verify_shard_state(st: borrow Bytes): Int {
+    se_state_check(st)
+}
+
+examples shard_for_tenant {
+    (100, 1) => 0;
+    (100, 0) => 0;
+}
+
+test "EVENT_POLICIES registry dispatches all 4 profiles and returns Rejected(99) for unknown" {
+    let cfg = default_se_cfg(64);
+    let snap = default_policy_snap(1, 0);
+    let feat_ok = SeFeat { amount: 100, wcount: 2, wsum: 500, pcount: 1, psum: 400, since_a: 20000, since_s: 20000 };
+    let feat_burst = SeFeat { amount: 100, wcount: 6, wsum: 600, pcount: 5, psum: 500, since_a: 20000, since_s: 20000 };
+    let feat_outlier = SeFeat { amount: 30000, wcount: 6, wsum: 35000, pcount: 5, psum: 5000, since_a: 20000, since_s: 20000 };
+
+    check eval_policy_profile(1, cfg, feat_ok, snap) is PolicyVerdict::Allowed(500);
+    check eval_policy_profile(1, cfg, feat_burst, snap) is PolicyVerdict::Throttled(_, 5);
+    check eval_policy_profile(2, cfg, feat_burst, snap) is PolicyVerdict::Throttled(_, 5);
+    check eval_policy_profile(3, cfg, feat_outlier, snap) is PolicyVerdict::QuotaExceeded(30000, 20000);
+    check eval_policy_profile(4, cfg, feat_outlier, snap) is PolicyVerdict::Allowed(35000);
+    check eval_policy_profile(999, cfg, feat_ok, snap) is PolicyVerdict::Rejected(99);
+}
+
+test "keyed stream state applies events, emits sink records on breaches, sweeps idle keys, and stays valid" {
+    let cfg = default_se_cfg(32);
+    let key_bytes = bytes_from_str("0123456789abcdef01234567");
+    var st = new_shard_state(cfg, key_bytes);
+    let snap = default_policy_snap(1, 12345);
+    let sink: dyn OutputSink = make_mem_sink(4096);
+    var store = bytes_with_cap(512);
+    var scratch = bytes_with_cap(64);
+
+    var i = 0;
+    while i < 6 {
+        let ev = MeterEvent { tenant_key: 42, ts_ms: 100000 + i * 1000, units: 100, profile_id: 1 };
+        match eval_event(cfg, st, snap, ev, i + 1, sink, store, scratch) {
+            Ok(rep) => {
+                if i < 5 {
+                    check rep.status == 200;
+                } else {
+                    check rep.status == 429;
+                }
+            },
+            Err(_) => { check false; },
+        }
+        i = i + 1;
+    }
+    check bytes_len(store) == 56;
+    check se_stat(st, 1) == 6;
+
+    // Late event behind watermark (105000 - 60000 = 45000) is rejected with cls=2
+    let late_ev = MeterEvent { tenant_key: 42, ts_ms: 1000, units: 50, profile_id: 1 };
+    match eval_event(cfg, st, snap, late_ev, 7, sink, store, scratch) {
+        Ok(rep) => { check rep.status == 422; check rep.verdict is PolicyVerdict::Rejected(2); },
+        Err(_) => { check false; },
+    }
+
+    // Advance watermark past idle_ms and sweep idle tenant 42
+    discard advance_watermark(cfg, st, 500000, 8);
+    discard se_sweep(cfg, st);
+    check se_keys(st) == 0;
+    check verify_shard_state(st) == 0;
+}

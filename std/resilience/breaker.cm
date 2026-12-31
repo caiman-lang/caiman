@@ -1,0 +1,428 @@
+// std/resilience/breaker.cm: Three-state circuit breaker with 960 B sliding ring and linear ProbePermit (B-2474).
+import std.data;
+import types;
+
+static _CB_INT64_MAX: Int = 9223372036854775807;
+static _CB_MAX_MS_FOR_NS: Int = 9223372036854;
+static _CB_MAX_BUCKET_CNT: Int = 2147483646;
+static _CB_MASK32: Int = 4294967295;
+static _CB_CNT_MASK: Int = 1048575;
+
+enum BreakerState { Closed, Open(Int), HalfOpen(Int, Int, Int) }
+
+struct BreakerConfig {
+    ring_len: Int,
+    bucket_ns: Int,
+    min_samples: Int,
+    failure_bps: Int,
+    open_duration_ns: Int,
+    max_probes: Int,
+    success_threshold: Int,
+}
+
+struct _CbCancelBox { ch: Channel[Int] }
+
+resource type ProbePermit closes BreakerErr {
+    epoch: Int,
+    is_probe: Bool,
+    cancel_ch: Channel[Int],
+    on_unwind(self) deadline 16 {
+        let ProbePermit { epoch, is_probe, cancel_ch } = self;
+        if is_probe {
+            match try_recv(cancel_ch) {
+                Some(packed) => {
+                    let cur_ep = u64_shr(packed, 20);
+                    let cur_cnt = packed & _CB_CNT_MASK;
+                    if epoch > cur_ep {
+                        discard send(cancel_ch, (epoch << 20) | 1);
+                    } else if epoch == cur_ep {
+                        discard send(cancel_ch, (cur_ep << 20) | (cur_cnt + 1));
+                    } else {
+                        discard send(cancel_ch, packed);
+                    }
+                },
+                None => {
+                    discard send(cancel_ch, (epoch << 20) | 1);
+                },
+            }
+        }
+    }
+}
+
+unique type CircuitBreaker {
+    buckets: Vec[Int],
+    ring_len: Int,
+    bucket_ns: Int,
+    state: BreakerState,
+    epoch: Int,
+    min_samples: Int,
+    failure_bps: Int,
+    open_duration_ns: Int,
+    max_probes: Int,
+    success_threshold: Int,
+    last_slot_time: Int,
+    win_total: Int,
+    win_fail: Int,
+    cancel: _CbCancelBox,
+}
+
+fn _cb_reset_ring(cb: var CircuitBreaker) {
+    var i = 0;
+    while i < cb.ring_len {
+        cb.buckets[i * 2] = 0;
+        cb.buckets[i * 2 + 1] = 0;
+        i = i + 1;
+    }
+    cb.last_slot_time = -1;
+    cb.win_total = 0;
+    cb.win_fail = 0;
+}
+
+fn _cb_advance_ring(cb: var CircuitBreaker, now_ns: Int) {
+    let cur_slot = now_ns / cb.bucket_ns;
+    if cb.last_slot_time < 0 {
+        cb.last_slot_time = cur_slot;
+        cb.buckets[(cur_slot % cb.ring_len) * 2] = cur_slot;
+        return {};
+    }
+    if cur_slot <= cb.last_slot_time { return {}; }
+    let diff = cur_slot - cb.last_slot_time;
+    if diff >= cb.ring_len {
+        _cb_reset_ring(cb);
+        cb.last_slot_time = cur_slot;
+        cb.buckets[(cur_slot % cb.ring_len) * 2] = cur_slot;
+        return {};
+    }
+    var step = 1;
+    while step <= diff {
+        let s = cb.last_slot_time + step;
+        let idx = (s % cb.ring_len) * 2;
+        let packed = cb.buckets[idx + 1];
+        cb.win_total = cb.win_total - u64_shr(packed, 32);
+        cb.win_fail = cb.win_fail - (packed & _CB_MASK32);
+        cb.buckets[idx] = s;
+        cb.buckets[idx + 1] = 0;
+        step = step + 1;
+    }
+    cb.last_slot_time = cur_slot;
+}
+
+fn _cb_record_sample(cb: var CircuitBreaker, now_ns: Int, is_err: Bool) {
+    _cb_advance_ring(cb, now_ns);
+    let idx = (cb.last_slot_time % cb.ring_len) * 2;
+    let packed = cb.buckets[idx + 1];
+    let tot = u64_shr(packed, 32);
+    if tot < _CB_MAX_BUCKET_CNT {
+        let fl = packed & _CB_MASK32;
+        let next_fl = if is_err { fl + 1 } else { fl };
+        cb.buckets[idx + 1] = ((tot + 1) << 32) | next_fl;
+        cb.win_total = cb.win_total + 1;
+        if is_err { cb.win_fail = cb.win_fail + 1; }
+    }
+}
+
+fn _cb_apply_cancel_n(cb: var CircuitBreaker, ep: Int, cnt: Int) {
+    if cnt <= 0 { return {}; }
+    match cb.state {
+        BreakerState::HalfOpen(in_flight, succ, st_ep) => {
+            if ep == cb.epoch && ep == st_ep && in_flight > 0 {
+                let next_inf = if in_flight > cnt { in_flight - cnt } else { 0 };
+                cb.state = BreakerState::HalfOpen(next_inf, succ, st_ep);
+            }
+        },
+        BreakerState::Closed => {},
+        BreakerState::Open(_) => {},
+    }
+}
+
+fn _cb_trip_open(cb: var CircuitBreaker, now_ns: Int): Result[ResilienceErr, Unit] {
+    if now_ns > _CB_INT64_MAX - cb.open_duration_ns { return Err(ResilienceErr::ClockOverflow); }
+    cb.epoch = cb.epoch + 1;
+    cb.state = BreakerState::Open(now_ns + cb.open_duration_ns);
+    Ok({})
+}
+
+/// core: id=std.resilience.breaker_config_default cost=O1 alloc=no syscalls=0 hot=none tune=default 60x1s ring (960 B), 10 samples, 50% fail, 5s open, 2 probes
+pub fn breaker_config_default(): BreakerConfig {
+    BreakerConfig {
+        ring_len: 60, bucket_ns: 1000000000, min_samples: 10, failure_bps: 5000,
+        open_duration_ns: 5000000000, max_probes: 2, success_threshold: 2,
+    }
+}
+
+/// core: id=std.resilience.breaker_new cost=alloc alloc=yes syscalls=0 hot=none tune=pre-allocates W * 16 B sliding ring and DropOldest cancel channel
+pub fn breaker_new(cfg: borrow BreakerConfig): Result[ResilienceErr, CircuitBreaker] {
+    if cfg.ring_len < 1 || cfg.ring_len > 65536 || cfg.bucket_ns <= 0 { return Err(ResilienceErr::InvalidConfig); }
+    if cfg.min_samples < 1 || cfg.failure_bps < 1 || cfg.failure_bps > 10000 { return Err(ResilienceErr::InvalidConfig); }
+    if cfg.open_duration_ns <= 0 || cfg.max_probes < 1 || cfg.max_probes > 65536 || cfg.success_threshold < 1 {
+        return Err(ResilienceErr::InvalidConfig);
+    }
+    let ch_cap = if cfg.max_probes < 8 { 8 } else { cfg.max_probes };
+    let cancel_ch: Channel[Int] = channel(ch_cap, Fail);
+    Ok(CircuitBreaker {
+        buckets: vec_fill(cfg.ring_len * 2, 0),
+        ring_len: cfg.ring_len,
+        bucket_ns: cfg.bucket_ns,
+        state: BreakerState::Closed,
+        epoch: 1,
+        min_samples: cfg.min_samples,
+        failure_bps: cfg.failure_bps,
+        open_duration_ns: cfg.open_duration_ns,
+        max_probes: cfg.max_probes,
+        success_threshold: cfg.success_threshold,
+        last_slot_time: -1,
+        win_total: 0,
+        win_fail: 0,
+        cancel: _CbCancelBox { ch: cancel_ch },
+    })
+}
+
+/// core: id=std.resilience.breaker_ring_bytes cost=O1 alloc=no syscalls=0 hot=none tune=returns sliding ring size W * 16 bytes
+pub fn breaker_ring_bytes(cb: borrow CircuitBreaker): Int {
+    vec_len(cb.buckets) * 8
+}
+
+/// core: id=std.resilience.breaker_drain_cancels cost=O1 alloc=no syscalls=0 hot=none tune=drains coalesced unwound HalfOpen ProbePermit epochs
+pub fn breaker_drain_cancels(cb: var CircuitBreaker) {
+    var more = true;
+    while more {
+        match try_recv(cb.cancel.ch) {
+            Some(packed) => {
+                _cb_apply_cancel_n(cb, u64_shr(packed, 20), packed & _CB_CNT_MASK);
+            },
+            None => { more = false; },
+        }
+    }
+}
+
+/// core: id=std.resilience.breaker_allow_at cost=O1 alloc=no syscalls=0 hot=none tune=zero-alloc admission returning linear ProbePermit
+pub fn breaker_allow_at(cb: var CircuitBreaker, now_ns: Int): Result[ResilienceErr, ProbePermit] {
+    if now_ns < 0 { return Err(ResilienceErr::InvalidConfig); }
+    breaker_drain_cancels(cb);
+    match cb.state {
+        BreakerState::Closed => Ok(ProbePermit { epoch: cb.epoch, is_probe: false, cancel_ch: cb.cancel.ch.clone() }),
+        BreakerState::Open(until_ns) => {
+            if now_ns < until_ns { return Err(ResilienceErr::BreakerOpen(until_ns - now_ns)); }
+            cb.epoch = cb.epoch + 1;
+            cb.state = BreakerState::HalfOpen(1, 0, cb.epoch);
+            Ok(ProbePermit { epoch: cb.epoch, is_probe: true, cancel_ch: cb.cancel.ch.clone() })
+        },
+        BreakerState::HalfOpen(in_flight, succ, st_ep) => {
+            if in_flight < cb.max_probes {
+                cb.state = BreakerState::HalfOpen(in_flight + 1, succ, st_ep);
+                return Ok(ProbePermit { epoch: cb.epoch, is_probe: true, cancel_ch: cb.cancel.ch.clone() });
+            }
+            Err(ResilienceErr::HalfOpenFull)
+        },
+    }
+}
+
+/// core: id=std.resilience.breaker_allow cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over breaker_allow_at
+pub fn breaker_allow(cb: var CircuitBreaker): Result[ResilienceErr, ProbePermit] with Clock {
+    let ms = monotonic_ms();
+    if ms < 0 { return Err(ResilienceErr::InvalidConfig); }
+    if ms > _CB_MAX_MS_FOR_NS { return Err(ResilienceErr::ClockOverflow); }
+    breaker_allow_at(cb, ms * 1000000)
+}
+
+fn _cb_drop_permit(permit: ProbePermit): Int {
+    let ProbePermit { epoch, is_probe, cancel_ch } = permit;
+    let _ = is_probe;
+    let _ = cancel_ch;
+    epoch
+}
+
+fn _cb_release_on_err(cb: var CircuitBreaker, permit: ProbePermit) {
+    let ProbePermit { epoch, is_probe, cancel_ch } = permit;
+    let _ = cancel_ch;
+    breaker_drain_cancels(cb);
+    if is_probe { _cb_apply_cancel_n(cb, epoch, 1); }
+}
+
+/// core: id=std.resilience.breaker_finish_ok_at cost=O1 alloc=no syscalls=0 hot=none tune=consumes ProbePermit and records success with stale-epoch guard
+pub fn breaker_finish_ok_at(cb: var CircuitBreaker, permit: ProbePermit, now_ns: Int): Result[ResilienceErr, Unit] {
+    if now_ns < 0 { _cb_release_on_err(cb, permit); return Err(ResilienceErr::InvalidConfig); }
+    let ep = _cb_drop_permit(permit);
+    breaker_drain_cancels(cb);
+    if ep != cb.epoch { return Ok({}); }
+    match cb.state {
+        BreakerState::Closed => { _cb_record_sample(cb, now_ns, false); Ok({}) },
+        BreakerState::Open(_) => Ok({}),
+        BreakerState::HalfOpen(in_flight, succ, st_ep) => {
+            let next_inf = if in_flight > 0 { in_flight - 1 } else { 0 };
+            let next_succ = succ + 1;
+            if next_succ >= cb.success_threshold {
+                cb.epoch = cb.epoch + 1;
+                cb.state = BreakerState::Closed;
+                _cb_reset_ring(cb);
+            } else {
+                cb.state = BreakerState::HalfOpen(next_inf, next_succ, st_ep);
+            }
+            Ok({})
+        },
+    }
+}
+
+/// core: id=std.resilience.breaker_finish_ok cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over breaker_finish_ok_at
+pub fn breaker_finish_ok(cb: var CircuitBreaker, permit: ProbePermit): Result[ResilienceErr, Unit] with Clock {
+    let ms = monotonic_ms();
+    if ms < 0 { _cb_release_on_err(cb, permit); return Err(ResilienceErr::InvalidConfig); }
+    if ms > _CB_MAX_MS_FOR_NS { _cb_release_on_err(cb, permit); return Err(ResilienceErr::ClockOverflow); }
+    breaker_finish_ok_at(cb, permit, ms * 1000000)
+}
+
+/// core: id=std.resilience.breaker_finish_err_at cost=O1 alloc=no syscalls=0 hot=none tune=consumes ProbePermit and records failure with basis-point trip
+pub fn breaker_finish_err_at(cb: var CircuitBreaker, permit: ProbePermit, now_ns: Int): Result[ResilienceErr, Unit] {
+    if now_ns < 0 { _cb_release_on_err(cb, permit); return Err(ResilienceErr::InvalidConfig); }
+    let ep = _cb_drop_permit(permit);
+    breaker_drain_cancels(cb);
+    if ep != cb.epoch { return Ok({}); }
+    match cb.state {
+        BreakerState::Closed => {
+            _cb_record_sample(cb, now_ns, true);
+            if cb.win_total >= cb.min_samples && cb.win_fail * 10000 >= cb.failure_bps * cb.win_total {
+                return _cb_trip_open(cb, now_ns);
+            }
+            Ok({})
+        },
+        BreakerState::Open(_) => Ok({}),
+        BreakerState::HalfOpen(_, _, _) => _cb_trip_open(cb, now_ns),
+    }
+}
+
+/// core: id=std.resilience.breaker_finish_err cost=O1 alloc=no syscalls=0 hot=none tune=monotonic Clock wrapper over breaker_finish_err_at
+pub fn breaker_finish_err(cb: var CircuitBreaker, permit: ProbePermit): Result[ResilienceErr, Unit] with Clock {
+    let ms = monotonic_ms();
+    if ms < 0 { _cb_release_on_err(cb, permit); return Err(ResilienceErr::InvalidConfig); }
+    if ms > _CB_MAX_MS_FOR_NS { _cb_release_on_err(cb, permit); return Err(ResilienceErr::ClockOverflow); }
+    breaker_finish_err_at(cb, permit, ms * 1000000)
+}
+
+/// core: id=std.resilience.breaker_state cost=O1 alloc=no syscalls=0 hot=none tune=returns current BreakerState
+pub fn breaker_state(cb: borrow CircuitBreaker): BreakerState { cb.state }
+
+/// core: id=std.resilience.breaker_epoch cost=O1 alloc=no syscalls=0 hot=none tune=returns monotonic transition epoch
+pub fn breaker_epoch(cb: borrow CircuitBreaker): Int { cb.epoch }
+
+/// core: id=std.resilience.permit_epoch cost=O1 alloc=no syscalls=0 hot=none tune=returns captured epoch of a ProbePermit
+pub fn permit_epoch(p: borrow ProbePermit): Int { p.epoch }
+
+fn _cb_bench_loop(iters: Int): Int {
+    let cfg = breaker_config_default();
+    var cb = match breaker_new(cfg) { Ok(x) => x, Err(_) => { return -1; } };
+    var i = 0;
+    var ok_cnt = 0;
+    while i < iters {
+        let now = 1000000000 + i * 1000000;
+        match breaker_allow_at(cb, now) {
+            Ok(p) => { if breaker_finish_ok_at(cb, p, now) is Ok(_) { ok_cnt = ok_cnt + 1; } },
+            Err(_) => {},
+        }
+        i = i + 1;
+    }
+    ok_cnt
+}
+
+bench _cb_bench_loop { (100) => 100; (1000) => 1000; }
+
+fn _cb_hold_probe_and_wait(p: ProbePermit, ready: Channel[Int]) with Suspend {
+    discard send(ready, permit_epoch(p));
+    var i = 0;
+    while i < 100 { yield(); i = i + 1; }
+    discard _cb_drop_permit(p);
+}
+
+test "breaker Closed -> Open -> HalfOpen -> Closed, stale epoch guard, and 30d ring sweep" {
+    let bad = BreakerConfig { ring_len: 0, bucket_ns: 1000, min_samples: 1, failure_bps: 5000, open_duration_ns: 1000, max_probes: 1, success_threshold: 1 };
+    check breaker_new(bad) is Err(InvalidConfig);
+    let cfg = breaker_config_default();
+    var cb = match breaker_new(cfg) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    check breaker_ring_bytes(cb) == 960;
+    check breaker_epoch(cb) == 1;
+    check breaker_state(cb) == BreakerState::Closed;
+    let stale = match breaker_allow_at(cb, 1000000000) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check permit_epoch(stale) == 1;
+    var i = 0;
+    while i < 5 {
+        match breaker_allow_at(cb, 1000000000) { Ok(p) => { check breaker_finish_ok_at(cb, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+        i = i + 1;
+    }
+    var f = 0;
+    while f < 5 {
+        match breaker_allow_at(cb, 1000000000) { Ok(p) => { check breaker_finish_err_at(cb, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+        f = f + 1;
+    }
+    check breaker_epoch(cb) == 2;
+    check breaker_state(cb) == BreakerState::Open(6000000000);
+    match breaker_allow_at(cb, 5999999999) { Ok(p) => { discard p.close(); check false; }, Err(e) => { check e == ResilienceErr::BreakerOpen(1); } }
+    let p1 = match breaker_allow_at(cb, 6000000000) { Ok(p) => p, Err(_) => { check false; discard stale.close(); return {}; } };
+    check breaker_epoch(cb) == 3;
+    check breaker_state(cb) == BreakerState::HalfOpen(1, 0, 3);
+    check breaker_finish_err_at(cb, stale, 6000000000) is Ok(_);
+    check breaker_state(cb) == BreakerState::HalfOpen(1, 0, 3);
+    let p2 = match breaker_allow_at(cb, 6000000000) { Ok(p) => p, Err(_) => { check false; discard p1.close(); return {}; } };
+    match breaker_allow_at(cb, 6000000000) { Ok(p) => { discard p.close(); check false; }, Err(e) => { check e == ResilienceErr::HalfOpenFull; } }
+    check breaker_finish_ok_at(cb, p1, 6000000000) is Ok(_);
+    check breaker_state(cb) == BreakerState::HalfOpen(1, 1, 3);
+    check breaker_finish_ok_at(cb, p2, 6000000000) is Ok(_);
+    check breaker_state(cb) == BreakerState::Closed;
+    check breaker_epoch(cb) == 4;
+    match breaker_allow_at(cb, 2592000000000000) { Ok(p) => { check breaker_finish_ok_at(cb, p, 2592000000000000) is Ok(_); }, Err(_) => { check false; } }
+}
+
+test "breaker HalfOpen ProbePermit unwinds on cancel and frees probe slot" {
+    let cfg = BreakerConfig { ring_len: 4, bucket_ns: 1000000000, min_samples: 1, failure_bps: 5000, open_duration_ns: 1000000000, max_probes: 1, success_threshold: 1 };
+    var cb = match breaker_new(cfg) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    match breaker_allow_at(cb, 1000000000) { Ok(p) => { check breaker_finish_err_at(cb, p, 1000000000) is Ok(_); }, Err(_) => { check false; return {}; } }
+    let probe = match breaker_allow_at(cb, 2000000000) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    match breaker_allow_at(cb, 2000000000) { Ok(p) => { discard p.close(); check false; }, Err(e) => { check e == ResilienceErr::HalfOpenFull; } }
+    let ready: Channel[Int] = channel(1, Block);
+    let h = spawn _cb_hold_probe_and_wait(probe, ready.clone());
+    check recv(ready) == 3;
+    cancel(h);
+    yield();
+    yield();
+    breaker_drain_cancels(cb);
+    check breaker_state(cb) == BreakerState::HalfOpen(0, 0, 3);
+    match breaker_allow_at(cb, 2000000000) { Ok(p2) => { check breaker_finish_ok_at(cb, p2, 2000000000) is Ok(_); }, Err(_) => { check false; } }
+    check breaker_state(cb) == BreakerState::Closed;
+}
+
+test "breaker HalfOpen -> Open, min_samples/failure_bps boundaries, and negative-time slot release" {
+    let cfg = BreakerConfig { ring_len: 4, bucket_ns: 1000000000, min_samples: 10, failure_bps: 5000, open_duration_ns: 5000000000, max_probes: 1, success_threshold: 1 };
+    var cb = match breaker_new(cfg) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    // Below min_samples (9 errors) stays Closed
+    var i = 0;
+    while i < 9 {
+        match breaker_allow_at(cb, 1000000000) { Ok(p) => { check breaker_finish_err_at(cb, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+        i = i + 1;
+    }
+    check breaker_state(cb) == BreakerState::Closed;
+    // Below failure_bps (4 err / 10 total = 4000 bps < 5000) stays Closed
+    var cb2 = match breaker_new(cfg) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var j = 0;
+    while j < 6 {
+        match breaker_allow_at(cb2, 1000000000) { Ok(p) => { check breaker_finish_ok_at(cb2, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+        j = j + 1;
+    }
+    var k = 0;
+    while k < 4 {
+        match breaker_allow_at(cb2, 1000000000) { Ok(p) => { check breaker_finish_err_at(cb2, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+        k = k + 1;
+    }
+    check breaker_state(cb2) == BreakerState::Closed;
+    // Crossing failure_bps (5/11 = 4545 < 5000, then 6/12 = 5000 -> trips Open)
+    match breaker_allow_at(cb2, 1000000000) { Ok(p) => { check breaker_finish_err_at(cb2, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+    check breaker_state(cb2) == BreakerState::Closed;
+    match breaker_allow_at(cb2, 1000000000) { Ok(p) => { check breaker_finish_err_at(cb2, p, 1000000000) is Ok(_); }, Err(_) => { check false; } }
+    check breaker_state(cb2) == BreakerState::Open(6000000000);
+    // Negative time in HalfOpen releases probe slot without wedging
+    let p_neg = match breaker_allow_at(cb2, 6000000000) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check breaker_finish_err_at(cb2, p_neg, -1) is Err(InvalidConfig);
+    check breaker_state(cb2) == BreakerState::HalfOpen(0, 0, 3);
+    // Live HalfOpen probe error transitions HalfOpen -> Open and increments epoch
+    let p_fail = match breaker_allow_at(cb2, 6000000000) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check breaker_finish_err_at(cb2, p_fail, 6000000000) is Ok(_);
+    check breaker_epoch(cb2) == 4 && breaker_state(cb2) == BreakerState::Open(11000000000);
+    match breaker_allow_at(cb2, 10999999999) { Ok(p) => { discard p.close(); check false; }, Err(e) => { check e == ResilienceErr::BreakerOpen(1); } }
+}

@@ -1,0 +1,378 @@
+// Lane 317 (DECISIONS 117.317, B-982; docs/spec/STD_CRYPTO.md): SHA-256, HMAC-SHA-256, an OS-seeded random source, a
+// constant-time compare and a wipe, all from the system libcrypto through the shim cm_crypto.c. No cryptography is written in
+// Caiman: the five raw declarations below are the only place the library is reached, and they have no stand-in (a stand-in would
+// be a hand-written hash), so the tests run on the C engine only (`caiman-proto test --engine c`).
+
+/// Why a call failed. `InvalidLength`: a size the library cannot take (or a `random_bytes` count outside 0 to 1,048,576).
+/// `Unavailable`: the library reported a failure.
+enum CryptoError { InvalidLength, Unavailable }
+impl Error for CryptoError { code: "crypto", retryable: false, personal: false }
+
+@foreign(lib: Crypto, reason: "reads data, writes the 32 digest bytes into out (out must hold at least 32), keeps nothing", symbol: "cm_sha256")
+fn cr_sha256_raw(data: borrow Bytes, out: var Bytes): Int with Foreign[Crypto];
+
+@foreign(lib: Crypto, reason: "reads key and data, writes the 32 MAC bytes into out (out must hold at least 32), keeps nothing", symbol: "cm_hmac_sha256")
+fn cr_hmac_sha256_raw(key: borrow Bytes, data: borrow Bytes, out: var Bytes): Int with Foreign[Crypto];
+
+@foreign(lib: Crypto, reason: "fills the whole of out from the OS-seeded CSPRNG, keeps nothing", symbol: "cm_random_fill")
+fn cr_random_fill_raw(out: var Bytes): Int with Foreign[Crypto];
+
+@foreign(lib: Crypto, reason: "reads both buffers (equal lengths) in time that does not depend on where they differ, writes nothing, keeps nothing", symbol: "cm_ct_equal")
+fn cr_ct_equal_raw(a: borrow Bytes, b: borrow Bytes): Int32 with Foreign[Crypto];
+
+@foreign(lib: Crypto, reason: "overwrites the whole filled length of out with zero in a way the C compiler cannot remove, keeps nothing", symbol: "cm_wipe")
+fn cr_wipe_raw(out: var Bytes): Int with Foreign[Crypto];
+
+fn cr_digest_result(st: Int, out: Bytes): Result[CryptoError, Bytes] {
+    if st == 32 { Ok(out) } else if st == -1 { Err(CryptoError::InvalidLength) } else { Err(CryptoError::Unavailable) }
+}
+
+/// The SHA-256 digest of `data` (32 bytes).
+pub fn sha256(data: borrow Bytes): Result[CryptoError, Bytes] with Foreign[Crypto] {
+    var out = bytes_new(32);
+    let st = cr_sha256_raw(data, out);
+    cr_digest_result(st, out)
+}
+
+/// The HMAC-SHA-256 of `data` under `key` (32 bytes); the key may have any length, including none.
+pub fn hmac_sha256(key: borrow Bytes, data: borrow Bytes): Result[CryptoError, Bytes] with Foreign[Crypto] {
+    var out = bytes_new(32);
+    let st = cr_hmac_sha256_raw(key, data, out);
+    cr_digest_result(st, out)
+}
+
+/// `n` random bytes from the OS-seeded generator of the library; `n` from 0 to 1,048,576.
+pub fn random_bytes(n: Int): Result[CryptoError, Bytes] with Foreign[Crypto] {
+    if n < 0 || n > 1048576 {
+        Err(CryptoError::InvalidLength)
+    } else {
+        var out = bytes_new(n);
+        let st = cr_random_fill_raw(out);
+        if st == n { Ok(out) } else if st == -1 { Err(CryptoError::InvalidLength) } else { Err(CryptoError::Unavailable) }
+    }
+}
+
+/// True when `a` and `b` have the same length and the same bytes. Different lengths are false at once (a length is not a secret);
+/// for equal lengths the library compares in time that does not depend on the position of a difference.
+pub fn ct_equal(a: borrow Bytes, b: borrow Bytes): Bool with Foreign[Crypto] {
+    cr_ct_equal_raw(a, b) == 1
+}
+
+/// Overwrites the whole capacity of `buf` (`bytes_cap` bytes, every byte it can hold, not only the filled part) with zero and keeps
+/// its length and capacity. It fills the room up to the capacity with zero bytes (every push stays within the capacity, so the
+/// buffer never moves), lets the library cleanse those `bytes_cap` bytes, then cuts the length back. A block from the runtime
+/// pool can be larger than the capacity; the tail past the capacity is not touched and not claimed. The caller wipes a secret
+/// before dropping it: Caiman frees a block without zeroing it. A block that growth left behind is out of reach: build a secret
+/// in `secret_new` and `secret_append`, which never grow.
+pub fn wipe(buf: var Bytes) with Foreign[Crypto] {
+    let keep = bytes_len(buf);
+    let cap = bytes_cap(buf);
+    while cap - bytes_len(buf) >= 8 {
+        bytes_push_be(buf, 8, 0);
+    }
+    while bytes_len(buf) < cap {
+        bytes_push_be(buf, 1, 0);
+    }
+    discard cr_wipe_raw(buf);
+    bytes_truncate(buf, keep);
+}
+
+/// An empty buffer of capacity `cap` (1 to 1,048,576) for a secret; fill it with `secret_append`, which never lets it grow, so no
+/// old block with a copy of the secret is left behind. `cap` outside 1 to 1,048,576 is `InvalidLength`.
+pub fn secret_new(cap: Int): Result[CryptoError, Bytes] {
+    if cap < 1 || cap > 1048576 {
+        Err(CryptoError::InvalidLength)
+    } else {
+        Ok(bytes_with_cap(cap))
+    }
+}
+
+/// Appends all of `src` to `buf` and answers true, or changes nothing and answers false when the length of `buf` plus the length
+/// of `src` is above the capacity of `buf`. The capacity, and with it the block, never changes.
+pub fn secret_append(buf: var Bytes, src: borrow Bytes): Bool {
+    if bytes_len(buf) + bytes_len(src) > bytes_cap(buf) {
+        false
+    } else {
+        bytes_push_copy(buf, src, 0, bytes_len(src));
+        true
+    }
+}
+
+// ---- tests: published vectors (SHA-256: FIPS 180-4 examples; HMAC-SHA-256: RFC 4231), run with `--engine c` ----
+
+fn cr_hexd(d: Int): Str {
+    if d < 0x0a { int_str(d) } else if d == 0x0a { "a" } else if d == 0x0b { "b" } else if d == 0x0c { "c" } else if d == 0x0d { "d" } else if d == 0x0e { "e" } else { "f" }
+}
+
+fn cr_hex(b: borrow Bytes): Str {
+    var s = "";
+    var i = 0;
+    while i < bytes_len(b) {
+        let v = widen(bytes_get(b, i));
+        s = s + cr_hexd(v / 0x10) + cr_hexd(v % 0x10);
+        i = i + 1;
+    }
+    s
+}
+
+fn cr_hex_of(r: Result[CryptoError, Bytes]): Str {
+    match r {
+        Ok(b) => cr_hex(b),
+        Err(e) => "error",
+    }
+}
+
+fn cr_len_of(r: Result[CryptoError, Bytes]): Int {
+    match r {
+        Ok(b) => bytes_len(b),
+        Err(e) => -1,
+    }
+}
+
+fn cr_is_invalid(r: Result[CryptoError, Bytes]): Bool {
+    match r {
+        Ok(b) => false,
+        Err(e) => match e {
+            CryptoError::InvalidLength => true,
+            CryptoError::Unavailable => false,
+        },
+    }
+}
+
+fn cr_filled(n: Int, v: Int): Bytes {
+    var b = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(b, i, 1, v);
+        i = i + 1;
+    }
+    b
+}
+
+fn cr_bits_set(b: borrow Bytes): Int {
+    var total = 0;
+    var i = 0;
+    while i < bytes_len(b) {
+        var v = widen(bytes_get(b, i));
+        while v > 0 {
+            total = total + v % 2;
+            v = v / 2;
+        }
+        i = i + 1;
+    }
+    total
+}
+
+fn cr_all_equal(b: borrow Bytes): Bool {
+    var i = 1;
+    var same = true;
+    while i < bytes_len(b) {
+        if bytes_get(b, i) != bytes_get(b, 0) { same = false; }
+        i = i + 1;
+    }
+    same
+}
+
+fn cr_all_zero(b: borrow Bytes): Bool {
+    var i = 0;
+    var zero = true;
+    while i < bytes_len(b) {
+        if widen(bytes_get(b, i)) != 0 { zero = false; }
+        i = i + 1;
+    }
+    zero
+}
+
+test "sha256 of the empty message" {
+    check cr_hex_of(sha256(bytes_new(0))) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+}
+
+test "sha256 of abc" {
+    check cr_hex_of(sha256(bytes_from_str("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+}
+
+test "sha256 of the 56 byte two-block message" {
+    check cr_hex_of(sha256(bytes_from_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+}
+
+test "sha256 of abc with hex literal word check" {
+    match sha256(bytes_from_str("abc")) {
+        Ok(b) => {
+            check 0xff == 255;
+            check bytes_get_be(b, 0, 4) == 0xba7816bf;
+            check bytes_get_be(b, 4, 4) == 0x8f01cfea;
+        },
+        Err(e) => { check false; },
+    }
+}
+
+test "sha256 of one million a" {
+    let m = cr_filled(1000000, 0x61);
+    check bytes_len(m) == 1000000;
+    check cr_hex_of(sha256(m)) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+}
+
+test "hmac_sha256 RFC 4231 case 1" {
+    check cr_hex_of(hmac_sha256(cr_filled(20, 0x0b), bytes_from_str("Hi There"))) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+}
+
+test "hmac_sha256 RFC 4231 case 2" {
+    check cr_hex_of(hmac_sha256(bytes_from_str("Jefe"), bytes_from_str("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+}
+
+test "hmac_sha256 RFC 4231 case 3" {
+    check cr_hex_of(hmac_sha256(cr_filled(20, 0xaa), cr_filled(50, 0xdd))) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe";
+}
+
+test "hmac_sha256 RFC 4231 case 6 (key longer than the block)" {
+    check cr_hex_of(hmac_sha256(cr_filled(131, 0xaa), bytes_from_str("Test Using Larger Than Block-Size Key - Hash Key First"))) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54";
+}
+
+test "hmac_sha256 with an empty key and empty data" {
+    // openssl dgst -sha256 -hmac "" </dev/null
+    check cr_hex_of(hmac_sha256(bytes_new(0), bytes_new(0))) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad";
+}
+
+fn cr_draws_differ(a: Result[CryptoError, Bytes], b: Result[CryptoError, Bytes]): Bool {
+    match a {
+        Ok(x) => match b {
+            Ok(y) => bytes_len(x) == 32 && bytes_len(y) == 32 && !(x == y),
+            Err(e) => false,
+        },
+        Err(e) => false,
+    }
+}
+
+test "random_bytes: two draws of 32 differ" {
+    check cr_draws_differ(random_bytes(32), random_bytes(32));
+}
+
+test "random_bytes: zero length is Ok and bad counts are InvalidLength" {
+    check cr_len_of(random_bytes(0)) == 0;
+    check cr_is_invalid(random_bytes(-1));
+    check cr_is_invalid(random_bytes(1048577));
+    check cr_len_of(random_bytes(1048576)) == 1048576;
+}
+
+test "random_bytes: 4096 bytes have a plausible bit count" {
+    match random_bytes(4096) {
+        Ok(b) => {
+            let ones = cr_bits_set(b);
+            check bytes_len(b) == 4096;
+            check ones >= 15841;
+            check ones <= 16927;
+            check !cr_all_equal(b);
+        },
+        Err(e) => { check false; },
+    }
+}
+
+test "ct_equal: equal, empty, different length and one differing byte" {
+    check ct_equal(bytes_from_str("abc"), bytes_from_str("abc"));
+    check ct_equal(bytes_new(0), bytes_new(0));
+    check !ct_equal(bytes_from_str("abc"), bytes_from_str("abcd"));
+    check !ct_equal(bytes_new(0), bytes_new(1));
+    let base = cr_filled(64, 7);
+    check ct_equal(base, cr_filled(64, 7));
+    var first = cr_filled(64, 7);
+    bytes_put_be(first, 0, 1, 8);
+    check !ct_equal(base, first);
+    var middle = cr_filled(64, 7);
+    bytes_put_be(middle, 31, 1, 8);
+    check !ct_equal(base, middle);
+    var last = cr_filled(64, 7);
+    bytes_put_be(last, 63, 1, 8);
+    check !ct_equal(base, last);
+}
+
+test "wipe zeroes the whole buffer and keeps its length" {
+    var b = cr_filled(64, 0xaa);
+    check !cr_all_zero(b);
+    wipe(b);
+    check bytes_len(b) == 64;
+    check cr_all_zero(b);
+    var z = bytes_new(0);
+    wipe(z);
+    check bytes_len(z) == 0;
+}
+
+// ---- tests: a fixed-capacity secret buffer (lane 375, B-1095) ----
+
+fn cr_secret(cap: Int): Bytes {
+    match secret_new(cap) {
+        Ok(b) => b,
+        Err(e) => bytes_new(0),
+    }
+}
+
+test "secret_new(32) is empty with capacity 32" {
+    var s = cr_secret(32);
+    check bytes_len(s) == 0;
+    check bytes_cap(s) == 32;
+}
+
+test "secret_new: bad capacities are InvalidLength and the limit is Ok" {
+    check cr_is_invalid(secret_new(0));
+    check cr_is_invalid(secret_new(-1));
+    check cr_is_invalid(secret_new(1048577));
+    check cr_len_of(secret_new(1048576)) == 0;
+}
+
+test "secret_append fills to the capacity and then refuses without a change" {
+    var s = cr_secret(32);
+    check secret_append(s, cr_filled(16, 0x11));
+    check secret_append(s, cr_filled(16, 0x22));
+    check bytes_len(s) == 32;
+    check !secret_append(s, cr_filled(1, 0x33));
+    check !secret_append(s, cr_filled(64, 0x33));
+    check bytes_len(s) == 32;
+    check bytes_cap(s) == 32;
+    check cr_hex(s) == "1111111111111111111111111111111122222222222222222222222222222222";
+    check secret_append(s, bytes_new(0));
+    check bytes_len(s) == 32;
+}
+
+test "secret_append: a source larger than the room changes nothing, even when some room is left" {
+    var s = cr_secret(8);
+    check secret_append(s, cr_filled(5, 0x09));
+    check !secret_append(s, cr_filled(4, 0x07));
+    check bytes_len(s) == 5;
+    check bytes_cap(s) == 8;
+    check cr_hex(s) == "0909090909";
+}
+
+test "wipe of a secret buffer keeps its length and capacity" {
+    var s = cr_secret(32);
+    check secret_append(s, cr_filled(20, 0xaa));
+    wipe(s);
+    check bytes_len(s) == 20;
+    check bytes_cap(s) == 32;
+    check cr_all_zero(s);
+    check secret_append(s, cr_filled(12, 0x01));
+    check !secret_append(s, cr_filled(1, 0x01));
+    check bytes_cap(s) == 32;
+}
+
+test "wipe of a cleared or cut buffer keeps its length and capacity" {
+    var c = bytes_with_cap(16);
+    check secret_append(c, cr_filled(16, 0xaa));
+    bytes_clear(c);
+    wipe(c);
+    check bytes_len(c) == 0;
+    check bytes_cap(c) == 16;
+    var t = cr_filled(9, 0xaa);
+    bytes_truncate(t, 4);
+    wipe(t);
+    check bytes_len(t) == 4;
+    check bytes_cap(t) == 9;
+    check cr_all_zero(t);
+}
+
+test "contrast: a push past the capacity of a plain buffer moves it to a larger block" {
+    var g = bytes_with_cap(4);
+    bytes_push_be(g, 4, 1);
+    check bytes_cap(g) == 4;
+    bytes_push_be(g, 1, 1);
+    check bytes_len(g) == 5;
+    check bytes_cap(g) > 4;
+}

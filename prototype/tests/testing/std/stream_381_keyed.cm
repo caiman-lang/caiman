@@ -1,0 +1,440 @@
+// Lane 381 (B-1088): the opt-in keyed table hash of std/stream.cm (docs/spec/STD_STREAM.md section 9). se_new_keyed(cfg, key)
+// stores three numbers in the header slots 29 to 31 and _se_home then computes a multilinear universal hash of the key
+// under them; a state whose slot 29 is zero keeps the old hash bit for bit. The colliding key sets are found by a scan with
+// se_home_of (at most 40,000 candidates); the test keys A and B are fixed numbers, which a test may have and the library
+// does not. Unkeyed home slots of a 128-slot table were also computed outside Caiman by a python replica of the old hash.
+import std.stream;
+
+fn mk(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 2, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn mk_keys(keys: Int): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: keys, sweep_every: 64, vel_n: 2, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn pp(): Int { 2147483629 }
+
+fn key_a(): SeKey { SeKey { a1: 123456789, a2: 987654321, b: 55555555 } }
+fn key_b(): SeKey { SeKey { a1: 1500000007, a2: 31337, b: 2000000011 } }
+
+fn put(st: var Bytes, slot: Int, v: Int) {
+    bytes_put_be(st, 8 * slot, 8, v);
+}
+
+fn hv(st: borrow Bytes, slot: Int): Int {
+    widen(bytes_get_i64(st, 8 * slot))
+}
+
+fn clone(st: borrow Bytes): Bytes {
+    var b = bytes_new(bytes_len(st));
+    bytes_copy(b, 0, st, 0, bytes_len(st));
+    b
+}
+
+fn ap(c: borrow SeCfg, st: var Bytes, key: Int, ts: Int): SeOut {
+    se_apply(c, st, Ev { key: key, ts: ts, amount: 5 }, 0)
+}
+
+// The first n keys from 1 up (at most 40,000 tried) whose home slot in st is the home slot of key 1.
+fn collide(st: borrow Bytes, n: Int): Bytes {
+    var out = bytes_new(8 * n);
+    let target = se_home_of(st, 1);
+    var found = 0;
+    var k = 1;
+    while found < n && k <= 40000 {
+        if se_home_of(st, k) == target {
+            bytes_put_be(out, 8 * found, 8, k);
+            found = found + 1;
+        }
+        k = k + 1;
+    }
+    out
+}
+
+fn key_at(keys: borrow Bytes, i: Int): Int {
+    bytes_get_be(keys, 8 * i, 8)
+}
+
+fn fill(c: borrow SeCfg, st: var Bytes, keys: borrow Bytes, n: Int) {
+    var i = 0;
+    while i < n {
+        discard ap(c, st, key_at(keys, i), 100000 + 10 * i);
+        i = i + 1;
+    }
+}
+
+fn longest(st: borrow Bytes, keys: borrow Bytes, n: Int): Int {
+    var best = 0;
+    var i = 0;
+    while i < n {
+        let p = se_probe_len(st, key_at(keys, i));
+        if p > best {
+            best = p;
+        }
+        i = i + 1;
+    }
+    best
+}
+
+test "the unkeyed home slots are the ones of the old hash, fixed by a python replica (bit for bit)" {
+    let st = se_new(mk());
+    check hv(st, 29) == 0 && hv(st, 30) == 0 && hv(st, 31) == 0;
+    check se_home_of(st, 0) == 0;
+    check se_home_of(st, 1) == 51;
+    check se_home_of(st, 2) == 103;
+    check se_home_of(st, 1048576) == 80;
+    check se_home_of(st, 2147483647) == 72;
+    check se_home_of(st, 2147483648) == 77;
+    check se_home_of(st, 4611686018427387904) == 74;
+}
+
+test "(a) 40 keys that share one home slot of an unkeyed table make a probe walk all 40; (b) under key A the same keys are spread, longest probe at most 16" {
+    let c = mk();
+    var st = se_new(c);
+    let keys = collide(st, 40);
+    check key_at(keys, 39) > 0;
+    check se_home_of(st, key_at(keys, 0)) == se_home_of(st, key_at(keys, 39));
+    fill(c, st, keys, 40);
+    check se_keys(st) == 40;
+    check longest(st, keys, 40) >= 40;
+    check se_probe_len(st, key_at(keys, 0)) == 1;
+    check se_probe_len(st, key_at(keys, 39)) == 40;
+    var ka = se_new_keyed(c, key_a());
+    fill(c, ka, keys, 40);
+    check se_keys(ka) == 40;
+    check longest(ka, keys, 40) <= 16;
+    check se_state_check(ka) == 0;
+}
+
+test "(c) keys that collide under key A are spread under key B and in an unkeyed table" {
+    let c = mk();
+    var sa = se_new_keyed(c, key_a());
+    let ka = collide(sa, 40);
+    check key_at(ka, 39) > 0;
+    fill(c, sa, ka, 40);
+    check longest(sa, ka, 40) >= 40;
+    var sb = se_new_keyed(c, key_b());
+    fill(c, sb, ka, 40);
+    check longest(sb, ka, 40) <= 16;
+    var su = se_new(c);
+    fill(c, su, ka, 40);
+    check longest(su, ka, 40) <= 16;
+    check se_state_check(sa) == 0 && se_state_check(sb) == 0 && se_state_check(su) == 0;
+}
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// The same n seeded events (from index start, seed s0) through an unkeyed and a keyed state. out slot 0 gets how many
+// events differ in class or in the alert decision, slot 1 how many alert decisions the unkeyed state made.
+fn diff_events_from(c: borrow SeCfg, u: var Bytes, k: var Bytes, start: Int, n: Int, s0: Int, out: var Bytes) {
+    var s = s0;
+    var bad = 0;
+    var alerts = 0;
+    var i = start;
+    let end = start + n;
+    while i < end {
+        s = lcg(s);
+        let r = s / 8;
+        var key = 1 + (r / 10) % 30;
+        if r % 10 == 0 {
+            key = 1000 + i;
+        }
+        var amt = 5 + (s / 65536) % 100;
+        if i % 97 == 0 {
+            amt = 30000;
+        }
+        let ev = Ev { key: key, ts: 1000000 + 1500 * i + (s / 4096) % 700, amount: amt };
+        let o1 = se_apply(c, u, ev, i);
+        let o2 = se_apply(c, k, ev, i);
+        let d1 = se_decide_v1(c, o1.feat);
+        let d2 = se_decide_v1(c, o2.feat);
+        if se_alert_ok_v1(c, o1.feat, d1) {
+            alerts = alerts + 1;
+        }
+        if o1.cls != o2.cls || d1 != d2 || se_alert_ok_v1(c, o1.feat, d1) != se_alert_ok_v1(c, o2.feat, d2) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    bytes_put_be(out, 0, 8, bad);
+    bytes_put_be(out, 8, 8, alerts);
+}
+
+fn stats_and_keys_agree(u: borrow Bytes, k: borrow Bytes): Bool {
+    var w = 0;
+    while w <= 10 {
+        if se_stat(u, w) != se_stat(k, w) {
+            return false;
+        }
+        w = w + 1;
+    }
+    if se_stat(u, 5) <= 0 || se_stat(u, 6) <= 0 || se_keys(u) != se_keys(k) {
+        return false;
+    }
+    var held = 0;
+    var row = 0;
+    while row < se_row_hwm(u) {
+        let key = se_row_key(u, row);
+        if key >= 0 {
+            held = held + 1;
+            if !se_has(k, key) {
+                return false;
+            }
+        }
+        row = row + 1;
+    }
+    held == se_keys(u) && se_state_check(u) == 0 && se_state_check(k) == 0 && u != k
+}
+
+test "(d1) keyed and unkeyed states fed the first 2,500 events agree on classes, counters, alerts and held keys" {
+    let c = mk();
+    var u = se_new(c);
+    var k = se_new_keyed(c, key_a());
+    var out = bytes_new(16);
+    diff_events_from(c, u, k, 0, 2500, 381, out);
+    check bytes_get_be(out, 0, 8) == 0;
+    check bytes_get_be(out, 8, 8) > 0;
+    check stats_and_keys_agree(u, k);
+}
+
+test "(d2) keyed and unkeyed states fed the next 2,500 events agree on classes, counters, alerts and held keys" {
+    var s = 381;
+    var j = 0;
+    while j < 2500 {
+        s = lcg(s);
+        j = j + 1;
+    }
+    let c = mk();
+    var u = se_new(c);
+    var k = se_new_keyed(c, key_a());
+    var out = bytes_new(16);
+    diff_events_from(c, u, k, 2500, 2500, s, out);
+    check bytes_get_be(out, 0, 8) == 0;
+    check bytes_get_be(out, 8, 8) > 0;
+    check stats_and_keys_agree(u, k);
+}
+
+fn refuses(c: borrow SeCfg, st: var Bytes): Bool {
+    se_apply(c, st, Ev { key: 1, ts: 100000, amount: 5 }, 0).cls == 5 && se_keys(st) == 0
+}
+
+fn refused_key(a1: Int, a2: Int, b: Int): Bool {
+    let c = mk();
+    var st = se_new_keyed(c, SeKey { a1: a1, a2: a2, b: b });
+    bytes_len(st) == 256 && refuses(c, st) && se_home_of(st, 1) == 0 - 1
+}
+
+fn accepted_key(a1: Int, a2: Int, b: Int): Bool {
+    let c = mk();
+    var st = se_new_keyed(c, SeKey { a1: a1, a2: a2, b: b });
+    bytes_len(st) == se_bytes_ceiling(c) && !refuses(c, st) && se_state_check(st) == 0
+}
+
+test "(e) a key out of range gives a state that refuses every event, the edges of the ranges are accepted" {
+    let c = mk();
+    check se_cfg_check(c) == 0;
+    check refused_key(0, 5, 5);
+    check refused_key(pp(), 5, 5);
+    check refused_key(0 - 1, 5, 5);
+    check refused_key(5, 0, 5);
+    check refused_key(5, pp(), 5);
+    check refused_key(5, 0 - 1, 5);
+    check refused_key(5, 5, pp());
+    check refused_key(5, 5, 0 - 1);
+    check accepted_key(1, 1, 0);
+    check accepted_key(pp() - 1, pp() - 1, pp() - 1);
+    check accepted_key(5, 5, 0);
+    let bs = se_new_keyed(mk_keys(0), key_a());
+    check bytes_len(bs) == 256 && se_home_of(bs, 1) == 0 - 1;
+}
+
+fn key_ok(k: borrow SeKey): Bool {
+    k.a1 >= 1 && k.a1 < pp() && k.a2 >= 1 && k.a2 < pp() && k.b >= 0 && k.b < pp()
+}
+
+test "(e) se_key_from_bytes makes a valid key from 24 bytes and an invalid one from fewer or from a bad offset" {
+    var zero = bytes_new(24);
+    let kz = se_key_from_bytes(zero, 0);
+    check key_ok(kz) && kz.a1 == 1 && kz.a2 == 1 && kz.b == 0;
+    var ones = bytes_new(24);
+    bytes_put_be(ones, 0, 8, 0 - 1);
+    bytes_put_be(ones, 8, 8, 0 - 1);
+    bytes_put_be(ones, 16, 8, 0 - 1);
+    let k1 = se_key_from_bytes(ones, 0);
+    check key_ok(k1);
+    check k1.a1 == 1 + 4611686018427387903 % (pp() - 1);
+    check k1.b == 4611686018427387903 % pp();
+    var cnt = bytes_new(30);
+    var i = 0;
+    while i < 30 {
+        bytes_put_be(cnt, i, 1, i);
+        i = i + 1;
+    }
+    check key_ok(se_key_from_bytes(cnt, 0));
+    check key_ok(se_key_from_bytes(cnt, 6));
+    check se_key_from_bytes(cnt, 7).a1 == 0;
+    check se_key_from_bytes(cnt, 0 - 1).a1 == 0;
+    check se_key_from_bytes(bytes_new(23), 0).a1 == 0;
+    check se_key_from_bytes(bytes_new(0), 0).a1 == 0;
+    // the big-endian reading: the 62 low bits of the first eight bytes
+    check se_key_from_bytes(cnt, 0).a1 == 1 + 283686952306183 % (pp() - 1);
+    // the key made from bytes builds a working keyed state
+    let c = mk();
+    var st = se_new_keyed(c, se_key_from_bytes(cnt, 0));
+    check !refuses(c, st);
+    check se_state_check(st) == 0;
+}
+
+test "(f) the key lives in the state: a copy continues to the same bytes and the header carries the three numbers" {
+    let c = mk();
+    var st = se_new_keyed(c, key_a());
+    check hv(st, 29) == 123456789 && hv(st, 30) == 987654321 && hv(st, 31) == 55555555;
+    var i = 0;
+    while i < 300 {
+        discard ap(c, st, 1 + (i * 7) % 40, 100000 + 100 * i);
+        i = i + 1;
+    }
+    var copy = clone(st);
+    check copy == st;
+    while i < 600 {
+        discard ap(c, st, 1 + (i * 7) % 40, 100000 + 100 * i);
+        discard ap(c, copy, 1 + (i * 7) % 40, 100000 + 100 * i);
+        i = i + 1;
+    }
+    check copy == st;
+    check hv(copy, 29) == 123456789;
+    check se_state_check(st) == 0;
+    check se_keys(st) == 40;
+}
+
+test "(f) a key number at P, out of range, or half-written (slot 29 zero with 30 or 31 non-zero) is refused by every entry point and se_state_check (code 1)" {
+    let c = mk();
+    let good = se_new_keyed(c, key_a());
+    var h1 = clone(good);
+    put(h1, 29, 0);
+    check se_state_check(h1) == 1;
+    check ap(c, h1, 1, 100000).cls == 5;
+    check se_home_of(h1, 1) == 0 - 1;
+    check se_probe_len(h1, 1) == 0 - 1;
+    var h2 = clone(good);
+    put(h2, 31, pp());
+    check se_state_check(h2) == 1;
+    check ap(c, h2, 1, 100000).cls == 5;
+    var h3 = clone(good);
+    put(h3, 30, 0);
+    check se_state_check(h3) == 1;
+    check ap(c, h3, 1, 100000).cls == 5;
+    var h4 = clone(good);
+    put(h4, 29, pp());
+    check se_state_check(h4) == 1;
+    check ap(c, h4, 1, 100000).cls == 5;
+    var h5 = se_new(c);
+    put(h5, 31, 7);
+    check se_state_check(h5) == 1;
+    // B-1677: half-written key (slot 29 == 0 with slot 30 or 31 != 0) is refused by all entry points rather than falling back
+    check ap(c, h5, 1, 100000).cls == 5;
+    check se_home_of(h5, 1) == 0 - 1;
+    check se_probe_len(h5, 1) == 0 - 1;
+    check se_advance(c, h5, 200000, 10) == 0 - 1;
+    var h5b = se_new(c);
+    put(h5b, 30, 7);
+    check se_state_check(h5b) == 1;
+    check ap(c, h5b, 1, 100000).cls == 5;
+    check se_home_of(h5b, 1) == 0 - 1;
+    var h6 = clone(good);
+    put(h6, 31, 0 - 1);
+    check se_state_check(h6) == 1;
+    check ap(c, h6, 1, 100000).cls == 5;
+}
+
+test "(g) a keyed state whose slot 29 changes after keys were inserted fails se_state_check with code 2" {
+    let c = mk();
+    var st = se_new_keyed(c, key_a());
+    var i = 1;
+    while i <= 40 {
+        discard ap(c, st, i, 100000 + 10 * i);
+        i = i + 1;
+    }
+    check se_state_check(st) == 0;
+    var moved = clone(st);
+    put(moved, 29, 123456790);
+    check se_state_check(moved) == 2;
+    var unkeyed = clone(st);
+    put(unkeyed, 29, 0);
+    put(unkeyed, 30, 0);
+    put(unkeyed, 31, 0);
+    check se_state_check(unkeyed) == 2;
+}
+
+test "(h) se_home_of and se_probe_len answer -1 for bytes that are not a state and for a key out of range" {
+    let c = mk();
+    let st = se_new_keyed(c, key_a());
+    check se_home_of(bytes_new(10), 5) == 0 - 1;
+    check se_probe_len(bytes_new(10), 5) == 0 - 1;
+    check se_home_of(st, 0 - 1) == 0 - 1;
+    check se_probe_len(st, 0 - 1) == 0 - 1;
+    check se_home_of(st, 4611686018427387905) == 0 - 1;
+    check se_probe_len(st, 4611686018427387905) == 0 - 1;
+    check se_home_of(st, 4611686018427387904) >= 0;
+    check se_home_of(st, 0) >= 0;
+    var flagged = clone(st);
+    put(flagged, 28, 1);
+    check se_home_of(flagged, 5) == 0 - 1;
+    check se_probe_len(flagged, 5) == 0 - 1;
+}
+
+test "the home slot is in the table for the edge keys, a miss in an empty table examines one slot, a hit at home one" {
+    let c = mk();
+    var st = se_new_keyed(c, key_a());
+    var u = se_new(c);
+    var keys = bytes_new(8 * 9);
+    bytes_put_be(keys, 0, 8, 0);
+    bytes_put_be(keys, 8, 8, 1);
+    bytes_put_be(keys, 16, 8, 2);
+    bytes_put_be(keys, 24, 8, 2147483647);
+    bytes_put_be(keys, 32, 8, 2147483648);
+    bytes_put_be(keys, 40, 8, 4611686018427387904);
+    bytes_put_be(keys, 48, 8, 1048576);
+    bytes_put_be(keys, 56, 8, 128);
+    bytes_put_be(keys, 64, 8, 2147483629);
+    var i = 0;
+    var inside = 0;
+    while i < 9 {
+        let k = key_at(keys, i);
+        let h = se_home_of(st, k);
+        let g = se_home_of(u, k);
+        if h >= 0 && h < 128 && g >= 0 && g < 128 && se_probe_len(st, k) == 1 && se_probe_len(u, k) == 1 {
+            inside = inside + 1;
+        }
+        i = i + 1;
+    }
+    check inside == 9;
+    i = 0;
+    while i < 9 {
+        discard ap(c, st, key_at(keys, i), 100000 + 10 * i);
+        discard ap(c, u, key_at(keys, i), 100000 + 10 * i);
+        i = i + 1;
+    }
+    check se_keys(st) == 9 && se_keys(u) == 9;
+    check se_state_check(st) == 0 && se_state_check(u) == 0;
+    check longest(st, keys, 9) <= 9 && longest(u, keys, 9) <= 9;
+}
+
+test "keys that differ only by P in a limb share one hash under every key, the class the spec states" {
+    let c = mk();
+    var sa = se_new_keyed(c, key_a());
+    var sb = se_new_keyed(c, key_b());
+    check se_home_of(sa, 3) == se_home_of(sa, 3 + pp());
+    check se_home_of(sb, 3) == se_home_of(sb, 3 + pp());
+    check se_home_of(sa, 18) == se_home_of(sa, 18 + pp());
+    check se_home_of(sa, 19) != 0 - 1;
+    discard ap(c, sa, 3, 100000);
+    discard ap(c, sa, 3 + pp(), 100001);
+    check se_keys(sa) == 2;
+    check se_probe_len(sa, 3 + pp()) <= 2;
+}

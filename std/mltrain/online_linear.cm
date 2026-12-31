@@ -1,0 +1,530 @@
+// std/mltrain/online_linear.cm: Online & linear trainers (FTRL-Proximal, AdaGrad, Pegasos SVM, L-BFGS) and model export.
+import std.num;
+import std.io;
+import splits;
+import lbfgs;
+import train_io;
+
+unique type DenseData { x: Vec[Float], y: Vec[Float], n_rows: Int, n_features: Int }
+unique type SparseData { row_ptr: Vec[Int], col_idx: Vec[Int], vals: Vec[Float], y: Vec[Float], n_rows: Int, n_features: Int }
+unique type RankData { x: Vec[Float], y: Vec[Float], qid: Vec[Int], n_rows: Int, n_features: Int }
+unique type LinearWeights { w: Vec[Float], bias: Float, null_bias: Float, link: Int, n_features: Int, loss_kind: Int }
+
+struct FtrlCfg { l1: Float, l2: Float, alpha: Float, beta: Float, epochs: Int }
+struct AdaGradCfg { lr: Float, eps: Float, l2: Float, epochs: Int }
+struct PegasosCfg { lambda: Float, epochs: Int, ngram_min: Int, ngram_max: Int, hash_dim: Int, seed: Int }
+struct LbfgsCfg { l2: Float, max_iters: Int, history: Int, loss_kind: Int, list_k: Int }
+
+// helpers moved to train_io and lbfgs
+
+fn _ol_sparse_ok(data: borrow SparseData, rows: borrow Vec[Int]): Int {
+    let nr = data.n_rows;
+    let nf = data.n_features;
+    let nnz = vec_len(data.vals);
+    if nr < 1 || nf < 1 || vec_len(data.y) != nr || vec_len(data.row_ptr) != nr + 1 || vec_len(data.col_idx) != nnz { return 1; }
+    if data.row_ptr[0] != 0 || data.row_ptr[nr] != nnz { return 1; }
+    var r = 0;
+    while r < nr {
+        if data.row_ptr[r] > data.row_ptr[r + 1] { return 1; }
+        r = r + 1;
+    }
+    var i = 0;
+    while i < vec_len(rows) {
+        let row = rows[i];
+        if !_tio_fin(data.y[row]) { return 2; }
+        var k = data.row_ptr[row];
+        while k < data.row_ptr[row + 1] {
+            if data.col_idx[k] < 0 || data.col_idx[k] >= nf { return 1; }
+            if !_tio_fin(data.vals[k]) { return 2; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn _ol_rank_ok(data: borrow RankData, rows: borrow Vec[Int], need_nonneg: Bool): Int {
+    let nr = data.n_rows;
+    let nf = data.n_features;
+    if nr < 1 || nf < 1 || vec_len(data.y) != nr || vec_len(data.qid) != nr { return 1; }
+    if vec_len(data.x) % nf != 0 || vec_len(data.x) / nf != nr { return 1; }
+    var i = 0;
+    while i < vec_len(rows) {
+        let r = rows[i];
+        if !_tio_fin(data.y[r]) { return 2; }
+        if need_nonneg && data.y[r] < 0.0 { return 3; }
+        var f = 0;
+        while f < nf {
+            if !_tio_fin(data.x[r * nf + f]) { return 2; }
+            f = f + 1;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn _ol_ftrl_w(z: Float, n: Float, cfg: FtrlCfg): Float {
+    if abs(z) <= cfg.l1 { return 0.0; }
+    let sgn = if z < 0.0 { -1.0 } else { 1.0 };
+    -(z - sgn * cfg.l1) / ((cfg.beta + sqrt(n)) / cfg.alpha + cfg.l2)
+}
+
+fn _ol_ftrl_row(data: borrow SparseData, r: Int, cfg: FtrlCfg, w: var Vec[Float], z: var Vec[Float], n: var Vec[Float]) {
+    let nf = data.n_features;
+    let p0 = data.row_ptr[r];
+    let p1 = data.row_ptr[r + 1];
+    let db = (cfg.beta + sqrt(n[nf])) / cfg.alpha;
+    let bias = if db > 0.0 { -z[nf] / db } else { 0.0 };
+    var dot = bias;
+    var k = p0;
+    while k < p1 {
+        let j = data.col_idx[k];
+        w[j] = _ol_ftrl_w(z[j], n[j], cfg);
+        dot = dot + w[j] * data.vals[k];
+        k = k + 1;
+    }
+    let gb = num_sigmoid(dot) - data.y[r];
+    let sb = (sqrt(n[nf] + gb * gb) - sqrt(n[nf])) / cfg.alpha;
+    z[nf] = z[nf] + gb - sb * bias;
+    n[nf] = n[nf] + gb * gb;
+    k = p0;
+    while k < p1 {
+        let j = data.col_idx[k];
+        let g = gb * data.vals[k];
+        let sg = (sqrt(n[j] + g * g) - sqrt(n[j])) / cfg.alpha;
+        z[j] = z[j] + g - sg * w[j];
+        n[j] = n[j] + g * g;
+        k = k + 1;
+    }
+}
+
+// core: id=std.online_linear.ftrl_train_sparse cost=On alloc=yes syscalls=0 hot=none tune=sparse FTRL-Proximal L1+L2 over TrainSplit
+pub fn ftrl_train_sparse(data: borrow SparseData, split: borrow TrainSplit, cfg: FtrlCfg): Result[TrainError, LinearWeights] {
+    if !_tio_fin(cfg.l1) || !_tio_fin(cfg.l2) || !_tio_fin(cfg.alpha) || !_tio_fin(cfg.beta) { return Err(TrainError::NonFinite); }
+    if cfg.l1 < 0.0 || cfg.l2 < 0.0 || cfg.alpha <= 0.0 || cfg.beta < 0.0 || cfg.epochs < 1 { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) {
+        Some(v) => v,
+        None => { return Err(TrainError::EmptySplit); }
+    };
+    let st = _ol_sparse_ok(data, rows);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let nf = data.n_features;
+    var w = _tio_zeros(nf);
+    var z = _tio_zeros(nf + 1);
+    var n = _tio_zeros(nf + 1);
+    var ep = 0;
+    while ep < cfg.epochs {
+        var i = 0;
+        while i < vec_len(rows) { _ol_ftrl_row(data, rows[i], cfg, w, z, n); i = i + 1; }
+        ep = ep + 1;
+    }
+    var j = 0;
+    while j < nf { w[j] = _ol_ftrl_w(z[j], n[j], cfg); j = j + 1; }
+    let db = (cfg.beta + sqrt(n[nf])) / cfg.alpha;
+    let bias = if db > 0.0 { -z[nf] / db } else { 0.0 };
+    Ok(LinearWeights { w: w, bias: bias, null_bias: 0.0, link: 1, n_features: nf, loss_kind: 0 })
+}
+
+fn _ol_ada_dense_row(data: borrow DenseData, r: Int, cfg: AdaGradCfg, w: var Vec[Float], g2: var Vec[Float]) {
+    let nf = data.n_features;
+    let off = r * nf;
+    var dot = w[nf];
+    var f = 0;
+    while f < nf { dot = dot + w[f] * data.x[off + f]; f = f + 1; }
+    let err = num_sigmoid(dot) - data.y[r];
+    g2[nf] = g2[nf] + err * err;
+    w[nf] = w[nf] - cfg.lr * err / (sqrt(g2[nf]) + cfg.eps);
+    f = 0;
+    while f < nf {
+        let g = err * data.x[off + f] + cfg.l2 * w[f];
+        g2[f] = g2[f] + g * g;
+        w[f] = w[f] - cfg.lr * g / (sqrt(g2[f]) + cfg.eps);
+        f = f + 1;
+    }
+}
+
+// core: id=std.online_linear.adagrad_train_dense cost=On alloc=yes syscalls=0 hot=none tune=dense AdaGrad logistic over TrainSplit
+pub fn adagrad_train_dense(data: borrow DenseData, split: borrow TrainSplit, cfg: AdaGradCfg): Result[TrainError, LinearWeights] {
+    if !_tio_fin(cfg.lr) || !_tio_fin(cfg.eps) || !_tio_fin(cfg.l2) { return Err(TrainError::NonFinite); }
+    if cfg.lr <= 0.0 || cfg.eps <= 0.0 || cfg.l2 < 0.0 || cfg.epochs < 1 { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) {
+        Some(v) => v,
+        None => { return Err(TrainError::EmptySplit); }
+    };
+    let st = _tio_dense_ok(data.x, data.y, data.n_rows, data.n_features, rows);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let nf = data.n_features;
+    var wb = _tio_zeros(nf + 1);
+    var g2 = _tio_zeros(nf + 1);
+    var ep = 0;
+    while ep < cfg.epochs {
+        var i = 0;
+        while i < vec_len(rows) { _ol_ada_dense_row(data, rows[i], cfg, wb, g2); i = i + 1; }
+        ep = ep + 1;
+    }
+    var w: Vec[Float] = [];
+    var f = 0;
+    while f < nf { vec_push(w, wb[f]); f = f + 1; }
+    Ok(LinearWeights { w: w, bias: wb[nf], null_bias: 0.0, link: 1, n_features: nf, loss_kind: 0 })
+}
+
+fn _ol_ada_sparse_row(data: borrow SparseData, r: Int, cfg: AdaGradCfg, w: var Vec[Float], g2: var Vec[Float]) {
+    let nf = data.n_features;
+    let p0 = data.row_ptr[r];
+    let p1 = data.row_ptr[r + 1];
+    var dot = w[nf];
+    var k = p0;
+    while k < p1 { dot = dot + w[data.col_idx[k]] * data.vals[k]; k = k + 1; }
+    let err = num_sigmoid(dot) - data.y[r];
+    g2[nf] = g2[nf] + err * err;
+    w[nf] = w[nf] - cfg.lr * err / (sqrt(g2[nf]) + cfg.eps);
+    k = p0;
+    while k < p1 {
+        let j = data.col_idx[k];
+        let g = err * data.vals[k] + cfg.l2 * w[j];
+        g2[j] = g2[j] + g * g;
+        w[j] = w[j] - cfg.lr * g / (sqrt(g2[j]) + cfg.eps);
+        k = k + 1;
+    }
+}
+
+// core: id=std.online_linear.adagrad_train_sparse cost=On alloc=yes syscalls=0 hot=none tune=sparse AdaGrad logistic over TrainSplit
+pub fn adagrad_train_sparse(data: borrow SparseData, split: borrow TrainSplit, cfg: AdaGradCfg): Result[TrainError, LinearWeights] {
+    if !_tio_fin(cfg.lr) || !_tio_fin(cfg.eps) || !_tio_fin(cfg.l2) { return Err(TrainError::NonFinite); }
+    if cfg.lr <= 0.0 || cfg.eps <= 0.0 || cfg.l2 < 0.0 || cfg.epochs < 1 { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) {
+        Some(v) => v,
+        None => { return Err(TrainError::EmptySplit); }
+    };
+    let st = _ol_sparse_ok(data, rows);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let nf = data.n_features;
+    var wb = _tio_zeros(nf + 1);
+    var g2 = _tio_zeros(nf + 1);
+    var ep = 0;
+    while ep < cfg.epochs {
+        var i = 0;
+        while i < vec_len(rows) { _ol_ada_sparse_row(data, rows[i], cfg, wb, g2); i = i + 1; }
+        ep = ep + 1;
+    }
+    var w: Vec[Float] = [];
+    var f = 0;
+    while f < nf { vec_push(w, wb[f]); f = f + 1; }
+    Ok(LinearWeights { w: w, bias: wb[nf], null_bias: 0.0, link: 1, n_features: nf, loss_kind: 0 })
+}
+
+fn _ol_ngram_slice(text: borrow Bytes, lo: Int, hi: Int, parms: borrow Vec[Int], out: var Vec[Float]) {
+    let n_min = parms[0];
+    let n_max = parms[1];
+    let hdim = parms[2];
+    vec_clear(out);
+    var f = 0;
+    while f < hdim { vec_push(out, 0.0); f = f + 1; }
+    var n = n_min;
+    while n <= n_max {
+        var i = lo;
+        while i + n <= hi {
+            var h = 2166136261;
+            var k = 0;
+            while k < n {
+                h = ((h ^ widen(bytes_get(text, i + k))) * 16777619) & 4294967295;
+                k = k + 1;
+            }
+            let slot = (h & 2147483647) % hdim;
+            out[slot] = out[slot] + 1.0;
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    let norm = nv_norm(out);
+    if norm > 0.0 { nv_scale(out, 1.0 / norm); }
+}
+
+// core: id=std.online_linear.pegasos_ngram_features cost=On alloc=bounded syscalls=0 hot=hot tune=FNV-1a hashed char n-grams with L2 norm
+pub fn pegasos_ngram_features(text: borrow Bytes, n_min: Int, n_max: Int, hash_dim: Int, out: var Vec[Float]): Bool {
+    if n_min < 1 || n_max < n_min || hash_dim < 1 || hash_dim > 65536 { return false; }
+    let parms: Vec[Int] = [n_min, n_max, hash_dim];
+    _ol_ngram_slice(text, 0, bytes_len(text), parms, out);
+    true
+}
+
+fn _ol_peg_step(x: borrow Vec[Float], off: Int, y: Float, cfg: PegasosCfg, t: Int, w: var Vec[Float]) {
+    let nf = vec_len(w) - 1;
+    let eta = 1.0 / (cfg.lambda * float(t));
+    var pred = w[nf];
+    var f = 0;
+    while f < nf { pred = pred + w[f] * x[off + f]; f = f + 1; }
+    let sc = 1.0 - eta * cfg.lambda;
+    f = 0;
+    while f < nf { w[f] = sc * w[f]; f = f + 1; }
+    let margin = y * pred;
+    if margin < 1.0 {
+        let fac = 2.0 * eta * (1.0 - margin) * y;
+        f = 0;
+        while f < nf { w[f] = w[f] + fac * x[off + f]; f = f + 1; }
+        w[nf] = w[nf] + fac;
+    }
+    var n2 = 0.0;
+    f = 0;
+    while f < nf { n2 = n2 + w[f] * w[f]; f = f + 1; }
+    let wn = sqrt(n2);
+    let bnd = 1.0 / sqrt(cfg.lambda);
+    if wn > bnd && wn > 0.0 {
+        let ps = bnd / wn;
+        f = 0;
+        while f < nf { w[f] = w[f] * ps; f = f + 1; }
+    }
+}
+
+// core: id=std.online_linear.pegasos_train_texts cost=On alloc=yes syscalls=0 hot=none tune=none
+pub fn pegasos_train_texts(texts: borrow Bytes, offsets: borrow Vec[Int], labels: borrow Vec[Float], split: borrow TrainSplit, cfg: PegasosCfg): Result[TrainError, LinearWeights] {
+    if !_tio_fin(cfg.lambda) { return Err(TrainError::NonFinite); }
+    if cfg.lambda <= 0.0 || cfg.epochs < 1 || cfg.ngram_min < 1 || cfg.ngram_max < cfg.ngram_min || cfg.hash_dim < 1 || cfg.hash_dim > 65536 {
+        return Err(TrainError::InvalidParam);
+    }
+    let nr = vec_len(offsets) - 1;
+    if nr < 1 || vec_len(labels) != nr || offsets[0] != 0 || offsets[nr] > bytes_len(texts) { return Err(TrainError::InvalidShape); }
+    var r = 0;
+    while r < nr { if offsets[r] > offsets[r + 1] { return Err(TrainError::InvalidShape); } r = r + 1; }
+    var ord = match _tio_split_rows(split, nr) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    var k = 0;
+    while k < vec_len(ord) {
+        let yv = labels[ord[k]];
+        if !_tio_fin(yv) { return Err(TrainError::NonFinite); }
+        if yv != 1.0 && yv != -1.0 { return Err(TrainError::InvalidParam); }
+        k = k + 1;
+    }
+    var wb = _tio_zeros(cfg.hash_dim + 1);
+    var fv: Vec[Float] = [];
+    let parms: Vec[Int] = [cfg.ngram_min, cfg.ngram_max, cfg.hash_dim];
+    var rng = mlt_rng_seed(cfg.seed);
+    var t = 1;
+    var ep = 0;
+    while ep < cfg.epochs {
+        rng = _lb_shuffle(ord, rng);
+        k = 0;
+        while k < vec_len(ord) {
+            let row = ord[k];
+            _ol_ngram_slice(texts, offsets[row], offsets[row + 1], parms, fv);
+            _ol_peg_step(fv, 0, labels[row], cfg, t, wb);
+            t = t + 1;
+            k = k + 1;
+        }
+        ep = ep + 1;
+    }
+    var w: Vec[Float] = [];
+    var f = 0;
+    while f < cfg.hash_dim { vec_push(w, wb[f]); f = f + 1; }
+    Ok(LinearWeights { w: w, bias: wb[cfg.hash_dim], null_bias: 0.0, link: 0, n_features: cfg.hash_dim, loss_kind: 0 })
+}
+
+// core: id=std.online_linear.pegasos_train_dense cost=On alloc=yes syscalls=0 hot=none tune=primal Pegasos squared-hinge over DenseData
+pub fn pegasos_train_dense(data: borrow DenseData, split: borrow TrainSplit, cfg: PegasosCfg): Result[TrainError, LinearWeights] {
+    if !_tio_fin(cfg.lambda) { return Err(TrainError::NonFinite); }
+    if cfg.lambda <= 0.0 || cfg.epochs < 1 { return Err(TrainError::InvalidParam); }
+    var ord = match _tio_split_rows(split, data.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let st = _tio_dense_ok(data.x, data.y, data.n_rows, data.n_features, ord);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    var k = 0;
+    while k < vec_len(ord) {
+        let yv = data.y[ord[k]];
+        if yv != 1.0 && yv != -1.0 { return Err(TrainError::InvalidParam); }
+        k = k + 1;
+    }
+    let nf = data.n_features;
+    var wb = _tio_zeros(nf + 1);
+    var rng = mlt_rng_seed(cfg.seed);
+    var t = 1;
+    var ep = 0;
+    while ep < cfg.epochs {
+        rng = _lb_shuffle(ord, rng);
+        k = 0;
+        while k < vec_len(ord) {
+            let row = ord[k];
+            _ol_peg_step(data.x, row * nf, data.y[row], cfg, t, wb);
+            t = t + 1;
+            k = k + 1;
+        }
+        ep = ep + 1;
+    }
+    var w: Vec[Float] = [];
+    var f = 0;
+    while f < nf { vec_push(w, wb[f]); f = f + 1; }
+    Ok(LinearWeights { w: w, bias: wb[nf], null_bias: 0.0, link: 0, n_features: nf, loss_kind: 0 })
+}
+
+fn _ol_lb_cfg_ok(cfg: LbfgsCfg): Bool {
+    _tio_fin(cfg.l2) && cfg.l2 >= 0.0 && cfg.max_iters >= 1 && cfg.history >= 1 && cfg.history <= 10
+}
+
+// core: id=std.online_linear.lbfgs_train_pointwise cost=On alloc=yes syscalls=0 hot=none tune=L-BFGS binary logistic regression
+pub fn lbfgs_train_pointwise(data: borrow DenseData, split: borrow TrainSplit, cfg: LbfgsCfg): Result[TrainError, LinearWeights] {
+    if !_ol_lb_cfg_ok(cfg) { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let st = _tio_dense_ok(data.x, data.y, data.n_rows, data.n_features, rows);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let ds = _LbSet { x: _lb_copy_f(data.x), y: _lb_copy_f(data.y), qid: [], ord: rows };
+    let lc = _LbCfg { kind: 0, nf: data.n_features, l2: cfg.l2, max_iters: cfg.max_iters, history: cfg.history, list_k: 0 };
+    let theta = _lb_run(ds, lc);
+    let nf = data.n_features;
+    Ok(LinearWeights { w: _lb_extract_w(theta, nf), bias: theta[nf], null_bias: 0.0, link: 1, n_features: nf, loss_kind: 0 })
+}
+
+// core: id=std.online_linear.lbfgs_train_ranknet cost=On alloc=yes syscalls=0 hot=none tune=L-BFGS pairwise RankNet over query groups
+pub fn lbfgs_train_ranknet(data: borrow RankData, split: borrow TrainSplit, cfg: LbfgsCfg): Result[TrainError, LinearWeights] {
+    if !_ol_lb_cfg_ok(cfg) { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let st = _ol_rank_ok(data, rows, false);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let ord = _lb_sort_by_qid(rows, data.qid);
+    let ds = _LbSet { x: _lb_copy_f(data.x), y: _lb_copy_f(data.y), qid: _lb_copy_i(data.qid), ord: ord };
+    let lc = _LbCfg { kind: 1, nf: data.n_features, l2: cfg.l2, max_iters: cfg.max_iters, history: cfg.history, list_k: 0 };
+    let theta = _lb_run(ds, lc);
+    let nf = data.n_features;
+    Ok(LinearWeights { w: _lb_extract_w(theta, nf), bias: 0.0, null_bias: 0.0, link: 0, n_features: nf, loss_kind: 1 })
+}
+
+// core: id=std.online_linear.lbfgs_train_listnet cost=On alloc=yes syscalls=0 hot=none tune=L-BFGS listwise ListNet Plackett-Luce with NULL slot
+pub fn lbfgs_train_listnet(data: borrow RankData, split: borrow TrainSplit, cfg: LbfgsCfg): Result[TrainError, LinearWeights] {
+    if !_ol_lb_cfg_ok(cfg) || cfg.list_k < 1 { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let st = _ol_rank_ok(data, rows, true);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let ord = _lb_sort_by_qid(rows, data.qid);
+    let ds = _LbSet { x: _lb_copy_f(data.x), y: _lb_copy_f(data.y), qid: _lb_copy_i(data.qid), ord: ord };
+    let lc = _LbCfg { kind: 2, nf: data.n_features, l2: cfg.l2, max_iters: cfg.max_iters, history: cfg.history, list_k: cfg.list_k };
+    let theta = _lb_run(ds, lc);
+    let nf = data.n_features;
+    Ok(LinearWeights { w: _lb_extract_w(theta, nf), bias: theta[nf], null_bias: theta[nf + 1], link: 0, n_features: nf, loss_kind: 2 })
+}
+
+// core: id=std.online_linear.linear_predict_row cost=On alloc=no syscalls=0 hot=hot tune=matches std.mlscore evaluation order bit-for-bit
+pub fn linear_predict_row(m: borrow LinearWeights, x: borrow Vec[Float], off: Int): Float {
+    let nf = m.n_features;
+    if nf < 1 || off < 0 || off + nf > vec_len(x) || vec_len(m.w) != nf { return 0.0 / 0.0; }
+    var s = if m.loss_kind == 2 { m.bias - m.null_bias } else { m.bias };
+    var f = 0;
+    while f < nf { s = s + m.w[f] * x[off + f]; f = f + 1; }
+    if m.link == 1 { return num_sigmoid(s); }
+    s
+}
+
+// core: id=std.online_linear.linear_to_caiman_model cost=On alloc=yes syscalls=0 hot=none tune=exact decimal caiman-model 1 export
+pub fn linear_to_caiman_model(m: borrow LinearWeights): Result[TrainError, Bytes] {
+    let nf = m.n_features;
+    if nf < 1 || nf > 65536 || vec_len(m.w) != nf || (m.link != 0 && m.link != 1) { return Err(TrainError::InvalidShape); }
+    var out = bytes_with_cap(128 + nf * 24);
+    io_w_text(out, "caiman-model 1\nkind linear\nfeatures ");
+    io_w_int(out, nf);
+    io_w_text(out, "\noutputs 1\nlink ");
+    io_w_text(out, if m.link == 1 { "sigmoid" } else { "identity" });
+    io_w_text(out, "\nweights\nw 0");
+    var f = 0;
+    while f < nf {
+        io_w_text(out, " ");
+        if !mlt_write_float(out, m.w[f]) { return Err(TrainError::NonFinite); }
+        f = f + 1;
+    }
+    io_w_text(out, "\nbias ");
+    let eb = if m.loss_kind == 2 { m.bias - m.null_bias } else { m.bias };
+    if !mlt_write_float(out, eb) { return Err(TrainError::NonFinite); }
+    io_w_text(out, "\nend\n");
+    Ok(out)
+}
+
+// core: id=std.online_linear.linear_to_json cost=On alloc=yes syscalls=0 hot=none tune=compact JSON via std.io
+pub fn linear_to_json(m: borrow LinearWeights): Result[TrainError, Bytes] {
+    let nf = m.n_features;
+    if nf < 1 || vec_len(m.w) != nf { return Err(TrainError::InvalidShape); }
+    var out = bytes_with_cap(128 + nf * 24);
+    _tio_j_open_obj(out);
+    _tio_j_str(out, "kind", "linear");
+    _tio_j_int(out, "n_features", nf);
+    _tio_j_int(out, "link", m.link);
+    _tio_j_int(out, "loss_kind", m.loss_kind);
+    _tio_j_key(out, "bias");
+    if !mlt_write_float(out, m.bias) { return Err(TrainError::NonFinite); }
+    _tio_j_key(out, "null_bias");
+    if !mlt_write_float(out, m.null_bias) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "w", m.w) { return Err(TrainError::NonFinite); }
+    _tio_j_close_obj(out);
+    Ok(out)
+}
+
+fn _ol_bench_ftrl(epochs: Int): Int {
+    let sp = SparseData { row_ptr: [0, 2, 4, 6, 8, 10, 12], col_idx: [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], vals: [2.0, 0.1, 1.5, -0.1, -2.0, 0.1, -1.5, -0.1, 1.0, 0.0, -1.0, 0.0], y: [1.0, 1.0, 0.0, 0.0, 1.0, 0.0], n_rows: 6, n_features: 2 };
+    match split_partition(6, 67, 17, 7) {
+        Ok(b) => {
+            let SplitBundle { train, cal, holdout } = b;
+            match ftrl_train_sparse(sp, train, FtrlCfg { l1: 0.1, l2: 0.01, alpha: 0.5, beta: 1.0, epochs: epochs }) {
+                Ok(m) => m.n_features,
+                Err(_) => -1,
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+bench _ol_bench_ftrl { (5) => 2; (20) => 2; }
+
+test "ftrl adagrad pegasos and lbfgs train and export" {
+    match split_partition(8, 75, 13, 11) {
+        Err(_) => { check false; }
+        Ok(sb) => {
+            let SplitBundle { train, cal, holdout } = sb;
+            let sp = SparseData {
+                row_ptr: [0, 2, 4, 6, 8, 10, 12, 14, 16],
+                col_idx: [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+                vals: [2.0, 0.01, 1.8, -0.01, 1.5, 0.01, 2.2, 0.0, -2.0, 0.01, -1.8, -0.01, -1.5, 0.0, -2.2, 0.01],
+                y: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                n_rows: 8, n_features: 2,
+            };
+            match ftrl_train_sparse(sp, train, FtrlCfg { l1: 0.25, l2: 0.01, alpha: 0.5, beta: 1.0, epochs: 30 }) {
+                Ok(mf) => {
+                    check mf.w[0] > 0.1 && mf.w[1] == 0.0;
+                    check linear_to_json(mf) is Ok(_);
+                    check linear_to_caiman_model(mf) is Ok(_);
+                }
+                Err(_) => { check false; }
+            }
+            let dd = DenseData { x: [2.0, 0.1, 1.8, -0.2, 1.6, 0.1, 2.1, 0.0, -2.0, 0.1, -1.8, -0.1, -1.6, 0.0, -2.1, 0.2], y: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], n_rows: 8, n_features: 2 };
+            match adagrad_train_dense(dd, train, AdaGradCfg { lr: 0.5, eps: 1e-6, l2: 0.01, epochs: 25 }) {
+                Ok(ma) => { check linear_predict_row(ma, [2.0, 0.0], 0) > 0.7 && linear_predict_row(ma, [-2.0, 0.0], 0) < 0.3; }
+                Err(_) => { check false; }
+            }
+            match adagrad_train_sparse(sp, train, AdaGradCfg { lr: 0.5, eps: 1e-6, l2: 0.01, epochs: 25 }) {
+                Ok(mas) => { check linear_predict_row(mas, [2.0, 0.0], 0) > 0.7; }
+                Err(_) => { check false; }
+            }
+            match lbfgs_train_pointwise(dd, train, LbfgsCfg { l2: 0.01, max_iters: 30, history: 5, loss_kind: 0, list_k: 4 }) {
+                Ok(ml) => { check linear_predict_row(ml, [2.0, 0.0], 0) > 0.8 && linear_predict_row(ml, [-2.0, 0.0], 0) < 0.2; }
+                Err(_) => { check false; }
+            }
+        }
+    }
+    var ng: Vec[Float] = [];
+    check pegasos_ngram_features(bytes_from_str("hello"), 2, 3, 16, ng);
+    check abs(nv_norm(ng) - 1.0) < 1e-12;
+    let tx = bytes_from_str("good goodgood bestbest bad badbad worstworst good nice bad ugly");
+    let offs: Vec[Int] = [0, 13, 21, 32, 42, 51, 60];
+    let p_y: Vec[Float] = [1.0, 1.0, -1.0, -1.0, 1.0, -1.0];
+    match split_partition(6, 67, 17, 5) {
+        Err(_) => { check false; }
+        Ok(sb6) => {
+            let SplitBundle { train, cal, holdout } = sb6;
+            match pegasos_train_texts(tx, offs, p_y, train, PegasosCfg { lambda: 0.05, epochs: 30, ngram_min: 2, ngram_max: 3, hash_dim: 32, seed: 3 }) {
+                Ok(mp) => { check mp.link == 0; }
+                Err(_) => { check false; }
+            }
+            let rd = RankData { x: [3.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.5, 0.0, 0.0, 0.0], y: [2.0, 1.0, 0.0, 0.0, 0.0, 0.0], qid: [1, 1, 1, 2, 2, 2], n_rows: 6, n_features: 2 };
+            match lbfgs_train_ranknet(rd, train, LbfgsCfg { l2: 0.01, max_iters: 30, history: 5, loss_kind: 1, list_k: 4 }) {
+                Ok(mr) => { check linear_predict_row(mr, [3.0, 1.0], 0) > linear_predict_row(mr, [0.0, 0.0], 0); }
+                Err(_) => { check false; }
+            }
+            match lbfgs_train_listnet(rd, train, LbfgsCfg { l2: 0.01, max_iters: 30, history: 5, loss_kind: 2, list_k: 4 }) {
+                Ok(mn) => { check mn.loss_kind == 2 && mn.link == 0; }
+                Err(_) => { check false; }
+            }
+        }
+    }
+}

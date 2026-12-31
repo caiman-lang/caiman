@@ -1,0 +1,878 @@
+// std/h2/hpack.cm: Pure-Caiman RFC 7541 HPACK codec with bounded ring-buffer dynamic table and RFC 9113 header validation.
+import std.data;
+import frame;
+import huffman;
+
+struct HpackIntRes { val: Int, next_pos: Int }
+
+struct HpackTable {
+    settings_max_dyn: Int,
+    cur_max_dyn: Int,
+    cur_dyn_bytes: Int,
+    count: Int,
+    max_list_bytes: Int,
+}
+
+// core: id=std.hpack.hpack_static_name cost=O1 alloc=no syscalls=0 hot=none tune=match switch over 61 static header names
+/// Returns the header name for RFC 7541 static table index 1 to 61, or empty text.
+pub fn hpack_static_name(idx: Int): Str {
+    match idx {
+        1 => ":authority", 2 => ":method", 3 => ":method", 4 => ":path", 5 => ":path",
+        6 => ":scheme", 7 => ":scheme", 8 => ":status", 9 => ":status", 10 => ":status",
+        11 => ":status", 12 => ":status", 13 => ":status", 14 => ":status",
+        15 => "accept-charset", 16 => "accept-encoding", 17 => "accept-language",
+        18 => "accept-ranges", 19 => "accept", 20 => "access-control-allow-origin",
+        21 => "age", 22 => "allow", 23 => "authorization", 24 => "cache-control",
+        25 => "content-disposition", 26 => "content-encoding", 27 => "content-language",
+        28 => "content-length", 29 => "content-location", 30 => "content-range",
+        31 => "content-type", 32 => "cookie", 33 => "date", 34 => "etag", 35 => "expect",
+        36 => "expires", 37 => "from", 38 => "host", 39 => "if-match",
+        40 => "if-modified-since", 41 => "if-none-match", 42 => "if-range",
+        43 => "if-unmodified-since", 44 => "last-modified", 45 => "link", 46 => "location",
+        47 => "max-forwards", 48 => "proxy-authenticate", 49 => "proxy-authorization",
+        50 => "range", 51 => "referer", 52 => "refresh", 53 => "retry-after",
+        54 => "server", 55 => "set-cookie", 56 => "strict-transport-security",
+        57 => "transfer-encoding", 58 => "user-agent", 59 => "vary", 60 => "via",
+        61 => "www-authenticate", _ => "",
+    }
+}
+
+// core: id=std.hpack.hpack_static_val cost=O1 alloc=no syscalls=0 hot=none tune=match switch over static header values
+/// Returns the header value for RFC 7541 static table index 1 to 61, or empty text.
+pub fn hpack_static_val(idx: Int): Str {
+    match idx {
+        2 => "GET", 3 => "POST", 4 => "/", 5 => "/index.html", 6 => "http", 7 => "https",
+        8 => "200", 9 => "204", 10 => "206", 11 => "304", 12 => "400", 13 => "404",
+        14 => "500", 16 => "gzip, deflate", _ => "",
+    }
+}
+
+// core: id=std.hpack.hpack_encode_int cost=O1 alloc=bounded syscalls=0 hot=hot tune=RFC 7541 prefix integer encoder
+/// Encodes non-negative integer val with prefix_bits (1 to 8) and prefix_mask into out.
+pub fn hpack_encode_int(out: var Bytes, prefix_bits: Int, prefix_mask: Int, val: Int): Bool {
+    if val < 0 || prefix_bits < 1 || prefix_bits > 8 { return false; }
+    let max_p = (1 << prefix_bits) - 1;
+    if val < max_p {
+        bytes_push_be(out, 1, prefix_mask | val);
+        return true;
+    }
+    bytes_push_be(out, 1, prefix_mask | max_p);
+    var v = val - max_p;
+    while v >= 128 {
+        bytes_push_be(out, 1, (v & 127) | 128);
+        v = v >> 7;
+    }
+    bytes_push_be(out, 1, v);
+    true
+}
+
+// core: id=std.hpack.hpack_decode_int cost=O1 alloc=no syscalls=0 hot=hot tune=RFC 7541 prefix integer decoder with overflow guard
+/// Decodes an HPACK prefix integer at pos using prefix_bits (1 to 8), rejecting > 2^31 - 1.
+pub fn hpack_decode_int(buf: borrow Bytes, pos: Int, prefix_bits: Int): Result[H2Error, HpackIntRes] {
+    if prefix_bits < 1 || prefix_bits > 8 || pos < 0 || pos >= bytes_len(buf) {
+        return Err(H2Error::CompressionError);
+    }
+    let max_p = (1 << prefix_bits) - 1;
+    let first = bd_u8(buf, pos) & max_p;
+    if first < max_p { return Ok(HpackIntRes { val: first, next_pos: pos + 1 }); }
+    var val = max_p;
+    var shift = 0;
+    var p = pos + 1;
+    let n = bytes_len(buf);
+    while p < n {
+        if shift > 28 { return Err(H2Error::CompressionError); }
+        let b = bd_u8(buf, p);
+        p = p + 1;
+        let term = (b & 127) << shift;
+        if term > 2147483647 - val { return Err(H2Error::CompressionError); }
+        val = val + term;
+        shift = shift + 7;
+        if (b & 128) == 0 { return Ok(HpackIntRes { val: val, next_pos: p }); }
+    }
+    Err(H2Error::CompressionError)
+}
+
+fn _tget(tbl: borrow Bytes, off: Int): Int { widen(bytes_get_i64(tbl, off)) }
+fn _tput(tbl: var Bytes, off: Int, v: Int) { bytes_put_be(tbl, off, 8, v); }
+
+// core: id=std.hpack.hpack_table_new cost=alloc alloc=yes syscalls=0 hot=none tune=single pre-allocated ring buffer
+/// Allocates a bounded ring-buffer HPACK dynamic table with max_dyn_bytes (0..=65536) and max_list_bytes.
+pub fn hpack_table_new(max_dyn_bytes: Int, max_list_bytes: Int): Bytes {
+    let md = if max_dyn_bytes < 0 { 0 } else if max_dyn_bytes > 65536 { 65536 } else { max_dyn_bytes };
+    let cap_slots = (md / 32) + 1;
+    let data_cap = if md > 0 { md } else { 1 };
+    let ml = if max_list_bytes <= 0 { 8192 } else { max_list_bytes };
+    var tbl = bytes_new(96 + cap_slots * 16 + data_cap);
+    _tput(tbl, 0, md);
+    _tput(tbl, 8, md);
+    _tput(tbl, 48, cap_slots);
+    _tput(tbl, 56, data_cap);
+    _tput(tbl, 80, ml);
+    tbl
+}
+
+// core: id=std.hpack.hpack_table_info cost=O1 alloc=no syscalls=0 hot=none tune=reads 5 header fields
+/// Returns the current HPACK table limits, occupancy, entry count, and max header list size.
+pub fn hpack_table_info(tbl: borrow Bytes): HpackTable {
+    HpackTable {
+        settings_max_dyn: _tget(tbl, 0), cur_max_dyn: _tget(tbl, 8),
+        cur_dyn_bytes: _tget(tbl, 16), count: _tget(tbl, 24), max_list_bytes: _tget(tbl, 80),
+    }
+}
+
+fn _ring_write(tbl: var Bytes, base: Int, cap: Int, off: Int, src: borrow Bytes, n: Int): Int {
+    if n <= 0 { return off; }
+    var first = cap - off;
+    if first > n { first = n; }
+    bytes_copy(tbl, base + off, src, 0, first);
+    if n > first { bytes_copy(tbl, base, src, first, n - first); }
+    (off + n) % cap
+}
+
+fn _ring_read(tbl: borrow Bytes, base: Int, cap: Int, off: Int, n: Int, out: var Bytes) {
+    bytes_clear(out);
+    if n > 0 {
+        var first = cap - off;
+        if first > n { first = n; }
+        bytes_push_copy(out, tbl, base + off, first);
+        if n > first { bytes_push_copy(out, tbl, base, n - first); }
+    }
+}
+
+fn _ring_eq(tbl: borrow Bytes, base: Int, cap: Int, off: Int, n: Int, other: borrow Bytes): Bool {
+    if bytes_len(other) != n { return false; }
+    if n == 0 { return true; }
+    var first = cap - off;
+    if first > n { first = n; }
+    if !bytes_eq(tbl, base + off, other, 0, first) { return false; }
+    if n > first { return bytes_eq(tbl, base, other, first, n - first); }
+    true
+}
+
+fn _dyn_evict_one(tbl: var Bytes): Bool {
+    let count = _tget(tbl, 24);
+    if count <= 0 { return false; }
+    let head = _tget(tbl, 32);
+    let cap_slots = _tget(tbl, 48);
+    let data_cap = _tget(tbl, 56);
+    let soff = 96 + head * 16;
+    let nlen = bytes_get_be(tbl, soff + 4, 4);
+    let vlen = bytes_get_be(tbl, soff + 8, 4);
+    _tput(tbl, 32, (head + 1) % cap_slots);
+    let dh = _tget(tbl, 64);
+    _tput(tbl, 64, (dh + nlen + vlen) % data_cap);
+    let cur = _tget(tbl, 16) - (nlen + vlen + 32);
+    _tput(tbl, 16, if cur < 0 { 0 } else { cur });
+    _tput(tbl, 24, count - 1);
+    let ev = _tget(tbl, 88);
+    _tput(tbl, 88, ev + 1);
+    true
+}
+
+fn _set_cur_max_dyn(tbl: var Bytes, new_cur: Int) {
+    _tput(tbl, 8, new_cur);
+    while _tget(tbl, 16) > new_cur && _tget(tbl, 24) > 0 { discard _dyn_evict_one(tbl); }
+}
+
+// core: id=std.hpack.hpack_set_settings_max_dyn cost=On alloc=no syscalls=0 hot=none tune=bounds-checked SETTINGS_HEADER_TABLE_SIZE update
+/// Updates settings_max_dyn (up to allocated data_cap) and evicts entries if needed.
+pub fn hpack_set_settings_max_dyn(tbl: var Bytes, new_max: Int): Result[H2Error, Int] {
+    let data_cap = _tget(tbl, 56);
+    if new_max < 0 || new_max > data_cap { return Err(H2Error::CompressionError); }
+    _tput(tbl, 0, new_max);
+    if _tget(tbl, 8) > new_max { _set_cur_max_dyn(tbl, new_max); }
+    Ok(new_max)
+}
+
+fn _dyn_insert(tbl: var Bytes, name: borrow Bytes, val: borrow Bytes): Bool {
+    let nlen = bytes_len(name);
+    let vlen = bytes_len(val);
+    let entry_sz = nlen + vlen + 32;
+    let cur_max = _tget(tbl, 8);
+    if entry_sz > cur_max {
+        while _tget(tbl, 24) > 0 { discard _dyn_evict_one(tbl); }
+        return false;
+    }
+    while _tget(tbl, 16) + entry_sz > cur_max && _tget(tbl, 24) > 0 { discard _dyn_evict_one(tbl); }
+    let tail = _tget(tbl, 40);
+    let cap_slots = _tget(tbl, 48);
+    let data_cap = _tget(tbl, 56);
+    let dtail = _tget(tbl, 72);
+    let dbase = 96 + cap_slots * 16;
+    let soff = 96 + tail * 16;
+    bytes_put_be(tbl, soff, 4, dtail);
+    bytes_put_be(tbl, soff + 4, 4, nlen);
+    bytes_put_be(tbl, soff + 8, 4, vlen);
+    bytes_put_be(tbl, soff + 12, 4, 0);
+    let dtail2 = _ring_write(tbl, dbase, data_cap, dtail, name, nlen);
+    let dtail3 = _ring_write(tbl, dbase, data_cap, dtail2, val, vlen);
+    _tput(tbl, 72, dtail3);
+    _tput(tbl, 40, (tail + 1) % cap_slots);
+    let cur_b = _tget(tbl, 16);
+    _tput(tbl, 16, cur_b + entry_sz);
+    let cnt = _tget(tbl, 24);
+    _tput(tbl, 24, cnt + 1);
+    true
+}
+
+fn _dyn_get(tbl: borrow Bytes, idx: Int, out_name: var Bytes, out_val: var Bytes): Bool {
+    let count = _tget(tbl, 24);
+    let dyn_pos = idx - 62;
+    if dyn_pos < 0 || dyn_pos >= count { return false; }
+    let tail = _tget(tbl, 40);
+    let cap_slots = _tget(tbl, 48);
+    let data_cap = _tget(tbl, 56);
+    let slot = (tail - 1 - dyn_pos + cap_slots) % cap_slots;
+    let soff = 96 + slot * 16;
+    let doff = bytes_get_be(tbl, soff, 4);
+    let nlen = bytes_get_be(tbl, soff + 4, 4);
+    let vlen = bytes_get_be(tbl, soff + 8, 4);
+    let dbase = 96 + cap_slots * 16;
+    _ring_read(tbl, dbase, data_cap, doff, nlen, out_name);
+    _ring_read(tbl, dbase, data_cap, (doff + nlen) % data_cap, vlen, out_val);
+    true
+}
+
+fn _valid_name(nm: borrow Bytes): Bool {
+    let n = bytes_len(nm);
+    if n <= 0 { return false; }
+    var i = 0;
+    while i < n {
+        let b = widen(bytes_get(nm, i));
+        if b <= 32 || b == 127 || (b >= 65 && b <= 90) { return false; }
+        if i > 0 && b == 58 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _valid_val(vl: borrow Bytes): Bool {
+    let n = bytes_len(vl);
+    var i = 0;
+    while i < n {
+        let b = widen(bytes_get(vl, i));
+        if (b < 32 && b != 9) || b == 127 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _pseudo_bit(nm: borrow Bytes): Int {
+    if bytes_eq_str(nm, ":method") { 1 }
+    else if bytes_eq_str(nm, ":scheme") { 2 }
+    else if bytes_eq_str(nm, ":authority") { 4 }
+    else if bytes_eq_str(nm, ":path") { 8 }
+    else if bytes_eq_str(nm, ":status") { 16 }
+    else { -1 }
+}
+
+fn _is_conn_hdr(nm: borrow Bytes, vl: borrow Bytes): Bool {
+    if bytes_eq_str(nm, "connection") || bytes_eq_str(nm, "keep-alive") || bytes_eq_str(nm, "proxy-connection") {
+        return true;
+    }
+    if bytes_eq_str(nm, "transfer-encoding") || bytes_eq_str(nm, "upgrade") { return true; }
+    bytes_eq_str(nm, "te") && !bytes_eq_str(vl, "trailers")
+}
+
+fn _validate_hdr_step(nm: borrow Bytes, vl: borrow Bytes, state: Int): Int {
+    if !_valid_name(nm) || !_valid_val(vl) || _is_conn_hdr(nm, vl) { return -1; }
+    var pmask = state & 31;
+    var reg = (state >> 5) & 1;
+    if widen(bytes_get(nm, 0)) == 58 {
+        let bit = _pseudo_bit(nm);
+        if reg != 0 || bit < 0 || (pmask & bit) != 0 { return -1; }
+        pmask = pmask | bit;
+        if (pmask & 15) != 0 && (pmask & 16) != 0 { return -1; }
+    } else {
+        reg = 1;
+    }
+    pmask | (reg << 5)
+}
+
+fn _encode_str(out: var Bytes, s: borrow Bytes): Bool {
+    let n = bytes_len(s);
+    let hlen = hpack_huff_encoded_len(s, 0, n);
+    if hlen >= 0 && hlen < n {
+        if !hpack_encode_int(out, 7, 128, hlen) { return false; }
+        return hpack_huff_encode(s, 0, n, out);
+    }
+    if !hpack_encode_int(out, 7, 0, n) { return false; }
+    bytes_push_copy(out, s, 0, n);
+    true
+}
+
+fn _decode_str(buf: borrow Bytes, pos: Int, out_str: var Bytes): Result[H2Error, Int] {
+    if pos < 0 || pos >= bytes_len(buf) { return Err(H2Error::CompressionError); }
+    let is_huff = (bd_u8(buf, pos) & 128) != 0;
+    let lr = hpack_decode_int(buf, pos, 7)?;
+    if lr.next_pos + lr.val > bytes_len(buf) { return Err(H2Error::CompressionError); }
+    if is_huff {
+        discard hpack_huff_decode(buf, lr.next_pos, lr.val, out_str)?;
+    } else {
+        bytes_clear(out_str);
+        bytes_push_copy(out_str, buf, lr.next_pos, lr.val);
+    }
+    Ok(lr.next_pos + lr.val)
+}
+
+fn _resolve_idx(tbl: borrow Bytes, idx: Int, nm: var Bytes, vl: var Bytes): Result[H2Error, Int] {
+    if idx <= 0 { return Err(H2Error::CompressionError); }
+    if idx <= 61 {
+        let sn = bytes_from_str(hpack_static_name(idx));
+        let sv = bytes_from_str(hpack_static_val(idx));
+        bytes_clear(nm);
+        bytes_clear(vl);
+        bytes_push_copy(nm, sn, 0, bytes_len(sn));
+        bytes_push_copy(vl, sv, 0, bytes_len(sv));
+        return Ok(1);
+    }
+    if !_dyn_get(tbl, idx, nm, vl) { return Err(H2Error::CompressionError); }
+    Ok(1)
+}
+
+fn _find_static(nm: borrow Bytes, vl: borrow Bytes): Int {
+    var name_idx = 0;
+    var i = 1;
+    while i <= 61 {
+        if bytes_eq_str(nm, hpack_static_name(i)) {
+            if name_idx == 0 { name_idx = i; }
+            let sv = hpack_static_val(i);
+            if len(sv) > 0 && bytes_eq_str(vl, sv) { return i; }
+        }
+        i = i + 1;
+    }
+    0 - name_idx
+}
+
+fn _find_dyn(tbl: borrow Bytes, nm: borrow Bytes, vl: borrow Bytes): Int {
+    let count = _tget(tbl, 24);
+    let tail = _tget(tbl, 40);
+    let cap_slots = _tget(tbl, 48);
+    let data_cap = _tget(tbl, 56);
+    let dbase = 96 + cap_slots * 16;
+    var name_idx = 0;
+    var d = 0;
+    while d < count {
+        let slot = (tail - 1 - d + cap_slots) % cap_slots;
+        let soff = 96 + slot * 16;
+        let doff = bytes_get_be(tbl, soff, 4);
+        let nl = bytes_get_be(tbl, soff + 4, 4);
+        let vlen = bytes_get_be(tbl, soff + 8, 4);
+        if _ring_eq(tbl, dbase, data_cap, doff, nl, nm) {
+            if name_idx == 0 { name_idx = 62 + d; }
+            if _ring_eq(tbl, dbase, data_cap, (doff + nl) % data_cap, vlen, vl) { return 62 + d; }
+        }
+        d = d + 1;
+    }
+    0 - name_idx
+}
+
+fn _find_match(tbl: borrow Bytes, nm: borrow Bytes, vl: borrow Bytes): Int {
+    let sm = _find_static(nm, vl);
+    if sm > 0 { return sm; }
+    let dm = _find_dyn(tbl, nm, vl);
+    if dm > 0 { return dm; }
+    if sm < 0 { return sm; }
+    dm
+}
+
+fn _validate_vec(names: borrow Bytes, vals: borrow Bytes): Bool {
+    let n = vb_len(names);
+    if n < 0 || n != vb_len(vals) { return false; }
+    var np = vb_first(names);
+    var vp = vb_first(vals);
+    var i = 0;
+    var vstate = 0;
+    var nm = bytes_with_cap(64);
+    var vl = bytes_with_cap(64);
+    while i < n {
+        if np < 0 || vp < 0 { return false; }
+        bytes_clear(nm);
+        bytes_push_copy(nm, names, vb_cursor_offset(names, np), vb_cursor_len(names, np));
+        bytes_clear(vl);
+        bytes_push_copy(vl, vals, vb_cursor_offset(vals, vp), vb_cursor_len(vals, vp));
+        vstate = _validate_hdr_step(nm, vl, vstate);
+        if vstate < 0 { return false; }
+        np = vb_next(names, np);
+        vp = vb_next(vals, vp);
+        i = i + 1;
+    }
+    true
+}
+
+fn _encode_one_hdr(tbl: var Bytes, nm: borrow Bytes, vl: borrow Bytes, out: var Bytes): Bool {
+    let m = _find_match(tbl, nm, vl);
+    let sensitive = bytes_eq_str(nm, "authorization") || bytes_eq_str(nm, "proxy-authorization");
+    if sensitive {
+        let nidx = if m > 0 { m } else { 0 - m };
+        if !hpack_encode_int(out, 4, 16, nidx) { return false; }
+        if nidx == 0 && !_encode_str(out, nm) { return false; }
+        return _encode_str(out, vl);
+    }
+    if m > 0 { return hpack_encode_int(out, 7, 128, m); }
+    let nidx = 0 - m;
+    if !hpack_encode_int(out, 6, 64, nidx) { return false; }
+    if nidx == 0 && !_encode_str(out, nm) { return false; }
+    if !_encode_str(out, vl) { return false; }
+    discard _dyn_insert(tbl, nm, vl);
+    true
+}
+
+// core: id=std.hpack.hpack_encode_headers cost=On alloc=bounded syscalls=0 hot=hot tune=validates headers then encodes with static/dynamic/Huffman choices
+/// Validates and HPACK-encodes vb_ header vectors names and vals into out using tbl.
+pub fn hpack_encode_headers(tbl: var Bytes, names: borrow Bytes, vals: borrow Bytes, out: var Bytes): Bool {
+    if !_validate_vec(names, vals) { return false; }
+    let n = vb_len(names);
+    var np = vb_first(names);
+    var vp = vb_first(vals);
+    var i = 0;
+    var nm = bytes_with_cap(64);
+    var vl = bytes_with_cap(64);
+    while i < n {
+        bytes_clear(nm);
+        bytes_push_copy(nm, names, vb_cursor_offset(names, np), vb_cursor_len(names, np));
+        bytes_clear(vl);
+        bytes_push_copy(vl, vals, vb_cursor_offset(vals, vp), vb_cursor_len(vals, vp));
+        if !_encode_one_hdr(tbl, nm, vl, out) { return false; }
+        np = vb_next(names, np);
+        vp = vb_next(vals, vp);
+        i = i + 1;
+    }
+    true
+}
+
+fn _decode_field(tbl: var Bytes, buf: borrow Bytes, pos: Int, b: Int, nm: var Bytes, vl: var Bytes): Result[H2Error, Int] {
+    if (b & 128) != 0 {
+        let ir = hpack_decode_int(buf, pos, 7)?;
+        discard _resolve_idx(tbl, ir.val, nm, vl)?;
+        return Ok(ir.next_pos);
+    }
+    let is_inc = (b & 192) == 64;
+    let pbits = if is_inc { 6 } else { 4 };
+    let ir = hpack_decode_int(buf, pos, pbits)?;
+    var p = ir.next_pos;
+    if ir.val == 0 {
+        p = _decode_str(buf, p, nm)?;
+    } else {
+        var unused = bytes_with_cap(8);
+        discard _resolve_idx(tbl, ir.val, nm, unused)?;
+    }
+    let end_p = _decode_str(buf, p, vl)?;
+    if is_inc { discard _dyn_insert(tbl, nm, vl); }
+    Ok(end_p)
+}
+
+fn _apply_tbl_update(tbl: var Bytes, block: borrow Bytes, pos: Int, seen_hdr: Bool): Result[H2Error, Int] {
+    if seen_hdr { return Err(H2Error::CompressionError); }
+    let ir = hpack_decode_int(block, pos, 5)?;
+    if ir.val > _tget(tbl, 0) { return Err(H2Error::CompressionError); }
+    _set_cur_max_dyn(tbl, ir.val);
+    Ok(ir.next_pos)
+}
+
+fn _push_validated_pair(nm: borrow Bytes, vl: borrow Bytes, vstate: Int, out_pairs: var Bytes): Result[H2Error, Int] {
+    let next_vs = _validate_hdr_step(nm, vl, vstate);
+    if next_vs < 0 { return Err(H2Error::ProtocolError); }
+    if !vb_push(out_pairs, nm) || !vb_push(out_pairs, vl) { return Err(H2Error::CompressionError); }
+    Ok(next_vs)
+}
+
+// core: id=std.hpack.hpack_decode_block cost=On alloc=bounded syscalls=0 hot=hot tune=single-pass HPACK decoder with RFC 9113 header validation
+/// Decodes HPACK block into cleared vb_ vector out_pairs and returns the decoded pair count.
+pub fn hpack_decode_block(tbl: var Bytes, block: borrow Bytes, out_pairs: var Bytes): Result[H2Error, Int] {
+    bytes_clear(out_pairs);
+    bytes_push_be(out_pairs, 8, 0);
+    var pos = 0;
+    let total = bytes_len(block);
+    var seen_hdr = false;
+    var vstate = 0;
+    var list_bytes = 0;
+    let max_list = _tget(tbl, 80);
+    var nm = bytes_with_cap(64);
+    var vl = bytes_with_cap(64);
+    while pos < total {
+        let b = bd_u8(block, pos);
+        if (b & 224) == 32 {
+            pos = _apply_tbl_update(tbl, block, pos, seen_hdr)?;
+        } else {
+            seen_hdr = true;
+            pos = _decode_field(tbl, block, pos, b, nm, vl)?;
+            list_bytes = list_bytes + bytes_len(nm) + bytes_len(vl) + 32;
+            if list_bytes > max_list { return Err(H2Error::CompressionError); }
+            vstate = _push_validated_pair(nm, vl, vstate, out_pairs)?;
+        }
+    }
+    Ok(vb_len(out_pairs) / 2)
+}
+
+fn _hp_hex_nib(c: Int): Int {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else { -1 }
+}
+
+fn _hp_from_hex(s: Str): Bytes {
+    let raw = bytes_from_str(s);
+    let n = bytes_len(raw);
+    var out = bytes_with_cap(n / 2 + 1);
+    var i = 0;
+    while i + 1 < n {
+        let hi = _hp_hex_nib(widen(bytes_get(raw, i)));
+        let lo = _hp_hex_nib(widen(bytes_get(raw, i + 1)));
+        bytes_push_be(out, 1, (hi << 4) | lo);
+        i = i + 2;
+    }
+    out
+}
+
+fn _hp_pair_eq(pairs: borrow Bytes, idx: Int, want_n: Str, want_v: Str): Bool {
+    let n = vb_get(pairs, idx * 2);
+    let v = vb_get(pairs, idx * 2 + 1);
+    bytes_eq_str(n, want_n) && bytes_eq_str(v, want_v)
+}
+
+examples hpack_static_name {
+    (1) => ":authority";
+    (2) => ":method";
+    (61) => "www-authenticate";
+    (0) => "";
+    (62) => "";
+}
+
+examples hpack_static_val {
+    (2) => "GET";
+    (8) => "200";
+    (16) => "gzip, deflate";
+    (1) => "";
+}
+
+test "RFC 7541 section 5.1 prefix integers and bounds" {
+    var b = bytes_with_cap(32);
+    // 10 with 5-bit prefix -> 0x0a
+    check hpack_encode_int(b, 5, 0, 10);
+    check bytes_len(b) == 1 && bd_u8(b, 0) == 10;
+    check hpack_decode_int(b, 0, 5) == Ok(HpackIntRes { val: 10, next_pos: 1 });
+
+    // 1337 with 5-bit prefix -> 31, 154, 10
+    bytes_clear(b);
+    check hpack_encode_int(b, 5, 32, 1337);
+    check b == _hp_from_hex("3f9a0a");
+    check hpack_decode_int(b, 0, 5) == Ok(HpackIntRes { val: 1337, next_pos: 3 });
+
+    // 42 with 8-bit prefix -> 0x2a
+    bytes_clear(b);
+    check hpack_encode_int(b, 8, 0, 42);
+    check bytes_len(b) == 1 && bd_u8(b, 0) == 42;
+    check hpack_decode_int(b, 0, 8) == Ok(HpackIntRes { val: 42, next_pos: 1 });
+
+    // 1-bit prefix and max Int32 (2147483647)
+    bytes_clear(b);
+    check hpack_encode_int(b, 1, 0, 2147483647);
+    let rmax = hpack_decode_int(b, 0, 1);
+    check rmax == Ok(HpackIntRes { val: 2147483647, next_pos: bytes_len(b) });
+
+    // Invalid encode inputs
+    check !hpack_encode_int(b, 0, 0, 1);
+    check !hpack_encode_int(b, 9, 0, 1);
+    check !hpack_encode_int(b, 5, 0, -1);
+
+    // Overflow (> 2^31 - 1), overlong shift, truncated, and bad prefix
+    let over_i32 = _hp_from_hex("7f80ffffff0f");
+    check hpack_decode_int(over_i32, 0, 7) is Err(CompressionError);
+    let trunc = _hp_from_hex("1f80");
+    check hpack_decode_int(trunc, 0, 5) is Err(CompressionError);
+    check hpack_decode_int(b, 0, 0) is Err(CompressionError);
+    check hpack_decode_int(b, 0, 9) is Err(CompressionError);
+}
+
+test "static table completeness and RFC 7541 Appendix C.2 and C.3" {
+    var idx = 1;
+    while idx <= 61 {
+        check len(hpack_static_name(idx)) > 0;
+        idx = idx + 1;
+    }
+
+    var tbl = hpack_table_new(4096, 8192);
+    var out = vb_new(1024);
+
+    // C.2.1: Literal Header Field with Indexing (custom-key: custom-header)
+    let c21 = _hp_from_hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572");
+    check hpack_decode_block(tbl, c21, out) == Ok(1);
+    check _hp_pair_eq(out, 0, "custom-key", "custom-header");
+    check hpack_table_info(tbl).cur_dyn_bytes == 55;
+
+    // C.2.2: Literal Header Field without Indexing (:path: /sample/path)
+    let c22 = _hp_from_hex("040c2f73616d706c652f70617468");
+    check hpack_decode_block(tbl, c22, out) == Ok(1);
+    check _hp_pair_eq(out, 0, ":path", "/sample/path");
+    check hpack_table_info(tbl).count == 1;
+
+    // C.2.3: Literal Header Field Never Indexed (password: secret)
+    let c23 = _hp_from_hex("100870617373776f726406736563726574");
+    check hpack_decode_block(tbl, c23, out) == Ok(1);
+    check _hp_pair_eq(out, 0, "password", "secret");
+    check hpack_table_info(tbl).count == 1;
+
+    // C.2.4: Indexed Header Field (:method: GET)
+    let c24 = _hp_from_hex("82");
+    check hpack_decode_block(tbl, c24, out) == Ok(1);
+    check _hp_pair_eq(out, 0, ":method", "GET");
+
+    // C.3: Request Examples without Huffman Coding (fresh table)
+    var t3 = hpack_table_new(4096, 8192);
+    let c31 = _hp_from_hex("828684410f7777772e6578616d706c652e636f6d");
+    check hpack_decode_block(t3, c31, out) == Ok(4);
+    check _hp_pair_eq(out, 3, ":authority", "www.example.com");
+    check hpack_table_info(t3).cur_dyn_bytes == 57;
+
+    let c32 = _hp_from_hex("828684be58086e6f2d6361636865");
+    check hpack_decode_block(t3, c32, out) == Ok(5);
+    check _hp_pair_eq(out, 3, ":authority", "www.example.com");
+    check _hp_pair_eq(out, 4, "cache-control", "no-cache");
+    check hpack_table_info(t3).cur_dyn_bytes == 110;
+
+    let c33 = _hp_from_hex("828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565");
+    check hpack_decode_block(t3, c33, out) == Ok(5);
+    check _hp_pair_eq(out, 4, "custom-key", "custom-value");
+    check hpack_table_info(t3).cur_dyn_bytes == 164;
+}
+
+test "RFC 7541 Appendix C.4 C.5 C.6 with Huffman and eviction" {
+    var t4 = hpack_table_new(4096, 8192);
+    var out = vb_new(2048);
+
+    // C.4.1..C.4.3: Request Examples with Huffman Coding
+    let c41 = _hp_from_hex("828684418cf1e3c2e5f23a6ba0ab90f4ff");
+    check hpack_decode_block(t4, c41, out) == Ok(4);
+    check _hp_pair_eq(out, 3, ":authority", "www.example.com");
+    check hpack_table_info(t4).cur_dyn_bytes == 57;
+
+    let c42 = _hp_from_hex("828684be5886a8eb10649cbf");
+    check hpack_decode_block(t4, c42, out) == Ok(5);
+    check _hp_pair_eq(out, 4, "cache-control", "no-cache");
+    check hpack_table_info(t4).cur_dyn_bytes == 110;
+
+    let c43 = _hp_from_hex("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf");
+    check hpack_decode_block(t4, c43, out) == Ok(5);
+    check _hp_pair_eq(out, 4, "custom-key", "custom-value");
+    check hpack_table_info(t4).cur_dyn_bytes == 164;
+
+    // C.6: Response Examples with Huffman Coding and 256-byte dynamic table eviction
+    var t6 = hpack_table_new(256, 8192);
+    let c61 = _hp_from_hex("488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3");
+    check hpack_decode_block(t6, c61, out) == Ok(4);
+    check _hp_pair_eq(out, 0, ":status", "302");
+    check _hp_pair_eq(out, 3, "location", "https://www.example.com");
+    check hpack_table_info(t6).cur_dyn_bytes == 222;
+    check hpack_table_info(t6).count == 4;
+
+    let c62 = _hp_from_hex("4883640effc1c0bf");
+    check hpack_decode_block(t6, c62, out) == Ok(4);
+    check _hp_pair_eq(out, 0, ":status", "307");
+    check _hp_pair_eq(out, 3, "location", "https://www.example.com");
+    check hpack_table_info(t6).cur_dyn_bytes == 222;
+    check hpack_table_info(t6).count == 4;
+
+    let c63 = _hp_from_hex("88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007");
+    check hpack_decode_block(t6, c63, out) == Ok(6);
+    check _hp_pair_eq(out, 0, ":status", "200");
+    check _hp_pair_eq(out, 4, "content-encoding", "gzip");
+    check _hp_pair_eq(out, 5, "set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1");
+    check hpack_table_info(t6).cur_dyn_bytes == 215;
+    check hpack_table_info(t6).count == 3;
+}
+
+test "ring-buffer wraparound, self-referential insert, and table size limits" {
+    var tbl = hpack_table_new(256, 8192);
+    var out = vb_new(1024);
+    var names = vb_new(256);
+    var vals = vb_new(256);
+
+    // 40 sequential inserts force many ring-buffer wraparounds and evictions
+    var k = 0;
+    while k < 40 {
+        var blk = bytes_with_cap(64);
+        let nm = bytes_from_str("x-wrap");
+        let vl = bytes_from_str("value-0123456789-" + int_str(k));
+        check hpack_encode_int(blk, 6, 64, 0);
+        check _encode_str(blk, nm);
+        check _encode_str(blk, vl);
+        check hpack_decode_block(tbl, blk, out) == Ok(1);
+        check _hp_pair_eq(out, 0, "x-wrap", "value-0123456789-" + int_str(k));
+        k = k + 1;
+    }
+    let info = hpack_table_info(tbl);
+    check info.cur_dyn_bytes <= 256;
+    check info.count > 0;
+    check bytes_get_be(tbl, 88, 8) >= 35;
+
+    // Self-referential insert: reference newest dynamic entry (idx 62) while inserting a huge value that evicts it
+    var self_tbl = hpack_table_new(128, 8192);
+    var init_blk = bytes_with_cap(64);
+    check hpack_encode_int(init_blk, 6, 64, 0);
+    check _encode_str(init_blk, bytes_from_str("x-self-name"));
+    check _encode_str(init_blk, bytes_from_str("12345678901234567890123456789012345"));
+    check hpack_decode_block(self_tbl, init_blk, out) == Ok(1);
+
+    var ref_blk = bytes_with_cap(128);
+    check hpack_encode_int(ref_blk, 6, 64, 62);
+    check _encode_str(ref_blk, bytes_from_str("abcdefghijklmnopqrstuvwxyz01234567890123456789"));
+    check hpack_decode_block(self_tbl, ref_blk, out) == Ok(1);
+    check _hp_pair_eq(out, 0, "x-self-name", "abcdefghijklmnopqrstuvwxyz01234567890123456789");
+    check hpack_table_info(self_tbl).count == 1;
+
+    // Entry > cur_max_dyn clears dynamic table without error (RFC 7541 section 4.4)
+    var big_blk = bytes_with_cap(256);
+    check hpack_encode_int(big_blk, 6, 64, 0);
+    check _encode_str(big_blk, bytes_from_str("x-big"));
+    var big_v = bytes_new(120);
+    var vi = 0;
+    while vi < 120 { bytes_put_be(big_v, vi, 1, 97); vi = vi + 1; }
+    check _encode_str(big_blk, big_v);
+    check hpack_decode_block(self_tbl, big_blk, out) == Ok(1);
+    check hpack_table_info(self_tbl).count == 0;
+
+    // Dynamic table size update rules & settings_max_dyn bounds
+    check hpack_set_settings_max_dyn(tbl, -1) is Err(CompressionError);
+    check hpack_set_settings_max_dyn(tbl, 257) is Err(CompressionError);
+    check hpack_set_settings_max_dyn(tbl, 128) == Ok(128);
+    check hpack_table_info(tbl).cur_max_dyn <= 128;
+
+    let upd_ok = _hp_from_hex("2882");
+    check hpack_decode_block(tbl, upd_ok, out) == Ok(1);
+    check hpack_table_info(tbl).cur_max_dyn == 8;
+
+    let upd_too_big = _hp_from_hex("3f62");
+    check hpack_decode_block(tbl, upd_too_big, out) is Err(CompressionError);
+
+    let upd_mid = _hp_from_hex("8220");
+    check hpack_decode_block(tbl, upd_mid, out) is Err(CompressionError);
+
+    // out_pairs capacity overflow & max_list_bytes overflow
+    var tiny_out = vb_new(4);
+    check hpack_decode_block(tbl, _hp_from_hex("82"), tiny_out) is Err(CompressionError);
+
+    var small_list_tbl = hpack_table_new(128, 40);
+    check hpack_decode_block(small_list_tbl, _hp_from_hex("8286"), out) is Err(CompressionError);
+}
+
+test "RFC 9113 header validation and encode-decode roundtrip" {
+    var enc_tbl = hpack_table_new(4096, 8192);
+    var dec_tbl = hpack_table_new(4096, 8192);
+    var names = vb_new(512);
+    var vals = vb_new(512);
+    var wire = bytes_with_cap(512);
+    var out = vb_new(1024);
+
+    check vb_push(names, bytes_from_str(":method"));
+    check vb_push(vals, bytes_from_str("POST"));
+    check vb_push(names, bytes_from_str(":scheme"));
+    check vb_push(vals, bytes_from_str("https"));
+    check vb_push(names, bytes_from_str(":authority"));
+    check vb_push(vals, bytes_from_str("api.example.com"));
+    check vb_push(names, bytes_from_str(":path"));
+    check vb_push(vals, bytes_from_str("/v1/items"));
+    check vb_push(names, bytes_from_str("authorization"));
+    check vb_push(vals, bytes_from_str("Bearer secret-tok"));
+    check vb_push(names, bytes_from_str("te"));
+    check vb_push(vals, bytes_from_str("trailers"));
+    check vb_push(names, bytes_from_str("x-tab"));
+    check vb_push(vals, bytes_from_str("a\tb"));
+
+    check hpack_encode_headers(enc_tbl, names, vals, wire);
+    check hpack_decode_block(dec_tbl, wire, out) == Ok(7);
+    check _hp_pair_eq(out, 0, ":method", "POST");
+    check _hp_pair_eq(out, 4, "authorization", "Bearer secret-tok");
+    check _hp_pair_eq(out, 5, "te", "trailers");
+    // authorization must use never-indexed and not enter dynamic table
+    check hpack_table_info(enc_tbl).count == 4;
+
+    // Trailers (0 pseudo-headers) are valid
+    var tr_blk = bytes_with_cap(64);
+    check hpack_encode_int(tr_blk, 4, 0, 0);
+    check _encode_str(tr_blk, bytes_from_str("grpc-status"));
+    check _encode_str(tr_blk, bytes_from_str("0"));
+    check hpack_decode_block(dec_tbl, tr_blk, out) == Ok(1);
+    check _hp_pair_eq(out, 0, "grpc-status", "0");
+
+    // Malformed header names/values/pseudo-headers/connection headers -> ProtocolError
+    var bad = bytes_with_cap(64);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("X-Upper"));
+    check _encode_str(bad, bytes_from_str("1"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("bad space"));
+    check _encode_str(bad, bytes_from_str("1"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("x-crlf"));
+    check _encode_str(bad, bytes_from_str("a\r\nb"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    // Pseudo-header after regular header, duplicate pseudo-header, mixed request+response, unknown pseudo
+    check hpack_decode_block(dec_tbl, _hp_from_hex("58810f82"), out) is Err(ProtocolError);
+    check hpack_decode_block(dec_tbl, _hp_from_hex("8282"), out) is Err(ProtocolError);
+    check hpack_decode_block(dec_tbl, _hp_from_hex("8288"), out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str(":unknown"));
+    check _encode_str(bad, bytes_from_str("x"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    // Connection-specific headers rejected (connection, transfer-encoding, te: gzip)
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("connection"));
+    check _encode_str(bad, bytes_from_str("keep-alive"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str(""));
+    check _encode_str(bad, bytes_from_str("v"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("keep-alive"));
+    check _encode_str(bad, bytes_from_str("timeout=5"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("proxy-connection"));
+    check _encode_str(bad, bytes_from_str("keep-alive"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("upgrade"));
+    check _encode_str(bad, bytes_from_str("h2c"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 57);
+    check _encode_str(bad, bytes_from_str("chunked"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    bytes_clear(bad);
+    check hpack_encode_int(bad, 4, 0, 0);
+    check _encode_str(bad, bytes_from_str("te"));
+    check _encode_str(bad, bytes_from_str("gzip"));
+    check hpack_decode_block(dec_tbl, bad, out) is Err(ProtocolError);
+
+    // Encode validation rejects mismatched vectors and uppercase names
+    var bad_n = vb_new(64);
+    var bad_v = vb_new(64);
+    check vb_push(bad_n, bytes_from_str("X-Bad"));
+    check !hpack_encode_headers(enc_tbl, bad_n, bad_v, wire);
+    check vb_push(bad_v, bytes_from_str("ok"));
+    check !hpack_encode_headers(enc_tbl, bad_n, bad_v, wire);
+}

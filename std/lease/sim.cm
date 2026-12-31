@@ -1,0 +1,357 @@
+// std/lease/sim.cm: deterministic 200-seed 3-voter fault-injection simulator (I1..I4).
+import std.data;
+import lease;
+import voter;
+
+static _SIM_TTL: Int = 2000;
+static _SIM_STEP: Int = 50;
+static _SIM_END: Int = 12000;
+static _SIM_Q_CAP: Int = 64;
+static _SIM_PKT: Int = 88;
+static _SIM_CL: Int = 112;
+
+struct _SimCtx { now_ms: Int, mode: Int, drop: Int, iso_v: Int, iso_c: Int }
+struct _SimPkt { src: Int, dst: Int, kind: Int, epoch: Int, va: Int, vb: Int, vc: Int, dv: Int }
+
+fn _s_rd(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _s_wr(b: var Bytes, off: Int, v: Int) { bytes_put_be(b, off, 8, v); }
+
+fn _sim_rand(rng: var Bytes, bound: Int): Int {
+    let s = (_s_rd(rng, 0) * 48271 + 12345) & 2147483647;
+    _s_wr(rng, 0, s);
+    if bound <= 1 { return 0; }
+    s % bound
+}
+
+fn _sim_ge_wm(ae: Int, an: Int, be: Int, bn: Int): Bool {
+    ae > be || (ae == be && an >= bn)
+}
+
+fn _sim_link_up(ctx: _SimCtx, cid: Int, vid: Int): Bool {
+    if ctx.mode == 0 { return true; }
+    if ctx.mode == 1 { return (cid == ctx.iso_c) == (vid == ctx.iso_v); }
+    cid == vid
+}
+
+fn _sim_q_push(q: var Bytes, dir: Int, pkt: _SimPkt, deliver_at: Int) {
+    var i = 0;
+    while i < _SIM_Q_CAP {
+        let off = i * _SIM_PKT;
+        if _s_rd(q, off) == 0 {
+            _s_wr(q, off, 1);
+            _s_wr(q, off + 8, deliver_at);
+            _s_wr(q, off + 16, dir);
+            _s_wr(q, off + 24, pkt.src);
+            _s_wr(q, off + 32, pkt.dst);
+            _s_wr(q, off + 40, pkt.kind);
+            _s_wr(q, off + 48, pkt.epoch);
+            _s_wr(q, off + 56, pkt.va);
+            _s_wr(q, off + 64, pkt.vb);
+            _s_wr(q, off + 72, pkt.vc);
+            _s_wr(q, off + 80, pkt.dv);
+            break;
+        }
+        i = i + 1;
+    }
+}
+
+fn _sim_q_read(q: borrow Bytes, off: Int): _SimPkt {
+    _SimPkt {
+        src: _s_rd(q, off + 24), dst: _s_rd(q, off + 32), kind: _s_rd(q, off + 40),
+        epoch: _s_rd(q, off + 48), va: _s_rd(q, off + 56), vb: _s_rd(q, off + 64),
+        vc: _s_rd(q, off + 72), dv: _s_rd(q, off + 80),
+    }
+}
+
+fn _sim_bcast(rng: var Bytes, q: var Bytes, ctx: _SimCtx, pkt: _SimPkt) {
+    var v = 0;
+    while v < 3 {
+        if _sim_link_up(ctx, pkt.src, v) && (ctx.drop == 0 || _sim_rand(rng, 100) >= ctx.drop) {
+            let p = _SimPkt { src: pkt.src, dst: v, kind: pkt.kind, epoch: pkt.epoch, va: pkt.va, vb: pkt.vb, vc: pkt.vc, dv: pkt.dv };
+            _sim_q_push(q, 1, p, ctx.now_ms + 1 + _sim_rand(rng, 25));
+        }
+        v = v + 1;
+    }
+}
+
+fn _sim_pop3(m: Int): Int { (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) }
+
+fn _sim_check_i3(cl: borrow Bytes, cid: Int, vs: borrow Bytes, orc: borrow Bytes): Bool {
+    let off = cid * _SIM_CL;
+    let le = _s_rd(cl, off + 64);
+    let ln = _s_rd(cl, off + 72);
+    var votes = 0;
+    var v = 0;
+    while v < 3 {
+        if _sim_ge_wm(le, ln, _s_rd(vs, v * 32 + 8), _s_rd(vs, v * 32 + 16)) { votes = votes + 1; }
+        v = v + 1;
+    }
+    if votes < 2 { return false; }
+    if _s_rd(orc, 0) != 0 && !_sim_ge_wm(le, ln, _s_rd(orc, 24), _s_rd(orc, 32)) { return false; }
+    true
+}
+
+fn _sim_on_promise(cl: var Bytes, q: var Bytes, rng: var Bytes, ctx: _SimCtx, pkt: _SimPkt) {
+    let off = pkt.dst * _SIM_CL;
+    if _s_rd(cl, off + 8) == 1 {
+        if pkt.va > _s_rd(cl, off + 56) { _s_wr(cl, off + 56, pkt.va); }
+        if pkt.vc != 0 { _s_wr(cl, off + 80, pkt.dv); }
+        let bit = 1 << pkt.src;
+        let okm = _s_rd(cl, off + 40);
+        let nkm = _s_rd(cl, off + 48);
+        if pkt.vb != 0 { _s_wr(cl, off + 40, okm | bit); }
+        else { _s_wr(cl, off + 48, nkm | bit); }
+        if _sim_pop3(_s_rd(cl, off + 40)) >= 2 {
+            let cnow = ctx.now_ms + _s_rd(cl, off);
+            _s_wr(cl, off + 8, 2);
+            _s_wr(cl, off + 24, cnow);
+            _s_wr(cl, off + 40, 0);
+            _s_wr(cl, off + 48, 0);
+            _s_wr(cl, off + 104, ctx.now_ms + 350);
+            let acc = _SimPkt { src: pkt.dst, dst: 0, kind: LEASE_KIND_ACCEPT, epoch: pkt.epoch, va: _SIM_TTL, vb: 0, vc: 0, dv: 0 };
+            _sim_bcast(rng, q, ctx, acc);
+        } else if _sim_pop3(_s_rd(cl, off + 48)) >= 2 {
+            _s_wr(cl, off + 8, 0);
+            _s_wr(cl, off + 88, ctx.now_ms + 50 + pkt.dst * 40 + _sim_rand(rng, 120));
+        }
+    }
+}
+
+fn _sim_on_accepted(cl: var Bytes, vs: borrow Bytes, orc: borrow Bytes, rng: var Bytes, pkt: _SimPkt, now_ms: Int): Bool {
+    let off = pkt.dst * _SIM_CL;
+    let ph = _s_rd(cl, off + 8);
+    if ph != 2 && ph != 3 { return true; }
+    if pkt.va > _s_rd(cl, off + 56) { _s_wr(cl, off + 56, pkt.va); }
+    let bit = 1 << pkt.src;
+    let okm = _s_rd(cl, off + 40);
+    let nkm = _s_rd(cl, off + 48);
+    if pkt.vb != 0 { _s_wr(cl, off + 40, okm | bit); }
+    else { _s_wr(cl, off + 48, nkm | bit); }
+    if _sim_pop3(_s_rd(cl, off + 40)) < 2 {
+        if _sim_pop3(_s_rd(cl, off + 48)) >= 2 {
+            _s_wr(cl, off + 8, 0);
+            _s_wr(cl, off + 88, now_ms + 50 + pkt.dst * 40 + _sim_rand(rng, 120));
+        }
+        return true;
+    }
+    let ts = if ph == 2 { _s_rd(cl, off + 24) } else { _s_rd(cl, off + 96) };
+    let vu = lease_valid_until(ts, lease_config_default());
+    if now_ms + _s_rd(cl, off) >= vu { _s_wr(cl, off + 8, 0); return true; }
+    if ph == 2 && !_sim_check_i3(cl, pkt.dst, vs, orc) { return false; }
+    _s_wr(cl, off + 8, 3);
+    _s_wr(cl, off + 24, ts);
+    _s_wr(cl, off + 32, vu);
+    _s_wr(cl, off + 40, 0);
+    _s_wr(cl, off + 48, 0);
+    _s_wr(cl, off + 104, 0);
+    true
+}
+
+fn _sim_on_committed(cl: var Bytes, orc: var Bytes, pkt: _SimPkt): Bool {
+    let off = pkt.dst * _SIM_CL;
+    if pkt.vb == 0 { return true; }
+    let cm = _s_rd(cl, off + 104) | (1 << pkt.src);
+    _s_wr(cl, off + 104, cm);
+    if _sim_pop3(cm) < 2 { return true; }
+    let dv = _s_rd(cl, off + 80);
+    if _s_rd(orc, 0) != 0 && (_s_rd(orc, 8) != dv || pkt.epoch < _s_rd(orc, 16)) { return false; }
+    _s_wr(orc, 0, 1);
+    _s_wr(orc, 8, dv);
+    _s_wr(orc, 16, pkt.epoch);
+    _s_wr(orc, 24, _s_rd(cl, off + 64));
+    _s_wr(orc, 32, _s_rd(cl, off + 72));
+    true
+}
+
+fn _sim_find_due(q: borrow Bytes, now_ms: Int): Int {
+    var i = 0;
+    while i < _SIM_Q_CAP {
+        let p = i * _SIM_PKT;
+        if _s_rd(q, p) != 0 && _s_rd(q, p + 8) <= now_ms { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _sim_push_reply(rng: var Bytes, q: var Bytes, ctx: _SimCtx, pkt: _SimPkt, rep: borrow LeaseMsg) {
+    if _sim_link_up(ctx, pkt.src, pkt.dst) && (ctx.drop == 0 || _sim_rand(rng, 100) >= ctx.drop) {
+        let dv = if bytes_len(rep.digest) >= 8 { _s_rd(rep.digest, 0) } else { 0 };
+        let rp = _SimPkt {
+            src: pkt.dst, dst: pkt.src, kind: rep.kind, epoch: rep.epoch, va: rep.promised,
+            vb: if rep.ok { 1 } else { 0 }, vc: if rep.has_comm { 1 } else { 0 }, dv: dv,
+        };
+        _sim_q_push(q, 0, rp, ctx.now_ms + 1 + _sim_rand(rng, 25));
+    }
+}
+
+fn _sim_deliver_rep(cl: var Bytes, q: var Bytes, rng: var Bytes, ctx: _SimCtx, pkt: _SimPkt): Int {
+    if pkt.epoch != _s_rd(cl, pkt.dst * _SIM_CL + 16) { return 1; }
+    if pkt.kind == LEASE_KIND_PROMISE { _sim_on_promise(cl, q, rng, ctx, pkt); return 1; }
+    if pkt.kind == LEASE_KIND_ACCEPTED { return 2; }
+    if pkt.kind == LEASE_KIND_COMMITTED { return 3; }
+    1
+}
+
+fn _sim_client_hold(cl: var Bytes, q: var Bytes, rng: var Bytes, ctx: _SimCtx, cid: Int, orc: borrow Bytes) {
+    let off = cid * _SIM_CL;
+    let cnow = ctx.now_ms + _s_rd(cl, off);
+    let ep = _s_rd(cl, off + 16);
+    if cnow >= _s_rd(cl, off + 32) - 600 && _s_rd(cl, off + 40) == 0 {
+        _s_wr(cl, off + 96, cnow);
+        let rn = _SimPkt { src: cid, dst: 0, kind: LEASE_KIND_RENEW, epoch: ep, va: _SIM_TTL, vb: 0, vc: 0, dv: 0 };
+        _sim_bcast(rng, q, ctx, rn);
+    } else if _s_rd(orc, 0) == 0 && _sim_rand(rng, 100) < 20 {
+        let cm = _SimPkt { src: cid, dst: 0, kind: LEASE_KIND_COMMIT, epoch: ep, va: 0, vb: 0, vc: 0, dv: _s_rd(cl, off + 80) };
+        _sim_bcast(rng, q, ctx, cm);
+    } else if ctx.mode == 0 && _sim_rand(rng, 100) < 8 {
+        _s_wr(cl, off + 8, 0);
+        _s_wr(cl, off + 88, ctx.now_ms + 100);
+        let rl = _SimPkt { src: cid, dst: 0, kind: LEASE_KIND_RELEASE, epoch: ep, va: 0, vb: 0, vc: 0, dv: 0 };
+        _sim_bcast(rng, q, ctx, rl);
+    }
+}
+
+fn _sim_client_tick(cl: var Bytes, q: var Bytes, rng: var Bytes, ctx: _SimCtx, cid: Int, orc: borrow Bytes) {
+    let off = cid * _SIM_CL;
+    let ph = _s_rd(cl, off + 8);
+    let cnow = ctx.now_ms + _s_rd(cl, off);
+    if ph == 3 && cnow >= _s_rd(cl, off + 32) {
+        _s_wr(cl, off + 8, 0);
+    } else if (ph == 1 || ph == 2) && ctx.now_ms >= _s_rd(cl, off + 104) {
+        _s_wr(cl, off + 8, 0);
+        _s_wr(cl, off + 88, ctx.now_ms + 40 + cid * 30 + _sim_rand(rng, 100));
+    } else if ph == 0 && ctx.now_ms >= _s_rd(cl, off + 88) && _sim_rand(rng, 100) < 45 {
+        let ep = _s_rd(cl, off + 56) + 1 + _sim_rand(rng, 3);
+        _s_wr(cl, off + 8, 1);
+        _s_wr(cl, off + 16, ep);
+        _s_wr(cl, off + 40, 0);
+        _s_wr(cl, off + 48, 0);
+        _s_wr(cl, off + 56, ep);
+        _s_wr(cl, off + 104, ctx.now_ms + 350);
+        if _s_rd(cl, off + 80) == 0 { _s_wr(cl, off + 80, 1000 + cid * 100 + ep); }
+        let pr = _SimPkt { src: cid, dst: 0, kind: LEASE_KIND_PREPARE, epoch: ep, va: _s_rd(cl, off + 64), vb: _s_rd(cl, off + 72), vc: 0, dv: 0 };
+        _sim_bcast(rng, q, ctx, pr);
+    } else if ph == 3 {
+        _sim_client_hold(cl, q, rng, ctx, cid, orc);
+    }
+}
+
+fn _sim_check_i1_i4(cl: borrow Bytes, orc: var Bytes, now_ms: Int): Bool {
+    var active = 0;
+    var c = 0;
+    while c < 3 {
+        let off = c * _SIM_CL;
+        if _s_rd(cl, off + 8) == 3 && (now_ms + _s_rd(cl, off)) < _s_rd(cl, off + 32) {
+            active = active + 1;
+            if now_ms >= 8500 { _s_wr(orc, 40, 1); }
+        }
+        c = c + 1;
+    }
+    active <= 1
+}
+
+fn _sim_ctx(now_ms: Int, iso_v: Int, iso_c: Int): _SimCtx {
+    let mode = if now_ms < 2000 { 0 } else if now_ms < 6000 { 1 } else if now_ms < 8500 { 2 } else { 0 };
+    let drop = if now_ms < 2000 { 15 } else if now_ms < 6000 { 10 } else { 0 };
+    _SimCtx { now_ms: now_ms, mode: mode, drop: drop, iso_v: iso_v, iso_c: iso_c }
+}
+
+fn _sim_init_seed(seed: Int, rng: var Bytes, cl: var Bytes, vs: var Bytes, orc: var Bytes) {
+    _s_wr(rng, 0, (seed * 65537 + 1234567) & 2147483647);
+    if _s_rd(rng, 0) == 0 { _s_wr(rng, 0, 1); }
+    _s_wr(orc, 48, _sim_rand(rng, 3));
+    _s_wr(orc, 56, _sim_rand(rng, 3));
+    var i = 0;
+    while i < 3 {
+        _s_wr(vs, i * 32, _sim_rand(rng, 21) - 10);
+        _s_wr(vs, i * 32 + 8, 1);
+        _s_wr(vs, i * 32 + 16, if i == 2 { 20 } else { 10 });
+        _s_wr(cl, i * _SIM_CL, _sim_rand(rng, 21) - 10);
+        _s_wr(cl, i * _SIM_CL + 64, 1);
+        _s_wr(cl, i * _SIM_CL + 72, if i == 0 { 5 } else { 20 });
+        i = i + 1;
+    }
+}
+
+fn _sim_set_wm(v0: var Bytes, v1: var Bytes, v2: var Bytes, vs: borrow Bytes, key: borrow Bytes) {
+    voter_set_watermark(v0, key, _s_rd(vs, 8), _s_rd(vs, 16));
+    voter_set_watermark(v1, key, _s_rd(vs, 40), _s_rd(vs, 48));
+    voter_set_watermark(v2, key, _s_rd(vs, 72), _s_rd(vs, 80));
+}
+
+fn _sim_build_msg(key: borrow Bytes, pkt: _SimPkt): LeaseMsg {
+    var dig = bytes_new(8);
+    _s_wr(dig, 0, pkt.dv);
+    if pkt.kind == LEASE_KIND_PREPARE { return lease_msg_prepare(key, pkt.epoch, pkt.va, pkt.vb); }
+    if pkt.kind == LEASE_KIND_ACCEPT { return lease_msg_accept(key, pkt.epoch, pkt.src + 1, pkt.va); }
+    if pkt.kind == LEASE_KIND_RENEW { return lease_msg_renew(key, pkt.epoch, pkt.src + 1, pkt.va); }
+    if pkt.kind == LEASE_KIND_COMMIT { return lease_msg_commit(key, pkt.epoch, dig); }
+    lease_msg_release(key, pkt.epoch, pkt.src + 1)
+}
+
+fn _sim_dispatch_voter(v0: var Bytes, v1: var Bytes, v2: var Bytes, dst: Int, m: borrow LeaseMsg, vnow: Int): LeaseMsg {
+    if dst == 0 { return voter_handle_mem(v0, m, vnow); }
+    if dst == 1 { return voter_handle_mem(v1, m, vnow); }
+    voter_handle_mem(v2, m, vnow)
+}
+
+fn _sim_on_rep_done(cl: var Bytes, vs: borrow Bytes, orc: var Bytes, rng: var Bytes, pkt: _SimPkt, now_ms: Int): Bool {
+    if pkt.kind == LEASE_KIND_ACCEPTED { return _sim_on_accepted(cl, vs, orc, rng, pkt, now_ms); }
+    _sim_on_committed(cl, orc, pkt)
+}
+
+fn _sim_tick_all(cl: var Bytes, q: var Bytes, rng: var Bytes, ctx: _SimCtx, orc: var Bytes): Bool {
+    var c = 0;
+    while c < 3 { _sim_client_tick(cl, q, rng, ctx, c, orc); c = c + 1; }
+    _sim_check_i1_i4(cl, orc, ctx.now_ms)
+}
+
+fn _sim_run_seed(seed: Int): Bool {
+    let cfg = lease_config_default();
+    let key = bytes_from_str("sim/k0");
+    var rng = bytes_new(8);
+    var cl = bytes_new(3 * _SIM_CL);
+    var vs = bytes_new(3 * 32);
+    var orc = bytes_new(64);
+    var q = bytes_new(_SIM_Q_CAP * _SIM_PKT);
+    var v0 = voter_new_with_buckets(cfg, 16);
+    var v1 = voter_new_with_buckets(cfg, 16);
+    var v2 = voter_new_with_buckets(cfg, 16);
+    _sim_init_seed(seed, rng, cl, vs, orc);
+    _sim_set_wm(v0, v1, v2, vs, key);
+    var now_ms = 0;
+    while now_ms <= _SIM_END {
+        let ctx = _sim_ctx(now_ms, _s_rd(orc, 48), _s_rd(orc, 56));
+        var idx = _sim_find_due(q, now_ms);
+        while idx >= 0 {
+            let p = idx * _SIM_PKT;
+            let dir = _s_rd(q, p + 16);
+            let pkt = _sim_q_read(q, p);
+            _s_wr(q, p, 0);
+            if dir == 1 {
+                let m = _sim_build_msg(key, pkt);
+                let rep = _sim_dispatch_voter(v0, v1, v2, pkt.dst, m, now_ms + _s_rd(vs, pkt.dst * 32));
+                _sim_push_reply(rng, q, ctx, pkt, rep);
+            } else if _sim_deliver_rep(cl, q, rng, ctx, pkt) >= 2 && !_sim_on_rep_done(cl, vs, orc, rng, pkt, now_ms) {
+                return false;
+            }
+            idx = _sim_find_due(q, now_ms);
+        }
+        if !_sim_tick_all(cl, q, rng, ctx, orc) { return false; }
+        now_ms = now_ms + _SIM_STEP;
+    }
+    _s_rd(orc, 40) != 0
+}
+
+pub fn lease_sim_run(seeds: Int): Bool {
+    var s = 0;
+    while s < seeds {
+        if !_sim_run_seed(s) { return false; }
+        s = s + 1;
+    }
+    true
+}
+
+test "lease simulator passes 10 seeds on both engines" {
+    check lease_sim_run(10);
+}

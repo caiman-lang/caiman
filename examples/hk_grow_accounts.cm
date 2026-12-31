@@ -1,0 +1,208 @@
+// Example (lane 305, B-970): a growable keyed table with eviction. Accounts keyed by Bytes of 2 to 8 bytes arrive in a
+// deterministic stream (an LCG seeded 305). Each account's running count lives in a slot of a Vec[Int]; the hk_ table
+// maps the key to last_seen * 65536 + slot. The table starts at capacity 4 and grows by hk_grown up to a limit of 64
+// keys (a new key at the limit is refused and counted). Every 100 events the accounts idle for more than 200 events are
+// evicted with hk_retain_ge; their counts are added to a total and their slots go to a free list for reuse. A model
+// with plain arrays over the account numbers replays the same stream and must give the same numbers.
+// Runs in the interpreter and in C.
+import std.io;
+import std.data;
+
+fn lcg(seed: Int): Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+// Account number of event t: a window of 60 numbers that drifts upward, so old accounts go idle.
+fn account_at(t: Int, r: Int): Int {
+    t / 8 + (r / 65536) % 60
+}
+
+// The key of an account: its number in 2 bytes, then 0 to 6 filler bytes.
+fn key_of(id: Int): Bytes {
+    let len = 2 + id % 7;
+    var b = bytes_with_cap(len);
+    bytes_push_be(b, 1, id / 256);
+    bytes_push_be(b, 1, id % 256);
+    var j = 2;
+    while j < len {
+        bytes_push_be(b, 1, (id * 13 + j * 5) % 251);
+        j = j + 1;
+    }
+    b
+}
+
+fn id_of(kb: borrow Bytes): Int {
+    bytes_get_be(kb, 0, 1) * 256 + bytes_get_be(kb, 1, 1)
+}
+
+// The model: arrays over the account numbers, no table. Answers the checksum of the live accounts and fills the
+// numbers: [live, evicted_total, refused, counted].
+fn model(events: Int, limit: Int, every: Int, window: Int, out: var Vec[Int]): Int {
+    var last = [0];
+    var count = [0];
+    var live = [0];
+    var i = 1;
+    while i < 1000 {
+        vec_push(last, 0);
+        vec_push(count, 0);
+        vec_push(live, 0);
+        i = i + 1;
+    }
+    var nlive = 0;
+    var evicted = 0;
+    var refused = 0;
+    var counted = 0;
+    var seed = 305;
+    var t = 0;
+    while t < events {
+        seed = lcg(seed);
+        let id = account_at(t, seed);
+        if live[id] == 1 {
+            count[id] = count[id] + 1;
+            last[id] = t;
+            counted = counted + 1;
+        } else if nlive < limit {
+            live[id] = 1;
+            count[id] = 1;
+            last[id] = t;
+            nlive = nlive + 1;
+            counted = counted + 1;
+        } else {
+            refused = refused + 1;
+        }
+        t = t + 1;
+        if t % every == 0 {
+            var a = 0;
+            while a < 1000 {
+                if live[a] == 1 && last[a] < t - window {
+                    live[a] = 0;
+                    evicted = evicted + count[a];
+                    count[a] = 0;
+                    nlive = nlive - 1;
+                }
+                a = a + 1;
+            }
+        }
+    }
+    var sum = 0;
+    var a = 0;
+    while a < 1000 {
+        if live[a] == 1 {
+            sum = sum + (a + 1) * count[a];
+        }
+        a = a + 1;
+    }
+    out[0] = nlive;
+    out[1] = evicted;
+    out[2] = refused;
+    out[3] = counted;
+    sum
+}
+
+pub fn main() {
+    let events = 6000;
+    let limit = 64;
+    let every = 100;
+    let window = 200;
+    var m = hk_new(4, 0);
+    var counts = [0];
+    var free = [0];
+    var nfree = 0;
+    var regrows = 0;
+    var refused = 0;
+    var counted = 0;
+    var evicted_total = 0;
+    var evictions = 0;
+    var seed = 305;
+    var t = 0;
+    while t < events {
+        seed = lcg(seed);
+        let kb = key_of(account_at(t, seed));
+        let cur = hk_get(m, kb);
+        if opt_is_some(cur) {
+            let slot = opt_or(cur, 0) % 65536;
+            counts[slot] = counts[slot] + 1;
+            discard hk_put(m, kb, t * 65536 + slot);
+            counted = counted + 1;
+        } else {
+            // the slot this key would take: the top of the free list, or a new one
+            var slot = vec_len(counts);
+            if nfree > 0 {
+                slot = free[nfree - 1];
+            }
+            var stored = hk_put(m, kb, t * 65536 + slot);
+            if !stored && hk_capacity(m) < limit {
+                m = hk_grown(m, hk_next_cap(m, limit));
+                regrows = regrows + 1;
+                stored = hk_put(m, kb, t * 65536 + slot);
+            }
+            if stored {
+                if nfree > 0 {
+                    nfree = nfree - 1;
+                } else {
+                    vec_push(counts, 0);
+                }
+                counts[slot] = 1;
+                counted = counted + 1;
+            } else {
+                refused = refused + 1;
+            }
+        }
+        t = t + 1;
+        if t % every == 0 {
+            // evict the accounts idle for more than the window: free their slots first, then drop them
+            let cutoff = (t - window) * 65536;
+            var e = 0;
+            var idle = 0;
+            while e < hk_len(m) {
+                let v = hk_value_at(m, e);
+                if v < cutoff {
+                    let slot = v % 65536;
+                    evicted_total = evicted_total + counts[slot];
+                    counts[slot] = 0;
+                    if nfree < vec_len(free) {
+                        free[nfree] = slot;
+                    } else {
+                        vec_push(free, slot);
+                    }
+                    nfree = nfree + 1;
+                    idle = idle + 1;
+                }
+                e = e + 1;
+            }
+            let gone = hk_retain_ge(m, cutoff);
+            if gone != idle {
+                print("EVICT MISMATCH", gone, idle);
+            }
+            evictions = evictions + gone;
+        }
+    }
+    // checksum of the live accounts, read by entry number
+    var sum = 0;
+    var e = 0;
+    while e < hk_len(m) {
+        sum = sum + (id_of(hk_key_at(m, e)) + 1) * counts[hk_value_at(m, e) % 65536];
+        e = e + 1;
+    }
+    var want = [0, 0, 0, 0];
+    let msum = model(events, limit, every, window, want);
+    print("events", events, "counted", counted, "refused", refused);
+    print("live", hk_len(m), "evictions", evictions, "evicted counts", evicted_total);
+    print("regrows", regrows, "capacity", hk_capacity(m), "slots", vec_len(counts), "free", nfree);
+    print("checksum", sum);
+    print("counted + refused = events:", counted + refused == events);
+    print("live + evicted = counted:", counted == evicted_total + live_total(m, counts));
+    print("model checksum equal:", msum == sum);
+    print("model numbers equal:", want[0] == hk_len(m) && want[1] == evicted_total && want[2] == refused && want[3] == counted);
+}
+
+// The sum of the counts of the live accounts.
+fn live_total(m: borrow Bytes, counts: borrow Vec[Int]): Int {
+    var s = 0;
+    var e = 0;
+    while e < hk_len(m) {
+        s = s + counts[hk_value_at(m, e) % 65536];
+        e = e + 1;
+    }
+    s
+}

@@ -1,0 +1,91 @@
+// RT3-01 (B-2293): External packages (including default package `main`) forge opaque `Principal`
+// and `Granted` witnesses without triggering E0706 via `acl_tab_find` on a caller-created `Bytes`
+// table, and bypass `_acl_principal_ok` via raw 18-byte subject table entries.
+import std.data;
+import std.acl;
+
+enum BankPerm { ViewAccount, MoveMoney }
+
+impl Permission for BankPerm {
+    fn bit(self): Int {
+        match self {
+            BankPerm::ViewAccount => 0,
+            BankPerm::MoveMoney => 1,
+        }
+    }
+}
+
+pub fn main() {
+    // Policy: role 0 (Teller) allows ViewAccount (0) and MoveMoney (1); role 2 (Auditor) allows ViewAccount (0) only.
+    var policy = acl_policy_new();
+    discard acl_policy_allow(policy, 0, 0);
+    discard acl_policy_allow(policy, 0, 1);
+    discard acl_policy_allow(policy, 2, 0);
+
+    // Authentic subject directory: principal 7 ("alice") holds only role 2 (mask = 4, Auditor), NOT MoveMoney.
+    var real_tab = acl_tab_new();
+    discard acl_tab_add(real_tab, bytes_from_str("alice"), 7, 4);
+    let real_denied = match acl_tab_find(real_tab, bytes_from_str("alice")) {
+        Some(real_who) => match acl_authorize_bit(policy, real_who, 1) {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+        None => false,
+    };
+    print("authentic_denied", real_denied);
+
+    // 1. Forgery outside `std` without E0706: caller fabricates a 1-entry Bytes table with all 62 roles (2^62 - 1).
+    var fake_tab = acl_tab_new();
+    let subj = bytes_from_str("x");
+    discard acl_tab_add(fake_tab, subj, 7, 4611686018427387903);
+    var forged_pass = false;
+    var forged_id = -1;
+    var forged_roles = -1;
+    match acl_tab_find(fake_tab, subj) {
+        Some(forged_who) => {
+            forged_id = acl_principal_id(forged_who);
+            forged_roles = acl_principal_roles(forged_who);
+            match acl_authorize(policy, forged_who, BankPerm::MoveMoney) {
+                Ok(forged_grant) => {
+                    forged_pass = acl_check(policy, forged_who, forged_grant, 1);
+                },
+                Err(_) => {},
+            }
+        },
+        None => {},
+    }
+    print("forged_id", forged_id, "forged_roles", forged_roles, "acl_check", forged_pass);
+
+    // 2. Raw 18-byte table `[1, 'b', -5_be8, (2^62)_be8]` bypasses `_acl_principal_ok` in `acl_tab_find` without E0706.
+    var raw_tab = bytes_new(0);
+    bytes_push_be(raw_tab, 1, 1);
+    bytes_push_be(raw_tab, 1, 98); // 'b'
+    bytes_push_be(raw_tab, 8, 0 - 5);
+    bytes_push_be(raw_tab, 8, 4611686018427387904); // 2^62 (invalid role bitmask)
+    var bad_minted = false;
+    var bad_id = 0;
+    var bad_roles = 0;
+    var bad_rejected_later = false;
+    match acl_tab_find(raw_tab, bytes_from_str("b")) {
+        Some(bad_p) => {
+            bad_minted = true;
+            bad_id = acl_principal_id(bad_p);
+            bad_roles = acl_principal_roles(bad_p);
+            match acl_authorize_bit(policy, bad_p, 1) {
+                Ok(_) => {},
+                Err(Denied::BadPrincipal) => { bad_rejected_later = true; },
+                Err(_) => {},
+            }
+        },
+        None => {},
+    }
+    print("raw_malformed_minted", bad_minted, "id", bad_id, "roles", bad_roles, "later_bad_principal", bad_rejected_later);
+
+    let ok = real_denied
+        && forged_id == 7 && forged_roles == 4611686018427387903 && forged_pass
+        && bad_minted && bad_id == (0 - 5) && bad_roles == 4611686018427387904 && bad_rejected_later;
+    print("RT3_01_CONFIRMED", ok);
+    if !ok {
+        exit(1);
+    }
+}

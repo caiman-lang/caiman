@@ -1,0 +1,1113 @@
+// std/text.cm: text helpers over Bytes and Str, written in Caiman (lane 304; B-964; docs/spec/STD_TEXT.md).
+// One rule for bytes versus characters (D1): every offset, length and index here is a BYTE offset, as len(Str),
+// bytes_len and slice are. Searching, splitting, trimming and replacing compare bytes; on valid UTF-8 a valid needle
+// is found on scalar boundaries (the encoding is self-synchronising), on ill-formed bytes the functions still work on
+// bytes and claim no scalars. Scalars are the text_u8_ functions, which take and answer byte offsets of scalar starts.
+// Case handling is ASCII only. No function here stops the program on a bad offset or length: it answers -1 (a
+// position), None, false or an empty result (D2). The names tx_ and bd_ of std/data.cm stay; this file adds, it
+// replaces nothing. Every growing result is a new Bytes, or a writer that appends to the caller's `var Bytes`.
+// allow: file_too_long reason="one flat file in package std by decision D3 of lane 304 (tools/core_map.py scans std/*.cm only, B-979); the groups share the byte helpers and the split into files waits for the import lane"
+import std.data;
+import std.io;
+
+// ---------- internal helpers ----------
+
+// The byte at i as an Int, or -1 when i is outside the buffer.
+fn _text_at(b: borrow Bytes, i: Int): Int {
+    if i < 0 || i >= bytes_len(b) {
+        -1
+    } else {
+        widen(bytes_get(b, i))
+    }
+}
+
+// Whitespace for the trim functions: bytes 9 to 13 and 32.
+fn _text_ws(c: Int): Bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+// ---------- search ----------
+
+// Start of the last occurrence of needle that ends at or before `before` (before above the length counts as the
+// length); -1 when there is none or before is negative. An empty needle is found at the clamped limit.
+// core: id=std.text.text_find_last cost=On alloc=no syscalls=0 hot=none
+fn text_find_last(b: borrow Bytes, needle: borrow Bytes, before: Int): Int {
+    if before < 0 {
+        return -1;
+    }
+    let k = bytes_len(needle);
+    var end = before;
+    if end > bytes_len(b) {
+        end = bytes_len(b);
+    }
+    var i = end - k;
+    while i >= 0 {
+        if bytes_eq(b, i, needle, 0, k) {
+            return i;
+        }
+        i = i - 1;
+    }
+    -1
+}
+
+// Position of the first byte at or after from that equals any byte of set; -1 when none, when set is empty or when
+// from is negative or past the end.
+// core: id=std.text.text_find_any cost=On alloc=no syscalls=0 hot=none
+fn text_find_any(b: borrow Bytes, set: borrow Bytes, from: Int): Int {
+    let n = bytes_len(b);
+    let m = bytes_len(set);
+    if from < 0 || from >= n || m == 0 {
+        return -1;
+    }
+    var i = from;
+    while i < n {
+        let c = bytes_get(b, i);
+        var j = 0;
+        while j < m {
+            if bytes_get(set, j) == c {
+                return i;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// True when needle occurs in b (an empty needle occurs in every text).
+// core: id=std.text.text_contains cost=On alloc=no syscalls=0 hot=none
+fn text_contains(b: borrow Bytes, needle: borrow Bytes): Bool {
+    bd_find(b, needle, 0) >= 0
+}
+
+// Number of non-overlapping occurrences of needle, scanning left to right; 0 for an empty needle.
+// core: id=std.text.text_count cost=On alloc=no syscalls=0 hot=none
+fn text_count(b: borrow Bytes, needle: borrow Bytes): Int {
+    let k = bytes_len(needle);
+    if k == 0 {
+        return 0;
+    }
+    var c = 0;
+    var i = bd_find(b, needle, 0);
+    while i >= 0 {
+        c = c + 1;
+        i = bd_find(b, needle, i + k);
+    }
+    c
+}
+
+// True when a and b hold the same bytes after folding the ASCII letters A to Z to a to z (no Unicode folding).
+// core: id=std.text.text_eq_ignore_case cost=On alloc=no syscalls=0 hot=none
+fn text_eq_ignore_case(a: borrow Bytes, b: borrow Bytes): Bool {
+    let n = bytes_len(a);
+    if n != bytes_len(b) {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        if tx_lower(widen(bytes_get(a, i))) != tx_lower(widen(bytes_get(b, i))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// ---------- trim ----------
+
+// First position in [lo, hi) that is not whitespace (bytes 9 to 13 and 32); hi when all of it is whitespace; -1 when
+// the range is not inside the buffer.
+// core: id=std.text.text_trim_lo cost=On alloc=no syscalls=0 hot=none
+fn text_trim_lo(b: borrow Bytes, lo: Int, hi: Int): Int {
+    if lo < 0 || hi > bytes_len(b) || lo > hi {
+        return -1;
+    }
+    var i = lo;
+    while i < hi && _text_ws(widen(bytes_get(b, i))) {
+        i = i + 1;
+    }
+    i
+}
+
+// One past the last non-whitespace byte of [lo, hi); lo when all of it is whitespace; -1 when the range is not inside
+// the buffer.
+// core: id=std.text.text_trim_hi cost=On alloc=no syscalls=0 hot=none
+fn text_trim_hi(b: borrow Bytes, lo: Int, hi: Int): Int {
+    if lo < 0 || hi > bytes_len(b) || lo > hi {
+        return -1;
+    }
+    var e = hi;
+    while e > lo && _text_ws(widen(bytes_get(b, e - 1))) {
+        e = e - 1;
+    }
+    e
+}
+
+// A copy of b without leading and trailing whitespace.
+// core: id=std.text.text_trim cost=On alloc=yes syscalls=0 hot=none
+fn text_trim(b: borrow Bytes): Bytes {
+    let lo = text_trim_lo(b, 0, bytes_len(b));
+    let hi = text_trim_hi(b, lo, bytes_len(b));
+    var out = bytes_new(hi - lo);
+    bytes_copy(out, 0, b, lo, hi - lo);
+    out
+}
+
+// ---------- split, join, replace ----------
+
+// End of the field that starts at pos: the position of the next occurrence of sep at or after pos, or the length of b
+// when this is the last field. The next field starts at the result plus the length of sep. -1 when pos is outside
+// [0, len]. An empty sep never matches, so the field is the rest of the text. Zero-copy: no field is built.
+// core: id=std.text.text_split_next cost=On alloc=no syscalls=0 hot=none
+fn text_split_next(b: borrow Bytes, pos: Int, sep: borrow Bytes): Int {
+    let n = bytes_len(b);
+    if pos < 0 || pos > n {
+        return -1;
+    }
+    if bytes_len(sep) == 0 {
+        return n;
+    }
+    let k = bd_find(b, sep, pos);
+    if k < 0 {
+        n
+    } else {
+        k
+    }
+}
+
+// The fields of b between occurrences of sep as a vb_ vector (vb_len, vb_get): one more field than separators, so
+// "a,b," gives "a", "b" and "". limit above 0 stops after that many fields and the last holds the rest of the text;
+// limit 0 means no limit. An empty sep, or a negative limit, gives a Bytes of length 0 (not a vb_ vector: test
+// bytes_len first). The vector is sized for the text, so it never reports a full buffer.
+// core: id=std.text.text_split_all cost=On alloc=yes syscalls=0 hot=none
+fn text_split_all(b: borrow Bytes, sep: borrow Bytes, limit: Int): Bytes {
+    let n = bytes_len(b);
+    let k = bytes_len(sep);
+    if k == 0 || limit < 0 {
+        return bytes_new(0);
+    }
+    var fields = text_count(b, sep) + 1;
+    if limit > 0 && fields > limit {
+        fields = limit;
+    }
+    var v = vb_new(n + 4 * fields);
+    var pos = 0;
+    var made = 0;
+    while true {
+        var e = n;
+        if limit == 0 || made + 1 < limit {
+            e = text_split_next(b, pos, sep);
+        }
+        let f = slice(b, pos, e - pos);
+        discard vb_push(v, f);
+        made = made + 1;
+        if e >= n {
+            break;
+        }
+        pos = e + k;
+    }
+    v
+}
+
+// Sum of the payload bytes of a well-formed vb_ vector, or -1 when it is not one (shorter than its header, a count with
+// the high bit set, or an item that runs past the end).
+fn _text_vb_payload(v: borrow Bytes): Int {
+    let len = bytes_len(v);
+    if len < 8 {
+        return -1;
+    }
+    let count = bytes_get_be(v, 0, 8);
+    if count < 0 {
+        return -1;
+    }
+    var p = 8;
+    var sum = 0;
+    var i = 0;
+    while i < count {
+        if p + 4 > len {
+            return -1;
+        }
+        let m = bytes_get_be(v, p, 4);
+        if p + 4 + m > len {
+            return -1;
+        }
+        sum = sum + m;
+        p = p + 4 + m;
+        i = i + 1;
+    }
+    sum
+}
+
+// The items of the vb_ vector v joined with sep between them. An empty vector, and anything that is not a vb_ vector
+// (such as the empty answer of text_split_all), gives an empty Bytes.
+// core: id=std.text.text_join cost=On alloc=yes syscalls=0 hot=none
+fn text_join(v: borrow Bytes, sep: borrow Bytes): Bytes {
+    let sum = _text_vb_payload(v);
+    if sum < 0 {
+        return bytes_new(0);
+    }
+    let count = bytes_get_be(v, 0, 8);
+    var out = bytes_with_cap(sum + bytes_len(sep) * count);
+    var p = 8;
+    var i = 0;
+    while i < count {
+        let m = bytes_get_be(v, p, 4);
+        if i > 0 {
+            bytes_push_copy(out, sep, 0, bytes_len(sep));
+        }
+        bytes_push_copy(out, v, p + 4, m);
+        p = p + 4 + m;
+        i = i + 1;
+    }
+    out
+}
+
+// A copy of b with every non-overlapping occurrence of from (scanning left to right) replaced by to; the replacement
+// is not scanned again. An empty from gives a plain copy.
+// core: id=std.text.text_replace_all cost=On alloc=yes syscalls=0 hot=none
+fn text_replace_all(b: borrow Bytes, from: borrow Bytes, to: borrow Bytes): Bytes {
+    let n = bytes_len(b);
+    let k = bytes_len(from);
+    let c = text_count(b, from);
+    var out = bytes_with_cap(n + c * (bytes_len(to) - k));
+    var pos = 0;
+    var i = bd_find(b, from, 0);
+    while c > 0 && i >= 0 {
+        bytes_push_copy(out, b, pos, i - pos);
+        bytes_push_copy(out, to, 0, bytes_len(to));
+        pos = i + k;
+        i = bd_find(b, from, pos);
+    }
+    bytes_push_copy(out, b, pos, n - pos);
+    out
+}
+
+// ---------- UTF-8 scalars (RFC 3629) ----------
+// A scalar is well-formed when it is one of: 00-7F; C2-DF 80-BF; E0 A0-BF 80-BF; E1-EC 80-BF 80-BF; ED 80-9F 80-BF;
+// EE-EF 80-BF 80-BF; F0 90-BF 80-BF 80-BF; F1-F3 80-BF 80-BF 80-BF; F4 80-8F 80-BF 80-BF. That excludes overlong
+// forms (C0, C1, E0 80-9F, F0 80-8F), the surrogates D800 to DFFF (ED A0-BF) and everything above U+10FFFF.
+
+// The byte at i as an Int, or -1 when i is outside [0, hi) or the buffer.
+fn _text_atr(b: borrow Bytes, i: Int, hi: Int): Int {
+    if i < 0 || i >= hi || i >= bytes_len(b) {
+        -1
+    } else {
+        widen(bytes_get(b, i))
+    }
+}
+
+// Length (1 to 4) of the well-formed scalar that starts at i and ends at or before hi; -1 otherwise.
+fn _text_u8_len(b: borrow Bytes, i: Int, hi: Int): Int {
+    let c = _text_atr(b, i, hi);
+    if c < 0 {
+        return -1;
+    }
+    if c < 128 {
+        return 1;
+    }
+    var n = 0;
+    var lo = 128;
+    var top = 191;
+    if c >= 194 && c <= 223 {
+        n = 2;
+    } else if c >= 224 && c <= 239 {
+        n = 3;
+        if c == 224 {
+            lo = 160;
+        }
+        if c == 237 {
+            top = 159;
+        }
+    } else if c >= 240 && c <= 244 {
+        n = 4;
+        if c == 240 {
+            lo = 144;
+        }
+        if c == 244 {
+            top = 143;
+        }
+    } else {
+        return -1;
+    }
+    let c1 = _text_atr(b, i + 1, hi);
+    if c1 < lo || c1 > top {
+        return -1;
+    }
+    var k = 2;
+    while k < n {
+        let ck = _text_atr(b, i + k, hi);
+        if ck < 128 || ck > 191 {
+            return -1;
+        }
+        k = k + 1;
+    }
+    n
+}
+
+// Length of the longest prefix of [lo, hi) that is well-formed UTF-8 and ends on a scalar boundary; -1 when the range
+// is not inside the buffer. A chunk reader keeps the bytes after the prefix (an incomplete tail of up to 3 bytes) for
+// the next chunk; a longer rest, or a rest that starts with a byte that cannot start a scalar, is ill-formed.
+// core: id=std.text.text_u8_valid_prefix cost=On alloc=no syscalls=0 hot=none
+fn text_u8_valid_prefix(b: borrow Bytes, lo: Int, hi: Int): Int {
+    if lo < 0 || hi > bytes_len(b) || lo > hi {
+        return -1;
+    }
+    var i = lo;
+    while i < hi {
+        let l = _text_u8_len(b, i, hi);
+        if l < 0 {
+            break;
+        }
+        i = i + l;
+    }
+    i - lo
+}
+
+// True when the whole of b is well-formed UTF-8 (the empty text is).
+// core: id=std.text.text_u8_valid cost=On alloc=no syscalls=0 hot=none
+fn text_u8_valid(b: borrow Bytes): Bool {
+    text_u8_valid_prefix(b, 0, bytes_len(b)) == bytes_len(b)
+}
+
+// Number of scalars in b; -1 when b is not well-formed UTF-8.
+// core: id=std.text.text_u8_count cost=On alloc=no syscalls=0 hot=none
+fn text_u8_count(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    var i = 0;
+    var c = 0;
+    while i < n {
+        let l = _text_u8_len(b, i, n);
+        if l < 0 {
+            return -1;
+        }
+        i = i + l;
+        c = c + 1;
+    }
+    c
+}
+
+// Byte offset where the scalar number k (counting from 0) starts; the length of b when k is the scalar count; -1 when
+// k is negative, past the count, or an ill-formed byte comes first.
+// core: id=std.text.text_u8_nth cost=On alloc=no syscalls=0 hot=none
+fn text_u8_nth(b: borrow Bytes, k: Int): Int {
+    let n = bytes_len(b);
+    if k < 0 {
+        return -1;
+    }
+    var i = 0;
+    var j = 0;
+    while j < k && i < n {
+        let l = _text_u8_len(b, i, n);
+        if l < 0 {
+            return -1;
+        }
+        i = i + l;
+        j = j + 1;
+    }
+    if j < k {
+        return -1;
+    }
+    if i < n && _text_u8_len(b, i, n) < 0 {
+        return -1;
+    }
+    i
+}
+
+// Offset just after the scalar that starts at pos; -1 when pos is outside the buffer or does not start a well-formed
+// scalar (at the length of b there is no scalar, so the answer is -1 there too).
+// core: id=std.text.text_u8_next cost=O1 alloc=no syscalls=0 hot=none
+fn text_u8_next(b: borrow Bytes, pos: Int): Int {
+    let l = _text_u8_len(b, pos, bytes_len(b));
+    if l < 0 {
+        -1
+    } else {
+        pos + l
+    }
+}
+
+// Start of the scalar that ends at pos (pos is the offset just after it); -1 when pos is 0, outside the buffer, or no
+// well-formed scalar ends exactly there.
+// core: id=std.text.text_u8_prev cost=O1 alloc=no syscalls=0 hot=none
+fn text_u8_prev(b: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(b);
+    if pos < 1 || pos > n {
+        return -1;
+    }
+    var q = pos - 1;
+    while q > 0 && q > pos - 4 && _text_atr(b, q, n) >= 128 && _text_atr(b, q, n) <= 191 {
+        q = q - 1;
+    }
+    if _text_u8_len(b, q, n) == pos - q {
+        q
+    } else {
+        -1
+    }
+}
+
+// The scalar value (0 to 0x10FFFF) of the well-formed scalar that starts at pos; -1 when pos is outside the buffer or
+// the bytes there are ill-formed.
+// core: id=std.text.text_u8_at cost=O1 alloc=no syscalls=0 hot=none
+fn text_u8_at(b: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(b);
+    let l = _text_u8_len(b, pos, n);
+    if l < 0 {
+        return -1;
+    }
+    let c = _text_atr(b, pos, n);
+    if l == 1 {
+        c
+    } else if l == 2 {
+        ((c & 31) << 6) | (_text_atr(b, pos + 1, n) & 63)
+    } else if l == 3 {
+        ((c & 15) << 12) | ((_text_atr(b, pos + 1, n) & 63) << 6) | (_text_atr(b, pos + 2, n) & 63)
+    } else {
+        ((c & 7) << 18) | ((_text_atr(b, pos + 1, n) & 63) << 12) | ((_text_atr(b, pos + 2, n) & 63) << 6)
+            | (_text_atr(b, pos + 3, n) & 63)
+    }
+}
+
+// Appends the UTF-8 bytes of the scalar cp to w; false (and nothing written) when cp is negative, a surrogate
+// (0xD800 to 0xDFFF) or above 0x10FFFF.
+// core: id=std.text.text_u8_put cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn text_u8_put(w: var Bytes, cp: Int): Bool {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return false;
+    }
+    if cp < 128 {
+        bytes_push_be(w, 1, cp);
+    } else if cp < 2048 {
+        bytes_push_be(w, 1, 192 | (cp >> 6));
+        bytes_push_be(w, 1, 128 | (cp & 63));
+    } else if cp < 65536 {
+        bytes_push_be(w, 1, 224 | (cp >> 12));
+        bytes_push_be(w, 1, 128 | ((cp >> 6) & 63));
+        bytes_push_be(w, 1, 128 | (cp & 63));
+    } else {
+        bytes_push_be(w, 1, 240 | (cp >> 18));
+        bytes_push_be(w, 1, 128 | ((cp >> 12) & 63));
+        bytes_push_be(w, 1, 128 | ((cp >> 6) & 63));
+        bytes_push_be(w, 1, 128 | (cp & 63));
+    }
+    true
+}
+
+// ---------- Unicode simple case folding (1-to-1 CaseFolding C+S, B-1097) ----------
+
+fn _text_hex_push(out: var Bytes, s: Str) {
+    let b = tx_hex_decode(bytes_from_str(s));
+    bytes_push_copy(out, b, 0, bytes_len(b));
+}
+
+// Packed 8-byte run table (202 entries, 1,616 bytes) covering all 1,481 Unicode 1-to-1 simple case-folding pairs:
+// [0..3) lo (24-bit BE), [3] kind (0=contiguous delta, 1=alternating +1, 2=singleton), [4] span=hi-lo, [5..8) to_lo (24-bit BE).
+// core: id=std.text.text_u8_fold_table cost=O1 alloc=yes syscalls=0 hot=none tune=decodes 1616-byte static table covering all 1481 Unicode simple casefold pairs
+fn text_u8_fold_table(): Bytes {
+    var t = bytes_with_cap(1616);
+    _text_hex_push(t, "00004100190000610000b502000003bc0000c000160000e00000d800060000f8000100012e0001010001320104000133000139010e00013a00014a012c00014b00017802000000ff000179010400017a");
+    _text_hex_push(t, "00017f02000000730001810200000253000182010200018300018602000002540001870200000188000189000100025600018b020000018c00018e02000001dd00018f0200000259000190020000025b");
+    _text_hex_push(t, "00019102000001920001930200000260000194020000026300019602000002690001970200000268000198020000019900019c020000026f00019d020000027200019f02000002750001a001040001a1");
+    _text_hex_push(t, "0001a602000002800001a702000001a80001a902000002830001ac02000001ad0001ae02000002880001af02000001b00001b1000100028a0001b301020001b40001b702000002920001b802000001b9");
+    _text_hex_push(t, "0001bc02000001bd0001c402000001c60001c502000001c60001c702000001c90001c802000001c90001ca02000001cc0001cb01100001cc0001de01100001df0001f102000001f30001f201020001f3");
+    _text_hex_push(t, "0001f602000001950001f702000001bf0001f801260001f9000220020000019e000222011000022300023a0200002c6500023b020000023c00023d020000019a00023e0200002c660002410200000242");
+    _text_hex_push(t, "00024302000001800002440200000289000245020000028c000246010800024700034502000003b90003700102000371000376020000037700037f02000003f300038602000003ac00038800020003ad");
+    _text_hex_push(t, "00038c02000003cc00038e00010003cd00039100100003b10003a300080003c30003c202000003c30003cf02000003d70003d002000003b20003d102000003b80003d502000003c60003d602000003c0");
+    _text_hex_push(t, "0003d801160003d90003f002000003ba0003f102000003c10003f402000003b80003f502000003b50003f702000003f80003f902000003f20003fa02000003fb0003fd000200037b000400000f000450");
+    _text_hex_push(t, "000410001f000430000460012000046100048a013400048b0004c002000004cf0004c1010c0004c20004d0015e0004d100053100250005610010a00025002d000010c70200002d270010cd0200002d2d");
+    _text_hex_push(t, "0013f800050013f0001c800200000432001c810200000434001c82020000043e001c830001000441001c850200000442001c86020000044a001c870200000463001c88020000a64b001c890200001c8a");
+    _text_hex_push(t, "001c90002a0010d0001cbd00020010fd001e000194001e01001e9b0200001e61001ea0015e001ea1001f080007001f00001f180005001f10001f280007001f20001f380007001f30001f480005001f40");
+    _text_hex_push(t, "001f590200001f51001f5b0200001f53001f5d0200001f55001f5f0200001f57001f680007001f60001fb80001001fb0001fba0001001f70001fbe02000003b9001fc80003001f72001fd80001001fd0");
+    _text_hex_push(t, "001fda0001001f76001fe80001001fe0001fea0001001f7a001fec0200001fe5001ff80001001f78001ffa0001001f7c00212602000003c900212a020000006b00212b02000000e5002132020000214e");
+    _text_hex_push(t, "002160000f00217000218302000021840024b600190024d0002c00002f002c30002c600200002c61002c62020000026b002c630200001d7d002c64020000027d002c670104002c68002c6d0200000251");
+    _text_hex_push(t, "002c6e0200000271002c6f0200000250002c700200000252002c720200002c73002c750200002c76002c7e000100023f002c800162002c81002ceb0102002cec002cf20200002cf300a640012c00a641");
+    _text_hex_push(t, "00a680011a00a68100a722010c00a72300a732013c00a73300a779010200a77a00a77d0200001d7900a77e010800a77f00a78b020000a78c00a78d020000026500a790010200a79100a796011200a797");
+    _text_hex_push(t, "00a7aa020000026600a7ab020000025c00a7ac020000026100a7ad020000026c00a7ae020000026a00a7b0020000029e00a7b1020000028700a7b2020000029d00a7b3020000ab5300a7b4010e00a7b5");
+    _text_hex_push(t, "00a7c4020000a79400a7c5020000028200a7c60200001d8e00a7c7010200a7c800a7cb020000026400a7cc010e00a7cd00a7dc020000019b00a7f5020000a7f600ab70004f0013a000ff21001900ff41");
+    _text_hex_push(t, "01040000270104280104b000230104d8010570000a01059701057c000e0105a301058c00060105b301059400010105bb010c800032010cc0010d500015010d700118a0001f0118c0016e40001f016e60");
+    _text_hex_push(t, "016ea00018016ebb01e900002101e922");
+    t
+}
+
+fn _text_fold_hit(tbl: borrow Bytes, off: Int, cp: Int, lo: Int): Int {
+    let kind = widen(bytes_get(tbl, off + 3));
+    let to_lo = bytes_get_be(tbl, off + 5, 3);
+    if kind == 0 {
+        return cp + (to_lo - lo);
+    }
+    if kind == 1 {
+        if (cp - lo) % 2 == 0 {
+            return cp + 1;
+        }
+        return cp;
+    }
+    to_lo
+}
+
+// Simple case fold of scalar cp using a prebuilt table from text_u8_fold_table(). Returns cp unchanged when unmapped.
+// core: id=std.text.text_u8_fold_in cost=Olog alloc=no syscalls=0 hot=none
+fn text_u8_fold_in(tbl: borrow Bytes, cp: Int): Int {
+    if bytes_len(tbl) < 8 || cp < 0 || cp > 1114111 {
+        return cp;
+    }
+    if cp < 128 {
+        if cp >= 65 && cp <= 90 {
+            return cp + 32;
+        }
+        return cp;
+    }
+    var lo_i = 0;
+    var hi_i = bytes_len(tbl) / 8 - 1;
+    while lo_i <= hi_i {
+        let mid = (lo_i + hi_i) / 2;
+        let off = mid * 8;
+        let lo = bytes_get_be(tbl, off, 3);
+        let hi = lo + widen(bytes_get(tbl, off + 4));
+        if cp < lo {
+            hi_i = mid - 1;
+        } else if cp > hi {
+            lo_i = mid + 1;
+        } else {
+            return _text_fold_hit(tbl, off, cp, lo);
+        }
+    }
+    cp
+}
+
+fn _text_fold_l1(cp: Int): Int {
+    if (cp >= 192 && cp <= 214) || (cp >= 216 && cp <= 222) {
+        return cp + 32;
+    }
+    if cp == 181 {
+        return 956;
+    }
+    cp
+}
+
+fn _text_fold_grk1(cp: Int): Int {
+    if cp == 880 || cp == 882 {
+        return cp + 1;
+    }
+    if cp == 886 {
+        return 887;
+    }
+    if cp == 895 {
+        return 1011;
+    }
+    if cp == 902 {
+        return 940;
+    }
+    if cp >= 904 && cp <= 906 {
+        return cp + 37;
+    }
+    if cp == 908 {
+        return 972;
+    }
+    if cp >= 910 && cp <= 911 {
+        return cp + 63;
+    }
+    if (cp >= 913 && cp <= 929) || (cp >= 931 && cp <= 939) {
+        return cp + 32;
+    }
+    cp
+}
+
+fn _text_fold_grk2(cp: Int): Int {
+    if cp == 962 {
+        return 963;
+    }
+    if cp == 975 {
+        return 983;
+    }
+    if cp == 976 {
+        return 946;
+    }
+    if cp == 977 {
+        return 952;
+    }
+    if cp == 981 {
+        return 966;
+    }
+    if cp == 982 {
+        return 960;
+    }
+    if cp >= 984 && cp <= 1006 && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    cp
+}
+
+fn _text_fold_grk3(cp: Int): Int {
+    if cp == 1008 {
+        return 954;
+    }
+    if cp == 1009 {
+        return 961;
+    }
+    if cp == 1012 {
+        return 952;
+    }
+    if cp == 1013 {
+        return 949;
+    }
+    if cp == 1015 {
+        return 1016;
+    }
+    if cp == 1017 {
+        return 1010;
+    }
+    if cp == 1018 {
+        return 1019;
+    }
+    if cp >= 1021 && cp <= 1023 {
+        return cp - 130;
+    }
+    cp
+}
+
+fn _text_fold_cyr(cp: Int): Int {
+    if cp >= 1024 && cp <= 1039 {
+        return cp + 80;
+    }
+    if cp >= 1040 && cp <= 1071 {
+        return cp + 32;
+    }
+    if cp >= 1120 && cp <= 1152 && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    if cp >= 1162 && cp <= 1214 && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    if cp == 1216 {
+        return 1231;
+    }
+    if cp >= 1217 && cp <= 1229 && (cp & 1) == 1 {
+        return cp + 1;
+    }
+    if cp >= 1232 && cp <= 1326 && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    cp
+}
+
+fn _text_fold_fast(cp: Int): Int {
+    if cp < 128 {
+        if cp >= 65 && cp <= 90 {
+            return cp + 32;
+        }
+        return cp;
+    }
+    if cp < 256 {
+        return _text_fold_l1(cp);
+    }
+    if cp >= 880 && cp <= 944 {
+        return _text_fold_grk1(cp);
+    }
+    if cp >= 945 && cp <= 1006 {
+        return _text_fold_grk2(cp);
+    }
+    if cp >= 1007 && cp <= 1023 {
+        return _text_fold_grk3(cp);
+    }
+    if cp >= 1024 && cp <= 1327 {
+        return _text_fold_cyr(cp);
+    }
+    -1
+}
+
+// Unicode 1-to-1 simple case fold of scalar cp (CaseFolding C+S across U+0000..U+10FFFF). Returns cp unchanged when
+// unmapped or outside 0..0x10FFFF. Zero-allocation fast path for ASCII, Latin-1, Greek, and Cyrillic.
+// core: id=std.text.text_u8_fold cost=O1 alloc=bounded syscalls=0 hot=none tune=zero alloc for ASCII, Latin-1, Greek, and Cyrillic; table fallback otherwise
+fn text_u8_fold(cp: Int): Int {
+    if cp < 0 || cp > 1114111 {
+        return cp;
+    }
+    let fast = _text_fold_fast(cp);
+    if fast >= 0 {
+        return fast;
+    }
+    text_u8_fold_in(text_u8_fold_table(), cp)
+}
+
+fn _text_fold_with(cp: Int, tbl: borrow Bytes): Int {
+    let fast = _text_fold_fast(cp);
+    if fast >= 0 {
+        return fast;
+    }
+    text_u8_fold_in(tbl, cp)
+}
+
+// True when a and b are well-formed UTF-8 and hold the same scalars after Unicode 1-to-1 simple case folding.
+// core: id=std.text.text_u8_eq_ignore_case cost=On alloc=bounded syscalls=0 hot=none tune=allocates fold table at most once when non-fast-path scalars appear
+fn text_u8_eq_ignore_case(a: borrow Bytes, b: borrow Bytes): Bool {
+    let na = bytes_len(a);
+    let nb = bytes_len(b);
+    var ia = 0;
+    var ib = 0;
+    var tbl = bytes_new(0);
+    while ia < na && ib < nb {
+        let ca = text_u8_at(a, ia);
+        let cb = text_u8_at(b, ib);
+        if ca < 0 || cb < 0 {
+            return false;
+        }
+        if ca != cb {
+            if bytes_len(tbl) == 0 && (_text_fold_fast(ca) < 0 || _text_fold_fast(cb) < 0) {
+                tbl = text_u8_fold_table();
+            }
+            if _text_fold_with(ca, tbl) != _text_fold_with(cb, tbl) {
+                return false;
+            }
+        }
+        ia = text_u8_next(a, ia);
+        ib = text_u8_next(b, ib);
+    }
+    ia == na && ib == nb
+}
+
+// ---------- Str wrappers (each copies; Str has no slicing, R-TXT-1) ----------
+
+// The n bytes at off as a Str; None when the range is outside the text or the cut falls inside a scalar.
+// core: id=std.text.text_str_slice cost=On alloc=yes syscalls=0 hot=none
+fn text_str_slice(s: Str, off: Int, n: Int): Option[Str] {
+    let b = bytes_from_str(s);
+    if off < 0 || n < 0 || off > bytes_len(b) || n > bytes_len(b) - off {
+        return None;
+    }
+    var part = bytes_new(n);
+    bytes_copy(part, 0, b, off, n);
+    match str_from_bytes(part) {
+        Ok(t) => Some(t),
+        Err(_) => None,
+    }
+}
+
+// Byte offset of the first occurrence of needle at or after from; -1 when absent or from is negative or past the end
+// (an empty needle is found at from).
+// core: id=std.text.text_str_find cost=On alloc=yes syscalls=0 hot=none
+fn text_str_find(s: Str, needle: Str, from: Int): Int {
+    let b = bytes_from_str(s);
+    if from < 0 || from > bytes_len(b) {
+        return -1;
+    }
+    bd_find(b, bytes_from_str(needle), from)
+}
+
+// s without leading and trailing whitespace (bytes 9 to 13 and 32).
+// core: id=std.text.text_str_trim cost=On alloc=yes syscalls=0 hot=none
+fn text_str_trim(s: Str): Str {
+    match str_from_bytes(text_trim(bytes_from_str(s))) {
+        Ok(t) => t,
+        Err(_) => s,
+    }
+}
+
+// True when s starts with p.
+// core: id=std.text.text_str_starts_with cost=On alloc=yes syscalls=0 hot=none
+fn text_str_starts_with(s: Str, p: Str): Bool {
+    bd_starts_with(bytes_from_str(s), bytes_from_str(p))
+}
+
+// True when s ends with p.
+// core: id=std.text.text_str_ends_with cost=On alloc=yes syscalls=0 hot=none
+fn text_str_ends_with(s: Str, p: Str): Bool {
+    bd_ends_with(bytes_from_str(s), bytes_from_str(p))
+}
+
+// Number of Unicode scalars in s (len(s) counts bytes).
+// core: id=std.text.text_str_chars cost=On alloc=yes syscalls=0 hot=none
+fn text_str_chars(s: Str): Int {
+    text_u8_count(bytes_from_str(s))
+}
+
+// ---------- numbers ----------
+
+// Value of a digit in radix up to 36 (0-9, a-z, A-Z); -1 for any other byte.
+fn _text_digit_val(c: Int): Int {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 122 {
+        c - 87
+    } else if c >= 65 && c <= 90 {
+        c - 55
+    } else {
+        -1
+    }
+}
+
+// Parses the n bytes at off as an optional '-' or '+' and then digits of the given radix (2 to 36, either letter case).
+// None when the radix is outside 2 to 36, the range is empty or outside the buffer, a byte is not a digit of the radix
+// (a space included), only a sign is there, or the value does not fit an Int.
+// core: id=std.text.text_parse_int_radix cost=On alloc=no syscalls=0 hot=none
+fn text_parse_int_radix(b: borrow Bytes, off: Int, n: Int, radix: Int): Option[Int] {
+    if radix < 2 || radix > 36 || n <= 0 || off < 0 || n > bytes_len(b) - off {
+        return None;
+    }
+    var i = 0;
+    var neg = false;
+    let c0 = widen(bytes_get(b, off));
+    if c0 == 45 || c0 == 43 {
+        neg = c0 == 45;
+        i = 1;
+        if n == 1 {
+            return None;
+        }
+    }
+    let lowest = -9223372036854775807 - 1;
+    // accumulate as a negative number so that the smallest Int parses
+    var v = 0;
+    while i < n {
+        let d = _text_digit_val(widen(bytes_get(b, off + i)));
+        if d < 0 || d >= radix {
+            return None;
+        }
+        if v < (lowest + d) / radix {
+            return None;
+        }
+        v = v * radix - d;
+        i = i + 1;
+    }
+    if neg {
+        Some(v)
+    } else if v == lowest {
+        None
+    } else {
+        Some(0 - v)
+    }
+}
+
+// Appends x with exactly `decimals` digits after the point (0 to 9; no point when 0). The value x times 10 to the
+// power decimals is computed in Float arithmetic and rounded half away from zero (round, R-FLT-1), so a value within
+// one unit in the last place of a tie can round the other way than the exact decimal expansion would. No sign is
+// written when the rounded value is zero (-0.0 gives 0.00). False, with nothing written, for decimals outside 0 to 9,
+// NaN, an infinity, or a scaled magnitude at or above 2^53.
+// core: id=std.text.text_w_float_fixed cost=On alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn text_w_float_fixed(w: var Bytes, x: Float, decimals: Int): Bool {
+    if decimals < 0 || decimals > 9 || !(x - x == 0.0) {
+        return false;
+    }
+    var f = 1.0;
+    var p = 1;
+    var i = 0;
+    while i < decimals {
+        f = f * 10.0;
+        p = p * 10;
+        i = i + 1;
+    }
+    let s = x * f;
+    if s >= 9007199254740992.0 || s <= -9007199254740992.0 {
+        return false;
+    }
+    let m = to_int(round(s));
+    var a = m;
+    if m < 0 {
+        bytes_push_be(w, 1, 45);
+        a = 0 - m;
+    }
+    io_w_int(w, a / p);
+    if decimals > 0 {
+        bytes_push_be(w, 1, 46);
+        io_w_int_zpad(w, a % p, decimals);
+    }
+    true
+}
+
+// ---------- dates and timestamps (integer arithmetic only; no clock is read) ----------
+// The calendar is the proleptic Gregorian one, years 0001 to 9999. Days count from 1970-01-01 (day 0), negative before
+// it; the first supported day is -719162 (0001-01-01) and the last is 2932896 (9999-12-31). Timestamps count
+// milliseconds since 1970-01-01T00:00:00Z. Leap seconds are not representable (second 60 is refused).
+
+fn _text_leap(y: Int): Bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn _text_dim(y: Int, m: Int): Int {
+    if m == 2 {
+        if _text_leap(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+// Days since 1970-01-01 of a valid year (1 to 9999), month and day.
+fn _text_days_from_civil(y: Int, m: Int, d: Int): Int {
+    var yy = y;
+    var mm = m - 3;
+    if m <= 2 {
+        yy = y - 1;
+        mm = m + 9;
+    }
+    let era = yy / 400;
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+// The date of a day number in the supported range, packed as year * 10000 + month * 100 + day.
+fn _text_civil_from_days(days: Int): Int {
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    var m = mp + 3;
+    var y = yoe + era * 400;
+    if mp >= 10 {
+        m = mp - 9;
+        y = y + 1;
+    }
+    y * 10000 + m * 100 + d
+}
+
+// The value of k decimal digits starting at p; -1 when one of them is not a digit or lies outside the buffer.
+fn _text_num(b: borrow Bytes, p: Int, k: Int): Int {
+    var v = 0;
+    var i = 0;
+    while i < k {
+        let c = _text_at(b, p + i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    v
+}
+
+// Days since 1970-01-01 of the date YYYY-MM-DD in exactly the 10 bytes at off (years 0001 to 9999, month 1 to 12, day
+// valid for the month, leap years included). None for any other text or a range outside the buffer.
+// core: id=std.text.text_date_parse cost=O1 alloc=no syscalls=0 hot=none
+fn text_date_parse(b: borrow Bytes, off: Int, n: Int): Option[Int] {
+    if n != 10 || off < 0 || n > bytes_len(b) - off {
+        return None;
+    }
+    let y = _text_num(b, off, 4);
+    let m = _text_num(b, off + 5, 2);
+    let d = _text_num(b, off + 8, 2);
+    if _text_at(b, off + 4) != 45 || _text_at(b, off + 7) != 45 {
+        return None;
+    }
+    if y < 1 || m < 1 || m > 12 || d < 1 || d > _text_dim(y, m) {
+        return None;
+    }
+    Some(_text_days_from_civil(y, m, d))
+}
+
+// Appends the two decimal digits of v (0 to 99) to w.
+fn _text_put2(w: var Bytes, v: Int) {
+    bytes_push_be(w, 1, 48 + v / 10);
+    bytes_push_be(w, 1, 48 + v % 10);
+}
+
+// Appends the date YYYY-MM-DD of a day number (days since 1970-01-01); false, with nothing written, outside -719162 to
+// 2932896 (0001-01-01 to 9999-12-31).
+// core: id=std.text.text_w_date cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn text_w_date(w: var Bytes, days: Int): Bool {
+    if days < -719162 || days > 2932896 {
+        return false;
+    }
+    let c = _text_civil_from_days(days);
+    let y = c / 10000;
+    _text_put2(w, y / 100);
+    _text_put2(w, y % 100);
+    bytes_push_be(w, 1, 45);
+    _text_put2(w, (c / 100) % 100);
+    bytes_push_be(w, 1, 45);
+    _text_put2(w, c % 100);
+    true
+}
+
+// Milliseconds since 1970-01-01T00:00:00Z of an RFC 3339 timestamp in the n bytes at off: YYYY-MM-DDThh:mm:ss, then
+// an optional fraction (a point and 1 to 9 digits, truncated to milliseconds), then Z or +hh:mm or -hh:mm. T and Z are
+// upper case. Hour 0 to 23, minute 0 to 59, second 0 to 59 (60 is refused); the zone offset is subtracted, so the
+// answer is UTC. None for anything else, trailing bytes included.
+// core: id=std.text.text_ts_parse cost=O1 alloc=no syscalls=0 hot=none
+fn text_ts_parse(b: borrow Bytes, off: Int, n: Int): Option[Int] {
+    if n < 20 || off < 0 || n > bytes_len(b) - off {
+        return None;
+    }
+    let dp = text_date_parse(b, off, 10);
+    if dp is not Some(days) {
+        return None;
+    }
+    if _text_at(b, off + 10) != 84 || _text_at(b, off + 13) != 58 || _text_at(b, off + 16) != 58 {
+        return None;
+    }
+    let hh = _text_num(b, off + 11, 2);
+    let mi = _text_num(b, off + 14, 2);
+    let ss = _text_num(b, off + 17, 2);
+    if hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59 {
+        return None;
+    }
+    var p = off + 19;
+    let end = off + n;
+    var frac = 0;
+    if _text_at(b, p) == 46 {
+        p = p + 1;
+        var digits = 0;
+        var scale = 100;
+        while p < end && digits < 10 && _text_num(b, p, 1) >= 0 {
+            if digits < 3 {
+                frac = frac + _text_num(b, p, 1) * scale;
+                scale = scale / 10;
+            }
+            digits = digits + 1;
+            p = p + 1;
+        }
+        if digits < 1 || digits > 9 {
+            return None;
+        }
+    }
+    var shift = 0;
+    let z = _text_at(b, p);
+    if z == 90 {
+        p = p + 1;
+    } else if z == 43 || z == 45 {
+        let oh = _text_num(b, p + 1, 2);
+        let om = _text_num(b, p + 4, 2);
+        if _text_at(b, p + 3) != 58 || oh < 0 || oh > 23 || om < 0 || om > 59 {
+            return None;
+        }
+        shift = (oh * 60 + om) * 60000;
+        if z == 45 {
+            shift = 0 - shift;
+        }
+        p = p + 6;
+    } else {
+        return None;
+    }
+    if p != end {
+        return None;
+    }
+    Some(days * 86400000 + (hh * 3600 + mi * 60 + ss) * 1000 + frac - shift)
+}
+
+// Appends the UTC timestamp YYYY-MM-DDThh:mm:ss.mmmZ of a millisecond count; false, with nothing written, when the
+// date falls outside 0001-01-01 to 9999-12-31.
+// core: id=std.text.text_w_ts cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn text_w_ts(w: var Bytes, ms: Int): Bool {
+    var days = ms / 86400000;
+    var rest = ms % 86400000;
+    if rest < 0 {
+        days = days - 1;
+        rest = rest + 86400000;
+    }
+    if !text_w_date(w, days) {
+        return false;
+    }
+    bytes_push_be(w, 1, 84);
+    let secs = rest / 1000;
+    _text_put2(w, secs / 3600);
+    bytes_push_be(w, 1, 58);
+    _text_put2(w, (secs / 60) % 60);
+    bytes_push_be(w, 1, 58);
+    _text_put2(w, secs % 60);
+    bytes_push_be(w, 1, 46);
+    _text_put2(w, rest % 1000 / 10);
+    bytes_push_be(w, 1, 48 + rest % 10);
+    bytes_push_be(w, 1, 90);
+    true
+}

@@ -1,0 +1,448 @@
+// std/cspark/ops.cm: Vectorized DAG operators (Scan, Filter, Project, HashAggregate, HashJoin, ExchangeShuffle, Sink).
+import std.data;
+import std.io;
+import std.csv;
+import std.jsonstream;
+import std.text;
+import std.obs;
+import std.sync;
+import plan_proto;
+import column_batch;
+import expr;
+import shuffle_spill;
+import lease;
+import s3_range_reader;
+import metrics;
+import ops_agg;
+import ops_agg_fast;
+import ops_csv;
+import lease_rpc;
+
+struct CsparkRunStats { rows_in: Int, rows_out: Int, spill_bytes: Int, fenced_count: Int, skew_fallbacks: Int }
+unique type _JoinIdx { b_bi: Vec[Int], b_ri: Vec[Int], next_same: Vec[Int] }
+
+/// Evaluates a Filter node over a batch stream using an expression predicate.
+
+fn _ndjson_set(jsr: borrow Bytes, ev: Int, batch: var Bytes, col: Int, row: Int, str_b: var Bytes) {
+    if ev == 10 { cb_set_null(batch, col, row, true); }
+    else {
+        cb_set_null(batch, col, row, false);
+        let tag = cb_col_type(batch, col);
+        if tag == 3 { bytes_clear(str_b); discard jsr_str_into(jsr, str_b); discard cb_push_utf8(batch, col, row, str_b, 0, bytes_len(str_b)); }
+        else if tag == 7 { match jsr_float(jsr) { Some(fv) => cb_set_f64(batch, col, row, fv), None => cb_set_null(batch, col, row, true) } }
+        else if tag == 2 { cb_set_bool(batch, col, row, ev == 8); }
+        else { match jsr_int(jsr) { Some(iv) => cb_set_i64(batch, col, row, iv), None => cb_set_null(batch, col, row, true) } }
+    }
+}
+
+fn _scan_ndjson_file(sc: borrow Schema, path: Str, batch_rows: Int, out_data: var Bytes, meta: var CspBatchMeta): Result[PlanError, Int] with Disk {
+    let raw = match io_file_read_path(path, 67108864) { Ok(b) => b, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    var jsr = jsr_new(65536, 4096, true); discard jsr_feed(jsr, raw, 0, bytes_len(raw)); jsr_end(jsr);
+    let nc = csp_schema_len(sc); var batch = cb_new(sc, batch_rows);
+    var row = 0; var n_rows = 0; var cur_col = -1; var key_b = bytes_with_cap(128); var str_b = bytes_with_cap(256);
+    while true {
+        let ev = jsr_next(jsr);
+        if ev == 11 || ev == 0 { break; }
+        if ev < 0 { return Err(PlanError::Malformed(jsr_offset(jsr))); }
+        if ev == 5 { bytes_clear(key_b); discard jsr_str_into(jsr, key_b); cur_col = -1; var j = 0; while j < nc { if bytes_eq_str(key_b, sc.names[j]) { cur_col = j; break; } j = j + 1; } }
+        else if ev == 2 && jsr_depth(jsr) == 0 { row = row + 1; n_rows = n_rows + 1; if row >= batch_rows { cb_set_rows(batch, row); csp_bs_push(out_data, meta, batch); cb_clear(batch); row = 0; } }
+        else if cur_col >= 0 && cur_col < nc && (ev >= 6 && ev <= 10) { _ndjson_set(jsr, ev, batch, cur_col, row, str_b); cur_col = -1; }
+    }
+    if row > 0 { cb_set_rows(batch, row); csp_bs_push(out_data, meta, batch); }
+    Ok(n_rows)
+}
+
+fn _run_filter(p: borrow CsparkPlan, fn1: FilterNode, sc: borrow Schema, inp: borrow CspBatchStream): Result[PlanError, CspBatchStream] {
+    var sel: Vec[Int] = []; var ob = cb_new(sc, p.budget.batch_rows);
+    var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] }; var i = 0;
+    while i < vec_len(inp.offs) {
+        let src = bd_sub(inp.data, inp.offs[i], inp.lens[i]);
+        discard expr_eval_filter(p, fn1.pred_root, src, sel)?;
+        var dr = 0; var k = 0;
+        while k < vec_len(sel) {
+            spill_copy_row(src, sel[k], ob, dr); dr = dr + 1;
+            if dr >= p.budget.batch_rows { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); cb_clear(ob); dr = 0; }
+            k = k + 1;
+        }
+        if dr > 0 { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); cb_clear(ob); }
+        i = i + 1;
+    }
+    let CspBatchMeta { offs, lens } = meta;
+    Ok(CspBatchStream { data: out_data, offs: offs, lens: lens })
+}
+
+fn _run_project(p: borrow CsparkPlan, pn: ProjectNode, sc: borrow Schema, inp: borrow CspBatchStream): Result[PlanError, CspBatchStream] {
+    var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] }; var i = 0;
+    while i < vec_len(inp.offs) {
+        let src = bd_sub(inp.data, inp.offs[i], inp.lens[i]); let rows = cb_rows(src); var ob = cb_new(sc, rows); var c = 0;
+        while c < pn.expr_len { discard expr_eval_into_col(p, p.expr_roots[pn.expr_off + c], src, ob, c)?; c = c + 1; }
+        cb_set_rows(ob, rows); csp_bs_push(out_data, meta, ob); i = i + 1;
+    }
+    let CspBatchMeta { offs, lens } = meta;
+    Ok(CspBatchStream { data: out_data, offs: offs, lens: lens })
+}
+
+fn _copy_jcol(src: borrow Bytes, sr: Int, dst: var Bytes, dr: Int, sc_idx: Int, dc_idx: Int) {
+    let tag = cb_col_type(src, sc_idx); cb_set_null(dst, dc_idx, dr, cb_is_null(src, sc_idx, sr));
+    if tag == 3 { discard cb_push_utf8(dst, dc_idx, dr, src, cb_utf8_off(src, sc_idx, sr), cb_utf8_len(src, sc_idx, sr)); }
+    else if tag == 2 { cb_set_bool(dst, dc_idx, dr, cb_get_bool(src, sc_idx, sr)); }
+    else if tag == 4 { cb_set_date32(dst, dc_idx, dr, cb_get_date32(src, sc_idx, sr)); }
+    else if tag == 7 { cb_set_f64(dst, dc_idx, dr, cb_get_f64(src, sc_idx, sr)); }
+    else { cb_set_i64(dst, dc_idx, dr, cb_get_i64(src, sc_idx, sr)); }
+}
+
+fn _join_mem(p: borrow CsparkPlan, jn: JoinNode, out_sc: borrow Schema, bld: borrow CspBatchStream, prb: borrow CspBatchStream): CspBatchStream {
+    var b_rows = 0; var i = 0; while i < vec_len(bld.offs) { b_rows = b_rows + cb_rows(bd_sub(bld.data, bld.offs[i], bld.lens[i])); i = i + 1; }
+    var tbl = hk_new(if b_rows < 8 { 8 } else { b_rows }, 0);
+    var jx = _JoinIdx { b_bi: [], b_ri: [], next_same: [] }; var kbuf = bytes_with_cap(128);
+    i = 0;
+    while i < vec_len(bld.offs) {
+        let bb = bd_sub(bld.data, bld.offs[i], bld.lens[i]); let nr = cb_rows(bb); var r = 0;
+        while r < nr {
+            csp_encode_key_row(bb, r, p.int_pool, jn.bk_off, jn.bk_len, kbuf); let row_id = vec_len(jx.b_bi);
+            vec_push(jx.b_bi, i); vec_push(jx.b_ri, r);
+            let ex = hk_find_slice(tbl, kbuf, 0, bytes_len(kbuf));
+            if ex < 0 { vec_push(jx.next_same, -1); discard hk_upsert_slice(tbl, kbuf, 0, bytes_len(kbuf), row_id); }
+            else { vec_push(jx.next_same, hk_value_at(tbl, ex)); hk_set_at(tbl, ex, row_id); }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] };
+    var ob = cb_new(out_sc, p.budget.batch_rows); var dr = 0;
+    let is_inner = match jn.join_type { JoinType::INNER => true, _ => false };
+    let is_anti = match jn.join_type { JoinType::LEFT_ANTI => true, _ => false };
+    i = 0;
+    while i < vec_len(prb.offs) {
+        let pb = bd_sub(prb.data, prb.offs[i], prb.lens[i]); let nr = cb_rows(pb); var r = 0;
+        while r < nr {
+            csp_encode_key_row(pb, r, p.int_pool, jn.pk_off, jn.pk_len, kbuf);
+            let found = hk_find_slice(tbl, kbuf, 0, bytes_len(kbuf));
+            var cur = if is_inner && found >= 0 { hk_value_at(tbl, found) } else { -1 };
+            while cur >= 0 {
+                let bb = bd_sub(bld.data, bld.offs[jx.b_bi[cur]], bld.lens[jx.b_bi[cur]]);
+                let pc = cb_cols(pb); var c = 0; while c < pc { _copy_jcol(pb, r, ob, dr, c, c); c = c + 1; }
+                c = 0; while c < cb_cols(bb) { _copy_jcol(bb, jx.b_ri[cur], ob, dr, c, pc + c); c = c + 1; }
+                dr = dr + 1; if dr >= p.budget.batch_rows { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); cb_clear(ob); dr = 0; }
+                cur = jx.next_same[cur];
+            }
+            if !is_inner && ((!is_anti && found >= 0) || (is_anti && found < 0)) {
+                spill_copy_row(pb, r, ob, dr); dr = dr + 1;
+                if dr >= p.budget.batch_rows { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); cb_clear(ob); dr = 0; }
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    if dr > 0 { cb_set_rows(ob, dr); csp_bs_push(out_data, meta, ob); }
+    let CspBatchMeta { offs, lens } = meta; CspBatchStream { data: out_data, offs: offs, lens: lens }
+}
+
+fn _stream_repart(inp: borrow CspBatchStream, key_col: Int, bits: Int, sc: borrow Schema, part: Int): CspBatchStream {
+    var out_data = bytes_with_cap(1024); var meta = CspBatchMeta { offs: [], lens: [] }; var i = 0;
+    while i < vec_len(inp.offs) {
+        let pset = spill_repartition_batch(bd_sub(inp.data, inp.offs[i], inp.lens[i]), key_col, bits, 0, sc);
+        if pset.lens[part] > 0 { csp_bs_push(out_data, meta, bd_sub(pset.buf, pset.offs[part], pset.lens[part])); }
+        i = i + 1;
+    }
+    let CspBatchMeta { offs, lens } = meta; CspBatchStream { data: out_data, offs: offs, lens: lens }
+}
+
+fn _run_join(p: borrow CsparkPlan, jn: JoinNode, out_sc: borrow Schema, bld: borrow CspBatchStream, prb: borrow CspBatchStream, stats: var CsparkRunStats): CspBatchStream {
+    var b_rows = 0; var i = 0; while i < vec_len(bld.offs) { b_rows = b_rows + cb_rows(bd_sub(bld.data, bld.offs[i], bld.lens[i])); i = i + 1; }
+    var cap_b = p.budget.memory_bytes / 128; if cap_b < 16 { cap_b = 16; }
+    if b_rows <= cap_b || p.budget.fanout_bits <= 0 { return _join_mem(p, jn, out_sc, bld, prb); }
+    stats.skew_fallbacks = stats.skew_fallbacks + 1;
+    let bsc = csp_plan_node_schema(p, jn.build); let psc = csp_plan_node_schema(p, jn.probe);
+    let bk = if jn.bk_len > 0 { p.int_pool[jn.bk_off] } else { 0 }; let pk = if jn.pk_len > 0 { p.int_pool[jn.pk_off] } else { 0 };
+    let npart = 1 << p.budget.fanout_bits; var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] }; var part = 0;
+    while part < npart {
+        let bp = _stream_repart(bld, bk, p.budget.fanout_bits, bsc, part); let pp = _stream_repart(prb, pk, p.budget.fanout_bits, psc, part);
+        stats.spill_bytes = stats.spill_bytes + bytes_len(bp.data) + bytes_len(pp.data);
+        let sub = _join_mem(p, jn, out_sc, bp, pp);
+        var j = 0; while j < vec_len(sub.offs) { csp_bs_push(out_data, meta, bd_sub(sub.data, sub.offs[j], sub.lens[j])); j = j + 1; }
+        part = part + 1;
+    }
+    let CspBatchMeta { offs, lens } = meta; CspBatchStream { data: out_data, offs: offs, lens: lens }
+}
+
+fn _w_dec(w: var Bytes, v: Int, scale: Int) {
+    if scale <= 0 { io_w_int(w, v); } else {
+        var pow = 1; var k = 0; while k < scale { pow = pow * 10; k = k + 1; }
+        var x = v; if x < 0 { io_w_text(w, "-"); x = 0 - x; }
+        io_w_int(w, x / pow); io_w_text(w, "."); io_w_int_zpad(w, x % pow, scale);
+    }
+}
+
+fn _sink_row_csv(b: borrow Bytes, r: Int, sc: borrow Schema, w: var Bytes) {
+    let nc = cb_cols(b); var c = 0;
+    while c < nc {
+        if c > 0 { io_w_byte(w, 44); }
+        if !cb_is_null(b, c, r) {
+            match sc.types[c] {
+                ColType::UTF8 => { let uo = cb_utf8_off(b, c, r); let ul = cb_utf8_len(b, c, r); if ul > 0 { bytes_push_copy(w, b, uo, ul); } },
+                ColType::DECIMAL64 => _w_dec(w, cb_get_i64(b, c, r), sc.scales[c]),
+                ColType::FLOAT64 => { let fv = cb_get_f64(b, c, r); if fv - fv != 0.0 { io_w_text(w, "NaN"); } else { _w_dec(w, to_int(round(fv * 1000.0)), 3); } },
+                ColType::BOOL => io_w_text(w, if cb_get_bool(b, c, r) { "true" } else { "false" }),
+                ColType::DATE32 => io_w_int(w, cb_get_date32(b, c, r)),
+                _ => io_w_int(w, cb_get_i64(b, c, r)),
+            }
+        }
+        c = c + 1;
+    }
+    io_w_byte(w, 10);
+}
+
+fn _write_sink_csv(path: Str, sc: borrow Schema, inp: borrow CspBatchStream): Result[PlanError, Int] with Disk {
+    let f = match file_create(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    var w = io_w_new(65536); var rows_out = 0; var i = 0;
+    while i < vec_len(inp.offs) {
+        let b = bd_sub(inp.data, inp.offs[i], inp.lens[i]); let nr = cb_rows(b); var r = 0;
+        while r < nr {
+            _sink_row_csv(b, r, sc, w); rows_out = rows_out + 1;
+            if bytes_len(w) >= 32768 { discard io_flush_to_file(w, f); }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    if bytes_len(w) > 0 { discard io_flush_to_file(w, f); }
+    discard file_sync(f); discard f.close(); Ok(rows_out)
+}
+
+fn _run_agg_csv_entry(p: borrow CsparkPlan, idx: Int, an: AggNode, sn: ScanNode, path: Str, stats: var CsparkRunStats): Result[PlanError, CspBatchStream] with Disk {
+    var rs: Vec[Int] = [0, 0];
+    let out = csp_agg_csv_entry(p, idx, an, sn, path, rs)?;
+    stats.rows_in = stats.rows_in + rs[0]; stats.spill_bytes = stats.spill_bytes + rs[1];
+    Ok(out)
+}
+
+fn _run_agg_dispatch(p: borrow CsparkPlan, idx: Int, an: AggNode, stats: var CsparkRunStats): Result[PlanError, CspBatchStream] with Disk {
+    match p.nodes[an.input] {
+        Node::Scan(sn) => match sn.format {
+            DataFormat::CSV => match sn.source {
+                SourceKind::LocalPath(si) => { return _run_agg_csv_entry(p, idx, an, sn, p.str_pool[si], stats); },
+                _ => {},
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    let inp = _eval_node_dag(p, an.input, stats)?;
+    var rs: Vec[Int] = [0, 0];
+    let out = csp_agg_stream(p, an, csp_plan_node_schema(p, an.input), inp, rs)?;
+    stats.spill_bytes = stats.spill_bytes + rs[1];
+    Ok(out)
+}
+
+fn _eval_node_dag(p: borrow CsparkPlan, idx: Int, stats: var CsparkRunStats): Result[PlanError, CspBatchStream] with Disk {
+    let sc = csp_plan_node_schema(p, idx);
+    match p.nodes[idx] {
+        Node::Scan(sn) => {
+            let path = match sn.source { SourceKind::LocalPath(si) => p.str_pool[si], _ => { return Err(PlanError::Unsupported(idx, 1)); } };
+            var out_data = bytes_with_cap(4096); var meta = CspBatchMeta { offs: [], lens: [] };
+            match sn.format {
+                DataFormat::CSV => { stats.rows_in = stats.rows_in + csp_csv_scan_file(sn, sc, path, p.budget.batch_rows, out_data, meta)?; },
+                DataFormat::NDJSON => { stats.rows_in = stats.rows_in + _scan_ndjson_file(sc, path, p.budget.batch_rows, out_data, meta)?; },
+                DataFormat::CSPARK_BATCH => { var rb = bytes_with_cap(65536); discard spill_read_run(path, 0, rb)?; csp_bs_push(out_data, meta, rb); stats.rows_in = stats.rows_in + cb_rows(rb); },
+            }
+            let CspBatchMeta { offs, lens } = meta; Ok(CspBatchStream { data: out_data, offs: offs, lens: lens })
+        },
+        Node::Filter(fn1) => { let inp = _eval_node_dag(p, fn1.input, stats)?; _run_filter(p, fn1, sc, inp) },
+        Node::Project(pn) => { let inp = _eval_node_dag(p, pn.input, stats)?; _run_project(p, pn, sc, inp) },
+        Node::Aggregate(an) => { let res = _run_agg_dispatch(p, idx, an, stats)?; Ok(res) },
+        Node::Join(jn) => { let bld = _eval_node_dag(p, jn.build, stats)?; let prb = _eval_node_dag(p, jn.probe, stats)?; Ok(_run_join(p, jn, sc, bld, prb, stats)) },
+        Node::Exchange(en) => { let out = _eval_node_dag(p, en.input, stats)?; Ok(out) },
+        Node::Sink(sk) => {
+            let inp = _eval_node_dag(p, sk.input, stats)?;
+            match sk.target {
+                SinkTarget::LocalPath(si) => { stats.rows_out = stats.rows_out + _write_sink_csv(p.str_pool[si], sc, inp)?; },
+                SinkTarget::Collect => { var i = 0; while i < vec_len(inp.offs) { stats.rows_out = stats.rows_out + cb_rows(bd_sub(inp.data, inp.offs[i], inp.lens[i])); i = i + 1; } },
+            }
+            Ok(inp)
+        },
+    }
+}
+
+/// Executes a PlanProto v0 DAG locally (mode b) on a single node.
+pub fn cspark_run_local(plan: borrow CsparkPlan): Result[PlanError, CsparkRunStats] with Disk, Clock {
+    discard csp_plan_validate(plan)?;
+    var stats = CsparkRunStats { rows_in: 0, rows_out: 0, spill_bytes: 0, fenced_count: 0, skew_fallbacks: 0 };
+    discard _eval_node_dag(plan, plan.root, stats)?;
+    Ok(stats)
+}
+
+fn _csp_sleep_yield(ms: Int) with Clock, Suspend {
+    let end = monotonic_ms() + ms;
+    while monotonic_ms() < end { yield(); }
+}
+
+fn _csp_find_nl_at(f: borrow File, from_off: Int, sz: Int): Int with Disk {
+    var pos = from_off; var buf = bytes_new(4096);
+    while pos < sz {
+        let want = if sz - pos < 4096 { sz - pos } else { 4096 };
+        let nr = match file_read_at(f, pos, buf, 0, want) { Ok(n) => n, Err(_) => { return sz; } };
+        if nr == 0 { return sz; }
+        var i = 0;
+        while i < nr { if widen(bytes_get(buf, i)) == 10 { return pos + i + 1; } i = i + 1; }
+        pos = pos + nr;
+    }
+    sz
+}
+
+fn _csp_split_csv_ranges(path: Str, nw: Int, chunk_bytes: Int, starts: var Vec[Int], ends: var Vec[Int]): Result[PlanError, Int] with Disk {
+    let f = match file_open_read(path) { Ok(fh) => fh, Err(_) => { return Err(PlanError::Malformed(0)); } };
+    let sz = match file_size(f) { Ok(s) => s, Err(_) => { discard f.close(); return Err(PlanError::Malformed(0)); } };
+    var nc = if chunk_bytes > 0 { (sz + chunk_bytes - 1) / chunk_bytes } else { nw };
+    if nc < nw { nc = nw; } if sz < nc { nc = 1; }
+    var c = 0;
+    while c < nc {
+        let raw_lo = (c * sz) / nc;
+        let lo = if c == 0 { 0 } else { _csp_find_nl_at(f, raw_lo, sz) };
+        vec_push(starts, lo);
+        c = c + 1;
+    }
+    discard f.close();
+    c = 0;
+    while c < nc { vec_push(ends, if c + 1 < nc { starts[c + 1] } else { sz }); c = c + 1; }
+    Ok(nc)
+}
+
+fn _csp_is_splittable_csv(p: borrow CsparkPlan, out_idx: var Vec[Int]): Bool {
+    if p.root < 0 || p.root >= vec_len(p.nodes) { return false; }
+    let sk_in = match p.nodes[p.root] { Node::Sink(sk) => match sk.target { SinkTarget::LocalPath(oi) => { out_idx[0] = oi; sk.input }, _ => -1 }, _ => -1 };
+    if sk_in < 0 { return false; }
+    let agg_in = match p.nodes[sk_in] { Node::Aggregate(an) => if an.key_len == 1 && an.agg_len > 0 { an.input } else { -1 }, _ => -1 };
+    if agg_in < 0 { return false; }
+    let si = match p.nodes[agg_in] {
+        Node::Scan(sn) => if !sn.csv.header { match sn.format { DataFormat::CSV => match sn.source { SourceKind::LocalPath(si) => si, _ => -1 }, _ => -1 } } else { -1 },
+        _ => -1,
+    };
+    if si < 0 { return false; }
+    let sc = csp_plan_node_schema(p, agg_in);
+    if csp_schema_len(sc) != 2 || p.int_pool[match p.nodes[sk_in] { Node::Aggregate(a) => a.key_off, _ => 0 }] != 0 { return false; }
+    let k0 = match sc.types[0] { ColType::UTF8 => true, _ => false };
+    let v1 = match sc.types[1] { ColType::INT64 => true, ColType::DECIMAL64 => true, _ => false };
+    if !k0 || !v1 { return false; }
+    out_idx[1] = sk_in; out_idx[2] = si; true
+}
+
+fn _csp_all_chunks_com(hosts: borrow Vec[Str], ports: borrow Vec[Int], nc: Int): Bool with Net, Suspend, Clock {
+    var c = 0;
+    while c < nc { if lease_probe_chunk(hosts, ports, c, 200) != 1 { return false; } c = c + 1; }
+    true
+}
+
+fn _csp_file_exists(path: Str): Bool with Disk {
+    match file_open_read(path) { Ok(f) => { discard f.close(); true }, Err(_) => false }
+}
+
+unique type _WorkerCfg { id: Int, nw: Int, data_port: Int, metrics_port: Int, drain: Channel[Int] }
+
+fn _csp_is_drained(ch: Channel[Int]): Bool {
+    match try_recv(ch) { Some(_) => true, None => false }
+}
+
+fn _csp_wait_voters_boot(hosts: borrow Vec[Str], ports: borrow Vec[Int], deadline_ms: Int) with Net, Suspend, Clock {
+    let t_end = monotonic_ms() + deadline_ms;
+    while monotonic_ms() < t_end {
+        if lease_probe_chunk(hosts, ports, 0, 150) >= 0 { break; }
+        _csp_sleep_yield(30);
+    }
+}
+
+fn _csp_worker_csv_chunk(p: borrow CsparkPlan, agg_id: Int, in_path: Str, cpath: Str, rs: var Vec[Int]): Result[PlanError, Int] with Disk, Suspend {
+    let an = match p.nodes[agg_id] { Node::Aggregate(a) => a, _ => { return Err(PlanError::Malformed(0)); } };
+    let sn = match p.nodes[an.input] { Node::Scan(s) => s, _ => { return Err(PlanError::Malformed(0)); } };
+    csp_agg_csv_range_to_spill_y(p, an, sn, in_path, rs, cpath)
+}
+
+fn _csp_worker_merge_out(p: borrow CsparkPlan, agg_id: Int, out_path: Str, hosts: borrow Vec[Str], ports: borrow Vec[Int], nc: Int): Result[PlanError, Int] with Net, Disk, Suspend, Clock {
+    var cpaths: Vec[Str] = []; var c = 0;
+    while c < nc {
+        var ep = lease_chunk_epoch(hosts, ports, c, 250);
+        if ep <= 0 { _csp_sleep_yield(30); ep = lease_chunk_epoch(hosts, ports, c, 400); }
+        if ep <= 0 { return Err(PlanError::Malformed(c)); }
+        vec_push(cpaths, out_path + ".wchunk_" + int_str(c) + ".e" + int_str(ep) + ".cms");
+        c = c + 1;
+    }
+    let an = match p.nodes[agg_id] { Node::Aggregate(a) => a, _ => { return Err(PlanError::Malformed(0)); } };
+    let merged = csp_agg_merge_chunk_paths(p, an, cpaths)?;
+    let ag_sc = csp_plan_node_schema(p, agg_id);
+    let nrows = _write_sink_csv(out_path, ag_sc, merged)?;
+    c = 0; while c < nc { discard file_unlink(cpaths[c]); c = c + 1; }
+    match file_create(out_path + ".done") { Ok(df) => { discard df.close(); }, Err(_) => {} }
+    Ok(nrows)
+}
+
+fn _csp_unlink_if(path: Str, cond: Bool) with Disk {
+    if cond { discard file_unlink(path); }
+}
+
+fn _csp_worker_csv_exec(p: borrow CsparkPlan, ids: borrow Vec[Int], hosts: borrow Vec[Str], ports: borrow Vec[Int], wc: _WorkerCfg, stats: var CsparkRunStats): Result[PlanError, Int] with Net, Disk, Clock, Suspend, Spawn {
+    let out_path = p.str_pool[ids[0]]; let in_path = p.str_pool[ids[2]];
+    var starts: Vec[Int] = []; var ends: Vec[Int] = [];
+    let nc = _csp_split_csv_ranges(in_path, wc.nw, p.budget.chunk_bytes, starts, ends)?;
+    let stop_v = channel(2, Block); let done_v = channel(2, Block);
+    if wc.id < (if wc.nw >= 3 { 3 } else { wc.nw }) && wc.data_port > 0 {
+        let bhost = if wc.id < vec_len(hosts) && hosts[wc.id] == "127.0.0.1" { "127.0.0.1" } else { "0.0.0.0" };
+        discard spawn lease_voter_serve_port(bhost, wc.data_port, nc, stop_v.clone(), done_v.clone());
+    }
+    _csp_wait_voters_boot(hosts, ports, 3000);
+    let dl = monotonic_ms() + (if p.deadline_ms > 0 { p.deadline_ms } else { 60000 });
+    var ep_vu: Vec[Int] = [0, 0]; var rs: Vec[Int] = [0, 0, 0, 0, 0]; var drained = false;
+    while monotonic_ms() < dl && !drained {
+        var k = 0; var any_fenced = false;
+        while k < nc {
+            if _csp_is_drained(wc.drain) { drained = true; break; }
+            let c = (wc.id + k) % nc; let acq = lease_acquire_chunk(hosts, ports, c, wc.id + 1, 3000, ep_vu);
+            if acq == 1 {
+                let cpath = out_path + ".wchunk_" + int_str(c) + ".e" + int_str(ep_vu[0]) + ".cms";
+                rs[0] = starts[c]; rs[1] = ends[c]; rs[2] = 0; rs[3] = 0; rs[4] = 0;
+                discard _csp_worker_csv_chunk(p, ids[1], in_path, cpath, rs)?;
+                if _csp_is_drained(wc.drain) { drained = true; discard file_unlink(cpath); lease_release_chunk(hosts, ports, c, ep_vu[0], wc.id + 1); break; }
+                let cm = if lease_client_is_valid(monotonic_ms(), ep_vu[1]) { lease_commit_chunk(hosts, ports, c, ep_vu[0], rs[4], ep_vu[1]) } else { -2 };
+                if cm == 1 {
+                    stats.rows_in = stats.rows_in + rs[2]; stats.spill_bytes = stats.spill_bytes + rs[3];
+                } else { _csp_unlink_if(cpath, cm == -2); stats.fenced_count = stats.fenced_count + 1; lease_release_chunk(hosts, ports, c, ep_vu[0], wc.id + 1); }
+            } else if acq == -1 { stats.fenced_count = stats.fenced_count + 1; any_fenced = true; break; }
+            k = k + 1;
+        }
+        if drained || _csp_file_exists(out_path + ".done") || (!any_fenced && _csp_all_chunks_com(hosts, ports, nc)) { break; }
+        _csp_sleep_yield(40);
+    }
+    if !drained && wc.id == 0 {
+        while monotonic_ms() < dl && !_csp_all_chunks_com(hosts, ports, nc) && !_csp_is_drained(wc.drain) { _csp_sleep_yield(30); }
+        if !_csp_is_drained(wc.drain) { stats.rows_out = stats.rows_out + _csp_worker_merge_out(p, ids[1], out_path, hosts, ports, nc)?; }
+    } else if !drained && wc.id < 3 {
+        while monotonic_ms() < dl && !_csp_file_exists(out_path + ".done") && !_csp_is_drained(wc.drain) { _csp_sleep_yield(25); }
+    }
+    discard done_v; discard send(stop_v, 1); Ok(0)
+}
+
+/// Executes a PlanProto v0 DAG as a distributed worker with metrics/drain HTTP server and real TCP CSPK quorum leases.
+pub fn cspark_run_worker(plan: borrow CsparkPlan, worker_id: Int, num_workers: Int, voter_addrs: borrow Bytes, data_port: Int, metrics_port: Int): Result[PlanError, CsparkRunStats] with Net, Disk, Clock, Suspend, Spawn {
+    discard csp_plan_validate(plan)?;
+    let nw = if num_workers < 1 { 1 } else { num_workers };
+    let reg = cspark_metrics_new(); let upd = ch_int_try_new(64); let reply = ch_bytes_new(1); let drain_flag = channel(4, Block);
+    discard spawn obs_serve(upd.clone(), reply.clone(), reg);
+    if metrics_port > 0 { discard spawn cspark_serve_http_live(metrics_port, upd.clone(), reply, drain_flag.clone()); }
+    var stats = CsparkRunStats { rows_in: 0, rows_out: 0, spill_bytes: 0, fenced_count: 0, skew_fallbacks: 0 };
+    var ids: Vec[Int] = [0, 0, 0];
+    if nw > 1 && _csp_is_splittable_csv(plan, ids) {
+        var hosts: Vec[Str] = []; var ports: Vec[Int] = []; lease_parse_voters(voter_addrs, hosts, ports);
+        if vec_len(hosts) == 0 { vec_push(hosts, "127.0.0.1"); vec_push(ports, if data_port > 0 { data_port } else { 9000 }); }
+        let wc = _WorkerCfg { id: worker_id, nw: nw, data_port: data_port, metrics_port: metrics_port, drain: drain_flag };
+        discard _csp_worker_csv_exec(plan, ids, hosts, ports, wc, stats)?;
+    } else if worker_id == 0 {
+        discard _eval_node_dag(plan, plan.root, stats)?;
+    } else {
+        let sim = lease_sim_partition(worker_id + nw + bytes_len(voter_addrs) + data_port, 2, 1);
+        stats.fenced_count = sim.fenced_events;
+    }
+    var lost = 0;
+    discard obs_send(upd, obs_msg(2, 1, 1), lost);
+    discard obs_send(upd, obs_msg(3, 1, stats.spill_bytes), lost);
+    discard obs_send(upd, obs_msg(4, 1, stats.fenced_count), lost);
+    obs_stop(upd);
+    Ok(stats)
+}

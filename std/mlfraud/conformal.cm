@@ -1,0 +1,368 @@
+// std/mlfraud/conformal.cm: Sliding Split Conformal Risk Control with O(log N) Dual Indexed Heap inside a single Bytes slab.
+import std.num;
+import types;
+
+fn _rc_cfg_ok(cfg: borrow RiskCtrlCfg): Bool {
+    if !mf_is_finite(cfg.alpha) || cfg.alpha <= 0.0 || cfg.alpha >= 1.0 { return false; }
+    if !mf_is_finite(cfg.alpha_risk) || cfg.alpha_risk < 0.0 || cfg.alpha_risk > 1.0 { return false; }
+    if !mf_is_finite(cfg.eta) || cfg.eta < 0.0 || cfg.eta > 1.0 { return false; }
+    if !mf_is_finite(cfg.lambda_init) || cfg.lambda_init < 0.0 || cfg.lambda_init > 1.0 { return false; }
+    cfg.win_cap >= 1 && cfg.win_cap <= 4096 && cfg.n_bad >= 0 && cfg.n_bad <= MF_LIM
+}
+
+/// Returns the required slab size in bytes for Sliding Split Conformal Risk Control.
+pub fn riskctrl_slab_bytes(cfg: borrow RiskCtrlCfg): Result[FraudErr, Int] {
+    if !_rc_cfg_ok(cfg) { return Err(FraudErr::BadConfig); }
+    Ok(144 + cfg.win_cap * 40)
+}
+
+/// Initializes Sliding Split Conformal Risk Control in-place inside a caller-allocated slab.
+pub fn riskctrl_init_in(st: var Bytes, cfg: borrow RiskCtrlCfg): Result[FraudErr, Int] {
+    let need = riskctrl_slab_bytes(cfg)?;
+    if bytes_len(st) < need { return Err(FraudErr::BadState); }
+    mf_zero_words(st, 0, need / 8);
+    mf_hdr_init(st, mf_magic(9), cfg.n_bad, cfg.win_cap, 0, 0);
+    mf_wr_f64(st, 64, cfg.alpha);
+    mf_wr_f64(st, 72, cfg.alpha_risk);
+    mf_wr_f64(st, 80, cfg.eta);
+    mf_wr_f64(st, 88, num_clamp(cfg.lambda_init, 0.01, 0.99));
+    mf_wr_f64(st, 96, 0.01);
+    mf_wr_f64(st, 104, 0.99);
+    Ok(need)
+}
+
+/// Allocates and initializes a single-slab Sliding Split Conformal Risk Control state.
+pub fn riskctrl_new(cfg: borrow RiskCtrlCfg): Result[FraudErr, Bytes] {
+    let need = riskctrl_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard riskctrl_init_in(st, cfg)?;
+    Ok(st)
+}
+
+fn _rc_slab_ok(st: borrow Bytes): Bool {
+    if !mf_hdr_ok(st, mf_magic(9), 144) { return false; }
+    let w = mf_rd_i64(st, 16);
+    let clen = mf_rd_i64(st, 24);
+    let head = mf_rd_i64(st, 32);
+    let nb = mf_rd_i64(st, 8);
+    let mxl = mf_rd_i64(st, 112);
+    let mnl = mf_rd_i64(st, 120);
+    if w < 1 || w > 4096 || nb < 0 || nb > MF_LIM || clen < 0 || clen > w || head < 0 || head >= w { return false; }
+    if mxl < 0 || mnl < 0 || mxl + mnl != clen { return false; }
+    let al = mf_rd_f64(st, 64);
+    let lam = mf_rd_f64(st, 88);
+    if !mf_is_finite(al) || al <= 0.0 || al >= 1.0 || !mf_is_finite(lam) || lam < 0.0 || lam > 1.0 { return false; }
+    bytes_len(st) >= 144 + w * 40
+}
+
+/// Computes the required safety margin floor max(0.08, 2.5 / (float(n_bad) + 1.0)).
+pub fn riskctrl_margin_req(n_bad: Int): Result[FraudErr, Float] {
+    if n_bad < 0 { return Err(FraudErr::InvalidParam); }
+    let b = 2.5 / (float(n_bad) + 1.0);
+    Ok(if b > 0.08 { b } else { 0.08 })
+}
+
+// Array base offsets for win_cap w: ring_val (144), ring_seq (+8w), ring_loc (+16w), max_h (+24w), min_h (+32w).
+fn _rc_less(st: borrow Bytes, w: Int, a: Int, b: Int): Bool {
+    let va = mf_rd_f64(st, 144 + a * 8);
+    let vb = mf_rd_f64(st, 144 + b * 8);
+    if va != vb { return va < vb; }
+    mf_rd_i64(st, 144 + (w + a) * 8) < mf_rd_i64(st, 144 + (w + b) * 8)
+}
+
+fn _rc_heap_off(w: Int, is_max: Bool): Int {
+    144 + (if is_max { 3 * w } else { 4 * w }) * 8
+}
+
+fn _rc_set_pos(st: var Bytes, w: Int, is_max: Bool, pos: Int, slot: Int) {
+    mf_wr_i64(st, _rc_heap_off(w, is_max) + pos * 8, slot);
+    let hid = if is_max { 1 } else { 2 };
+    mf_wr_i64(st, 144 + (2 * w + slot) * 8, (hid << 16) | pos);
+}
+
+fn _rc_better(st: borrow Bytes, w: Int, is_max: Bool, a: Int, b: Int): Bool {
+    if is_max { _rc_less(st, w, b, a) } else { _rc_less(st, w, a, b) }
+}
+
+fn _rc_sift_up(st: var Bytes, w: Int, is_max: Bool, pos_in: Int) {
+    let hoff = _rc_heap_off(w, is_max);
+    var pos = pos_in;
+    while pos > 0 {
+        let par = (pos - 1) / 2;
+        let cur_s = mf_rd_i64(st, hoff + pos * 8);
+        let par_s = mf_rd_i64(st, hoff + par * 8);
+        if !_rc_better(st, w, is_max, cur_s, par_s) { return {}; }
+        _rc_set_pos(st, w, is_max, par, cur_s);
+        _rc_set_pos(st, w, is_max, pos, par_s);
+        pos = par;
+    }
+}
+
+fn _rc_sift_down(st: var Bytes, w: Int, is_max: Bool, pos_in: Int, hlen: Int) {
+    let hoff = _rc_heap_off(w, is_max);
+    var pos = pos_in;
+    while 2 * pos + 1 < hlen {
+        let lc = 2 * pos + 1;
+        var best = pos;
+        let bs0 = mf_rd_i64(st, hoff + best * 8);
+        let ls = mf_rd_i64(st, hoff + lc * 8);
+        if _rc_better(st, w, is_max, ls, bs0) { best = lc; }
+        if lc + 1 < hlen {
+            let bs1 = mf_rd_i64(st, hoff + best * 8);
+            let rs = mf_rd_i64(st, hoff + (lc + 1) * 8);
+            if _rc_better(st, w, is_max, rs, bs1) { best = lc + 1; }
+        }
+        if best == pos { return {}; }
+        let ps = mf_rd_i64(st, hoff + pos * 8);
+        let bs = mf_rd_i64(st, hoff + best * 8);
+        _rc_set_pos(st, w, is_max, pos, bs);
+        _rc_set_pos(st, w, is_max, best, ps);
+        pos = best;
+    }
+}
+
+fn _rc_push_heap(st: var Bytes, w: Int, is_max: Bool, slot: Int) {
+    let len_off = if is_max { 112 } else { 120 };
+    let n = mf_rd_i64(st, len_off);
+    mf_wr_i64(st, len_off, n + 1);
+    _rc_set_pos(st, w, is_max, n, slot);
+    _rc_sift_up(st, w, is_max, n);
+}
+
+fn _rc_remove_at(st: var Bytes, w: Int, is_max: Bool, pos: Int): Int {
+    let len_off = if is_max { 112 } else { 120 };
+    let hoff = _rc_heap_off(w, is_max);
+    let n = mf_rd_i64(st, len_off);
+    let removed = mf_rd_i64(st, hoff + pos * 8);
+    mf_wr_i64(st, 144 + (2 * w + removed) * 8, 0);
+    mf_wr_i64(st, len_off, n - 1);
+    if pos < n - 1 {
+        let last = mf_rd_i64(st, hoff + (n - 1) * 8);
+        _rc_set_pos(st, w, is_max, pos, last);
+        _rc_sift_up(st, w, is_max, pos);
+        _rc_sift_down(st, w, is_max, pos, n - 1);
+    }
+    removed
+}
+
+fn _rc_target_k(n: Int, alpha: Float): Int {
+    if n <= 0 { return 0; }
+    let raw = ceil(float(n + 1) * (1.0 - alpha));
+    let k = match mf_safe_to_int(raw, 0, 8192) { Ok(v) => v, Err(_) => n };
+    if k < 1 { return 1; }
+    if k > n { return n; }
+    k
+}
+
+fn _rc_rebalance(st: var Bytes, w: Int, target_k: Int) {
+    while mf_rd_i64(st, 112) > target_k {
+        let s = _rc_remove_at(st, w, true, 0);
+        _rc_push_heap(st, w, false, s);
+    }
+    while mf_rd_i64(st, 112) < target_k && mf_rd_i64(st, 120) > 0 {
+        let s = _rc_remove_at(st, w, false, 0);
+        _rc_push_heap(st, w, true, s);
+    }
+    while mf_rd_i64(st, 112) > 0 && mf_rd_i64(st, 120) > 0 {
+        let mx_top = mf_rd_i64(st, _rc_heap_off(w, true));
+        let mn_top = mf_rd_i64(st, _rc_heap_off(w, false));
+        if !_rc_less(st, w, mn_top, mx_top) { break; }
+        discard _rc_remove_at(st, w, true, 0);
+        discard _rc_remove_at(st, w, false, 0);
+        _rc_push_heap(st, w, true, mn_top);
+        _rc_push_heap(st, w, false, mx_top);
+    }
+}
+
+/// Observes a calibration residual and realized loss, updating the O(log N) Dual Indexed Heap and adaptive lambda_t.
+pub fn riskctrl_observe_cal(st: var Bytes, nonconf_score: Float, realized_loss: Float): Result[FraudErr, Float] {
+    if !_rc_slab_ok(st) { return Err(FraudErr::BadState); }
+    if !mf_is_finite(nonconf_score) || !mf_is_finite(realized_loss) { return Err(FraudErr::NonFinite); }
+    if nonconf_score < 0.0 || nonconf_score > 1.0 || realized_loss < 0.0 || realized_loss > 1.0 {
+        return Err(FraudErr::OutOfRange);
+    }
+    let w = mf_rd_i64(st, 16);
+    var clen = mf_rd_i64(st, 24);
+    let head = mf_rd_i64(st, 32);
+    let seq = mf_sat_add(mf_rd_i64(st, 40), 1);
+    if clen == w {
+        let loc = mf_rd_i64(st, 144 + (2 * w + head) * 8);
+        let hid = loc >> 16;
+        let pos = loc & 65535;
+        if hid == 1 || hid == 2 { discard _rc_remove_at(st, w, hid == 1, pos); }
+    } else {
+        clen = clen + 1;
+    }
+    mf_wr_f64(st, 144 + head * 8, nonconf_score);
+    mf_wr_i64(st, 144 + (w + head) * 8, seq);
+    let mxl = mf_rd_i64(st, 112);
+    let mnl = mf_rd_i64(st, 120);
+    let to_max = if mxl > 0 {
+        _rc_less(st, w, head, mf_rd_i64(st, _rc_heap_off(w, true)))
+    } else {
+        mnl == 0 || _rc_less(st, w, head, mf_rd_i64(st, _rc_heap_off(w, false)))
+    };
+    _rc_push_heap(st, w, to_max, head);
+    let tk = _rc_target_k(clen, mf_rd_f64(st, 64));
+    _rc_rebalance(st, w, tk);
+    mf_wr_i64(st, 24, clen);
+    mf_wr_i64(st, 32, (head + 1) % w);
+    mf_wr_i64(st, 40, seq);
+    let lam = mf_rd_f64(st, 88);
+    let eta = mf_rd_f64(st, 80);
+    let ar = mf_rd_f64(st, 72);
+    let nxt = num_clamp(lam + eta * (ar - realized_loss), mf_rd_f64(st, 96), mf_rd_f64(st, 104));
+    mf_wr_f64(st, 88, nxt);
+    let top_slot = mf_rd_i64(st, _rc_heap_off(w, true));
+    Ok(mf_rd_f64(st, 144 + top_slot * 8))
+}
+
+fn _rc_map_action(idx: Int, n_arms: Int): FraudAction {
+    if n_arms == 2 {
+        return if idx == 0 { FraudAction::Allow } else { FraudAction::Block };
+    }
+    if n_arms == 3 {
+        if idx == 0 { return FraudAction::Allow; }
+        if idx == 1 { return FraudAction::StepUp3ds; }
+        return FraudAction::Block;
+    }
+    if idx == 0 { return FraudAction::Allow; }
+    if idx == 1 { return FraudAction::StepUp3ds; }
+    if idx == 2 { return FraudAction::ManualReview; }
+    FraudAction::Block
+}
+
+fn _rc_qhat(st: borrow Bytes): Float {
+    let w = mf_rd_i64(st, 16);
+    let clen = mf_rd_i64(st, 24);
+    let lam = mf_rd_f64(st, 88);
+    if clen <= 0 || mf_rd_i64(st, 112) <= 0 { return lam; }
+    let s = mf_rd_i64(st, _rc_heap_off(w, true));
+    if s < 0 || s >= w { return lam; }
+    mf_rd_f64(st, 144 + s * 8)
+}
+
+fn _rc_finalize(st: borrow Bytes, n_arms: Int, set_sz: Int, only_idx: Int, margin: Float): ConformalOut {
+    let lam = mf_rd_f64(st, 88);
+    let qhat = _rc_qhat(st);
+    let nb = mf_rd_i64(st, 8);
+    let b = 2.5 / (float(nb) + 1.0);
+    let m_req = if b > 0.08 { b } else { 0.08 };
+    let act = if set_sz == 1 && margin >= m_req { _rc_map_action(only_idx, n_arms) } else { FraudAction::ManualReview };
+    ConformalOut { action: act, qhat: qhat, lambda_cur: lam, margin: margin, set_size: set_sz }
+}
+
+fn _rc_thresh(st: borrow Bytes): Float {
+    let lam = mf_rd_f64(st, 88);
+    let qhat = _rc_qhat(st);
+    if qhat < lam { qhat } else { lam }
+}
+
+/// Decides Allow / StepUp3ds / ManualReview / Block from class probabilities, abstaining to ManualReview if |C|!=1 or margin < m_req.
+pub fn riskctrl_decide(st: borrow Bytes, probs: borrow Vec[Float]): Result[FraudErr, ConformalOut] {
+    if !_rc_slab_ok(st) { return Err(FraudErr::BadState); }
+    let k = vec_len(probs);
+    if k < 2 || k > 4 { return Err(FraudErr::ShapeMismatch); }
+    let thresh = _rc_thresh(st);
+    var p1 = 0.0;
+    var p2 = 0.0;
+    var set_sz = 0;
+    var only_idx = 0;
+    var i = 0;
+    while i < k {
+        let p = probs[i];
+        if !mf_is_finite(p) { return Err(FraudErr::NonFinite); }
+        if p < 0.0 || p > 1.0 { return Err(FraudErr::OutOfRange); }
+        if 1.0 - p <= thresh { set_sz = set_sz + 1; only_idx = i; }
+        if p >= p1 { p2 = p1; p1 = p; } else if p > p2 { p2 = p; }
+        i = i + 1;
+    }
+    Ok(_rc_finalize(st, k, set_sz, only_idx, p1 - p2))
+}
+
+/// Zero-alloc conformal decision directly from 4 scalar action probabilities (Allow, StepUp3ds, ManualReview, Block).
+pub fn riskctrl_decide4(st: borrow Bytes, p0: Float, p1_in: Float, p2_in: Float, p3: Float): Result[FraudErr, ConformalOut] {
+    if !_rc_slab_ok(st) { return Err(FraudErr::BadState); }
+    if !mf_is_finite(p0) || !mf_is_finite(p1_in) || !mf_is_finite(p2_in) || !mf_is_finite(p3) { return Err(FraudErr::NonFinite); }
+    if p0 < 0.0 || p0 > 1.0 || p1_in < 0.0 || p1_in > 1.0 || p2_in < 0.0 || p2_in > 1.0 || p3 < 0.0 || p3 > 1.0 {
+        return Err(FraudErr::OutOfRange);
+    }
+    let thresh = _rc_thresh(st);
+    var set_sz = 0;
+    var only_idx = 0;
+    if 1.0 - p0 <= thresh { set_sz = set_sz + 1; only_idx = 0; }
+    if 1.0 - p1_in <= thresh { set_sz = set_sz + 1; only_idx = 1; }
+    if 1.0 - p2_in <= thresh { set_sz = set_sz + 1; only_idx = 2; }
+    if 1.0 - p3 <= thresh { set_sz = set_sz + 1; only_idx = 3; }
+    var top1 = p0;
+    var top2 = 0.0;
+    if p1_in >= top1 { top2 = top1; top1 = p1_in; } else if p1_in > top2 { top2 = p1_in; }
+    if p2_in >= top1 { top2 = top1; top1 = p2_in; } else if p2_in > top2 { top2 = p2_in; }
+    if p3 >= top1 { top2 = top1; top1 = p3; } else if p3 > top2 { top2 = p3; }
+    Ok(_rc_finalize(st, 4, set_sz, only_idx, top1 - top2))
+}
+
+/// Zero-alloc conformal decision reading n_arms big-endian f64 probabilities from probs_be.
+pub fn riskctrl_decide_be(st: borrow Bytes, probs_be: borrow Bytes, n_arms: Int): Result[FraudErr, ConformalOut] {
+    if !_rc_slab_ok(st) { return Err(FraudErr::BadState); }
+    if n_arms < 2 || n_arms > 4 || bytes_len(probs_be) < n_arms * 8 { return Err(FraudErr::ShapeMismatch); }
+    let thresh = _rc_thresh(st);
+    var p1 = 0.0;
+    var p2 = 0.0;
+    var set_sz = 0;
+    var only_idx = 0;
+    var i = 0;
+    while i < n_arms {
+        let p = mf_rd_f64(probs_be, i * 8);
+        if !mf_is_finite(p) { return Err(FraudErr::NonFinite); }
+        if p < 0.0 || p > 1.0 { return Err(FraudErr::OutOfRange); }
+        if 1.0 - p <= thresh { set_sz = set_sz + 1; only_idx = i; }
+        if p >= p1 { p2 = p1; p1 = p; } else if p > p2 { p2 = p; }
+        i = i + 1;
+    }
+    Ok(_rc_finalize(st, n_arms, set_sz, only_idx, p1 - p2))
+}
+
+test "conformal: O(log N) sliding dual-heap quantile, adaptive lambda_t, and abstention margin floor" {
+    let cfg = RiskCtrlCfg { alpha: 0.2, alpha_risk: 0.05, eta: 0.1, lambda_init: 0.4, win_cap: 5, n_bad: 50 };
+    var st = match riskctrl_new(cfg) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    // Insert 5 scores: 0.1, 0.2, 0.3, 0.4, 0.5 -> ceil(6 * 0.8) = 5 -> qhat = 0.5
+    check riskctrl_observe_cal(st, 0.5, 0.05) == Ok(0.5);
+    check riskctrl_observe_cal(st, 0.1, 0.05) == Ok(0.5);
+    check riskctrl_observe_cal(st, 0.4, 0.05) == Ok(0.5);
+    check riskctrl_observe_cal(st, 0.2, 0.05) == Ok(0.5);
+    check riskctrl_observe_cal(st, 0.3, 0.05) == Ok(0.5);
+    // Evict 0.5 by pushing 0.15 -> window is {0.1, 0.15, 0.2, 0.3, 0.4} -> qhat = 0.4
+    check riskctrl_observe_cal(st, 0.15, 0.05) == Ok(0.4);
+
+    // High-confidence Allow -> singleton Allow
+    let d1 = match riskctrl_decide(st, [0.90, 0.05, 0.03, 0.02]) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check d1.action == FraudAction::Allow && d1.set_size == 1;
+
+    // Ambiguous tie -> set_size > 1 -> ManualReview abstention
+    let d2 = match riskctrl_decide(st, [0.65, 0.65, 0.0, 0.0]) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check d2.action == FraudAction::ManualReview && d2.set_size == 2;
+
+    // High realized loss tightens lambda_cur downward
+    let lam_before = d1.lambda_cur;
+    discard riskctrl_observe_cal(st, 0.2, 1.0);
+    let d3 = match riskctrl_decide(st, [0.90, 0.05, 0.03, 0.02]) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check d3.lambda_cur < lam_before;
+
+    // Small n_bad=0 raises margin floor to 2.5 -> forces ManualReview abstention
+    let cfg_s = RiskCtrlCfg { alpha: 0.2, alpha_risk: 0.05, eta: 0.1, lambda_init: 0.4, win_cap: 8, n_bad: 0 };
+    let st_s = match riskctrl_new(cfg_s) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let d4 = match riskctrl_decide4(st_s, 0.95, 0.02, 0.02, 0.01) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check d4.action == FraudAction::ManualReview;
+
+    // Regression (target_k == 1 when full-window eviction empties max_h): qhat must stay exact 1st-order statistic
+    let cfg_k1 = RiskCtrlCfg { alpha: 0.8, alpha_risk: 0.05, eta: 0.05, lambda_init: 0.9, win_cap: 4, n_bad: 50 };
+    var st_k1 = match riskctrl_new(cfg_k1) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    check riskctrl_observe_cal(st_k1, 0.1, 0.0) == Ok(0.1);
+    check riskctrl_observe_cal(st_k1, 0.3, 0.0) == Ok(0.1);
+    check riskctrl_observe_cal(st_k1, 0.4, 0.0) == Ok(0.1);
+    check riskctrl_observe_cal(st_k1, 0.5, 0.0) == Ok(0.1);
+    check riskctrl_observe_cal(st_k1, 0.9, 0.0) == Ok(0.3);
+    check riskctrl_margin_req(9223372036854775807) == Ok(0.08);
+    check mf_safe_to_int(9223372036854775808.0, 0, 9223372036854775807) is Err(OutOfRange);
+}

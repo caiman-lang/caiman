@@ -1,0 +1,494 @@
+// std/dns/msg.cm: Pure-Caiman RFC 1035 wire codec, RFC 5952 IPv6 formatter, resolv.conf parser,
+// RFC 8305 happy-eyeballs interleaver, and deterministic SRV sorter (--engine both).
+import std.data;
+import dns_types;
+
+fn _dns_push_hex_u16(out: var Bytes, val: Int) {
+    if val == 0 {
+        bytes_push_be(out, 1, 48);
+        return {};
+    }
+    var started = false;
+    var shift = 12;
+    while shift >= 0 {
+        let nib = (val >> shift) & 15;
+        if nib != 0 || started {
+            started = true;
+            bytes_push_be(out, 1, if nib < 10 { 48 + nib } else { 87 + nib });
+        }
+        shift = shift - 4;
+    }
+}
+
+fn _dns_push_dec(out: var Bytes, val: Int) {
+    let s = bytes_from_str(int_str(val));
+    bytes_push_copy(out, s, 0, bytes_len(s));
+}
+
+fn _dns_find_v6_zero_run(words: borrow Vec[Int]): Vec[Int] {
+    var best_start = -1;
+    var best_len = 0;
+    var cur_start = -1;
+    var cur_len = 0;
+    var i = 0;
+    while i < 8 {
+        if words[i] == 0 {
+            if cur_start < 0 { cur_start = i; }
+            cur_len = cur_len + 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_start = -1;
+            cur_len = 0;
+        }
+        i = i + 1;
+    }
+    var res: Vec[Int] = [];
+    if best_len < 2 {
+        vec_push(res, -1);
+        vec_push(res, 0);
+    } else {
+        vec_push(res, best_start);
+        vec_push(res, best_len);
+    }
+    res
+}
+
+/// Formats 16 bytes at `off` in `pkt` as canonical RFC 5952 lowercase IPv6 text.
+pub fn dns_format_ipv6(pkt: borrow Bytes, off: Int): Result[DnsError, Str] {
+    if off < 0 || off + 16 > bytes_len(pkt) {
+        return Err(DnsError::Malformed);
+    }
+    var words: Vec[Int] = [];
+    var i = 0;
+    while i < 8 {
+        vec_push(words, bytes_get_be(pkt, off + i * 2, 2));
+        i = i + 1;
+    }
+    let run = _dns_find_v6_zero_run(words);
+    let r_start = run[0];
+    let r_len = run[1];
+    var out = bytes_with_cap(40);
+    var idx = 0;
+    while idx < 8 {
+        if idx == r_start {
+            bytes_push_be(out, 2, 14906); // "::"
+            idx = idx + r_len;
+        } else {
+            if idx > 0 && idx != r_start + r_len {
+                bytes_push_be(out, 1, 58); // ":"
+            }
+            _dns_push_hex_u16(out, words[idx]);
+            idx = idx + 1;
+        }
+    }
+    match str_from_bytes(out) { Ok(s) => Ok(s), Err(_) => Err(DnsError::Malformed) }
+}
+
+fn _dns_format_ipv4(pkt: borrow Bytes, off: Int): Result[DnsError, Str] {
+    if off < 0 || off + 4 > bytes_len(pkt) {
+        return Err(DnsError::Malformed);
+    }
+    var out = bytes_with_cap(16);
+    var i = 0;
+    while i < 4 {
+        if i > 0 { bytes_push_be(out, 1, 46); }
+        _dns_push_dec(out, widen(bytes_get(pkt, off + i)));
+        i = i + 1;
+    }
+    match str_from_bytes(out) { Ok(s) => Ok(s), Err(_) => Err(DnsError::Malformed) }
+}
+
+fn _dns_encode_name(out: var Bytes, name: borrow Str): Result[DnsError, Int] {
+    let raw = bytes_from_str(name);
+    let n = bytes_len(raw);
+    if n == 0 { return Err(DnsError::Malformed); }
+    if n == 1 && widen(bytes_get(raw, 0)) == 46 {
+        bytes_push_be(out, 1, 0);
+        return Ok(1);
+    }
+    let eff = if widen(bytes_get(raw, n - 1)) == 46 { n - 1 } else { n };
+    if eff == 0 { return Err(DnsError::Malformed); }
+    var wire_len = 0;
+    var i = 0;
+    while i < eff {
+        var j = i;
+        while j < eff && widen(bytes_get(raw, j)) != 46 {
+            if widen(bytes_get(raw, j)) == 0 { return Err(DnsError::Malformed); }
+            j = j + 1;
+        }
+        let llen = j - i;
+        if llen == 0 { return Err(DnsError::Malformed); }
+        if llen > DNS_MAX_LABEL { return Err(DnsError::LabelTooLong); }
+        wire_len = wire_len + 1 + llen;
+        if wire_len + 1 > DNS_MAX_NAME { return Err(DnsError::NameTooLong); }
+        bytes_push_be(out, 1, llen);
+        bytes_push_copy(out, raw, i, llen);
+        i = if j < eff { j + 1 } else { eff };
+        if j == eff - 1 && widen(bytes_get(raw, j)) == 46 { return Err(DnsError::Malformed); }
+    }
+    bytes_push_be(out, 1, 0);
+    Ok(wire_len + 1)
+}
+
+/// Encodes a single-question RFC 1035 DNS query (RD=1, QCLASS=IN).
+pub fn dns_encode_query(id: Int, name: borrow Str, qtype: Int): Result[DnsError, Bytes] {
+    if id < 0 || id > 65535 || qtype < 1 || qtype > 65535 {
+        return Err(DnsError::Malformed);
+    }
+    var pkt = bytes_with_cap(64);
+    bytes_push_be(pkt, 2, id);
+    bytes_push_be(pkt, 2, 256); // RD = 1
+    bytes_push_be(pkt, 2, 1);   // QDCOUNT = 1
+    bytes_push_be(pkt, 2, 0);   // ANCOUNT = 0
+    bytes_push_be(pkt, 2, 0);   // NSCOUNT = 0
+    bytes_push_be(pkt, 2, 0);   // ARCOUNT = 0
+    discard _dns_encode_name(pkt, name)?;
+    bytes_push_be(pkt, 2, qtype);
+    bytes_push_be(pkt, 2, DNS_CLASS_IN);
+    Ok(pkt)
+}
+
+fn _dns_label_valid(pkt: borrow Bytes, off: Int, llen: Int): Bool {
+    var i = 0;
+    while i < llen {
+        let c = widen(bytes_get(pkt, off + i));
+        if c <= 32 || c == 127 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _dns_read_name(pkt: borrow Bytes, start: Int, out: var Bytes): Result[DnsError, Int] {
+    bytes_clear(out);
+    let total = bytes_len(pkt);
+    if start < 0 || start >= total { return Err(DnsError::Truncated); }
+    var pos = start;
+    var end_pos = -1;
+    var jumps = 0;
+    var wire_bytes = 0;
+    var done = false;
+    while !done {
+        if pos < 0 || pos >= total { return Err(DnsError::Truncated); }
+        let b = widen(bytes_get(pkt, pos));
+        let top = b & 192;
+        if b == 0 {
+            wire_bytes = wire_bytes + 1;
+            if wire_bytes > DNS_MAX_NAME { return Err(DnsError::NameTooLong); }
+            if end_pos < 0 { end_pos = pos + 1; }
+            done = true;
+        } else if top == 192 {
+            if pos + 1 >= total { return Err(DnsError::Truncated); }
+            let ptr = ((b & 63) << 8) | widen(bytes_get(pkt, pos + 1));
+            if ptr >= total || ptr == pos { return Err(DnsError::CompressionLoop); }
+            jumps = jumps + 1;
+            if jumps > DNS_MAX_JUMPS { return Err(DnsError::CompressionLoop); }
+            if end_pos < 0 { end_pos = pos + 2; }
+            pos = ptr;
+        } else if top != 0 {
+            return Err(DnsError::Malformed);
+        } else {
+            if b > DNS_MAX_LABEL { return Err(DnsError::LabelTooLong); }
+            if pos + 1 + b > total { return Err(DnsError::Truncated); }
+            wire_bytes = wire_bytes + 1 + b;
+            if wire_bytes + 1 > DNS_MAX_NAME { return Err(DnsError::NameTooLong); }
+            if !_dns_label_valid(pkt, pos + 1, b) { return Err(DnsError::Malformed); }
+            if bytes_len(out) > 0 { bytes_push_be(out, 1, 46); }
+            bytes_push_copy(out, pkt, pos + 1, b);
+            pos = pos + 1 + b;
+        }
+    }
+    Ok(end_pos)
+}
+
+fn _dns_decode_rdata(
+    pkt: borrow Bytes,
+    rtype: Int,
+    ttl_s: Int,
+    rdata_off: Int,
+    rdlen: Int,
+    meta: var Vec[DnsAnswerMeta]
+): Result[DnsError, Option[Str]] {
+    var nb = bytes_with_cap(64);
+    if rtype == DNS_TYPE_A {
+        if rdlen != 4 { return Err(DnsError::Malformed); }
+        let ip4 = _dns_format_ipv4(pkt, rdata_off)?;
+        vec_push(meta, DnsAnswerMeta { rtype: rtype, ttl_s: ttl_s, priority: 0, weight: 0, port: 0 });
+        return Ok(Some(ip4));
+    }
+    if rtype == DNS_TYPE_AAAA {
+        if rdlen != 16 { return Err(DnsError::Malformed); }
+        let ip6 = dns_format_ipv6(pkt, rdata_off)?;
+        vec_push(meta, DnsAnswerMeta { rtype: rtype, ttl_s: ttl_s, priority: 0, weight: 0, port: 0 });
+        return Ok(Some(ip6));
+    }
+    if rtype == DNS_TYPE_CNAME {
+        let next = _dns_read_name(pkt, rdata_off, nb)?;
+        if next - rdata_off != rdlen { return Err(DnsError::Malformed); }
+        let cname = match str_from_bytes(nb) { Ok(s) => s, Err(_) => { return Err(DnsError::Malformed); } };
+        vec_push(meta, DnsAnswerMeta { rtype: rtype, ttl_s: ttl_s, priority: 0, weight: 0, port: 0 });
+        return Ok(Some(cname));
+    }
+    if rtype == DNS_TYPE_SRV {
+        if rdlen < 7 { return Err(DnsError::Malformed); }
+        let prio = bytes_get_be(pkt, rdata_off, 2);
+        let weight = bytes_get_be(pkt, rdata_off + 2, 2);
+        let port = bytes_get_be(pkt, rdata_off + 4, 2);
+        let next = _dns_read_name(pkt, rdata_off + 6, nb)?;
+        if next - rdata_off != rdlen { return Err(DnsError::Malformed); }
+        let tgt = match str_from_bytes(nb) { Ok(s) => s, Err(_) => { return Err(DnsError::Malformed); } };
+        vec_push(meta, DnsAnswerMeta { rtype: rtype, ttl_s: ttl_s, priority: prio, weight: weight, port: port });
+        return Ok(Some(tgt));
+    }
+    Ok(None)
+}
+
+fn _dns_skip_questions(pkt: borrow Bytes, start: Int, qdcount: Int): Result[DnsError, Int] {
+    var pos = start;
+    var nb = bytes_with_cap(64);
+    var i = 0;
+    while i < qdcount {
+        pos = _dns_read_name(pkt, pos, nb)?;
+        if pos + 4 > bytes_len(pkt) { return Err(DnsError::Truncated); }
+        pos = pos + 4;
+        i = i + 1;
+    }
+    Ok(pos)
+}
+
+/// Decodes an RFC 1035 DNS message, validating header, question, and answer records (`A`, `AAAA`, `CNAME`, `SRV`).
+pub fn dns_decode_message(pkt: borrow Bytes): Result[DnsError, DnsDecoded] {
+    let total = bytes_len(pkt);
+    if total < 12 { return Err(DnsError::Truncated); }
+    let id = bytes_get_be(pkt, 0, 2);
+    let flags = bytes_get_be(pkt, 2, 2);
+    let tc = ((flags >> 9) & 1) != 0;
+    let rcode = flags & 15;
+    let qdcount = bytes_get_be(pkt, 4, 2);
+    let ancount = bytes_get_be(pkt, 6, 2);
+    var pos = _dns_skip_questions(pkt, 12, qdcount)?;
+    var meta: Vec[DnsAnswerMeta] = [];
+    var values: Vec[Str] = [];
+    var nb = bytes_with_cap(64);
+    var i = 0;
+    while i < ancount {
+        pos = _dns_read_name(pkt, pos, nb)?;
+        if pos + 10 > total { return Err(DnsError::Truncated); }
+        let rtype = bytes_get_be(pkt, pos, 2);
+        let ttl_s = bytes_get_be(pkt, pos + 4, 4);
+        let rdlen = bytes_get_be(pkt, pos + 8, 2);
+        let rdata_off = pos + 10;
+        if rdata_off + rdlen > total { return Err(DnsError::Truncated); }
+        match _dns_decode_rdata(pkt, rtype, ttl_s, rdata_off, rdlen, meta)? {
+            Some(val) => { vec_push(values, val); },
+            None => {},
+        }
+        pos = rdata_off + rdlen;
+        i = i + 1;
+    }
+    Ok(DnsDecoded { id: id, flags: flags, tc: tc, rcode: rcode, meta: meta, values: values })
+}
+
+fn _dns_ws(c: Int): Bool { c == 32 || c == 9 }
+
+fn _dns_tok_end(b: borrow Bytes, pos: Int, lim: Int): Int {
+    var p = pos;
+    while p < lim && !_dns_ws(widen(bytes_get(b, p))) { p = p + 1; }
+    p
+}
+
+fn _dns_skip_ws(b: borrow Bytes, pos: Int, lim: Int): Int {
+    var p = pos;
+    while p < lim && _dns_ws(widen(bytes_get(b, p))) { p = p + 1; }
+    p
+}
+
+fn _dns_parse_opt_ndots(b: borrow Bytes, lo: Int, hi: Int, cur: Int): Int {
+    if hi - lo <= 6 { return cur; }
+    if !bytes_eq(b, lo, bytes_from_str("ndots:"), 0, 6) { return cur; }
+    match tx_parse_int(b, lo + 6, hi - (lo + 6)) {
+        Some(v) => cv_clamp(v, 0, 15),
+        None => cur,
+    }
+}
+
+fn _dns_parse_resolv_line(
+    b: borrow Bytes,
+    lo: Int,
+    hi: Int,
+    servers: var Vec[Str],
+    search: var Vec[Str],
+    ndots: Int
+): Int {
+    var p = _dns_skip_ws(b, lo, hi);
+    if p >= hi { return ndots; }
+    let ke = _dns_tok_end(b, p, hi);
+    let key = bd_sub(b, p, ke - p);
+    p = _dns_skip_ws(b, ke, hi);
+    if bytes_eq_str(key, "nameserver") && p < hi {
+        let ve = _dns_tok_end(b, p, hi);
+        match str_from_bytes(bd_sub(b, p, ve - p)) { Ok(s) => { vec_push(servers, s); }, Err(_) => {} }
+        return ndots;
+    }
+    if bytes_eq_str(key, "search") || bytes_eq_str(key, "domain") {
+        vec_clear(search);
+        while p < hi {
+            let ve = _dns_tok_end(b, p, hi);
+            match str_from_bytes(bd_sub(b, p, ve - p)) { Ok(s) => { vec_push(search, s); }, Err(_) => {} }
+            p = _dns_skip_ws(b, ve, hi);
+        }
+        return ndots;
+    }
+    if bytes_eq_str(key, "options") {
+        var nd = ndots;
+        while p < hi {
+            let ve = _dns_tok_end(b, p, hi);
+            nd = _dns_parse_opt_ndots(b, p, ve, nd);
+            p = _dns_skip_ws(b, ve, hi);
+        }
+        return nd;
+    }
+    ndots
+}
+
+/// Parses POSIX `/etc/resolv.conf` bytes into nameservers, search domains, and `ndots` option.
+pub fn dns_parse_resolv_conf(text: borrow Bytes): DnsResolvCfg {
+    var servers: Vec[Str] = [];
+    var search: Vec[Str] = [];
+    var ndots = 1;
+    let n = bytes_len(text);
+    var pos = 0;
+    while pos < n {
+        var end = pos;
+        while end < n && widen(bytes_get(text, end)) != 10 { end = end + 1; }
+        var lim = end;
+        if lim > pos && widen(bytes_get(text, lim - 1)) == 13 { lim = lim - 1; }
+        var k = pos;
+        while k < lim {
+            let c = widen(bytes_get(text, k));
+            if c == 35 || c == 59 { lim = k; break; }
+            k = k + 1;
+        }
+        ndots = _dns_parse_resolv_line(text, pos, lim, servers, search, ndots);
+        pos = if end < n { end + 1 } else { n };
+    }
+    DnsResolvCfg { servers: servers, search: search, ndots: ndots }
+}
+
+/// Interleaves IPv6 and IPv4 address lists per RFC 8305 Happy Eyeballs (`v6[0], v4[0], ...`).
+pub fn dns_happy_eyeballs_lists(v6: borrow Vec[Str], v4: borrow Vec[Str]): Vec[Str] {
+    var out: Vec[Str] = [];
+    let n6 = vec_len(v6);
+    let n4 = vec_len(v4);
+    var i = 0;
+    while i < n6 || i < n4 {
+        if i < n6 { vec_push(out, v6[i]); }
+        if i < n4 { vec_push(out, v4[i]); }
+        i = i + 1;
+    }
+    out
+}
+
+/// Interleaves `AAAA` and `A` records from a decoded DNS message per RFC 8305 Happy Eyeballs.
+pub fn dns_happy_eyeballs(decoded: borrow DnsDecoded): Vec[Str] {
+    var v6: Vec[Str] = [];
+    var v4: Vec[Str] = [];
+    let n = vec_len(decoded.meta);
+    var i = 0;
+    while i < n {
+        let rt = decoded.meta[i].rtype;
+        if rt == DNS_TYPE_AAAA { vec_push(v6, decoded.values[i]); }
+        else if rt == DNS_TYPE_A { vec_push(v4, decoded.values[i]); }
+        i = i + 1;
+    }
+    dns_happy_eyeballs_lists(v6, v4)
+}
+
+/// Extracts all `SRV` records from `decoded` into a `DnsSrvList`.
+pub fn dns_extract_srv(decoded: borrow DnsDecoded): DnsSrvList {
+    var out = dns_srv_list_new();
+    let n = vec_len(decoded.meta);
+    var i = 0;
+    while i < n {
+        let m = decoded.meta[i];
+        if m.rtype == DNS_TYPE_SRV {
+            dns_srv_list_push(out, SrvRecord { priority: m.priority, weight: m.weight, port: m.port, target: decoded.values[i] });
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn _dns_str_cmp(a: borrow Str, b: borrow Str): Int {
+    let ba = bytes_from_str(a);
+    let bb = bytes_from_str(b);
+    let na = bytes_len(ba);
+    let nb = bytes_len(bb);
+    let lim = if na < nb { na } else { nb };
+    var i = 0;
+    while i < lim {
+        let ca = widen(bytes_get(ba, i));
+        let cb = widen(bytes_get(bb, i));
+        if ca < cb { return -1; }
+        if ca > cb { return 1; }
+        i = i + 1;
+    }
+    if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+fn _dns_srv_before(ma: SrvMeta, ta: borrow Str, mb: SrvMeta, tb: borrow Str): Bool {
+    if ma.priority != mb.priority { return ma.priority < mb.priority; }
+    if ma.weight != mb.weight { return ma.weight > mb.weight; }
+    let tc = _dns_str_cmp(ta, tb);
+    if tc != 0 { return tc < 0; }
+    ma.port < mb.port
+}
+
+/// Returns a deterministic sorted copy of `records` ordered by `priority ASC, weight DESC, target ASC`.
+pub fn dns_sort_srv(records: borrow DnsSrvList): DnsSrvList {
+    let n = vec_len(records.meta);
+    var meta: Vec[SrvMeta] = [];
+    var targets: Vec[Str] = [];
+    var i = 0;
+    while i < n {
+        vec_push(meta, records.meta[i]);
+        vec_push(targets, records.targets[i]);
+        i = i + 1;
+    }
+    var j = 1;
+    while j < n {
+        var k = j;
+        while k > 0 && _dns_srv_before(meta[k], targets[k], meta[k - 1], targets[k - 1]) {
+            let tm = meta[k - 1];
+            let tt = targets[k - 1];
+            meta[k - 1] = meta[k];
+            targets[k - 1] = targets[k];
+            meta[k] = tm;
+            targets[k] = tt;
+            k = k - 1;
+        }
+        j = j + 1;
+    }
+    DnsSrvList { meta: meta, targets: targets }
+}
+
+test "dns_msg basic query encode ipv6 format and resolv conf" {
+    match dns_encode_query(4660, "api.example.com", DNS_TYPE_A) {
+        Ok(q) => {
+            check bytes_len(q) == 33;
+            check bytes_get_be(q, 0, 2) == 4660;
+        },
+        Err(_) => { check false; },
+    }
+    check dns_encode_query(1, "", DNS_TYPE_A) is Err(Malformed);
+    var v6 = bytes_new(16);
+    bytes_put_be(v6, 15, 1, 1);
+    check dns_format_ipv6(v6, 0) == Ok("::1");
+    let rc = dns_parse_resolv_conf(bytes_from_str("# c\nnameserver 127.0.0.1\nsearch corp.local\noptions ndots:3\n"));
+    check vec_len(rc.servers) == 1 && rc.servers[0] == "127.0.0.1";
+    check vec_len(rc.search) == 1 && rc.search[0] == "corp.local";
+    check rc.ndots == 3;
+}
+

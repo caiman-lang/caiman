@@ -1,0 +1,667 @@
+// Lane 307: errors, limits and no stop of std/jsonstream.cm (C2): nesting 64 and 65, the token limit, input that ends
+// inside a value at every cut of 10 documents, the sticky error, bad arguments (code 9) and a long document read through
+// a window of 64 bytes. Each expected answer is written in the test from the rules of the header of std/jsonstream.cm.
+import std.json;
+import std.jsonstream;
+import std.data;
+import std.io;
+
+// ---------- helpers shared by the lane 307 test files (each file carries its own copy) ----------
+
+// Bytes of a text where #hh stands for the byte hh (so the corpus below is plain ASCII).
+fn dec(s: Str): Bytes {
+    let b = bytes_from_str(s);
+    var out = bytes_with_cap(bytes_len(b) + 1);
+    var i = 0;
+    while i < bytes_len(b) {
+        let c = widen(bytes_get(b, i));
+        if c == 35 {
+            bytes_push_be(out, 1, tx_hex_val(widen(bytes_get(b, i + 1))) * 16 + tx_hex_val(widen(bytes_get(b, i + 2))));
+            i = i + 3;
+        } else {
+            bytes_push_be(out, 1, c);
+            i = i + 1;
+        }
+    }
+    out
+}
+
+// ---------- the walker: the event text of a valid document, made with the whole-document reader js_* ----------
+
+fn wk_str(b: borrow Bytes, pos: Int, tag: Str, out: var Bytes) {
+    var t = bytes_with_cap(16);
+    io_w_text(out, tag);
+    if js_str_into(b, pos, t) {
+        io_w_bytes(out, t);
+    } else {
+        io_w_text(out, "?");
+    }
+    io_w_text(out, ";");
+}
+
+fn wk_val(b: borrow Bytes, pos: Int, out: var Bytes): Int {
+    let c = widen(bytes_get(b, pos));
+    if c == 123 {
+        io_w_text(out, "{ ");
+        var p = js_skip_ws(b, pos + 1);
+        if widen(bytes_get(b, p)) == 125 {
+            io_w_text(out, "} ");
+            return p + 1;
+        }
+        while true {
+            wk_str(b, p, "K", out);
+            p = js_skip_ws(b, js_str_end(b, p));
+            p = js_skip_ws(b, p + 1);
+            p = js_skip_ws(b, wk_val(b, p, out));
+            if widen(bytes_get(b, p)) == 125 {
+                io_w_text(out, "} ");
+                return p + 1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 91 {
+        io_w_text(out, "[ ");
+        var p = js_skip_ws(b, pos + 1);
+        if widen(bytes_get(b, p)) == 93 {
+            io_w_text(out, "] ");
+            return p + 1;
+        }
+        while true {
+            p = js_skip_ws(b, wk_val(b, p, out));
+            if widen(bytes_get(b, p)) == 93 {
+                io_w_text(out, "] ");
+                return p + 1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 34 {
+        wk_str(b, pos, "S", out);
+        return js_str_end(b, pos);
+    }
+    if c == 116 {
+        io_w_text(out, "T ");
+        return pos + 4;
+    }
+    if c == 102 {
+        io_w_text(out, "F ");
+        return pos + 5;
+    }
+    if c == 110 {
+        io_w_text(out, "Z ");
+        return pos + 4;
+    }
+    let e = js_num_end(b, pos);
+    io_w_text(out, "N");
+    bytes_push_copy(out, b, pos, e - pos);
+    io_w_text(out, ";");
+    e
+}
+
+// The walker text of a document that js_valid accepts, then END.
+fn wk_doc(b: borrow Bytes, out: var Bytes) {
+    discard wk_val(b, js_skip_ws(b, 0), out);
+    io_w_text(out, "END");
+}
+
+// ---------- the stream side: the same text from jsr_ events, with the input cut as the caller says ----------
+
+fn rd_ev(s: borrow Bytes, ev: Int, out: var Bytes) {
+    if ev == 1 {
+        io_w_text(out, "{ ");
+    } else if ev == 2 {
+        io_w_text(out, "} ");
+    } else if ev == 3 {
+        io_w_text(out, "[ ");
+    } else if ev == 4 {
+        io_w_text(out, "] ");
+    } else if ev == 5 || ev == 6 {
+        var t = bytes_with_cap(16);
+        io_w_text(out, if ev == 5 { "K" } else { "S" });
+        if jsr_str_into(s, t) {
+            io_w_bytes(out, t);
+        } else {
+            io_w_text(out, "?");
+        }
+        io_w_text(out, ";");
+    } else if ev == 7 {
+        io_w_text(out, "N");
+        discard jsr_raw_into(s, out);
+        io_w_text(out, ";");
+    } else if ev == 8 {
+        io_w_text(out, "T ");
+    } else if ev == 9 {
+        io_w_text(out, "F ");
+    } else if ev == 10 {
+        io_w_text(out, "Z ");
+    } else if ev == 12 {
+        io_w_text(out, "V ");
+    }
+}
+
+// Reads d to the end: the first feed is `first` bytes, later feeds `chunk` bytes. The text is the events, then END or
+// "ERR code@offset" (STUCK if jsr_feed took nothing while jsr_next wanted input).
+fn rd(d: borrow Bytes, first: Int, chunk: Int, win: Int, mt: Int, multi: Bool): Bytes {
+    var s = jsr_new(win, mt, multi);
+    var out = bytes_with_cap(256);
+    var pos = 0;
+    var step = first;
+    var guard = 0;
+    var fin = false;
+    while !fin && guard < 200000 {
+        guard = guard + 1;
+        let ev = jsr_next(s);
+        if ev == 0 {
+            if pos < bytes_len(d) {
+                var k = bytes_len(d) - pos;
+                if k > step {
+                    k = step;
+                }
+                let t = jsr_feed(s, d, pos, k);
+                if t == 0 {
+                    io_w_text(out, "STUCK");
+                    fin = true;
+                }
+                pos = pos + t;
+                step = chunk;
+            } else {
+                jsr_end(s);
+            }
+        } else if ev == -1 {
+            io_w_text(out, "ERR ");
+            io_w_int(out, jsr_err(s));
+            io_w_text(out, "@");
+            io_w_int(out, jsr_offset(s));
+            fin = true;
+        } else if ev == 11 {
+            io_w_text(out, "END");
+            fin = true;
+        } else {
+            rd_ev(s, ev, out);
+        }
+    }
+    if !fin {
+        io_w_text(out, "GUARD");
+    }
+    out
+}
+
+// The chunk sizes of the test: 1, 2, 3, 5, 7, 13, 64 and the whole document.
+fn csize(k: Int, n: Int): Int {
+    if k == 0 {
+        1
+    } else if k == 1 {
+        2
+    } else if k == 2 {
+        3
+    } else if k == 3 {
+        5
+    } else if k == 4 {
+        7
+    } else if k == 5 {
+        13
+    } else if k == 6 {
+        64
+    } else if n < 1 {
+        1
+    } else {
+        n
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn ends_with(a: borrow Bytes, w: borrow Bytes): Bool {
+    let la = bytes_len(a);
+    let lw = bytes_len(w);
+    la >= lw && bytes_eq(a, la - lw, w, 0, lw)
+}
+
+fn err_text(code: Int, off: Int): Bytes {
+    var w = io_w_new(16);
+    io_w_text(w, "ERR ");
+    io_w_int(w, code);
+    io_w_text(w, "@");
+    io_w_int(w, off);
+    w
+}
+
+
+// ---------- C2: errors, limits, no stop ----------
+
+// n copies of the byte c.
+fn rep(c: Int, n: Int): Bytes {
+    var b = bytes_with_cap(n + 1);
+    var i = 0;
+    while i < n {
+        bytes_push_be(b, 1, c);
+        i = i + 1;
+    }
+    b
+}
+
+fn cat3(a: borrow Bytes, b: borrow Bytes, c: borrow Bytes): Bytes {
+    var o = bytes_with_cap(bytes_len(a) + bytes_len(b) + bytes_len(c) + 1);
+    bytes_push_copy(o, a, 0, bytes_len(a));
+    bytes_push_copy(o, b, 0, bytes_len(b));
+    bytes_push_copy(o, c, 0, bytes_len(c));
+    o
+}
+
+// A JSON string token of exactly n raw bytes (quotes included), n at least 2.
+fn str_tok(n: Int): Bytes {
+    cat3(bytes_from_str("\""), rep(97, n - 2), bytes_from_str("\""))
+}
+
+fn isr(d: borrow Bytes, first: Int, chunk: Int, win: Int, mt: Int, want: Str): Bool {
+    ends_with(rd(d, first, chunk, win, mt, false), bytes_from_str(want))
+}
+
+fn run_nesting(): Int {
+    var bad = 0;
+    var k = 0;
+    while k < 8 {
+        let n = csize(k, 130);
+        // 64 nested arrays are accepted; 65 give code 6 at offset 64, the offset of the 65th opener
+        let ok = cat3(rep(91, 64), bytes_from_str("1"), rep(93, 64));
+        let deep = cat3(rep(91, 65), bytes_from_str("1"), rep(93, 65));
+        let open_only = rep(91, 65);
+        if !isr(deep, n, n, 4096, 1024, "ERR 6@64") {
+            bad = bad + 1;
+        }
+        if !isr(open_only, n, n, 4096, 1024, "ERR 6@64") {
+            bad = bad + 1;
+        }
+        var want = io_w_new(16);
+        wk_doc(ok, want);
+        if !same(rd(ok, n, n, 4096, 1024, false), want) {
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    // an object nested 64 deep is accepted and 65 deep is code 6 at the 65th opener (5 bytes per level)
+    var obj64 = bytes_with_cap(400);
+    var obj65 = bytes_with_cap(400);
+    var j = 0;
+    while j < 64 {
+        bytes_push_copy(obj64, bytes_from_str("{\"a\":"), 0, 5);
+        bytes_push_copy(obj65, bytes_from_str("{\"a\":"), 0, 5);
+        j = j + 1;
+    }
+    bytes_push_copy(obj64, bytes_from_str("1"), 0, 1);
+    bytes_push_copy(obj65, bytes_from_str("{\"a\":1"), 0, 6);
+    j = 0;
+    while j < 64 {
+        bytes_push_copy(obj64, bytes_from_str("}"), 0, 1);
+        bytes_push_copy(obj65, bytes_from_str("}"), 0, 1);
+        j = j + 1;
+    }
+    bytes_push_copy(obj65, bytes_from_str("}"), 0, 1);
+    if !js_valid(obj64) {
+        bad = bad + 1;
+    }
+    if js_valid(obj65) {
+        bad = bad + 1;
+    }
+    var w64 = io_w_new(16);
+    wk_doc(obj64, w64);
+    if !same(rd(obj64, 7, 7, 64, 32, false), w64) {
+        bad = bad + 1;
+    }
+    if !isr(obj65, 3, 3, 64, 32, "ERR 6@320") {
+        bad = bad + 1;
+    }
+    print("nesting 64 / 65 checks, mismatches", bad);
+    bad
+}
+
+fn run_token_limit(): Int {
+    var bad = 0;
+    var k = 0;
+    while k < 8 {
+        let c = csize(k, 40);
+        // a string token of max_token raw bytes (32) is accepted, 33 is code 7 at the first byte past the limit
+        var want = io_w_new(40);
+        wk_doc(str_tok(32), want);
+        if !same(rd(str_tok(32), c, c, 64, 32, false), want) {
+            bad = bad + 1;
+        }
+        if !isr(str_tok(33), c, c, 64, 32, "ERR 7@32") {
+            bad = bad + 1;
+        }
+        // inside an array the offset is absolute: [ is byte 0, the string starts at 1
+        if !same(rd(cat3(bytes_from_str("["), str_tok(33), bytes_from_str("]")), c, c, 64, 32, false), bytes_from_str("[ ERR 7@33")) {
+            bad = bad + 1;
+        }
+        // a number of 32 digits is accepted, 33 digits is code 7 at offset 32
+        var wn = io_w_new(40);
+        wk_doc(rep(49, 32), wn);
+        if !same(rd(rep(49, 32), c, c, 64, 32, false), wn) {
+            bad = bad + 1;
+        }
+        if !isr(rep(49, 33), c, c, 64, 32, "ERR 7@32") {
+            bad = bad + 1;
+        }
+        // max_token equal to the window: a number needs one byte of look-ahead, so 63 digits are accepted and 64 are code 7
+        var wm = io_w_new(70);
+        wk_doc(rep(49, 63), wm);
+        if !same(rd(rep(49, 63), c, c, 64, 64, false), wm) {
+            bad = bad + 1;
+        }
+        if !isr(rep(49, 64), c, c, 64, 64, "ERR 7@63") {
+            bad = bad + 1;
+        }
+        // a string of 64 raw bytes fits a window of 64 with max_token 64
+        var ws = io_w_new(70);
+        wk_doc(str_tok(64), ws);
+        if !same(rd(str_tok(64), c, c, 64, 64, false), ws) {
+            bad = bad + 1;
+        }
+        // max_token equal to the window: a string of one byte more, an unterminated one, and one that starts after other
+        // bytes are code 7 at the first byte past the limit (they once waited for ever for a byte the window cannot hold)
+        if !isr(str_tok(65), c, c, 64, 64, "ERR 7@64") {
+            bad = bad + 1;
+        }
+        if !isr(cat3(bytes_from_str("\""), rep(97, 69), bytes_from_str("")), c, c, 64, 64, "ERR 7@64") {
+            bad = bad + 1;
+        }
+        if !isr(cat3(bytes_from_str("[1,   "), str_tok(70), bytes_from_str("]")), c, c, 64, 64, "ERR 7@70") {
+            bad = bad + 1;
+        }
+        if !isr(str_tok(129), c, c, 128, 128, "ERR 7@128") {
+            bad = bad + 1;
+        }
+        if !isr(cat3(bytes_from_str("{\"k\":"), str_tok(66), bytes_from_str("}")), c, c, 64, 64, "ERR 7@69") {
+            bad = bad + 1;
+        }
+        // the same at the end of the input: exactly max_token unterminated bytes is code 7, with or without jsr_end
+        if !isr(cat3(bytes_from_str("\""), rep(97, 31), bytes_from_str("")), c, c, 64, 32, "ERR 7@32") {
+            bad = bad + 1;
+        }
+        // a UTF-8 sequence that crosses the limit is code 7, not an accepted token
+        if !isr(cat3(bytes_from_str("\""), rep(97, 30), dec("#c3#a9\"")), c, c, 64, 32, "ERR 7@32") {
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    print("token limit checks, mismatches", bad);
+    bad
+}
+
+// For each proper prefix of d: fed alone, NEED_MORE comes first (no error); after jsr_end the error is code 2 at the
+// length of the prefix.
+fn cut_ok(d: borrow Bytes): Int {
+    var bad = 0;
+    var k = 0;
+    while k < bytes_len(d) {
+        var s = jsr_new(256, 128, false);
+        discard jsr_feed(s, d, 0, k);
+        var ev = jsr_next(s);
+        var guard = 0;
+        while ev > 0 && guard < 1000 {
+            ev = jsr_next(s);
+            guard = guard + 1;
+        }
+        if ev != 0 || jsr_err(s) != 0 {
+            bad = bad + 1;
+        }
+        jsr_end(s);
+        ev = jsr_next(s);
+        guard = 0;
+        while ev > 0 && guard < 1000 {
+            ev = jsr_next(s);
+            guard = guard + 1;
+        }
+        if ev != -1 || jsr_err(s) != 2 || jsr_offset(s) != k {
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    bad
+}
+
+fn run_cuts(): Int {
+    var bad = 0;
+    var cuts = 0;
+    var i = 0;
+    while i < 10 {
+        var d = bytes_from_str("[1]");
+        if i == 1 {
+            d = bytes_from_str("{\"a\":[true,false,null],\"b\":\"x\"}");
+        } else if i == 2 {
+            d = bytes_from_str("\"a\\u00e9b\\n\"");
+        } else if i == 3 {
+            d = dec("\"#c3#a9#e2#82#ac#f0#9f#98#80\"");
+        } else if i == 4 {
+            d = bytes_from_str("[-12.5e+3,0,1E2,[],{}]");
+        } else if i == 5 {
+            d = bytes_from_str(" [ 1 , 2 ]");
+        } else if i == 6 {
+            d = bytes_from_str("{\"k\":{\"k\":{\"k\":[1,2,3]}}}");
+        } else if i == 7 {
+            d = bytes_from_str("[\"\\ud83d\\ude00\",\"x\"]");
+        } else if i == 8 {
+            d = bytes_from_str("{ \"a\" : 1 , \"b\" : 2 }");
+        } else if i == 9 {
+            d = bytes_from_str("[[[[[[1]]]]]]");
+        }
+        cuts = cuts + bytes_len(d);
+        bad = bad + cut_ok(d);
+        i = i + 1;
+    }
+    print("cut checks (every proper prefix of 10 documents)", cuts, "mismatches", bad);
+    bad
+}
+
+// After an error: jsr_next answers -1 on the next 100 calls and jsr_feed answers 0.
+fn run_sticky(): Int {
+    var bad = 0;
+    var i = 0;
+    while i < 6 {
+        var d = bytes_from_str("[1,]");
+        var code = 1;
+        if i == 1 {
+            d = bytes_from_str("01");
+            code = 3;
+        } else if i == 2 {
+            d = bytes_from_str("\"a\\q\"");
+            code = 4;
+        } else if i == 3 {
+            d = dec("\"#ff\"");
+            code = 5;
+        } else if i == 4 {
+            d = cat3(rep(91, 65), bytes_from_str(""), bytes_from_str(""));
+            code = 6;
+        } else if i == 5 {
+            d = bytes_from_str("1 2");
+            code = 8;
+        }
+        var s = jsr_new(256, 128, false);
+        discard jsr_feed(s, d, 0, bytes_len(d));
+        var ev = jsr_next(s);
+        var guard = 0;
+        while ev > 0 && guard < 1000 {
+            ev = jsr_next(s);
+            guard = guard + 1;
+        }
+        if ev != -1 || jsr_err(s) != code {
+            bad = bad + 1;
+        }
+        let off = jsr_offset(s);
+        var n = 0;
+        while n < 100 {
+            if jsr_next(s) != -1 {
+                bad = bad + 1;
+            }
+            if jsr_feed(s, d, 0, 1) != 0 {
+                bad = bad + 1;
+            }
+            n = n + 1;
+        }
+        jsr_end(s);
+        if jsr_next(s) != -1 || jsr_err(s) != code || jsr_offset(s) != off {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    // feed after jsr_end answers 0 and takes nothing
+    var s2 = jsr_new(64, 32, false);
+    jsr_end(s2);
+    if jsr_feed(s2, bytes_from_str("[]"), 0, 2) != 0 {
+        bad = bad + 1;
+    }
+    if jsr_next(s2) != -1 || jsr_err(s2) != 2 {
+        bad = bad + 1;
+    }
+    print("sticky error checks, mismatches", bad);
+    bad
+}
+
+fn run_args(): Int {
+    var bad = 0;
+    let probe = bytes_from_str("[1]");
+    var a = jsr_new(0, 10, false);
+    if jsr_err(a) != 9 || jsr_next(a) != -1 || jsr_feed(a, probe, 0, 3) != 0 {
+        bad = bad + 1;
+    }
+    var b = jsr_new(63, 10, false);
+    if jsr_err(b) != 9 || jsr_next(b) != -1 {
+        bad = bad + 1;
+    }
+    var c = jsr_new(64, 65, true);
+    if jsr_err(c) != 9 || jsr_next(c) != -1 {
+        bad = bad + 1;
+    }
+    var d = jsr_new(64, 0, true);
+    if jsr_err(d) != 9 || jsr_next(d) != -1 {
+        bad = bad + 1;
+    }
+    var e = jsr_new(1048577, 10, false);
+    if jsr_err(e) != 9 || jsr_next(e) != -1 {
+        bad = bad + 1;
+    }
+    var f = jsr_new(-5, -5, false);
+    if jsr_err(f) != 9 || jsr_next(f) != -1 {
+        bad = bad + 1;
+    }
+    var ok = jsr_new(64, 64, false);
+    if jsr_err(ok) != 0 {
+        bad = bad + 1;
+    }
+    var g = jsr_new(64, 32, false);
+    if jsr_feed(g, probe, -1, 1) != 0 || jsr_err(g) != 9 || jsr_next(g) != -1 {
+        bad = bad + 1;
+    }
+    var h = jsr_new(64, 32, false);
+    if jsr_feed(h, probe, 0, -1) != 0 || jsr_err(h) != 9 || jsr_next(h) != -1 {
+        bad = bad + 1;
+    }
+    var i = jsr_new(64, 32, false);
+    if jsr_feed(i, probe, 0, 4) != 0 || jsr_err(i) != 9 || jsr_next(i) != -1 {
+        bad = bad + 1;
+    }
+    var j = jsr_new(64, 32, false);
+    if jsr_feed(j, probe, 2, 2) != 0 || jsr_err(j) != 9 {
+        bad = bad + 1;
+    }
+    var k = jsr_new(64, 32, false);
+    if jsr_feed(k, probe, 4, 0) != 0 || jsr_err(k) != 9 {
+        bad = bad + 1;
+    }
+    // n = 0 inside the chunk is not an error
+    var m = jsr_new(64, 32, false);
+    if jsr_feed(m, probe, 3, 0) != 0 || jsr_err(m) != 0 {
+        bad = bad + 1;
+    }
+    print("bad argument checks, mismatches", bad);
+    bad
+}
+
+// A long array of numbers and strings (about 20 KB) read through a window of 64 bytes and a token limit of 32.
+fn run_long(): Int {
+    var d = bytes_with_cap(24000);
+    bytes_push_copy(d, bytes_from_str("["), 0, 1);
+    var i = 0;
+    while i < 1500 {
+        if i > 0 {
+            bytes_push_copy(d, bytes_from_str(","), 0, 1);
+        }
+        var w = io_w_new(24);
+        io_w_int(w, i * 37 - 5000);
+        io_w_text(w, ",\"s");
+        io_w_int(w, i);
+        io_w_text(w, "\"");
+        bytes_push_copy(d, w, 0, bytes_len(w));
+        i = i + 1;
+    }
+    bytes_push_copy(d, bytes_from_str("]"), 0, 1);
+    var want = io_w_new(64);
+    wk_doc(d, want);
+    var bad = 0;
+    if !same(rd(d, 4096, 4096, 64, 32, false), want) {
+        bad = bad + 1;
+    }
+    if !same(rd(d, 5, 5, 64, 32, false), want) {
+        bad = bad + 1;
+    }
+    print("long document bytes", bytes_len(d), "window 64, mismatches", bad);
+    bad
+}
+
+test "nesting: 64 accepted, 65 is code 6 at the 65th opener" {
+    check run_nesting() == 0;
+}
+
+test "token limit: max_token accepted, one more is code 7" {
+    check run_token_limit() == 0;
+}
+
+test "input that ends inside a value: NEED_MORE, then code 2 at the length after jsr_end" {
+    check run_cuts() == 0;
+}
+
+test "after an error: jsr_next answers -1 and jsr_feed answers 0" {
+    check run_sticky() == 0;
+}
+
+test "bad arguments give code 9 and never stop the program" {
+    check run_args() == 0;
+}
+
+test "a long document passes through a window of 64 bytes" {
+    check run_long() == 0;
+}
+
+test "invalid or uninitialized reader buffers return error 9 / safe defaults instead of aborting (B-2318)" {
+    var empty = bytes_new(0);
+    var short = bytes_new(40);
+    var nomagic = bytes_new(400);
+    var out = bytes_new(0);
+    check jsr_err(empty) == 9;
+    check jsr_err(short) == 9;
+    check jsr_err(nomagic) == 9;
+    check jsr_next(empty) == -1;
+    check jsr_next(nomagic) == -1;
+    check jsr_feed(empty, bytes_from_str("[1]"), 0, 3) == 0;
+    check jsr_feed(nomagic, bytes_from_str("[1]"), 0, 3) == 0;
+    jsr_end(empty);
+    jsr_end(nomagic);
+    check jsr_kind(empty) == -1;
+    check !jsr_multi(empty);
+    check jsr_depth(empty) == 0;
+    check jsr_offset(empty) == 0;
+    check !jsr_str_into(empty, out);
+    check !jsr_raw_into(empty, out);
+    check jsr_int(empty) == None;
+    check jsr_float(empty) == None;
+    check bytes_len(out) == 0;
+}
+
+pub fn main() {
+    print("mismatch total", run_nesting() + run_token_limit() + run_cuts() + run_sticky() + run_args() + run_long());
+}

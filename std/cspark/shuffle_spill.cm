@@ -1,0 +1,140 @@
+// std/cspark/shuffle_spill.cm: Radix-hash-partitioned out-of-core spill (CMSNAP01) and CSPK batch transport.
+import std.data;
+import std.io;
+import std.streamstore;
+import plan_proto;
+import column_batch;
+
+struct SpillRunId { stage: Int, chunk: Int, epoch: Int, level: Int, part: Int, run_idx: Int }
+unique type PartitionSet { buf: Bytes, offs: Vec[Int], lens: Vec[Int] }
+
+/// Returns canonical spill run file path for a chunk/epoch/level/partition/run.
+pub fn spill_run_path(base_dir: Str, id: SpillRunId): Str {
+    base_dir + "_s" + int_str(id.stage) + "_c" + int_str(id.chunk) + "_e" + int_str(id.epoch) + "_L" + int_str(id.level) + "_P" + int_str(id.part) + "_R" + int_str(id.run_idx) + ".cms"
+}
+
+/// Computes radix partition id (0..2^bits-1) for byte slice key[off..off+len) at level 0..3.
+pub fn spill_partition_key(key: borrow Bytes, off: Int, len: Int, bits: Int, level: Int): Int {
+    let h = bytes_hash64(key, off, len);
+    hash_partition(h, bits, level)
+}
+
+/// Computes radix partition id (0..2^bits-1) for 64-bit integer key at level 0..3.
+pub fn spill_partition_int(k: Int, bits: Int, level: Int): Int {
+    var tmp = bytes_new(8);
+    bytes_put_be(tmp, 0, 8, k);
+    spill_partition_key(tmp, 0, 8, bits, level)
+}
+
+/// Encodes batch as a packed CMCB0001 slab inside a CMSNAP01 frame into w.
+pub fn spill_encode_run(w: var Bytes, batch: borrow Bytes, level: Int, part: Int, run_idx: Int, cfg_digest: Int): Bool {
+    if !cb_valid_magic(batch) || level < 0 || level > 3 || part < 0 || part >= 256 { return false; }
+    var packed = bytes_with_cap(bytes_len(batch) + 64);
+    if !cb_pack(batch, packed) { return false; }
+    let nrec = cb_rows(packed);
+    let chk = widen(crc32c(packed, 0, bytes_len(packed)));
+    ss_snap_encode(w, packed, part + 256 * level, run_idx, 0, chk, cfg_digest, 0, nrec);
+    true
+}
+
+/// Decodes and CRC-verifies a CMSNAP01 spill frame into out_batch.
+pub fn spill_decode_run(b: borrow Bytes, cfg_digest: Int, out_batch: var Bytes): Result[PlanError, SsSnap] {
+    match ss_snap_decode(b, cfg_digest) {
+        None => Err(PlanError::Malformed(0)),
+        Some(snap) => {
+            if bytes_cap(out_batch) < snap.state_len {
+                var grown = bytes_with_cap(snap.state_len);
+                if !ss_snap_load(b, snap, grown) { return Err(PlanError::Malformed(0)); }
+                bytes_clear(out_batch);
+                bytes_push_copy(out_batch, grown, 0, bytes_len(grown));
+            } else if !ss_snap_load(b, snap, out_batch) {
+                return Err(PlanError::Malformed(0));
+            }
+            if !cb_valid_magic(out_batch) { return Err(PlanError::Malformed(snap.state_off)); }
+            let got_chk = widen(crc32c(out_batch, 0, bytes_len(out_batch)));
+            if got_chk != snap.input_chk { return Err(PlanError::Malformed(snap.state_off)); }
+            Ok(snap)
+        },
+    }
+}
+
+/// Atomically writes a spill run file via file_replace.
+pub fn spill_write_run(path: Str, batch: borrow Bytes, level: Int, part: Int, run_idx: Int, cfg_digest: Int): Result[PlanError, Int] with Disk {
+    var frame = bytes_with_cap(bytes_len(batch) + 128);
+    if !spill_encode_run(frame, batch, level, part, run_idx, cfg_digest) { return Err(PlanError::Malformed(0)); }
+    let sz = bytes_len(frame);
+    match file_replace(path, frame, 0, sz) {
+        Ok(_) => Ok(sz),
+        Err(_) => Err(PlanError::Malformed(0)),
+    }
+}
+
+/// Reads and verifies a spill run file from Disk into out_batch.
+pub fn spill_read_run(path: Str, cfg_digest: Int, out_batch: var Bytes): Result[PlanError, SsSnap] with Disk {
+    match io_file_read_path(path, 67108864) {
+        Ok(raw) => spill_decode_run(raw, cfg_digest, out_batch),
+        Err(_) => Err(PlanError::Malformed(0)),
+    }
+}
+
+/// Copies row sr from src into row dr of dst across all columns.
+pub fn spill_copy_row(src: borrow Bytes, sr: Int, dst: var Bytes, dr: Int) {
+    let nc = cb_cols(src);
+    var c = 0;
+    while c < nc {
+        let tag = cb_col_type(src, c);
+        cb_set_null(dst, c, dr, cb_is_null(src, c, sr));
+        if tag == 3 { discard cb_push_utf8(dst, c, dr, src, cb_utf8_off(src, c, sr), cb_utf8_len(src, c, sr)); }
+        else if tag == 2 { cb_set_bool(dst, c, dr, cb_get_bool(src, c, sr)); }
+        else if tag == 4 { cb_set_date32(dst, c, dr, cb_get_date32(src, c, sr)); }
+        else if tag == 7 { cb_set_f64(dst, c, dr, cb_get_f64(src, c, sr)); }
+        else { cb_set_i64(dst, c, dr, cb_get_i64(src, c, sr)); }
+        c = c + 1;
+    }
+}
+
+/// Splits batch into 2^bits radix-partitioned packed CMCB0001 slabs at level 0..3.
+pub fn spill_repartition_batch(batch: borrow Bytes, key_col: Int, bits: Int, level: Int, schema: borrow Schema): PartitionSet {
+    let npart = 1 << bits;
+    let rows = cb_rows(batch);
+    var row_part: Vec[Int] = [];
+    var counts: Vec[Int] = [];
+    var p = 0;
+    while p < npart { vec_push(counts, 0); p = p + 1; }
+    let ktag = cb_col_type(batch, key_col);
+    var r = 0;
+    while r < rows {
+        let pid = if ktag == 3 { spill_partition_key(batch, cb_utf8_off(batch, key_col, r), cb_utf8_len(batch, key_col, r), bits, level) }
+            else if ktag == 4 { spill_partition_int(cb_get_date32(batch, key_col, r), bits, level) }
+            else if ktag == 2 { spill_partition_int(if cb_get_bool(batch, key_col, r) { 1 } else { 0 }, bits, level) }
+            else { spill_partition_int(cb_get_i64(batch, key_col, r), bits, level) };
+        vec_push(row_part, pid);
+        counts[pid] = counts[pid] + 1;
+        r = r + 1;
+    }
+    var buf = bytes_with_cap(bytes_len(batch) + npart * 256);
+    var offs: Vec[Int] = [];
+    var lens: Vec[Int] = [];
+    p = 0;
+    while p < npart {
+        let cnt = counts[p];
+        let start = bytes_len(buf);
+        if cnt > 0 {
+            var pb = cb_new(schema, cnt);
+            var dr = 0;
+            r = 0;
+            while r < rows {
+                if row_part[r] == p { spill_copy_row(batch, r, pb, dr); dr = dr + 1; }
+                r = r + 1;
+            }
+            cb_set_rows(pb, dr);
+            var packed = bytes_with_cap(bytes_len(pb));
+            discard cb_pack(pb, packed);
+            bytes_push_copy(buf, packed, 0, bytes_len(packed));
+        }
+        vec_push(offs, start);
+        vec_push(lens, bytes_len(buf) - start);
+        p = p + 1;
+    }
+    PartitionSet { buf: buf, offs: offs, lens: lens }
+}

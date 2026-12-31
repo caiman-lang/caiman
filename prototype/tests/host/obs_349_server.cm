@@ -1,0 +1,185 @@
+// Lane 349 (B-972, DECISIONS 117.349): the metrics and health endpoint of std/obs.cm over the server toolkit of std/httpnet.cm, C
+// backend only (the interpreter has no sockets). The application owns the accept loop (one acceptor riverflow that takes a permit
+// after each accept), one riverflow per connection (hn_read_request, a `match` on this program's own route enum, hn_respond),
+// the metrics owner (obs_serve) and the drain. Bound to the loopback address; no authentication and no TLS (for a private network,
+// BANKING_FRAMEWORK 2.4). tests/obs_349.rs replaces __PORT__ and the limits and drives the server from tests/obs_349/obs_client.py.
+// Routes: GET or HEAD /metrics (the Prometheus text), GET or HEAD /health ({"status":"ok"}), POST /stop (the test program's drain
+// trigger; a production endpoint has no such route), another method on these paths is 405 with `Allow: GET, HEAD`, another path 404.
+// Metrics kept by the program: app_requests_total (counted when a request is read), app_not_found_total, app_not_allowed_total,
+// app_up (gauge), app_request_ms (histogram of the milliseconds from the read to just before the answer is written).
+import std.http;
+import std.httpnet;
+import std.obs;
+import std.sync;
+import std.data;
+import std.io;
+
+enum Route { Metrics, Health, Stop, NotFound, NotAllowed(Bool) }
+
+fn path_end(t: borrow Bytes): Int {
+    let q = bd_find_byte(t, 0, 63);
+    if q < 0 {
+        bytes_len(t)
+    } else {
+        q
+    }
+}
+
+fn is_get(m: Int): Bool {
+    m == 1 || m == 2
+}
+
+fn route(m: Int, t: borrow Bytes): Route {
+    let path = bd_sub(t, 0, path_end(t));
+    if bytes_eq_str(path, "/metrics") {
+        if is_get(m) { Route::Metrics } else { Route::NotAllowed(true) }
+    } else if bytes_eq_str(path, "/health") {
+        if is_get(m) { Route::Health } else { Route::NotAllowed(true) }
+    } else if bytes_eq_str(path, "/stop") {
+        if m == 3 { Route::Stop } else { Route::NotAllowed(false) }
+    } else {
+        Route::NotFound
+    }
+}
+
+fn header(h: var Bytes, name: Str, value: Str) {
+    discard http_w_header(h, bytes_from_str(name), bytes_from_str(value));
+}
+
+// Metric ids, in registration order: 0 app_requests_total, 1 app_not_found_total, 2 app_not_allowed_total, 3 app_up, 4 app_request_ms.
+fn handle(c: borrow Conn, st: borrow Bytes, lim: var Bytes, upd: Channel[Int], reply: Channel[Bytes], mx: Channel[Int], drain: Channel[Int], ctl: Channel[Int], lost: var Int): Bool with Net, Suspend, Clock {
+    let t0 = monotonic_ms();
+    discard obs_send(upd, obs_msg(0, 1, 1), lost);
+    var h = bytes_with_cap(160);
+    var out = bytes_with_cap(64);
+    var status = 200;
+    var tg = bytes_with_cap(64);
+    http_target_into(st, tg);
+    match route(http_method(st), tg) {
+        Route::Metrics => {
+            header(h, "Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            mx_lock(mx);
+            out = obs_snapshot(upd, reply);
+            mx_unlock(mx);
+        },
+        Route::Health => {
+            header(h, "Content-Type", "application/json");
+            io_w_text(out, "{\"status\":\"ok\"}");
+        },
+        Route::Stop => {
+            io_w_text(out, "bye");
+            discard send(ctl, 1);
+        },
+        Route::NotFound => {
+            status = 404;
+            discard obs_send(upd, obs_msg(1, 1, 1), lost);
+            io_w_text(out, "not found");
+        },
+        Route::NotAllowed(get) => {
+            status = 405;
+            discard obs_send(upd, obs_msg(2, 1, 1), lost);
+            if get {
+                header(h, "Allow", "GET, HEAD");
+            } else {
+                header(h, "Allow", "POST");
+            }
+            io_w_text(out, "method not allowed");
+        },
+    }
+    let ms = monotonic_ms() - t0;
+    discard obs_send(upd, obs_msg(4, 3, ms), lost);
+    match try_recv(drain) {
+        Some(v) => {
+            discard send(drain, v);
+            hn_lim_close(lim);
+        },
+        None => {},
+    }
+    discard hn_respond(c, st, lim, status, h, out);
+    hn_keep_going(st, lim)
+}
+
+fn conn_loop(c: borrow Conn, upd: Channel[Int], reply: Channel[Bytes], mx: Channel[Int], drain: Channel[Int], ctl: Channel[Int]): Int with Net, Suspend, Clock {
+    var st = http_new(0, 16384, 16384, 64, 1048576, 0);
+    var body = bytes_with_cap(256);
+    var lim = hn_lim_new(__KEEP__, __HEAD__, __IDLE__, __BODY__, 10000, __MAXREQ__);
+    var lost = 0;
+    var go = true;
+    while go {
+        let r = hn_read_request(c, st, body, lim);
+        if r == 1 {
+            go = handle(c, st, lim, upd, reply, mx, drain, ctl, lost);
+        } else {
+            if r == -2 {
+                discard hn_respond(c, st, lim, http_err_status(st), bytes_with_cap(1), bytes_with_cap(1));
+            } else if r == -3 {
+                discard hn_respond(c, st, lim, 408, bytes_with_cap(1), bytes_with_cap(1));
+            }
+            go = false;
+        }
+    }
+    obs_flush(upd, lost);
+    hn_lim_served(lim)
+}
+
+fn serve_conn(c: Conn, permits: Channel[Int], upd: Channel[Int], reply: Channel[Bytes], mx: Channel[Int], drain: Channel[Int], served: Channel[Int], ctl: Channel[Int]) with Net, Suspend, Clock {
+    let n = conn_loop(c, upd, reply, mx, drain, ctl);
+    discard c.close();
+    let total = recv(served);
+    discard send(served, total + 1000000 + n);
+    discard send(permits, 1);
+}
+
+// The connection is accepted first and the permit taken second (the order of lane 333's note: a cancelled acceptor then holds no permit).
+fn acceptor(l: Listener, permits: Channel[Int], upd: Channel[Int], reply: Channel[Bytes], mx: Channel[Int], drain: Channel[Int], served: Channel[Int], ctl: Channel[Int]) with Net, Suspend, Spawn, Clock {
+    while true {
+        match tcp_accept(l) {
+            Ok(c) => {
+                discard recv(permits);
+                let h = spawn serve_conn(c, permits.clone(), upd.clone(), reply.clone(), mx.clone(), drain.clone(), served.clone(), ctl.clone());
+                discard h;
+            },
+            Err(_) => {
+                yield();
+            },
+        }
+    }
+    discard l.close();
+}
+
+pub fn main() with Net, Suspend, Spawn, Clock {
+    match tcp_listen_at("127.0.0.1", __PORT__) {
+        Ok(l) => {
+            let permits = hn_permits_new(__CONNS__);
+            let drain = channel(1, Block);
+            let ctl = channel(4, Block);
+            let served = channel(1, Block);
+            discard send(served, 0);
+            var reg = obs_reg_new(8);
+            discard obs_counter(reg, "app_requests_total");
+            discard obs_counter(reg, "app_not_found_total");
+            discard obs_counter(reg, "app_not_allowed_total");
+            let up = obs_gauge(reg, "app_up");
+            discard obs_histogram(reg, "app_request_ms", obs_bounds_ms());
+            obs_set(reg, up, 1);
+            let upd = ch_int_try_new(256);
+            let reply = ch_bytes_new(1);
+            let mx = mx_new();
+            spawn obs_serve(upd.clone(), reply.clone(), reg);
+            let a = spawn acceptor(l, permits.clone(), upd.clone(), reply.clone(), mx.clone(), drain.clone(), served.clone(), ctl.clone());
+            print("READY");
+            discard recv(ctl);
+            discard send(drain, 1);
+            cancel(a);
+            var i = 0;
+            while i < __CONNS__ {
+                discard recv(permits);
+                i = i + 1;
+            }
+            obs_stop(upd);
+            let total = recv(served);
+            print("DRAINED connections", total / 1000000, "requests", total % 1000000);
+        },
+        Err(_) => print("listen failed"),
+    }
+}

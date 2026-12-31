@@ -1,0 +1,259 @@
+// Offline verifier for an audit log directory (lane 311). C only: the interpreter cannot read files written by another
+// process (and SHA-256 has no stand-in). Run: caiman-proto --run-c examples/apps/audit_log/sha/verify.cm DIR [--allow-placeholder]
+//                                                                     [--checkpoint SEQ HASH]
+//                                                                     [--effects FILE] [--allow-empty]
+// Exit status: 0 verified and at least one entry was verified (a torn tail is reported, not an error), 1 the log is
+// damaged, 2 refused or unusable. A log in an existing readable directory in which no entry was verified (empty directory,
+// zero-byte segment, or header-only segment) is refused with `result REFUSED empty_log`; `--allow-empty` accepts it (lane 382,
+// B-1162). A missing path (`missing_dir`), unreadable directory (`unreadable_dir`), or non-directory (`not_a_directory`) is
+// refused with exit 2 even when `--allow-empty` is passed (B-1509).
+// The placeholder hash (algorithm 1, CRC-32C) is refused unless --allow-placeholder is given: it is forgeable. Algorithm 2
+// (SHA-256, lane 383) needs no flag; a log that starts with algorithm 1 segments and goes on with algorithm 2 ones needs the
+// flag and reports `placeholder_segments=K`. HASH of --checkpoint is a decimal Int for an algorithm 1 head and 64 hex
+// characters for an algorithm 2 head; the other shape at the checkpoint's seq is a usage error (exit 2).
+import std.data;
+import std.io;
+import std.audit;
+import audit_sha;
+import audit_files;
+
+fn show_list(label: Str, m: borrow Bytes) {
+    let total = mi_len(m);
+    var i = 0;
+    while i < total && i < 20 {
+        print(label, "seq=" + int_str(mi_key_at(m, i)));
+        i = i + 1;
+    }
+}
+
+fn report(dir: Str, st: borrow Bytes, open: borrow Bytes, fx: borrow Bytes, scan: DirScan, ck_tag_line: Str) {
+    if au_trim(st) {
+        print("log", "dir=" + dir, "segments=" + int_str(au_segments(st)), "files=" + int_str(scan.files), "entries=" + int_str(au_entries(st)),
+            "first_seq=" + int_str(au_first_seq(st)),
+            "last_seq=" + int_str(au_last_seq(st)), "last_hash=" + au_head_text(st), "torn_tail=" + int_str(if au_torn(st) { 1 } else { 0 }),
+            "intents=" + int_str(au_intents(st)), "outcomes=" + int_str(au_outcomes(st)), "in_doubt=" + int_str(au_in_doubt(open)),
+            "placeholder_segments=" + int_str(au_placeholder_segments(st)));
+    } else {
+        print("log", "dir=" + dir, "segments=" + int_str(au_segments(st)), "files=" + int_str(scan.files), "entries=" + int_str(au_entries(st)),
+            "last_seq=" + int_str(au_last_seq(st)), "last_hash=" + au_head_text(st), "torn_tail=" + int_str(if au_torn(st) { 1 } else { 0 }),
+            "intents=" + int_str(au_intents(st)), "outcomes=" + int_str(au_outcomes(st)), "in_doubt=" + int_str(au_in_doubt(open)),
+            "placeholder_segments=" + int_str(au_placeholder_segments(st)));
+    }
+    show_list("in_doubt", open);
+    show_list("effect_without_intent", fx);
+    if ck_tag_line == "" {
+        print("checkpoint", "seq=" + int_str(au_last_seq(st)), "hash=" + au_head_text(st));
+    } else {
+        print("checkpoint", "seq=" + int_str(au_last_seq(st)), "hash=" + au_head_text(st), "tag=" + ck_tag_line);
+    }
+}
+
+// Directory status before scanning (B-1509): 0 readable directory, 1 missing path, 2 unreadable directory, 3 non-directory path.
+fn check_dir_kind(dir: Str): Int with Disk {
+    match dir_list(dir) {
+        Ok(_) => 0,
+        Err(IoError::NotFound) => {
+            match file_open_read(dir) {
+                Ok(f) => {
+                    discard f.close();
+                    3
+                },
+                Err(IoError::Denied) => 3,
+                Err(IoError::NotFound) => 1,
+                Err(_) => 3,
+            }
+        },
+        Err(_) => 2,
+    }
+}
+
+fn refuse_bad_dir(dir: Str, dir_kind: Int, st: borrow Bytes, open: borrow Bytes, fx: borrow Bytes) {
+    let empty_scan = DirScan { files: 0, status: 0 };
+    report(dir, st, open, fx, empty_scan, "");
+    if dir_kind == 1 {
+        print("result REFUSED missing_dir", "(the directory does not exist:", dir + ")");
+    } else if dir_kind == 2 {
+        print("result REFUSED unreadable_dir", "(the directory cannot be read:", dir + ")");
+    } else {
+        print("result REFUSED not_a_directory", "(the path is not a directory:", dir + ")");
+    }
+    exit(2);
+}
+
+pub fn main() with Disk, Foreign[Crypto] {
+    let dir = arg(0);
+    if dir == "" {
+        print("usage: verify DIR [--allow-placeholder] [--allow-empty] [--trim] [--checkpoint SEQ HASH] [--checkpoint-tag TAG] [--hmac-key KEYFILE] [--effects FILE]");
+        exit(2);
+    }
+    var allow = false;
+    var allow_empty = false;
+    var trim = false;
+    var ck_seq = 0;
+    var ck_hash = 0;
+    var ck_hash32 = bytes_new(0);
+    var have_ck = false;
+    var hmac_key_path = "";
+    var ck_tag32 = bytes_new(0);
+    var have_tag = false;
+    var fxpath = "";
+    var i = 1;
+    while arg(i) != "" {
+        let a = arg(i);
+        if a == "--allow-placeholder" {
+            allow = true;
+        } else if a == "--allow-empty" {
+            allow_empty = true;
+        } else if a == "--trim" {
+            trim = true;
+        } else if a == "--checkpoint" {
+            ck_seq = match parse_int(arg(i + 1)) { Ok(v) => v, Err(_) => 0 - 1 };
+            ck_hash32 = au_parse_hash64(arg(i + 2));
+            ck_hash = if bytes_len(ck_hash32) == 32 { 0 } else { match parse_int(arg(i + 2)) { Ok(v) => v, Err(_) => 0 - 1 } };
+            if ck_seq < 1 || ck_hash < 0 {
+                print("--checkpoint needs a seq of 1 or more and a hash (a decimal number, or 64 hex characters), got", arg(i + 1), arg(i + 2));
+                exit(2);
+            }
+            have_ck = true;
+            i = i + 2;
+        } else if a == "--hmac-key" {
+            hmac_key_path = arg(i + 1);
+            if hmac_key_path == "" {
+                print("--hmac-key needs a key file path");
+                exit(2);
+            }
+            i = i + 1;
+        } else if a == "--checkpoint-tag" {
+            ck_tag32 = au_parse_hash64(arg(i + 1));
+            if bytes_len(ck_tag32) != 32 {
+                print("--checkpoint-tag needs 64 hex characters, got", arg(i + 1));
+                exit(2);
+            }
+            have_tag = true;
+            i = i + 1;
+        } else if a == "--effects" {
+            fxpath = arg(i + 1);
+            i = i + 1;
+        } else {
+            print("unknown argument", a);
+            exit(2);
+        }
+        i = i + 1;
+    }
+    if have_tag && hmac_key_path == "" {
+        print("--checkpoint-tag requires --hmac-key KEYFILE");
+        exit(2);
+    }
+    var key = bytes_new(0);
+    if hmac_key_path != "" {
+        var kok = bytes_new(1);
+        key = au_read_hmac_key(hmac_key_path, kok);
+        if bytes_get(kok, 0) == 0 {
+            print("cannot read hmac key (missing, empty, or over 4096 bytes):", hmac_key_path);
+            exit(2);
+        }
+    }
+    var st = au_vs_new(allow);
+    au_vs_set_trim(st, trim);
+    var open = au_open_new();
+    if have_ck {
+        if bytes_len(ck_hash32) == 32 {
+            au_vs_checkpoint_w(st, ck_seq, ck_hash32);
+        } else {
+            au_vs_checkpoint(st, ck_seq, ck_hash);
+        }
+    }
+    var fx = mi_new(if fxpath == "" { 1 } else { 100000 });
+    if fxpath != "" {
+        if load_effects(fxpath, fx) < 0 {
+            if hmac_key_path != "" { au_wipe_key(key); }
+            print("cannot read the effects file (or it holds more than 100000 effects)", fxpath);
+            exit(2);
+        }
+    }
+    let dir_kind = check_dir_kind(dir);
+    if dir_kind != 0 {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        refuse_bad_dir(dir, dir_kind, st, open, fx);
+    }
+    let scan = verify_dir(dir, st, open, fx);
+    var emitted_tag = "";
+    var tag_ok = true;
+    var tag_crypto_ok = true;
+    if hmac_key_path != "" && scan.status == 0 && au_entries(st) > 0 {
+        var tok = bytes_new(1);
+        let mac = au_hmac_checkpoint(key, au_last_seq(st), au_last_hash_w(st), tok);
+        if bytes_get(tok, 0) == 0 {
+            tag_crypto_ok = false;
+        } else {
+            emitted_tag = au_hash_str(AU_ALGO_SHA256, mac);
+        }
+    }
+    report(dir, st, open, fx, scan, emitted_tag);
+    if scan.status < 0 {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        print("result UNUSABLE io_error");
+        exit(2);
+    }
+    if scan.status == AU_E_ALGO_PLACEHOLDER {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        print("result REFUSED", au_err_name(scan.status), "(pass --allow-placeholder to accept a forgeable hash)");
+        exit(2);
+    }
+    if scan.status == AU_E_CHECKPOINT && have_ck && (bytes_len(ck_hash32) == 32) != (au_algo(st) == AU_ALGO_SHA256) {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        print("result REFUSED checkpoint_shape", "(the checkpoint hash has the shape of algorithm", if bytes_len(ck_hash32) == 32 { 2 } else { 1 }, "but the entry at seq", ck_seq, "is of algorithm", au_algo(st), ")");
+        exit(2);
+    }
+    if scan.status != 0 {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        print("result BAD", au_err_name(scan.status), "first_bad_seq=" + int_str(au_first_bad_seq(st)));
+        exit(1);
+    }
+    if mi_len(fx) > 0 {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        print("result BAD", "effect_without_durable_intent", "count=" + int_str(mi_len(fx)));
+        exit(1);
+    }
+    if au_entries(st) == 0 && !allow_empty {
+        if hmac_key_path != "" { au_wipe_key(key); }
+        print("result REFUSED empty_log", "(no entry was verified: the directory is empty or its segments hold no entries; pass --allow-empty to accept an empty log)");
+        exit(2);
+    }
+    if hmac_key_path != "" {
+        if have_ck && !have_tag {
+            au_wipe_key(key);
+            print("result REFUSED unkeyed_checkpoint", "(--checkpoint requires --checkpoint-tag when --hmac-key is enabled)");
+            exit(2);
+        }
+        if have_tag {
+            let t_seq = if have_ck { ck_seq } else { au_last_seq(st) };
+            let t_h32 = if have_ck {
+                if bytes_len(ck_hash32) == 32 { ck_hash32 } else { au_hash32(ck_hash) }
+            } else {
+                au_last_hash_w(st)
+            };
+            var vok = bytes_new(1);
+            tag_ok = au_hmac_verify(key, t_seq, t_h32, ck_tag32, vok);
+            if bytes_get(vok, 0) == 0 {
+                tag_crypto_ok = false;
+            }
+            au_wipe_key(key);
+            if !tag_crypto_ok {
+                print("result UNUSABLE crypto_error");
+                exit(2);
+            }
+            if !tag_ok {
+                print("result BAD checkpoint_tag_mismatch", "first_bad_seq=" + int_str(t_seq));
+                exit(1);
+            }
+        } else {
+            au_wipe_key(key);
+            if !tag_crypto_ok {
+                print("result UNUSABLE crypto_error");
+                exit(2);
+            }
+        }
+    }
+    print("result OK");
+}

@@ -1,0 +1,126 @@
+// Lane 380 (B-1090): the long history of lane 346's table unit (20,000 seeded operations over 300 keys with 64 rows, one
+// state, seed 346) as a program for the C engine alone: prototype/tests/stream_380.rs builds it with --run-c (gcc -O0, ASan and
+// UBSan) and runs it with the argument 20000. The five functions below are copies of the ones in
+// prototype/tests/testing/std/stream_346_table_b.cm (the Rust test compares their text, so the copy cannot drift).
+// With no argument it runs 100 operations (about 0.9 million interpreter steps, 1 s on the debug interpreter) so that the walk over every .cm
+// stays cheap; 1,000 took 11 s there.
+// It prints `mism`, `refused` and `evicted`; the last two are the engine's counters, which run_ops_min has compared with the model's.
+import std.data;
+import std.stream;
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+fn msweep(lts: var Bytes, max_ts: Int, lateness: Int, idle: Int): Int {
+    var dead = vi_new(mi_len(lts) + 1);
+    var i = 0;
+    while i < mi_len(lts) {
+        let k = mi_key_at(lts, i);
+        if mi_get_or(lts, k, 0) + idle < max_ts - lateness { discard vi_push(dead, k); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < vi_len(dead) {
+        discard mi_remove(lts, vi_get(dead, i));
+        i = i + 1;
+    }
+    vi_len(dead)
+}
+
+fn check_all(st: borrow Bytes, lts: borrow Bytes, nkeys: Int): Int {
+    var mism = 0;
+    var k = 0;
+    while k < nkeys {
+        if se_has(st, k) != mi_has(lts, k) { mism = mism + 1; }
+        k = k + 1;
+    }
+    var live = 0;
+    var r = 0;
+    while r < se_row_hwm(st) {
+        let key = se_row_key(st, r);
+        if key >= 0 {
+            live = live + 1;
+            if !mi_has(lts, key) { mism = mism + 1; }
+            if se_row_of(st, key) != r { mism = mism + 1; }
+        }
+        r = r + 1;
+    }
+    if live != mi_len(lts) { mism = mism + 1; }
+    if se_keys(st) != mi_len(lts) { mism = mism + 1; }
+    mism
+}
+
+fn run_ops_min(c: borrow SeCfg, st: var Bytes, ops: Int, nkeys: Int, seed0: Int, min_refused: Int, min_evicted: Int): Int {
+    var lts = mi_new(nkeys + 8);
+    var seed = seed0;
+    var base = 1000000;
+    var max_ts = 0 - 1;
+    var evicted = 0;
+    var refused = 0;
+    var mism = 0;
+    var i = 0;
+    while i < ops {
+        seed = lcg(seed);
+        let kind = (seed / 65536) % 20;
+        seed = lcg(seed);
+        let key = (seed / 65536) % nkeys;
+        base = base + 50 + (seed / 4096) % 200;
+        if kind == 0 {
+            let got = se_sweep(c, st);
+            var want = 0;
+            if max_ts >= 0 { want = msweep(lts, max_ts, c.lateness_ms, c.idle_ms); }
+            evicted = evicted + want;
+            if got != want { mism = mism + 1; }
+        } else {
+            let o = se_apply(c, st, Ev { key: key, ts: base, amount: 1 + kind }, i);
+            var want = 1;
+            if !mi_has(lts, key) {
+                if mi_len(lts) >= c.max_keys && max_ts >= 0 { evicted = evicted + msweep(lts, max_ts, c.lateness_ms, c.idle_ms); }
+                if mi_len(lts) >= c.max_keys {
+                    want = 5;
+                    refused = refused + 1;
+                }
+            }
+            if want == 1 {
+                discard mi_put(lts, key, base);
+                max_ts = base;
+            }
+            if o.cls != want { mism = mism + 1; }
+        }
+        i = i + 1;
+        if i % 500 == 0 { mism = mism + check_all(st, lts, nkeys); }
+    }
+    if se_stat(st, 6) != evicted { mism = mism + 1; }
+    if se_stat(st, 5) != refused { mism = mism + 1; }
+    if refused < min_refused { mism = mism + 1000000; }
+    if evicted < min_evicted { mism = mism + 1000000; }
+    mism
+}
+
+fn cfg64(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 0, idle_ms: 10000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 1000000000, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+            out_factor: 5, cooldown_ms: 60000 }
+}
+
+// Argument 0 as the operation count: 100 when it is absent, -1 when it is not a number.
+fn op_count(): Int {
+    if arg(0) == "" { return 100; }
+    match parse_int(arg(0)) { Ok(k) => k, Err(e) => 0 - 1 }
+}
+
+pub fn main() {
+    let n = op_count();
+    let c = cfg64();
+    var st = se_new(c);
+    let mism = run_ops_min(c, st, n, 300, 346, 0, 0);
+    print("mism " + int_str(mism));
+    print("refused " + int_str(se_stat(st, 5)));
+    print("evicted " + int_str(se_stat(st, 6)));
+}
+
+test "table of 64 rows: 500 seeded operations agree with the model on both engines" {
+    let c = cfg64();
+    var st = se_new(c);
+    check run_ops_min(c, st, 500, 300, 346, 0, 0) == 0;
+    check se_row_hwm(st) <= 64;
+}

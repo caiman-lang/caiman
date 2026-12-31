@@ -1,0 +1,500 @@
+// Lane 308 (B-963): std/csv.cm writer. 504 generated records (an LCG seeded 308) are written with each of the delimiters
+// comma, tab and semicolon and each of LF and CRLF, then read back through chunk sizes 1, 7 and the whole text; the records
+// must equal the originals. A field with none of the delimiter, quote, CR and LF is never quoted. Nineteen rows compare the
+// written text with text written by hand. A one-field empty record read back as nothing shows why csv_w_lone_empty exists.
+import std.data;
+import std.io;
+import std.csv;
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+// ---------- the generated records ----------
+
+// Next value of the LCG kept in the 8 bytes of seed (a value below 2^31).
+fn lcg(seed: var Bytes): Int {
+    let x = (bytes_get_be(seed, 0, 8) * 1103515245 + 12345) % 2147483648;
+    bytes_put_be(seed, 0, 8, x);
+    x / 65536
+}
+
+// One symbol of the alphabet: a, space, comma, quote, CR, LF, tab, the two bytes of é, or nothing.
+fn put_symbol(f: var Bytes, k: Int) {
+    if k == 0 {
+        io_w_byte(f, 97);
+    } else if k == 1 {
+        io_w_byte(f, 32);
+    } else if k == 2 {
+        io_w_byte(f, 44);
+    } else if k == 3 {
+        io_w_byte(f, 34);
+    } else if k == 4 {
+        io_w_byte(f, 13);
+    } else if k == 5 {
+        io_w_byte(f, 10);
+    } else if k == 6 {
+        io_w_byte(f, 9);
+    } else if k == 7 {
+        io_w_byte(f, 195);
+        io_w_byte(f, 169);
+    }
+}
+
+// The record number i as a vb_ vector: the first four are fixed corner cases, the rest are drawn.
+fn gen(seed: var Bytes, i: Int): Bytes {
+    var v = vb_new(1024);
+    if i == 0 {
+        discard vb_push(v, bytes_new(0));
+    } else if i == 1 {
+        discard vb_push(v, bytes_new(0));
+        discard vb_push(v, bytes_new(0));
+    } else if i == 2 {
+        discard vb_push(v, bytes_new(0));
+        discard vb_push(v, bytes_new(0));
+        discard vb_push(v, bytes_new(0));
+    } else if i == 3 {
+        discard vb_push(v, bytes_from_str("x"));
+        discard vb_push(v, bytes_new(0));
+    } else {
+        let nf = 1 + lcg(seed) % 8;
+        var k = 0;
+        while k < nf {
+            var f = io_w_new(16);
+            let len = lcg(seed) % 13;
+            var j = 0;
+            while j < len {
+                put_symbol(f, lcg(seed) % 9);
+                j = j + 1;
+            }
+            discard vb_push(v, f);
+            k = k + 1;
+        }
+    }
+    v
+}
+
+// Length-prefixed text of a record, so that two records are equal exactly when their texts are.
+fn ser(out: var Bytes, v: borrow Bytes) {
+    let n = vb_len(v);
+    var i = 0;
+    while i < n {
+        io_w_int(out, vb_item_len(v, i));
+        io_w_text(out, ":");
+        let p = vb_offset(v, i);
+        bytes_push_copy(out, v, p, vb_item_len(v, i));
+        io_w_text(out, ";");
+        i = i + 1;
+    }
+    io_w_text(out, "\n");
+}
+
+fn piece(pos: Int, len: Int, csz: Int): Int {
+    if csz == 0 || len - pos < csz {
+        len - pos
+    } else {
+        csz
+    }
+}
+
+// Reads text back with the given chunk size and delimiter; the records in ser form.
+fn read_back(text: borrow Bytes, delim: Int, csz: Int): Bytes {
+    var s = csv_new(delim, 4096, 1024, 64, 0);
+    var out = io_w_new(256);
+    var rec = vb_new(1024);
+    var fld = io_w_new(16);
+    var pos = 0;
+    var ended = false;
+    var guard = 0;
+    while guard < 1000000 {
+        guard = guard + 1;
+        let e = csv_next(s);
+        if e == 0 {
+            if pos >= bytes_len(text) {
+                if ended {
+                    io_w_text(out, "!stuck");
+                    break;
+                }
+                csv_end(s);
+                ended = true;
+            } else {
+                pos = pos + csv_feed(s, text, pos, piece(pos, bytes_len(text), csz));
+            }
+        } else if e == 1 {
+            discard csv_field_into(s, fld);
+            discard vb_push(rec, fld);
+        } else if e == 2 {
+            ser(out, rec);
+            rec = vb_new(1024);
+        } else if e == 3 {
+            break;
+        } else {
+            io_w_text(out, "!E");
+            io_w_int(out, csv_err(s));
+            break;
+        }
+    }
+    out
+}
+
+fn count_quotes(b: borrow Bytes): Int {
+    bd_count_byte(b, 34)
+}
+
+// Writes the 504 records; checks the never-quoted rule on each record and returns the whole text.
+fn write_all(delim: Int, crlf: Bool, bad: var Bytes): Bytes {
+    var seed = bytes_new(8);
+    bytes_put_be(seed, 0, 8, 308);
+    var w = io_w_new(4096);
+    var i = 0;
+    while i < 504 {
+        let rec = gen(seed, i);
+        var tmp = io_w_new(64);
+        csv_w_row(tmp, rec, delim, crlf);
+        // the rule: no field that has none of the four bytes is quoted; a record of such fields has no quote at all
+        var any = false;
+        var k = 0;
+        while k < vb_len(rec) {
+            let f = vb_get(rec, k);
+            if csv_w_needs_quote(f, delim) {
+                any = true;
+            } else {
+                var one = io_w_new(16);
+                csv_w_field(one, f, delim);
+                if !same(one, f) {
+                    bytes_put_be(bad, 0, 8, bytes_get_be(bad, 0, 8) + 1);
+                }
+            }
+            k = k + 1;
+        }
+        let lone = vb_len(rec) == 1 && vb_item_len(rec, 0) == 0;
+        if !any && !lone && count_quotes(tmp) != 0 {
+            bytes_put_be(bad, 0, 8, bytes_get_be(bad, 0, 8) + 1);
+        }
+        bytes_push_copy(w, tmp, 0, bytes_len(tmp));
+        i = i + 1;
+    }
+    w
+}
+
+fn expect_all(): Bytes {
+    var seed = bytes_new(8);
+    bytes_put_be(seed, 0, 8, 308);
+    var out = io_w_new(4096);
+    var i = 0;
+    while i < 504 {
+        ser(out, gen(seed, i));
+        i = i + 1;
+    }
+    out
+}
+
+fn cfg_delim(k: Int): Int {
+    if k == 0 {
+        44
+    } else if k == 1 {
+        9
+    } else {
+        59
+    }
+}
+
+fn cfg_size(k: Int): Int {
+    if k == 0 {
+        1
+    } else if k == 1 {
+        7
+    } else {
+        0
+    }
+}
+
+test "round trip: 504 records, 3 delimiters, LF and CRLF, chunk sizes 1, 7 and whole" {
+    let want = expect_all();
+    var bad = bytes_new(8);
+    var reads = 0;
+    var mismatches = 0;
+    var d = 0;
+    while d < 3 {
+        var e = 0;
+        while e < 2 {
+            let text = write_all(cfg_delim(d), e == 1, bad);
+            var c = 0;
+            while c < 3 {
+                let got = read_back(text, cfg_delim(d), cfg_size(c));
+                reads = reads + 1;
+                if !same(got, want) {
+                    mismatches = mismatches + 1;
+                    print("ROUND TRIP MISMATCH delimiter", cfg_delim(d), "crlf", e, "chunk", cfg_size(c));
+                }
+                c = c + 1;
+            }
+            e = e + 1;
+        }
+        d = d + 1;
+    }
+    print("round trip: records 504 configurations 6 reads", reads, "mismatches", mismatches, "quote-rule violations", bytes_get_be(bad, 0, 8));
+    check mismatches == 0;
+    check bytes_get_be(bad, 0, 8) == 0;
+    check reads == 18;
+}
+
+// ---------- written text compared with text written by hand ----------
+
+fn r1(a: Str): Bytes {
+    var v = vb_new(256);
+    discard vb_push(v, bytes_from_str(a));
+    v
+}
+
+fn r2(a: Str, b: Str): Bytes {
+    var v = r1(a);
+    discard vb_push(v, bytes_from_str(b));
+    v
+}
+
+fn r3(a: Str, b: Str, c: Str): Bytes {
+    var v = r2(a, b);
+    discard vb_push(v, bytes_from_str(c));
+    v
+}
+
+fn row_is(rec: borrow Bytes, delim: Int, crlf: Bool, want: Str): Bool {
+    var w = io_w_new(32);
+    csv_w_row(w, rec, delim, crlf);
+    let ok = same(w, bytes_from_str(want));
+    if !ok {
+        print("ROW MISMATCH want", want);
+    }
+    ok
+}
+
+test "written text equals the hand-written text" {
+    var n = 0;
+    var bad = 0;
+    if !row_is(r3("a", "b", "c"), 44, false, "a,b,c\n") { bad = bad + 1; }
+    if !row_is(r3("a", "b", "c"), 44, true, "a,b,c\r\n") { bad = bad + 1; }
+    if !row_is(r2("x,y", "z"), 44, false, "\"x,y\",z\n") { bad = bad + 1; }
+    if !row_is(r1("say \"hi\""), 44, false, "\"say \"\"hi\"\"\"\n") { bad = bad + 1; }
+    if !row_is(r1("l1\nl2"), 44, false, "\"l1\nl2\"\n") { bad = bad + 1; }
+    if !row_is(r1("a\rb"), 44, false, "\"a\rb\"\n") { bad = bad + 1; }
+    if !row_is(r3("a", "", "c"), 44, false, "a,,c\n") { bad = bad + 1; }
+    if !row_is(r2("a", ""), 44, false, "a,\n") { bad = bad + 1; }
+    if !row_is(r2("", "a"), 44, false, ",a\n") { bad = bad + 1; }
+    if !row_is(r1(""), 44, false, "\"\"\n") { bad = bad + 1; }
+    if !row_is(r3("", "", ""), 44, false, ",,\n") { bad = bad + 1; }
+    if !row_is(r2("a b", "c\td"), 9, false, "a b\t\"c\td\"\n") { bad = bad + 1; }
+    if !row_is(r2("a,b", "c"), 9, false, "a,b\tc\n") { bad = bad + 1; }
+    if !row_is(r2("a;b", "c,d"), 59, false, "\"a;b\";c,d\n") { bad = bad + 1; }
+    if !row_is(r2(" a ", "b"), 44, false, " a ,b\n") { bad = bad + 1; }
+    if !row_is(r1("\""), 44, false, "\"\"\"\"\n") { bad = bad + 1; }
+    if !row_is(r2("é", "ü"), 44, false, "é,ü\n") { bad = bad + 1; }
+    if !row_is(r1("a\nb"), 44, true, "\"a\nb\"\r\n") { bad = bad + 1; }
+    if !row_is(r1("x"), 44, false, "x\n") { bad = bad + 1; }
+    n = 19;
+    print("hand-written rows", n, "mismatches", bad);
+    check bad == 0;
+}
+
+test "csv_w_needs_quote and the piecewise writer" {
+    check csv_w_needs_quote(bytes_from_str("a,b"), 44);
+    check !csv_w_needs_quote(bytes_from_str("a,b"), 59);
+    check csv_w_needs_quote(bytes_from_str("a;b"), 59);
+    check csv_w_needs_quote(bytes_from_str("a\"b"), 44);
+    check csv_w_needs_quote(bytes_from_str("a\rb"), 44);
+    check csv_w_needs_quote(bytes_from_str("a\nb"), 44);
+    check !csv_w_needs_quote(bytes_from_str("a b\tc"), 44);
+    check !csv_w_needs_quote(bytes_new(0), 44);
+    var w = io_w_new(16);
+    csv_w_field(w, bytes_from_str("a"), 44);
+    csv_w_sep(w, 44);
+    csv_w_field(w, bytes_from_str("b,c"), 44);
+    csv_w_sep(w, 44);
+    csv_w_lone_empty(w);
+    csv_w_end(w, true);
+    check same(w, bytes_from_str("a,\"b,c\",\"\"\r\n"));
+}
+
+test "a one-field empty record needs csv_w_lone_empty" {
+    // written as a bare line break it reads back as no record at all
+    var naive = io_w_new(8);
+    csv_w_field(naive, bytes_new(0), 44);
+    csv_w_end(naive, false);
+    check same(read_back(naive, 44, 0), bytes_new(0));
+    var good = io_w_new(8);
+    csv_w_lone_empty(good);
+    csv_w_end(good, false);
+    var one = vb_new(16);
+    discard vb_push(one, bytes_new(0));
+    var want = io_w_new(8);
+    ser(want, one);
+    check same(read_back(good, 44, 0), want);
+    check same(read_back(good, 44, 1), want);
+}
+
+fn bom_text(rest: Str): Bytes {
+    var w = io_w_new(8);
+    io_w_byte(w, 239);
+    io_w_byte(w, 187);
+    io_w_byte(w, 191);
+    io_w_text(w, rest);
+    w
+}
+
+test "a first field that starts with a byte order mark is quoted, so it reads back" {
+    var v = vb_new(64);
+    discard vb_push(v, bom_text("a"));
+    discard vb_push(v, bytes_from_str("b"));
+    var w = io_w_new(16);
+    csv_w_row(w, v, 44, false);
+    var want = io_w_new(16);
+    io_w_text(want, "\"");
+    io_w_bytes(want, bom_text("a"));
+    io_w_text(want, "\",b\n");
+    check same(w, want);
+    var back = io_w_new(16);
+    ser(back, v);
+    check same(read_back(w, 44, 0), back);
+    check same(read_back(w, 44, 1), back);
+    // the second field is not quoted: the reader skips a mark only at offset 0
+    var v2 = vb_new(64);
+    discard vb_push(v2, bytes_from_str("x"));
+    discard vb_push(v2, bom_text("a"));
+    var w2 = io_w_new(16);
+    csv_w_row(w2, v2, 44, false);
+    var back2 = io_w_new(16);
+    ser(back2, v2);
+    check same(read_back(w2, 44, 3), back2);
+    check bytes_len(w2) == 1 + 1 + 4 + 1;
+    // csv_w_field_quoted always quotes
+    var q = io_w_new(8);
+    csv_w_field_quoted(q, bytes_from_str("a\"b"));
+    check same(q, bytes_from_str("\"a\"\"b\""));
+    var q2 = io_w_new(8);
+    csv_w_field_quoted(q2, bytes_new(0));
+    check same(q2, bytes_from_str("\"\""));
+}
+
+fn check_safe_eq(field: Str, delim: Int, want: Str): Bool {
+    var w = io_w_new(32);
+    csv_w_field_safe(w, bytes_from_str(field), delim);
+    same(w, bytes_from_str(want))
+}
+
+fn check_safe_same_as_field(field: Str, delim: Int): Bool {
+    let b = bytes_from_str(field);
+    var ws = io_w_new(32);
+    var wf = io_w_new(32);
+    csv_w_field_safe(ws, b, delim);
+    csv_w_field(wf, b, delim);
+    same(ws, wf)
+}
+
+test "csv_w_field_safe prefixes formula-leading fields and matches csv_w_field otherwise" {
+    // formula-leading fields get a single-quote prefix
+    check check_safe_eq("=1+1", 44, "'=1+1");
+    check check_safe_eq("+123", 44, "'+123");
+    check check_safe_eq("-42", 44, "'-42");
+    check check_safe_eq("@SUM(A1)", 44, "'@SUM(A1)");
+    check check_safe_eq("=", 44, "'=");
+    check check_safe_eq("+", 44, "'+");
+    check check_safe_eq("-", 44, "'-");
+    check check_safe_eq("@", 44, "'@");
+
+    // formula-leading fields containing delimiter, quotes, CR, or LF are quoted with doubled internal quotes
+    check check_safe_eq("=1,2", 44, "\"'=1,2\"");
+    check check_safe_eq("+a\"b", 44, "\"'+a\"\"b\"");
+    check check_safe_eq("-a\nb", 44, "\"'-a\nb\"");
+    check check_safe_eq("@a\rb", 44, "\"'@a\rb\"");
+    check check_safe_eq("=a,b", 59, "'=a,b");
+    check check_safe_eq("=a;b", 59, "\"'=a;b\"");
+    check check_safe_eq("=a", 39, "\"'=a\"");
+
+    // empty and normal fields match csv_w_field identically
+    check check_safe_same_as_field("", 44);
+    check check_safe_same_as_field("", 59);
+    check check_safe_same_as_field("hello", 44);
+    check check_safe_same_as_field("a=b", 44);
+    check check_safe_same_as_field("1+2", 44);
+    check check_safe_same_as_field("x-y", 44);
+    check check_safe_same_as_field("user@example.com", 44);
+    // leading whitespace or trigger characters are escaped by csv_w_field_safe
+    check check_safe_eq(" =1", 44, "' =1");
+    check check_safe_eq("\t=1+1", 44, "'\t=1+1");
+    check check_safe_eq("\t=1+1", 9, "\"'\t=1+1\"");
+    check check_safe_eq("\r=1+1", 44, "\"'\r=1+1\"");
+    check check_safe_eq("\n=1+1", 44, "\"'\n=1+1\"");
+    check check_safe_eq("|calc", 44, "'|calc");
+    check check_safe_eq("  |calc", 44, "'  |calc");
+    check check_safe_eq("  +1", 44, "'  +1");
+    check check_safe_eq("  -2", 44, "'  -2");
+    check check_safe_eq("  @SUM(A1)", 44, "'  @SUM(A1)");
+    check check_safe_eq("\t", 44, "'\t");
+    check check_safe_eq("\r", 44, "\"'\r\"");
+    check check_safe_eq("\n", 44, "\"'\n\"");
+    check check_safe_same_as_field(" ", 44);
+    check check_safe_same_as_field(" hello", 44);
+    check check_safe_same_as_field("'=1", 44);
+    check check_safe_same_as_field("a,b", 44);
+    check check_safe_same_as_field("say \"hi\"", 44);
+    check check_safe_same_as_field("a\nb", 44);
+    check check_safe_same_as_field("a\rb", 59);
+
+    // csv_w_field and csv_w_field_quoted remain unchanged (no prefix)
+    var wf = io_w_new(16);
+    csv_w_field(wf, bytes_from_str("=1+1"), 44);
+    check same(wf, bytes_from_str("=1+1"));
+    var wq = io_w_new(16);
+    csv_w_field_quoted(wq, bytes_from_str("=1+1"));
+    check same(wq, bytes_from_str("\"=1+1\""));
+
+    // round-trip readback of a row written with csv_w_field_safe
+    var row = io_w_new(64);
+    csv_w_field_safe(row, bytes_from_str("=1+1"), 44);
+    csv_w_sep(row, 44);
+    csv_w_field_safe(row, bytes_from_str("normal"), 44);
+    csv_w_sep(row, 44);
+    csv_w_field_safe(row, bytes_from_str("+a,b"), 44);
+    csv_w_sep(row, 44);
+    csv_w_field_safe(row, bytes_from_str("-x\"y"), 44);
+    csv_w_sep(row, 44);
+    csv_w_field_safe(row, bytes_from_str("@z\nw"), 44);
+    csv_w_end(row, false);
+    var expected = r3("'=1+1", "normal", "'+a,b");
+    discard vb_push(expected, bytes_from_str("'-x\"y"));
+    discard vb_push(expected, bytes_from_str("'@z\nw"));
+    var want = io_w_new(64);
+    ser(want, expected);
+    check same(read_back(row, 44, 0), want);
+    check same(read_back(row, 44, 1), want);
+}
+
+test "csv_header_index and csv_w_row handle empty, single, multi, and wide vb vectors linearly" {
+    let empty = vb_new(16);
+    check csv_header_index(empty, bytes_from_str("a")) == -1;
+    var w0 = io_w_new(8);
+    csv_w_row(w0, empty, 44, false);
+    check same(w0, bytes_from_str("\n"));
+
+    var hdr = vb_new(128);
+    discard vb_push(hdr, bytes_from_str("id"));
+    discard vb_push(hdr, bytes_from_str(""));
+    discard vb_push(hdr, bytes_from_str("amount"));
+    check csv_header_index(hdr, bytes_from_str("id")) == 0;
+    check csv_header_index(hdr, bytes_from_str("")) == 1;
+    check csv_header_index(hdr, bytes_from_str("amount")) == 2;
+    check csv_header_index(hdr, bytes_from_str("missing")) == -1;
+
+    var wide = vb_new(8192);
+    var i = 0;
+    while i < 1000 {
+        discard vb_push(wide, bytes_from_str("c"));
+        i = i + 1;
+    }
+    discard vb_push(wide, bytes_from_str("last"));
+    check csv_header_index(wide, bytes_from_str("last")) == 1000;
+    check csv_header_index(wide, bytes_from_str("missing")) == -1;
+    var w1 = io_w_new(4096);
+    csv_w_row(w1, wide, 44, false);
+    check bytes_len(w1) == 2005;
+}

@@ -1,0 +1,236 @@
+// Lane 048 backfill (syncB): new-form tests for std/sync.cm mutex (mx_new, mx_lock, mx_unlock), semaphore (sem_new,
+// sem_acquire, sem_release) and wait group (wg_new, wg_done, wg_wait).
+// Rows that would wait forever (a second lock, an acquire past the permits, a release onto a full semaphore, a done
+// past the capacity, a wait for more finishers than were reported) are NOT in this file: the run stops with
+// "deadlock: every unfinished riverflow is blocked", and a `=> panics` row does not accept that stop (it reports
+// "the call returned"), so such a row would fail the file. Those cases are listed as skipped in the report.
+// Probes take Ints and build their own primitive, since channels are not literals in a row.
+import std.data;
+import std.sync;
+
+// ---------- probes (file-local, prefixed sy_) ----------
+
+// Semaphore with n permits, then k acquires; returns k (k at most n: no acquire waits).
+fn sy_sem_take(n: Int, k: Int): Int with Suspend {
+    let s = sem_new(n);
+    var i = 0;
+    while i < k {
+        sem_acquire(s);
+        i = i + 1;
+    }
+    i
+}
+
+// Semaphore with n permits: take all n, release r (at most n), take r again; returns n + r.
+fn sy_sem_cycle(n: Int, r: Int): Int with Suspend {
+    let s = sem_new(n);
+    var i = 0;
+    while i < n {
+        sem_acquire(s);
+        i = i + 1;
+    }
+    var j = 0;
+    while j < r {
+        sem_release(s);
+        j = j + 1;
+    }
+    var k = 0;
+    while k < r {
+        sem_acquire(s);
+        k = k + 1;
+    }
+    n + r
+}
+
+// Lock/unlock pairs on a fresh mutex; returns k.
+fn sy_mx_pairs(k: Int): Int with Suspend {
+    let m = mx_new();
+    var i = 0;
+    while i < k {
+        mx_lock(m);
+        mx_unlock(m);
+        i = i + 1;
+    }
+    i
+}
+
+// n locks in a row on a fresh mutex (at most one: a second lock waits); returns n.
+fn sy_mx_nest(n: Int): Int with Suspend {
+    let m = mx_new();
+    var i = 0;
+    while i < n {
+        mx_lock(m);
+        i = i + 1;
+    }
+    i
+}
+
+// Optionally takes the lock (lock == 1), then unlocks u times (at most one unlock per lock); returns u.
+fn sy_mx_unlocks(lock: Int, u: Int): Int with Suspend {
+    let m = mx_new();
+    if lock == 1 {
+        mx_lock(m);
+    }
+    var i = 0;
+    while i < u {
+        mx_unlock(m);
+        i = i + 1;
+    }
+    u
+}
+
+// A wait group for n finishers, d done calls (at most n), then a wait for w finishers (at most d); returns d.
+fn sy_wg(n: Int, d: Int, w: Int): Int with Suspend {
+    let g = wg_new(n);
+    var i = 0;
+    while i < d {
+        wg_done(g);
+        i = i + 1;
+    }
+    wg_wait(g, w);
+    d
+}
+
+// A worker for the spawned tests: takes a permit, reports its id, returns the permit, reports done.
+fn sy_worker(s: Channel[Int], w: Channel[Int], out: Channel[Int], id: Int) with Suspend {
+    sem_acquire(s);
+    discard send(out, id);
+    sem_release(s);
+    wg_done(w);
+}
+
+// A mutex section: lock, three values in a row on out, unlock.
+fn sy_section(m: Channel[Int], out: Channel[Int], base: Int) with Suspend {
+    mx_lock(m);
+    var i = 0;
+    while i < 3 {
+        discard send(out, base + i);
+        i = i + 1;
+    }
+    mx_unlock(m);
+}
+
+// ---------- examples: one row per case ----------
+
+examples sy_sem_take {
+    (1, 0) => 0;
+    (1, 1) => 1;
+    (2, 1) => 1;
+    (2, 2) => 2;
+    (3, 3) => 3;
+    (100, 100) => 100;
+    (0, 0) => panics "channel capacity must be at least 1";
+}
+
+examples sy_sem_cycle {
+    (1, 0) => 1;
+    (1, 1) => 2;
+    (2, 1) => 3;
+    (2, 2) => 4;
+    (3, 3) => 6;
+    (5, 0) => 5;
+}
+
+examples sy_mx_pairs {
+    0 => 0;
+    1 => 1;
+    2 => 2;
+    50 => 50;
+}
+
+examples sy_mx_nest {
+    0 => 0;
+    1 => 1;
+}
+
+examples sy_mx_unlocks {
+    (0, 0) => 0;
+    (1, 0) => 0;
+    (1, 1) => 1;
+}
+
+examples sy_wg {
+    (1, 0, 0) => 0;
+    (1, 1, 1) => 1;
+    (2, 1, 1) => 1;
+    (2, 2, 0) => 2;
+    (2, 2, 2) => 2;
+    (3, 3, 2) => 3;
+    (5, 5, 5) => 5;
+}
+
+// ---------- tests: spawned riverflows and the channel contents ----------
+
+test "three mutex sections run one after another" {
+    var v = vi_new(9);
+    let m = mx_new();
+    let out = ch_int_new(1);
+    spawn sy_section(m, out, 10);
+    spawn sy_section(m, out, 20);
+    spawn sy_section(m, out, 30);
+    discard ch_recv_vec(out, v, 9);
+    check vi_len(v) == 9;
+    // each section's values come as one contiguous run of three
+    var g = 0;
+    while g < 3 {
+        let a = vi_get(v, g * 3);
+        check vi_get(v, g * 3 + 1) == a + 1;
+        check vi_get(v, g * 3 + 2) == a + 2;
+        g = g + 1;
+    }
+    check vi_sum(v) == 10 + 11 + 12 + 20 + 21 + 22 + 30 + 31 + 32;
+}
+
+test "a semaphore with two permits lets five workers through one by one and returns every permit" {
+    let s = sem_new(2);
+    let w = wg_new(5);
+    let out = ch_int_new(8);
+    spawn sy_worker(s, w, out, 1);
+    spawn sy_worker(s, w, out, 2);
+    spawn sy_worker(s, w, out, 3);
+    spawn sy_worker(s, w, out, 4);
+    spawn sy_worker(s, w, out, 5);
+    wg_wait(w, 5);
+    check ch_recv_sum(out, 5) == 15;
+    // the two permits can be taken again, one after the other
+    sem_acquire(s);
+    sem_acquire(s);
+    check sy_sem_take(2, 2) == 2;
+    sem_release(s);
+    sem_release(s);
+}
+
+test "a semaphore of one permit is acquired and released many times" {
+    let s = sem_new(1);
+    var i = 0;
+    while i < 20 {
+        sem_acquire(s);
+        sem_release(s);
+        i = i + 1;
+    }
+    sem_acquire(s);
+    check i == 20;
+}
+
+test "a wait group counts finishers from spawned riverflows" {
+    let w = wg_new(3);
+    let res = ch_int_new(3);
+    spawn sy_worker(sem_new(1), w, res, 7);
+    spawn sy_worker(sem_new(1), w, res, 8);
+    spawn sy_worker(sem_new(1), w, res, 9);
+    wg_wait(w, 3);
+    check ch_recv_sum(res, 3) == 24;
+}
+
+test "a fresh mutex is taken and given back in order, many times" {
+    let m = mx_new();
+    var i = 0;
+    while i < 20 {
+        mx_lock(m);
+        mx_unlock(m);
+        i = i + 1;
+    }
+    mx_lock(m);
+    check i == 20;
+    mx_unlock(m);
+}

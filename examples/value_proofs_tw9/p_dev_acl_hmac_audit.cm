@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reference Service 2 (DECISIONS 66.2, P-dev):
+// Regulated Treasury Operations Gateway combining std/acl default-deny RBAC, role-hierarchy
+// flattening, opaque Principal & Granted witnesses, two-person approval, separation-of-duties
+// verification, and an algorithm-2 (32-byte) tamper-evident HMAC-SHA256 chained audit log
+// (std/audit) powered by pure-Caiman RFC 6234 SHA-256 and RFC 2104 HMAC-SHA256 (0 @foreign).
+
+import std.data;
+import std.io;
+import std.acl;
+import std.audit;
+
+// ---------- Pure-Caiman RFC 6234 SHA-256 & RFC 2104 HMAC-SHA256 (0 @foreign) ----------
+
+fn rotr32(x: Int, n: Int): Int {
+    let v = x & 4294967295;
+    let low_mask = (1 << n) - 1;
+    (v >> n) | ((v & low_mask) << (32 - n))
+}
+
+fn sha256_k_table(): Bytes {
+    let p0 = tx_hex_decode(bytes_from_str("428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174"));
+    let p1 = tx_hex_decode(bytes_from_str("e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967"));
+    let p2 = tx_hex_decode(bytes_from_str("27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070"));
+    let p3 = tx_hex_decode(bytes_from_str("19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2"));
+    bd_cat(bd_cat(p0, p1), bd_cat(p2, p3))
+}
+
+fn sha256_pad(msg: borrow Bytes): Bytes {
+    let n = bytes_len(msg);
+    let bit_len = n * 8;
+    var p = bytes_with_cap(n + 72);
+    bytes_push_copy(p, msg, 0, n);
+    bytes_push_be(p, 1, 128);
+    while (bytes_len(p) % 64) != 56 {
+        bytes_push_be(p, 1, 0);
+    }
+    bytes_push_be(p, 8, bit_len);
+    p
+}
+
+fn sha256_compress_block(padded: borrow Bytes, blk_off: Int, k_tab: borrow Bytes, state: var Bytes, w: var Bytes) {
+    var t = 0;
+    while t < 16 {
+        bytes_put_be(w, t * 4, 4, bytes_get_be(padded, blk_off + t * 4, 4));
+        t = t + 1;
+    }
+    while t < 64 {
+        let w15 = bytes_get_be(w, (t - 15) * 4, 4);
+        let w2 = bytes_get_be(w, (t - 2) * 4, 4);
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3);
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10);
+        let wt = (bytes_get_be(w, (t - 16) * 4, 4) + s0 + bytes_get_be(w, (t - 7) * 4, 4) + s1) & 4294967295;
+        bytes_put_be(w, t * 4, 4, wt);
+        t = t + 1;
+    }
+    var a = bytes_get_be(state, 0, 4);
+    var b = bytes_get_be(state, 4, 4);
+    var c = bytes_get_be(state, 8, 4);
+    var d = bytes_get_be(state, 12, 4);
+    var e = bytes_get_be(state, 16, 4);
+    var f = bytes_get_be(state, 20, 4);
+    var g = bytes_get_be(state, 24, 4);
+    var h = bytes_get_be(state, 28, 4);
+    var r = 0;
+    while r < 64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch = (e & f) ^ ((e ^ 4294967295) & g);
+        let t1 = (h + s1 + ch + bytes_get_be(k_tab, r * 4, 4) + bytes_get_be(w, r * 4, 4)) & 4294967295;
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (s0 + maj) & 4294967295;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & 4294967295;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & 4294967295;
+        r = r + 1;
+    }
+    bytes_put_be(state, 0, 4, (bytes_get_be(state, 0, 4) + a) & 4294967295);
+    bytes_put_be(state, 4, 4, (bytes_get_be(state, 4, 4) + b) & 4294967295);
+    bytes_put_be(state, 8, 4, (bytes_get_be(state, 8, 4) + c) & 4294967295);
+    bytes_put_be(state, 12, 4, (bytes_get_be(state, 12, 4) + d) & 4294967295);
+    bytes_put_be(state, 16, 4, (bytes_get_be(state, 16, 4) + e) & 4294967295);
+    bytes_put_be(state, 20, 4, (bytes_get_be(state, 20, 4) + f) & 4294967295);
+    bytes_put_be(state, 24, 4, (bytes_get_be(state, 24, 4) + g) & 4294967295);
+    bytes_put_be(state, 28, 4, (bytes_get_be(state, 28, 4) + h) & 4294967295);
+}
+
+fn sha256_pure(data: borrow Bytes): Bytes {
+    let k_tab = sha256_k_table();
+    let padded = sha256_pad(data);
+    var state = tx_hex_decode(bytes_from_str("6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19"));
+    var w = bytes_new(256);
+    var off = 0;
+    let total = bytes_len(padded);
+    while off < total {
+        sha256_compress_block(padded, off, k_tab, state, w);
+        off = off + 64;
+    }
+    state
+}
+
+fn hmac_sha256_pure(key: borrow Bytes, msg: borrow Bytes): Bytes {
+    var k_block = bytes_new(64);
+    if bytes_len(key) > 64 {
+        let kh = sha256_pure(key);
+        var j = 0;
+        while j < 32 {
+            bytes_put_be(k_block, j, 1, widen(bytes_get(kh, j)));
+            j = j + 1;
+        }
+    } else {
+        var j = 0;
+        while j < bytes_len(key) {
+            bytes_put_be(k_block, j, 1, widen(bytes_get(key, j)));
+            j = j + 1;
+        }
+    }
+    var inner = bytes_with_cap(64 + bytes_len(msg));
+    var outer = bytes_with_cap(96);
+    var i = 0;
+    while i < 64 {
+        let kb = widen(bytes_get(k_block, i));
+        bytes_push_be(inner, 1, kb ^ 54);
+        bytes_push_be(outer, 1, kb ^ 92);
+        i = i + 1;
+    }
+    bytes_push_copy(inner, msg, 0, bytes_len(msg));
+    let inner_digest = sha256_pure(inner);
+    bytes_push_copy(outer, inner_digest, 0, 32);
+    sha256_pure(outer)
+}
+
+// Constant-time byte comparison in pure Caiman (accumulates XOR across all bytes when lengths match).
+fn ct_eq_pure(a: borrow Bytes, b: borrow Bytes): Bool {
+    let n = bytes_len(a);
+    if n != bytes_len(b) {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < n {
+        diff = diff | (widen(bytes_get(a, i)) ^ widen(bytes_get(b, i)));
+        i = i + 1;
+    }
+    diff == 0
+}
+
+fn hex_str(b: borrow Bytes): Str {
+    var w = bytes_with_cap(bytes_len(b) * 2);
+    tx_hex_put(w, b, 0, bytes_len(b));
+    match str_from_bytes(w) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}
+
+// ---------- Treasury RBAC Policy, Roles & Permissions (std/acl) ----------
+
+enum TreasuryRole { Analyst, Operator, SeniorApprover, ChiefRiskOfficer, Auditor }
+
+impl Role for TreasuryRole {
+    fn bit(self): Int {
+        match self {
+            TreasuryRole::Analyst => 0,
+            TreasuryRole::Operator => 1,
+            TreasuryRole::SeniorApprover => 2,
+            TreasuryRole::ChiefRiskOfficer => 3,
+            TreasuryRole::Auditor => 4,
+        }
+    }
+}
+
+enum TreasuryPerm { ViewLedger, DraftWire, ApproveWire, ExecuteWire, FreezeVault, InspectAudit }
+
+impl Permission for TreasuryPerm {
+    fn bit(self): Int {
+        match self {
+            TreasuryPerm::ViewLedger => 0,
+            TreasuryPerm::DraftWire => 1,
+            TreasuryPerm::ApproveWire => 2,
+            TreasuryPerm::ExecuteWire => 3,
+            TreasuryPerm::FreezeVault => 4,
+            TreasuryPerm::InspectAudit => 5,
+        }
+    }
+}
+
+enum GatewayErr {
+    AccessDenied(Denied),
+    StaleOrForgedGrant,
+    UnknownSubject,
+    SodViolation(Int),
+    AuditCorrupt(Int, Int),
+    InDoubtIntents(Int),
+}
+impl Error for GatewayErr { code: "E_TREASURY", retryable: false, personal: false }
+impl Eq for GatewayErr {}
+
+impl Convert[Denied, GatewayErr] for Denied {
+    fn convert(self): GatewayErr {
+        GatewayErr::AccessDenied(self)
+    }
+}
+
+struct WireOrder { wire_id: Int, amount_usd_cents: Int, dest_routing: Int }
+impl Eq for WireOrder {}
+
+struct AuditVerifyReport {
+    status: Int,
+    first_bad_seq: Int,
+    entries: Int,
+    intents: Int,
+    outcomes: Int,
+    in_doubt: Int,
+    algo: Int,
+    head_hex: Str,
+}
+impl Eq for AuditVerifyReport {}
+
+// Builds default-deny RBAC policy with role inheritance:
+// Operator inherits Analyst; ChiefRiskOfficer inherits SeniorApprover.
+fn build_treasury_policy(): Result[GatewayErr, Bytes] {
+    var base = acl_policy_new();
+    let ok1 = acl_allow(base, TreasuryRole::Analyst, TreasuryPerm::ViewLedger);
+    let ok2 = acl_allow(base, TreasuryRole::Operator, TreasuryPerm::DraftWire);
+    let ok3 = acl_allow(base, TreasuryRole::Operator, TreasuryPerm::ExecuteWire);
+    let ok4 = acl_allow(base, TreasuryRole::SeniorApprover, TreasuryPerm::ViewLedger);
+    let ok5 = acl_allow(base, TreasuryRole::SeniorApprover, TreasuryPerm::ApproveWire);
+    let ok6 = acl_allow(base, TreasuryRole::ChiefRiskOfficer, TreasuryPerm::FreezeVault);
+    let ok7 = acl_allow(base, TreasuryRole::Auditor, TreasuryPerm::ViewLedger);
+    let ok8 = acl_allow(base, TreasuryRole::Auditor, TreasuryPerm::InspectAudit);
+    var hier = acl_hier_new();
+    let h1 = acl_inherit(hier, TreasuryRole::Operator, TreasuryRole::Analyst);
+    let h2 = acl_inherit(hier, TreasuryRole::ChiefRiskOfficer, TreasuryRole::SeniorApprover);
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !h1 || !h2 {
+        return Err(GatewayErr::AccessDenied(Denied::BadPolicy));
+    }
+    match acl_policy_flatten(base, hier) {
+        Ok(eff) => Ok(eff),
+        Err(d) => Err(GatewayErr::AccessDenied(d)),
+    }
+}
+
+fn register_subject(tab: var Bytes, cert_cn: Str, id: Int, role: TreasuryRole): Bool {
+    match acl_role_add(0, role) {
+        Ok(mask) => acl_tab_add(tab, bytes_from_str(cert_cn), id, mask),
+        Err(_) => false,
+    }
+}
+
+fn build_subject_directory(): Bytes {
+    var tab = acl_tab_new();
+    let a = register_subject(tab, "CN=alice.ops,O=caiman-treasury", 101, TreasuryRole::Operator);
+    let b = register_subject(tab, "CN=bob.approver,O=caiman-treasury", 202, TreasuryRole::SeniorApprover);
+    let c = register_subject(tab, "CN=carol.cro,O=caiman-treasury", 303, TreasuryRole::ChiefRiskOfficer);
+    let d = register_subject(tab, "CN=dave.audit,O=caiman-treasury", 404, TreasuryRole::Auditor);
+    if !a || !b || !c || !d {
+        return bytes_new(0);
+    }
+    tab
+}
+
+fn resolve_principal(tab: borrow Bytes, cert_cn: Str): Result[GatewayErr, Principal] {
+    match acl_tab_find(tab, bytes_from_str(cert_cn)) {
+        Some(p) => Ok(p),
+        None => Err(GatewayErr::UnknownSubject),
+    }
+}
+
+// ---------- HMAC-SHA256 Sealed Audit Log Writer & Verifier (std/audit algo 2) ----------
+
+// Log builder state layout:
+// - `chain`: 40-byte Bytes holding [0..8) next_seq (1-based), [8..40) current 32-byte prev MAC.
+// - `img`: framed segment image (`au_frame` records).
+fn audit_chain_init(audit_key: borrow Bytes, segno: Int, first_seq: Int, img: var Bytes): Bytes {
+    var chain = bytes_new(40);
+    let z32 = au_hash32(0);
+    let hdr_part = au_header_part_w(AU_ALGO_SHA256, segno, z32, first_seq);
+    let hdr_mac = hmac_sha256_pure(audit_key, au_digest_input(z32, hdr_part));
+    let hdr = au_header_seal(hdr_part, hdr_mac);
+    let frm = au_frame(hdr);
+    bytes_push_copy(img, frm, 0, bytes_len(frm));
+    bytes_put_be(chain, 0, 8, first_seq);
+    var i = 0;
+    while i < 32 {
+        bytes_put_be(chain, 8 + i, 1, widen(bytes_get(z32, i)));
+        i = i + 1;
+    }
+    chain
+}
+
+struct AuditEventSpec {
+    time_utc: Int,
+    actor_id: Int,
+    act: AuAction,
+    obj_id: Int,
+    link_seq: Int,
+    outcome: Int,
+    reason: Int,
+    inp_dig: Int,
+}
+
+fn audit_append_hmac(
+    audit_key: borrow Bytes,
+    chain: var Bytes,
+    img: var Bytes,
+    ev: AuditEventSpec,
+    label: Str
+): Int {
+    let seq = bytes_get_be(chain, 0, 8);
+    let prev = bd_sub(chain, 8, 32);
+    let entry = AuEntry {
+        seq: seq,
+        time_utc: ev.time_utc,
+        principal: ev.actor_id,
+        action: ev.act,
+        object: ev.obj_id,
+        link: ev.link_seq,
+        outcome: ev.outcome,
+        reason: ev.reason,
+        input_digest: ev.inp_dig,
+    };
+    let body = au_entry_body_w(entry, bytes_from_str(label));
+    let mac = hmac_sha256_pure(audit_key, au_digest_input(prev, body));
+    let sealed_rec = au_entry_seal(body, prev, mac);
+    let frm = au_frame(sealed_rec);
+    bytes_push_copy(img, frm, 0, bytes_len(frm));
+    bytes_put_be(chain, 0, 8, seq + 1);
+    var i = 0;
+    while i < 32 {
+        bytes_put_be(chain, 8 + i, 1, widen(bytes_get(mac, i)));
+        i = i + 1;
+    }
+    seq
+}
+
+fn audit_head_mac(chain: borrow Bytes): Bytes {
+    bd_sub(chain, 8, 32)
+}
+
+fn verify_hmac_audit_segment(audit_key: borrow Bytes, img: borrow Bytes, ck_seq: Int, ck_mac: borrow Bytes): AuditVerifyReport {
+    var st = au_vs_new(false);
+    var open = au_open_new();
+    if ck_seq > 0 && bytes_len(ck_mac) == 32 {
+        au_vs_checkpoint_w(st, ck_seq, ck_mac);
+    }
+    var pos = 0;
+    let end = bytes_len(img);
+    var stopped = false;
+    while pos < end && !stopped {
+        let n = au_frame_len(img, pos, end);
+        if n < 0 {
+            let rc = au_frame_problem(st, n, true);
+            if rc != 0 { stopped = true; }
+            pos = end;
+        } else {
+            let inp = au_feed_input(st, img, pos + AU_FRAME_HDR, n);
+            let mac = if bytes_len(inp) == 0 { bytes_new(0) } else { hmac_sha256_pure(audit_key, inp) };
+            let rc = au_feed_w(st, open, img, pos + AU_FRAME_HDR, n, mac);
+            if rc != 0 {
+                stopped = true;
+            } else {
+                pos = pos + AU_FRAME_HDR + n;
+                au_set(st, AU_S_VALID_END, pos);
+            }
+        }
+    }
+    let fin = au_finish(st);
+    let final_status = if au_status(st) != 0 { au_status(st) } else { fin };
+    AuditVerifyReport {
+        status: final_status,
+        first_bad_seq: au_first_bad_seq(st),
+        entries: au_entries(st),
+        intents: au_intents(st),
+        outcomes: au_outcomes(st),
+        in_doubt: au_in_doubt(open),
+        algo: au_algo(st),
+        head_hex: hex_str(au_last_hash_w(st)),
+    }
+}
+
+// ---------- Treasury Operations Workflow (Witnesses + Two-Person + SoD + Audit) ----------
+
+fn denied_reason_code(d: Denied): Int {
+    match d {
+        Denied::NoSuchRole => 1,
+        Denied::NoPermission => 2,
+        Denied::BadPolicy => 3,
+        Denied::SameDuty => 4,
+        Denied::BadPrincipal => 5,
+    }
+}
+
+// Sensitive execution sink: demands a live `Granted` witness AND re-verifies it against current policy (`acl_check`),
+// plus verifies the Separation-of-Duties log (`acl_sod_check`) before releasing funds.
+fn execute_wire_with_witness(
+    policy: borrow Bytes,
+    exec_grant: borrow Granted,
+    operator: borrow Principal,
+    sod_log: borrow Bytes,
+    wire: WireOrder
+): Result[GatewayErr, Int] {
+    if !acl_check(policy, operator, exec_grant, TreasuryPerm::ExecuteWire.bit()) {
+        return Err(GatewayErr::StaleOrForgedGrant);
+    }
+    let bad_seq = acl_sod_check(sod_log);
+    if bad_seq != -1 {
+        return Err(GatewayErr::SodViolation(bad_seq));
+    }
+    Ok(wire.amount_usd_cents)
+}
+
+// Runs a full regulated treasury session:
+// 1. Alice (Operator) drafts Wire #9001 -> records Intent in HMAC audit log & author record in SoD log.
+// 2. Dave (Auditor) attempts unauthorized ExecuteWire -> denied & recorded as AuAction::Deny in HMAC audit log.
+// 3. Alice attempts self-approval of Wire #9001 -> denied (`Denied::SameDuty`) & recorded as AuAction::Deny.
+// 4. Bob (SeniorApprover) approves Wire #9001 (`acl_approve`) -> recorded as AuAction::Approve & approve record in SoD log.
+// 5. Alice mints `Granted` witness for `ExecuteWire`, passes `execute_wire_with_witness` re-check & SoD check -> records `AuAction::Outcome` linked to step 1's `Intent`.
+fn run_treasury_session(audit_key: borrow Bytes, out_img: var Bytes, out_sod: var Bytes): Result[GatewayErr, Int] {
+    let policy = build_treasury_policy()?;
+    let dir = build_subject_directory();
+    let alice = resolve_principal(dir, "CN=alice.ops,O=caiman-treasury")?;
+    let bob = resolve_principal(dir, "CN=bob.approver,O=caiman-treasury")?;
+    let dave = resolve_principal(dir, "CN=dave.audit,O=caiman-treasury")?;
+    let pol_dig = acl_policy_digest(policy);
+    let wire = WireOrder { wire_id: 9001, amount_usd_cents: 25000000, dest_routing: 21000021 };
+
+    var chain = audit_chain_init(audit_key, 1, 1, out_img);
+
+    // 1. Alice drafts wire (Intent) — also exercises inherited ViewLedger from Analyst!
+    let _view_g = acl_authorize(policy, alice, TreasuryPerm::ViewLedger)?;
+    let _draft_g = acl_authorize(policy, alice, TreasuryPerm::DraftWire)?;
+    let intent_seq = audit_append_hmac(
+        audit_key, chain, out_img,
+        AuditEventSpec {
+            time_utc: 1700000100, actor_id: acl_principal_id(alice), act: AuAction::Intent,
+            obj_id: wire.wire_id, link_seq: au_action_code(AuAction::Write), outcome: 0, reason: 0, inp_dig: pol_dig,
+        },
+        "wire:draft:250k"
+    );
+    acl_rec_push(out_sod, 1, 1, acl_principal_id(alice), wire.wire_id, TreasuryPerm::DraftWire.bit());
+
+    // 2. Dave (Auditor) tries to execute wire -> denied by default-deny RBAC, logged to tamper-evident audit chain
+    match acl_authorize(policy, dave, TreasuryPerm::ExecuteWire) {
+        Ok(_) => { return Err(GatewayErr::StaleOrForgedGrant); },
+        Err(d) => {
+            let s2 = audit_append_hmac(
+                audit_key, chain, out_img,
+                AuditEventSpec {
+                    time_utc: 1700000105, actor_id: acl_principal_id(dave), act: AuAction::Deny,
+                    obj_id: wire.wire_id, link_seq: 0, outcome: 0, reason: denied_reason_code(d), inp_dig: pol_dig,
+                },
+                "deny:auditor_exec"
+            );
+            if s2 <= 0 { return Err(GatewayErr::AuditCorrupt(1, s2)); }
+        },
+    }
+
+    // 3. Alice tries to approve her own wire -> two-person rule refuses with SameDuty, logged to audit chain
+    match acl_approve(policy, wire.wire_id, alice, alice, TreasuryPerm::ApproveWire) {
+        Ok(_) => { return Err(GatewayErr::SodViolation(1)); },
+        Err(d) => {
+            let s3 = audit_append_hmac(
+                audit_key, chain, out_img,
+                AuditEventSpec {
+                    time_utc: 1700000110, actor_id: acl_principal_id(alice), act: AuAction::Deny,
+                    obj_id: wire.wire_id, link_seq: 0, outcome: 0, reason: denied_reason_code(d), inp_dig: pol_dig,
+                },
+                "deny:self_approve"
+            );
+            if s3 <= 0 { return Err(GatewayErr::AuditCorrupt(1, s3)); }
+        },
+    }
+
+    // 4. Bob (SeniorApprover) approves Alice's wire
+    let appr = acl_approve(policy, wire.wire_id, alice, bob, TreasuryPerm::ApproveWire)?;
+    let s4 = audit_append_hmac(
+        audit_key, chain, out_img,
+        AuditEventSpec {
+            time_utc: 1700000120, actor_id: appr.approver, act: AuAction::Approve,
+            obj_id: appr.subject, link_seq: intent_seq, outcome: 1, reason: 0, inp_dig: appr.policy,
+        },
+        "approve:two_person_ok"
+    );
+    if s4 <= 0 { return Err(GatewayErr::AuditCorrupt(1, s4)); }
+    acl_rec_push(out_sod, 2, 2, appr.approver, appr.subject, appr.perm);
+
+    // 5. Alice authorizes ExecuteWire, records SoD act, executes with witness re-check, and closes Intent with Outcome
+    let exec_grant = acl_authorize(policy, alice, TreasuryPerm::ExecuteWire)?;
+    acl_rec_push(out_sod, 3, 3, acl_principal_id(alice), wire.wire_id, acl_granted_perm(exec_grant));
+    let settled = execute_wire_with_witness(policy, exec_grant, alice, out_sod, wire)?;
+    let s5 = audit_append_hmac(
+        audit_key, chain, out_img,
+        AuditEventSpec {
+            time_utc: 1700000130, actor_id: acl_principal_id(alice), act: AuAction::Outcome,
+            obj_id: wire.wire_id, link_seq: intent_seq, outcome: 1, reason: 0, inp_dig: settled,
+        },
+        "wire:settled"
+    );
+    if s5 <= 0 {
+        return Err(GatewayErr::AuditCorrupt(1, s5));
+    }
+
+    // Offline verification with external anchor checkpoint at final sequence
+    let head = audit_head_mac(chain);
+    let rep = verify_hmac_audit_segment(audit_key, out_img, s5, head);
+    if rep.status != 0 {
+        return Err(GatewayErr::AuditCorrupt(rep.status, rep.first_bad_seq));
+    }
+    if rep.in_doubt != 0 {
+        return Err(GatewayErr::InDoubtIntents(rep.in_doubt));
+    }
+    Ok(settled)
+}
+
+// ---------- Entry Point ----------
+
+pub fn main() {
+    let key = bytes_from_str("treasury-prod-hmac-key-2026-v1!!");
+    var img = bytes_with_cap(2048);
+    var sod = bytes_with_cap(256);
+    match run_treasury_session(key, img, sod) {
+        Err(_) => {
+            print("treasury session failed");
+        },
+        Ok(cents) => {
+            let rep = verify_hmac_audit_segment(key, img, 0, bytes_new(0));
+            print("p_dev_acl_hmac_audit summary:");
+            print("settled_cents", cents, "sod_check", acl_sod_check(sod), "sod_records", bytes_len(sod) / 40);
+            print("audit_status", rep.status, "algo", rep.algo, "entries", rep.entries, "intents", rep.intents, "outcomes", rep.outcomes, "in_doubt", rep.in_doubt);
+            print("audit_head_hmac", rep.head_hex);
+        },
+    }
+}
+
+// ---------- Examples & Unit Tests (Both Engines: interp + c) ----------
+
+fn sha256_str_hex(s: Str): Str {
+    hex_str(sha256_pure(bytes_from_str(s)))
+}
+
+fn hmac_str_hex(k: Str, m: Str): Str {
+    hex_str(hmac_sha256_pure(bytes_from_str(k), bytes_from_str(m)))
+}
+
+examples sha256_str_hex {
+    "" => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    "abc" => "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" => "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+}
+
+examples hmac_str_hex {
+    ("Jefe", "what do ya want for nothing?") => "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    ("", "") => "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad";
+}
+
+examples rotr32 {
+    (1, 1)          => 2147483648;
+    (2147483648, 1) => 1073741824;
+    (305419896, 8)  => 2014458966;
+}
+
+examples denied_reason_code {
+    Denied::NoSuchRole   => 1;
+    Denied::NoPermission => 2;
+    Denied::BadPolicy    => 3;
+    Denied::SameDuty     => 4;
+    Denied::BadPrincipal => 5;
+}
+
+fn repeat_byte(n: Int, b: Int): Bytes {
+    var out = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(out, i, 1, b);
+        i = i + 1;
+    }
+    out
+}
+
+test "NIST FIPS 180-4 SHA-256 and RFC 4231 HMAC-SHA256 vectors (including >64B hashed key)" {
+    // NIST FIPS 180-4 exact 64-byte boundary (padding spills into 2nd block)
+    let b64 = repeat_byte(64, 97);
+    check hex_str(sha256_pure(b64)) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb";
+
+    // RFC 4231 Test Case 1: 20 bytes of 0x0b, "Hi There"
+    check hex_str(hmac_sha256_pure(repeat_byte(20, 11), bytes_from_str("Hi There")))
+        == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+
+    // RFC 4231 Test Case 2: "Jefe", "what do ya want for nothing?"
+    let mac2 = hmac_sha256_pure(bytes_from_str("Jefe"), bytes_from_str("what do ya want for nothing?"));
+    check hex_str(mac2) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    check ct_eq_pure(mac2, tx_hex_decode(bytes_from_str("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")));
+
+    // RFC 4231 Test Case 3: 20 bytes of 0xaa, 50 bytes of 0xdd
+    check hex_str(hmac_sha256_pure(repeat_byte(20, 170), repeat_byte(50, 221)))
+        == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe";
+
+    // RFC 4231 Test Case 6: 131-byte key (> 64-byte block size, forces key pre-hash)
+    check hex_str(hmac_sha256_pure(repeat_byte(131, 170), bytes_from_str("Test Using Larger Than Block-Size Key - Hash Key First")))
+        == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54";
+}
+
+test "RBAC hierarchy inheritance, witness mismatch defense, and policy revocation invalidation" {
+    var pol = build_treasury_policy()?;
+    let dir = build_subject_directory();
+    let alice = resolve_principal(dir, "CN=alice.ops,O=caiman-treasury")?;
+    let carol = resolve_principal(dir, "CN=carol.cro,O=caiman-treasury")?;
+    let dave = resolve_principal(dir, "CN=dave.audit,O=caiman-treasury")?;
+
+    // Carol (ChiefRiskOfficer) inherits ApproveWire from SeniorApprover
+    check acl_authorize(pol, carol, TreasuryPerm::ApproveWire) is Ok(_);
+    check acl_authorize(pol, carol, TreasuryPerm::FreezeVault) is Ok(_);
+    // Default-deny: Carol cannot ExecuteWire
+    check acl_authorize(pol, carol, TreasuryPerm::ExecuteWire) == Err(Denied::NoPermission);
+
+    // Alice obtains a valid ExecuteWire Granted witness
+    let g_alice = acl_authorize(pol, alice, TreasuryPerm::ExecuteWire)?;
+    var sod = bytes_new(0);
+    acl_rec_push(sod, 1, 1, 101, 55, 1);
+    acl_rec_push(sod, 2, 2, 303, 55, 2);
+    acl_rec_push(sod, 3, 3, 101, 55, 3);
+    let wire = WireOrder { wire_id: 55, amount_usd_cents: 50000, dest_routing: 111 };
+
+    // Presenting Alice's Granted witness as Dave (Auditor) is caught by acl_check!
+    check execute_wire_with_witness(pol, g_alice, dave, sod, wire) == Err(GatewayErr::StaleOrForgedGrant);
+    // Presenting as Alice succeeds
+    check execute_wire_with_witness(pol, g_alice, alice, sod, wire) == Ok(50000);
+
+    // Revoking ExecuteWire from Operator immediately invalidates Alice's previously minted Granted witness!
+    let revoked = acl_deny(pol, TreasuryRole::Operator, TreasuryPerm::ExecuteWire);
+    check revoked;
+    check execute_wire_with_witness(pol, g_alice, alice, sod, wire) == Err(GatewayErr::StaleOrForgedGrant);
+}
+
+test "two-person rule and separation-of-duties detect self-approval and unapproved execution" {
+    let pol = build_treasury_policy()?;
+    let dir = build_subject_directory();
+    let alice = resolve_principal(dir, "CN=alice.ops,O=caiman-treasury")?;
+    let bob = resolve_principal(dir, "CN=bob.approver,O=caiman-treasury")?;
+
+    // Bob cannot approve his own wire even though he holds ApproveWire
+    check acl_approve(pol, 777, bob, bob, TreasuryPerm::ApproveWire) == Err(Denied::SameDuty);
+    // Alice cannot approve Bob's wire because she lacks ApproveWire
+    check acl_approve(pol, 777, bob, alice, TreasuryPerm::ApproveWire) == Err(Denied::NoPermission);
+    // Bob can approve Alice's wire
+    check acl_approve(pol, 777, alice, bob, TreasuryPerm::ApproveWire) is Ok(_);
+
+    // Unapproved act record (seq 2, kind 3 without earlier kind 2) fails acl_sod_check at seq 2
+    var bad_sod = bytes_new(0);
+    acl_rec_push(bad_sod, 1, 1, 101, 888, 1);
+    acl_rec_push(bad_sod, 2, 3, 101, 888, 3);
+    check acl_sod_check(bad_sod) == 2;
+}
+
+test "full treasury workflow seals 5 HMAC-SHA256 entries and detects 1-bit tamper, deletion, and wrong key" {
+    let key = bytes_from_str("treasury-prod-hmac-key-2026-v1!!");
+    var img = bytes_with_cap(2048);
+    var sod = bytes_with_cap(256);
+    let settled = run_treasury_session(key, img, sod)?;
+    check settled == 25000000;
+
+    // 1. Clean verification with right key passes with 0 in-doubt intents
+    let clean = verify_hmac_audit_segment(key, img, 0, bytes_new(0));
+    check clean.status == AU_OK;
+    check clean.algo == AU_ALGO_SHA256;
+    check clean.entries == 5;
+    check clean.intents == 1;
+    check clean.outcomes == 1;
+    check clean.in_doubt == 0;
+
+    // 2. Wrong verification key fails immediately on the segment header MAC (AU_E_HEADER)
+    let wrong_key = bytes_from_str("treasury-prod-hmac-key-2026-v2??");
+    let bad_key_rep = verify_hmac_audit_segment(wrong_key, img, 0, bytes_new(0));
+    check bad_key_rep.status == AU_E_HEADER;
+
+    // 3. 1-bit payload tamper inside entry #3's body (preserving 8-byte frame header so frame CRC passes!)
+    // Header frame = 8 + 93 = 101 bytes. Entry 1 ("wire:draft:250k", len 15) = 8 + 68 + 15 + 64 = 155 bytes.
+    // Entry 2 ("deny:auditor_exec", len 17) = 8 + 68 + 17 + 64 = 157 bytes.
+    // Entry 3 starts at offset 101 + 155 + 157 = 413; its body principal/object sits at 413 + 8 + 20 = 441.
+    var tampered = bd_sub(img, 0, bytes_len(img));
+    let flip_pos = 441;
+    bytes_put_be(tampered, flip_pos, 1, widen(bytes_get(tampered, flip_pos)) ^ 1);
+    let tamp_rep = verify_hmac_audit_segment(key, tampered, 0, bytes_new(0));
+    check tamp_rep.status == AU_E_HASH;
+    check tamp_rep.first_bad_seq == 3;
+
+    // 4. Deleted entry attack: splice out Entry 2 (bytes 256..413) keeping Header + Entry 1 + Entries 3..5
+    let prefix = bd_sub(img, 0, 256);
+    let suffix = bd_sub(img, 413, bytes_len(img) - 413);
+    let spliced = bd_cat(prefix, suffix);
+    let del_rep = verify_hmac_audit_segment(key, spliced, 0, bytes_new(0));
+    check del_rep.status == AU_E_GAP;
+    check del_rep.first_bad_seq == 2;
+
+    // 5. Tail-truncation attack against external checkpoint: drop Entry 5 (Outcome), leaving Entry 1 Intent in-doubt
+    // Entry 4 ("approve:two_person_ok", len 21) = 8 + 68 + 21 + 64 = 161 bytes -> ends at 413 + 156 + 161 = 730.
+    // Compute exact end of Entry 4 by walking 1 header + 4 entries:
+    var p = 0;
+    var frames = 0;
+    while frames < 5 {
+        let flen = au_frame_len(img, p, bytes_len(img));
+        p = p + AU_FRAME_HDR + flen;
+        frames = frames + 1;
+    }
+    let truncated = bd_sub(img, 0, p);
+    // Without checkpoint, Entry 1 Intent is flagged as in-doubt (open without Outcome)!
+    let open_rep = verify_hmac_audit_segment(key, truncated, 0, bytes_new(0));
+    check open_rep.status == AU_OK;
+    check open_rep.entries == 4;
+    check open_rep.in_doubt == 1;
+    // With external anchor checkpoint at seq 5, truncation is caught as AU_E_TRUNCATED!
+    let head_mac = tx_hex_decode(bytes_from_str(clean.head_hex));
+    let trunc_rep = verify_hmac_audit_segment(key, truncated, 5, head_mac);
+    check trunc_rep.status == AU_E_TRUNCATED;
+}

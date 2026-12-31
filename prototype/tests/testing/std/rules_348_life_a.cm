@@ -1,0 +1,394 @@
+// Lane 348 check C3, first part: the valid chain (propose, shadow start, shadow stop, approve by a second principal,
+// activate, rollback) with the expected active, shadow and previous digests after each step, `rl_active_at` rows around
+// each effective offset, the torn-tail and corruption scan of the log, and the projection onto std/acl's records.
+// A log record is 80 bytes: a frc_ frame (u32 size, u32 CRC-32C) around nine 8-byte slots. See docs/spec/STD_RULES.md.
+import std.stream;
+import std.acl;
+import std.rules;
+
+enum Perm { ProposeRule, ApproveRule, ActivateRule, RollbackRule }
+
+impl Permission for Perm {
+    fn bit(self): Int {
+        match self {
+            Perm::ProposeRule => 0,
+            Perm::ApproveRule => 1,
+            Perm::ActivateRule => 2,
+            Perm::RollbackRule => 3,
+        }
+    }
+}
+
+// roles 0 propose, 1 approve, 2 activate, 3 rollback, 4 none
+fn policy(): Bytes {
+    var p = acl_policy_new();
+    discard acl_policy_allow(p, 0, 0);
+    discard acl_policy_allow(p, 1, 1);
+    discard acl_policy_allow(p, 2, 2);
+    discard acl_policy_allow(p, 3, 3);
+    p
+}
+
+fn perms(): RlPerms {
+    rl_perms(Perm::ProposeRule, Perm::ApproveRule, Perm::ActivateRule, Perm::RollbackRule)
+}
+
+fn pr(id: Int, roles: Int): Principal {
+    var t = acl_tab_new();
+    let s = bytes_from_str("p");
+    discard acl_tab_add(t, s, id, roles);
+    match acl_tab_find(t, s) {
+        Some(p) => p,
+        None => pr(id, roles),
+    }
+}
+
+fn author(): Principal { pr(11, 5) }
+fn approver(): Principal { pr(12, 2) }
+fn operator(): Principal { pr(13, 12) }
+
+fn table(version: Int, weight: Int): Bytes {
+    var w = bytes_new(0);
+    io_text(w, "ruleset version=");
+    io_num(w, version);
+    io_text(w, " name=t threshold=10 cooldown_ms=0\nrule r weight=");
+    io_num(w, weight);
+    io_text(w, " when amount > 0\nend\n");
+    var t = bytes_new(0);
+    discard rl_parse(w, 0, bytes_len(w), t);
+    t
+}
+
+fn io_text(w: var Bytes, s: Str) {
+    let b = bytes_from_str(s);
+    bytes_push_copy(w, b, 0, bytes_len(b));
+}
+
+fn io_num(w: var Bytes, n: Int) {
+    var tmp = bytes_new(20);
+    let used = bytes_put_text_int(tmp, 0, n);
+    bytes_push_copy(w, tmp, 0, used);
+}
+
+// The seq of an accepted transition, or minus the error number.
+fn seq_of(r: Result[RlErr, Int]): Int {
+    match r {
+        Ok(s) => s,
+        Err(e) => match e {
+            RlErr::NoPermission => -1,
+            RlErr::NoSuchRole => -2,
+            RlErr::BadPolicy => -3,
+            RlErr::SameDuty => -4,
+            RlErr::BadPrincipal => -5,
+            RlErr::BadTable => -6,
+            RlErr::BadLog => -7,
+            RlErr::BadOffset => -8,
+            RlErr::BadCount => -9,
+            RlErr::NotProposed => -10,
+            RlErr::ShadowRunning => -11,
+            RlErr::NoShadow => -12,
+            RlErr::ShadowTooShort => -13,
+            RlErr::NotApproved => -14,
+            RlErr::NothingToRollBack => -15,
+            RlErr::AlreadyActive => -16,
+        },
+    }
+}
+
+// Runs the whole chain for two rule sets and a rollback; returns the log. The digests of the two sets are d1 and d2.
+fn chain(log: var Bytes, t1: borrow Bytes, t2: borrow Bytes): Int {
+    var bad = 0;
+    let p = policy();
+    let pf = perms();
+    let d1 = rl_digest(t1);
+    let d2 = rl_digest(t2);
+    if seq_of(rl_propose(p, author(), pf, t1, 100, log)) != 1 { bad = bad + 1; }
+    if seq_of(rl_shadow_start(p, author(), pf, d1, 100, log)) != 2 { bad = bad + 1; }
+    if seq_of(rl_shadow_stop(p, author(), pf, d1, 500, 1000, 3, log)) != 3 { bad = bad + 1; }
+    if seq_of(rl_approve(p, approver(), pf, d1, 500, 100, log)) != 4 { bad = bad + 1; }
+    if seq_of(rl_activate(p, operator(), pf, d1, 600, log)) != 5 { bad = bad + 1; }
+    if seq_of(rl_propose(p, author(), pf, t2, 700, log)) != 6 { bad = bad + 1; }
+    if seq_of(rl_shadow_start(p, author(), pf, d2, 700, log)) != 7 { bad = bad + 1; }
+    if seq_of(rl_shadow_stop(p, author(), pf, d2, 900, 2000, 10, log)) != 8 { bad = bad + 1; }
+    if seq_of(rl_approve(p, approver(), pf, d2, 900, 100, log)) != 9 { bad = bad + 1; }
+    if seq_of(rl_activate(p, operator(), pf, d2, 1000, log)) != 10 { bad = bad + 1; }
+    if seq_of(rl_rollback(p, operator(), pf, 1200, log)) != 11 { bad = bad + 1; }
+    bad
+}
+
+test "the valid chain gives the expected active, shadow and previous digests after each step" {
+    let t1 = table(1, 10);
+    let t2 = table(2, 20);
+    let d1 = rl_digest(t1);
+    let d2 = rl_digest(t2);
+    check d1 != d2;
+    check rl_version(t1) == 1;
+    check rl_version(t2) == 2;
+    let p = policy();
+    let pf = perms();
+    var log = bytes_new(0);
+    check rl_log_scan(log) == 0;
+    var s = rl_log_state(log);
+    check s.active == 0;
+    check s.shadow == 0;
+    check s.previous == 0;
+    check s.records == 0;
+    check rl_log_check(log, 100) == -1;
+
+    discard rl_propose(p, author(), pf, t1, 100, log);
+    s = rl_log_state(log);
+    check s.active == 0;
+    check s.shadow == 0;
+    check s.records == 1;
+    check bytes_len(log) == 80;
+
+    discard rl_shadow_start(p, author(), pf, d1, 100, log);
+    s = rl_log_state(log);
+    check s.shadow == d1;
+    check s.active == 0;
+    discard rl_shadow_stop(p, author(), pf, d1, 500, 1000, 3, log);
+    s = rl_log_state(log);
+    check s.shadow == 0;
+    discard rl_approve(p, approver(), pf, d1, 500, 100, log);
+    s = rl_log_state(log);
+    check s.active == 0;
+    check rl_log_check(log, 100) == -1;
+
+    discard rl_activate(p, operator(), pf, d1, 600, log);
+    s = rl_log_state(log);
+    check s.active == d1;
+    check s.previous == 0;
+    check s.active_off == 600;
+
+    discard rl_propose(p, author(), pf, t2, 700, log);
+    discard rl_shadow_start(p, author(), pf, d2, 700, log);
+    s = rl_log_state(log);
+    check s.active == d1;
+    check s.shadow == d2;
+    check s.shadow_off == 700;
+    discard rl_shadow_stop(p, author(), pf, d2, 900, 2000, 10, log);
+    discard rl_approve(p, approver(), pf, d2, 900, 100, log);
+    discard rl_activate(p, operator(), pf, d2, 1000, log);
+    s = rl_log_state(log);
+    check s.active == d2;
+    check s.previous == d1;
+    check s.shadow == 0;
+    check s.active_off == 1000;
+
+    discard rl_rollback(p, operator(), pf, 1200, log);
+    s = rl_log_state(log);
+    check s.active == d1;
+    check s.previous == d2;
+    check s.active_off == 1200;
+    check s.records == 11;
+    check bytes_len(log) == 880;
+    check rl_log_scan(log) == 0;
+    check rl_log_valid_len(log) == 880;
+    check rl_log_count(log) == 11;
+    check rl_log_check(log, 100) == -1;
+    var acl = bytes_new(0);
+    rl_log_to_acl(log, acl);
+    // propose x2, approve x2, activate x2 and a rollback are the seven acl records
+    check bytes_len(acl) == 7 * 40;
+    check acl_sod_check(acl) == -1;
+}
+
+test "rl_active_at answers the digest active for an event at an input offset (12 rows)" {
+    let t1 = table(1, 10);
+    let t2 = table(2, 20);
+    let d1 = rl_digest(t1);
+    let d2 = rl_digest(t2);
+    var log = bytes_new(0);
+    check chain(log, t1, t2) == 0;
+    var rows = 0;
+    var bad = 0;
+    // before the first activation, just before, at, just after; the same around 1000 and 1200
+    if rl_active_at(log, 0) != 0 { bad = bad + 1; }
+    if rl_active_at(log, 50) != 0 { bad = bad + 1; }
+    if rl_active_at(log, 599) != 0 { bad = bad + 1; }
+    if rl_active_at(log, 600) != d1 { bad = bad + 1; }
+    if rl_active_at(log, 601) != d1 { bad = bad + 1; }
+    if rl_active_at(log, 999) != d1 { bad = bad + 1; }
+    if rl_active_at(log, 1000) != d2 { bad = bad + 1; }
+    if rl_active_at(log, 1001) != d2 { bad = bad + 1; }
+    if rl_active_at(log, 1199) != d2 { bad = bad + 1; }
+    if rl_active_at(log, 1200) != d1 { bad = bad + 1; }
+    if rl_active_at(log, 1201) != d1 { bad = bad + 1; }
+    if rl_active_at(log, 4000000000) != d1 { bad = bad + 1; }
+    rows = 12;
+    print("active_at rows", rows, "wrong", bad);
+    check bad == 0;
+    check rl_active_at(bytes_new(0), 5) == 0;
+    check rl_active_at(log, -1) == 0;
+}
+
+test "a cut at every byte of the last record is a torn tail; a flipped byte in an earlier record is corruption" {
+    let t1 = table(1, 10);
+    let t2 = table(2, 20);
+    var log = bytes_new(0);
+    check chain(log, t1, t2) == 0;
+    let n = bytes_len(log);
+    check n == 880;
+    // every cut that leaves part of the last record: status 1 and the previous boundary
+    var cuts = 0;
+    var bad = 0;
+    for c in 1..80 {
+        var cut = bytes_new(0);
+        bytes_push_copy(cut, log, 0, 800 + c);
+        cuts = cuts + 1;
+        if rl_log_scan(cut) != 1 { bad = bad + 1; }
+        if rl_log_valid_len(cut) != 800 { bad = bad + 1; }
+        if rl_log_state(cut).records != 10 { bad = bad + 1; }
+    }
+    print("cuts", cuts, "wrong", bad);
+    check cuts == 79;
+    check bad == 0;
+    var whole = bytes_new(0);
+    bytes_push_copy(whole, log, 0, 800);
+    check rl_log_scan(whole) == 0;
+    check rl_log_valid_len(whole) == 800;
+    // a flipped CRC or body byte in record 2 (offset 80 to 159): corruption, and the valid length stops before it
+    var flips = 0;
+    var wrong = 0;
+    for j in 84..160 {
+        var bad_log = bytes_new(0);
+        bytes_push_copy(bad_log, log, 0, n);
+        bytes_put_be(bad_log, j, 1, bytes_get_be(bad_log, j, 1) + 1 - 256 * (bytes_get_be(bad_log, j, 1) / 255));
+        flips = flips + 1;
+        if rl_log_scan(bad_log) != 2 { wrong = wrong + 1; }
+        if rl_log_valid_len(bad_log) != 80 { wrong = wrong + 1; }
+    }
+    print("flips", flips, "wrong", wrong);
+    check wrong == 0;
+    // the size field flipped: corruption (fix round 348b; the frame CRC does not cover the size, see the unit below)
+    var size_wrong = 0;
+    for j in 80..84 {
+        var bad_log = bytes_new(0);
+        bytes_push_copy(bad_log, log, 0, n);
+        bytes_put_be(bad_log, j, 1, bytes_get_be(bad_log, j, 1) + 1 - 256 * (bytes_get_be(bad_log, j, 1) / 255));
+        if rl_log_scan(bad_log) != 2 { size_wrong = size_wrong + 1; }
+    }
+    check size_wrong == 0;
+    // a valid frame whose body is not nine slots is corruption
+    var odd = bytes_new(0);
+    bytes_push_copy(odd, log, 0, 80);
+    var body = bytes_new(40);
+    var framed = bytes_new(0);
+    bytes_push_be(framed, 4, 40);
+    bytes_push_be(framed, 4, widen(crc32c(body, 0, 40)));
+    bytes_push_copy(framed, body, 0, 40);
+    bytes_push_copy(odd, framed, 0, bytes_len(framed));
+    check rl_log_scan(odd) == 2;
+    check rl_log_valid_len(odd) == 80;
+}
+
+// the new value of byte v for one of four ways of flipping it: +1, xor 255, set 255, set 0
+fn flipped(v: Int, how: Int): Int {
+    if how == 0 { (v + 1) % 256 }
+    else if how == 1 { 255 - v }
+    else if how == 2 { 255 }
+    else { 0 }
+}
+
+test "a flipped byte in a middle record, size bytes included, is corruption and rl_log_check refuses the log (C3, fix round 348b)" {
+    let t1 = table(1, 10);
+    let t2 = table(2, 20);
+    var log = bytes_new(0);
+    check chain(log, t1, t2) == 0;
+    let n = bytes_len(log);
+    check n == 880;
+    check rl_log_check(log, 100) == -1;
+    // all 80 bytes of record 6 (offset 400 to 479), four ways each; a way that leaves the byte as it was is not a flip
+    var flips = 0;
+    var size_flips = 0;
+    var wrong = 0;
+    for j in 400..480 {
+        for how in 0..4 {
+            var bad_log = bytes_new(0);
+            bytes_push_copy(bad_log, log, 0, n);
+            let v = bytes_get_be(bad_log, j, 1);
+            let nv = flipped(v, how);
+            if nv != v {
+                bytes_put_be(bad_log, j, 1, nv);
+                flips = flips + 1;
+                if j < 404 { size_flips = size_flips + 1; }
+                if rl_log_scan(bad_log) != 2 { wrong = wrong + 1; }
+                if rl_log_valid_len(bad_log) != 400 { wrong = wrong + 1; }
+                if rl_log_count(bad_log) != 5 { wrong = wrong + 1; }
+                if rl_log_state(bad_log).status != 2 { wrong = wrong + 1; }
+                if rl_log_state(bad_log).records != 5 { wrong = wrong + 1; }
+                if rl_log_check(bad_log, 100) != -2 { wrong = wrong + 1; }
+            }
+        }
+    }
+    print("middle record flips", flips, "of which size bytes", size_flips, "wrong", wrong);
+    check flips == 255;
+    check size_flips == 13;
+    check wrong == 0;
+    // a complete header with a wrong size in the LAST record is corruption as well: a torn write cuts bytes, it does not change them
+    var last_wrong = 0;
+    for j in 800..804 {
+        for how in 0..4 {
+            var bad_log = bytes_new(0);
+            bytes_push_copy(bad_log, log, 0, n);
+            let v = bytes_get_be(bad_log, j, 1);
+            let nv = flipped(v, how);
+            if nv != v {
+                bytes_put_be(bad_log, j, 1, nv);
+                if rl_log_scan(bad_log) != 2 { last_wrong = last_wrong + 1; }
+                if rl_log_valid_len(bad_log) != 800 { last_wrong = last_wrong + 1; }
+                if rl_log_check(bad_log, 100) != -2 { last_wrong = last_wrong + 1; }
+            }
+        }
+    }
+    check last_wrong == 0;
+    // a cut inside the 8-byte header of the last record stays a torn tail
+    var head_wrong = 0;
+    for c in 1..8 {
+        var cut = bytes_new(0);
+        bytes_push_copy(cut, log, 0, 800 + c);
+        if rl_log_scan(cut) != 1 { head_wrong = head_wrong + 1; }
+        if rl_log_valid_len(cut) != 800 { head_wrong = head_wrong + 1; }
+        if rl_log_check(cut, 100) != -1 { head_wrong = head_wrong + 1; }
+    }
+    check head_wrong == 0;
+}
+
+test "the state is read from the whole records before a damaged one" {
+    let t1 = table(1, 10);
+    let t2 = table(2, 20);
+    var log = bytes_new(0);
+    check chain(log, t1, t2) == 0;
+    var bad_log = bytes_new(0);
+    bytes_push_copy(bad_log, log, 0, 880);
+    // damage the body of record 8 (offset 560): records 1 to 7 are still read
+    bytes_put_be(bad_log, 600, 1, bytes_get_be(bad_log, 600, 1) + 1 - 256 * (bytes_get_be(bad_log, 600, 1) / 255));
+    let s = rl_log_state(bad_log);
+    check s.status == 2;
+    check s.records == 7;
+    check s.active == rl_digest(t1);
+    check s.shadow == rl_digest(t2);
+    check rl_log_check(bad_log, 100) == -2;
+}
+
+test "one log record is 80 bytes: the frame and nine slots of the spec's hex example" {
+    var log = bytes_new(0);
+    rl_log_put(log, 1, 1, 11, 3735928559, 7, 100, 0, 0, 0);
+    check bytes_len(log) == 80;
+    check bytes_get_be(log, 0, 4) == 72;
+    check bytes_get_be(log, 4, 4) == 470518570;
+    check bytes_get_be(log, 8, 8) == 1;
+    check bytes_get_be(log, 16, 8) == 1;
+    check bytes_get_be(log, 24, 8) == 11;
+    check bytes_get_be(log, 32, 8) == 3735928559;
+    check bytes_get_be(log, 40, 8) == 7;
+    check bytes_get_be(log, 48, 8) == 100;
+    check bytes_get_be(log, 56, 8) == 0;
+    check bytes_get_be(log, 64, 8) == 0;
+    check bytes_get_be(log, 72, 8) == 0;
+    check rl_log_scan(log) == 0;
+    check rl_log_rec(log, 0, 3) == 3735928559;
+    check rl_log_rec(log, 1, 3) == -1;
+    check rl_log_rec(log, 0, 9) == -1;
+    check rl_log_rec(log, -1, 0) == -1;
+}

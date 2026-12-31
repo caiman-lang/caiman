@@ -1,0 +1,427 @@
+// std/actor_mesh/camf.cm: Pure-Caiman CAMF binary frame codec and MeshError for std/actor_mesh.
+import std.data;
+
+static CAMF_MAGIC: Int = 1128353094;
+static CAMF_VERSION: Int = 1;
+static CAMF_MAX_FRAME: Int = 16777216;
+static CAMF_MAX_FRAME_BYTES: Int = 16777216;
+static CAMF_MAX_KEY_LEN: Int = 1024;
+static CAMF_MIN_BODY_LEN: Int = 27;
+static CAMF_FLAG_HAS_TRACE: Int = 1;
+
+static CAMF_KIND_ASK: Int = 1;
+static CAMF_KIND_REPLY: Int = 2;
+static CAMF_KIND_NOT_OWNER: Int = 3;
+static CAMF_KIND_GOSSIP: Int = 4;
+static CAMF_KIND_PING: Int = 5;
+static CAMF_KIND_PONG: Int = 6;
+static CAMF_KIND_CANCEL: Int = 7;
+static CAMF_KIND_DELTA_PUSH: Int = 8;
+
+enum MeshError {
+    NotOwner(Int, Int),
+    Timeout,
+    Unreachable,
+    Fenced,
+    Overloaded,
+    BadFrame,
+}
+
+impl Error for MeshError { code: "mesh", retryable: false, personal: false }
+
+enum CamfDecodeError {
+    Truncated,
+    FrameTooLarge,
+    BadMagic,
+    BadCrc,
+    Malformed,
+}
+
+impl Error for CamfDecodeError { code: "camf_decode", retryable: false, personal: false }
+
+unique type CamfFrame {
+    kind: Int,
+    version: Int,
+    slot_epoch: Int,
+    corr_id: Int,
+    traceparent: Bytes,
+    key: Bytes,
+    body: Bytes,
+}
+
+struct CamfNotOwner {
+    owner_id: Int,
+    epoch: Int,
+}
+
+struct CamfGossipEntry {
+    slot: Int,
+    owner_id: Int,
+    epoch: Int,
+}
+
+fn _camf_is_lhex(c: Int): Bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+}
+
+fn _camf_nonzero_hex(b: borrow Bytes, off: Int, len: Int): Bool {
+    var i = 0;
+    var nz = false;
+    while i < len {
+        let c = widen(bytes_get(b, off + i));
+        if !_camf_is_lhex(c) { return false; }
+        if c != 48 { nz = true; }
+        i = i + 1;
+    }
+    nz
+}
+
+fn _camf_valid_tp_at(tp: borrow Bytes, off: Int, n: Int): Bool {
+    if n == 0 { return true; }
+    if n != 55 { return false; }
+    if widen(bytes_get(tp, off)) != 48 || widen(bytes_get(tp, off + 1)) != 48 { return false; }
+    if widen(bytes_get(tp, off + 2)) != 45 || widen(bytes_get(tp, off + 35)) != 45 || widen(bytes_get(tp, off + 52)) != 45 {
+        return false;
+    }
+    if !_camf_nonzero_hex(tp, off + 3, 32) { return false; }
+    if !_camf_nonzero_hex(tp, off + 36, 16) { return false; }
+    _camf_is_lhex(widen(bytes_get(tp, off + 53))) && _camf_is_lhex(widen(bytes_get(tp, off + 54)))
+}
+
+pub fn camf_valid_traceparent(tp: borrow Bytes): Bool {
+    _camf_valid_tp_at(tp, 0, bytes_len(tp))
+}
+
+fn _camf_requires_key(kind: Int): Bool {
+    kind == CAMF_KIND_ASK || kind == CAMF_KIND_DELTA_PUSH
+}
+
+fn _camf_key_len_ok(kind: Int, key_len: Int): Bool {
+    if key_len < 0 || key_len > CAMF_MAX_KEY_LEN { return false; }
+    if _camf_requires_key(kind) && key_len == 0 { return false; }
+    true
+}
+
+pub fn camf_frame_new(
+    kind: Int,
+    slot_epoch: Int,
+    corr_id: Int,
+    traceparent: Bytes,
+    key: Bytes,
+    body: Bytes
+): CamfFrame {
+    CamfFrame {
+        kind: kind,
+        version: CAMF_VERSION,
+        slot_epoch: slot_epoch,
+        corr_id: corr_id,
+        traceparent: traceparent,
+        key: key,
+        body: body,
+    }
+}
+
+pub fn camf_encode(out: var Bytes, f: borrow CamfFrame): Result[MeshError, Int] {
+    if f.kind < CAMF_KIND_ASK || f.kind > CAMF_KIND_DELTA_PUSH { return Err(MeshError::BadFrame); }
+    if f.version != CAMF_VERSION { return Err(MeshError::BadFrame); }
+    let tp_len = bytes_len(f.traceparent);
+    if (tp_len != 0 && tp_len != 55) || !camf_valid_traceparent(f.traceparent) {
+        return Err(MeshError::BadFrame);
+    }
+    let key_len = bytes_len(f.key);
+    let body_len = bytes_len(f.body);
+    if !_camf_key_len_ok(f.kind, key_len) { return Err(MeshError::BadFrame); }
+    let total_len = CAMF_MIN_BODY_LEN + tp_len + key_len + body_len;
+    if total_len > CAMF_MAX_FRAME { return Err(MeshError::BadFrame); }
+    let flags = if tp_len == 55 { CAMF_FLAG_HAS_TRACE } else { 0 };
+    let at = bytes_len(out);
+    bytes_push_be(out, 4, total_len);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, CAMF_MAGIC);
+    bytes_push_be(out, 2, f.kind);
+    bytes_push_be(out, 2, f.version);
+    bytes_push_be(out, 8, f.slot_epoch);
+    bytes_push_be(out, 8, f.corr_id);
+    bytes_push_be(out, 1, flags);
+    if tp_len > 0 { bytes_push_copy(out, f.traceparent, 0, tp_len); }
+    bytes_push_be(out, 2, key_len);
+    if key_len > 0 { bytes_push_copy(out, f.key, 0, key_len); }
+    if body_len > 0 { bytes_push_copy(out, f.body, 0, body_len); }
+    bytes_put_be(out, at + 4, 4, widen(crc32c(out, at + 8, total_len)));
+    Ok(8 + total_len)
+}
+
+pub fn camf_peek_len(buf: borrow Bytes, pos: Int): Result[CamfDecodeError, Int] {
+    let blen = bytes_len(buf);
+    if pos < 0 || pos > blen || blen - pos < 4 {
+        return Err(CamfDecodeError::Truncated);
+    }
+    let total_len = bytes_get_be(buf, pos, 4);
+    if total_len > CAMF_MAX_FRAME {
+        return Err(CamfDecodeError::FrameTooLarge);
+    }
+    if total_len < CAMF_MIN_BODY_LEN {
+        return Err(CamfDecodeError::Malformed);
+    }
+    if blen - pos < 8 + total_len {
+        return Err(CamfDecodeError::Truncated);
+    }
+    Ok(total_len)
+}
+
+fn _camf_check_header_checked(buf: borrow Bytes, pos: Int): Result[CamfDecodeError, Int] {
+    let total_len = camf_peek_len(buf, pos)?;
+    if bytes_get_be(buf, pos + 8, 4) != CAMF_MAGIC {
+        return Err(CamfDecodeError::BadMagic);
+    }
+    let want_crc = bytes_get_be(buf, pos + 4, 4);
+    if widen(crc32c(buf, pos + 8, total_len)) != want_crc {
+        return Err(CamfDecodeError::BadCrc);
+    }
+    let kind = bytes_get_be(buf, pos + 12, 2);
+    let ver = bytes_get_be(buf, pos + 14, 2);
+    if kind < CAMF_KIND_ASK || kind > CAMF_KIND_DELTA_PUSH || ver != CAMF_VERSION {
+        return Err(CamfDecodeError::Malformed);
+    }
+    Ok(total_len)
+}
+
+fn _camf_validate_body(buf: borrow Bytes, pos: Int, total_len: Int, strict_key: Bool): Result[CamfDecodeError, Int] {
+    let kind = bytes_get_be(buf, pos + 12, 2);
+    let flags = widen(bytes_get(buf, pos + 32));
+    if flags != 0 && flags != CAMF_FLAG_HAS_TRACE { return Err(CamfDecodeError::Malformed); }
+    let tp_len = if flags == CAMF_FLAG_HAS_TRACE { 55 } else { 0 };
+    if CAMF_MIN_BODY_LEN + tp_len > total_len { return Err(CamfDecodeError::Malformed); }
+    if tp_len == 55 && !_camf_valid_tp_at(buf, pos + 33, 55) {
+        return Err(CamfDecodeError::Malformed);
+    }
+    let key_len = bytes_get_be(buf, pos + 33 + tp_len, 2);
+    if strict_key && (key_len < 1 || key_len > CAMF_MAX_KEY_LEN) {
+        return Err(CamfDecodeError::Malformed);
+    }
+    if !_camf_key_len_ok(kind, key_len) { return Err(CamfDecodeError::Malformed); }
+    if CAMF_MIN_BODY_LEN + tp_len + key_len > total_len {
+        return Err(CamfDecodeError::Malformed);
+    }
+    Ok(tp_len)
+}
+
+pub fn camf_decode_checked(buf: borrow Bytes, pos: Int): Result[CamfDecodeError, CamfFrame] {
+    let total_len = _camf_check_header_checked(buf, pos)?;
+    let tp_len = _camf_validate_body(buf, pos, total_len, false)?;
+    let kind = bytes_get_be(buf, pos + 12, 2);
+    let ver = bytes_get_be(buf, pos + 14, 2);
+    let slot_epoch = widen(bytes_get_i64(buf, pos + 16));
+    let corr_id = widen(bytes_get_i64(buf, pos + 24));
+    let tp = if tp_len > 0 { bd_sub(buf, pos + 33, tp_len) } else { bytes_new(0) };
+    let key_off = pos + 33 + tp_len;
+    let key_len = bytes_get_be(buf, key_off, 2);
+    let key = if key_len > 0 { bd_sub(buf, key_off + 2, key_len) } else { bytes_new(0) };
+    let body_len = total_len - CAMF_MIN_BODY_LEN - tp_len - key_len;
+    let body = if body_len > 0 { bd_sub(buf, key_off + 2 + key_len, body_len) } else { bytes_new(0) };
+    Ok(CamfFrame {
+        kind: kind,
+        version: ver,
+        slot_epoch: slot_epoch,
+        corr_id: corr_id,
+        traceparent: tp,
+        key: key,
+        body: body,
+    })
+}
+
+pub fn camf_decode_strict(buf: borrow Bytes, pos: Int): Result[CamfDecodeError, CamfFrame] {
+    let total_len = _camf_check_header_checked(buf, pos)?;
+    discard _camf_validate_body(buf, pos, total_len, true)?;
+    camf_decode_checked(buf, pos)
+}
+
+pub fn camf_frame_next(buf: borrow Bytes, pos: Int): Result[MeshError, Int] {
+    let total_len = match _camf_check_header_checked(buf, pos) {
+        Ok(n) => n,
+        Err(_) => { return Err(MeshError::BadFrame); },
+    };
+    match _camf_validate_body(buf, pos, total_len, false) {
+        Ok(_) => Ok(pos + 8 + total_len),
+        Err(_) => Err(MeshError::BadFrame),
+    }
+}
+
+pub fn camf_decode(buf: borrow Bytes, pos: Int): Result[MeshError, CamfFrame] {
+    match camf_decode_checked(buf, pos) {
+        Ok(f) => Ok(f),
+        Err(_) => Err(MeshError::BadFrame),
+    }
+}
+
+pub fn camf_encode_not_owner(owner_id: Int, epoch: Int): Bytes {
+    var b = bytes_with_cap(16);
+    bytes_push_be(b, 8, owner_id);
+    bytes_push_be(b, 8, epoch);
+    b
+}
+
+pub fn camf_decode_not_owner(body: borrow Bytes): Result[MeshError, CamfNotOwner] {
+    if bytes_len(body) != 16 { return Err(MeshError::BadFrame); }
+    Ok(CamfNotOwner {
+        owner_id: widen(bytes_get_i64(body, 0)),
+        epoch: widen(bytes_get_i64(body, 8)),
+    })
+}
+
+pub fn camf_encode_gossip_entry(out: var Bytes, slot: Int, owner_id: Int, epoch: Int): Result[MeshError, Int] {
+    if slot < 0 || slot > 255 { return Err(MeshError::BadFrame); }
+    bytes_push_be(out, 2, slot);
+    bytes_push_be(out, 8, owner_id);
+    bytes_push_be(out, 8, epoch);
+    Ok(18)
+}
+
+pub fn camf_decode_gossip_count(body: borrow Bytes): Result[MeshError, Int] {
+    let n = bytes_len(body);
+    if n % 18 != 0 { return Err(MeshError::BadFrame); }
+    Ok(n / 18)
+}
+
+pub fn camf_decode_gossip_at(body: borrow Bytes, idx: Int): Result[MeshError, CamfGossipEntry] {
+    let n = bytes_len(body);
+    if n % 18 != 0 || idx < 0 || idx >= n / 18 { return Err(MeshError::BadFrame); }
+    let off = idx * 18;
+    let slot = bytes_get_be(body, off, 2);
+    if slot < 0 || slot > 255 { return Err(MeshError::BadFrame); }
+    Ok(CamfGossipEntry {
+        slot: slot,
+        owner_id: widen(bytes_get_i64(body, off + 2)),
+        epoch: widen(bytes_get_i64(body, off + 10)),
+    })
+}
+
+examples camf_valid_traceparent {
+    (bytes_from_str("")) => true;
+    (bytes_from_str("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")) => true;
+    (bytes_from_str("bad")) => false;
+}
+
+test "CAMF magic, traceparent flag, DeltaPush kind=8, and signed epoch roundtrip" {
+    let tp = bytes_from_str("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    let f1 = camf_frame_new(CAMF_KIND_ASK, 42, 9001, tp, bytes_from_str("sec/17"), bytes_from_str("hold-4"));
+    var wire = bytes_with_cap(256);
+    let wlen = camf_encode(wire, f1);
+    check wlen is Ok(_);
+    check bytes_get_be(wire, 0, 4) == bytes_len(wire) - 8;
+    check bytes_get_be(wire, 8, 4) == CAMF_MAGIC;
+    check widen(bytes_get(wire, 32)) == CAMF_FLAG_HAS_TRACE;
+    match camf_decode_checked(wire, 0) {
+        Ok(df) => {
+            check df.kind == CAMF_KIND_ASK && df.version == 1;
+            check df.slot_epoch == 42 && df.corr_id == 9001;
+            check bytes_eq_str(df.traceparent, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+            check bytes_eq_str(df.key, "sec/17") && bytes_eq_str(df.body, "hold-4");
+        },
+        Err(_) => { check false; },
+    }
+    check camf_frame_next(wire, 0) == Ok(bytes_len(wire));
+
+    // DeltaPush (kind = 8) valid roundtrip
+    let f_dp = camf_frame_new(CAMF_KIND_DELTA_PUSH, 9, 123, bytes_new(0), bytes_from_str("sec/1"), bytes_from_str("delta"));
+    var wdp = bytes_with_cap(64);
+    check camf_encode(wdp, f_dp) is Ok(_);
+    check widen(bytes_get(wdp, 32)) == 0;
+    match camf_decode_checked(wdp, 0) {
+        Ok(dp) => { check dp.kind == CAMF_KIND_DELTA_PUSH && bytes_eq_str(dp.key, "sec/1") && bytes_eq_str(dp.body, "delta"); },
+        Err(_) => { check false; },
+    }
+
+    let f2 = camf_frame_new(CAMF_KIND_NOT_OWNER, -7, -99, bytes_new(0), bytes_new(0), camf_encode_not_owner(3, 19));
+    var wire2 = bytes_with_cap(64);
+    check camf_encode(wire2, f2) is Ok(_);
+    match camf_decode(wire2, 0) {
+        Ok(df2) => {
+            check df2.kind == CAMF_KIND_NOT_OWNER && df2.slot_epoch == -7 && df2.corr_id == -99;
+            check camf_decode_not_owner(df2.body) == Ok(CamfNotOwner { owner_id: 3, epoch: 19 });
+        },
+        Err(_) => { check false; },
+    }
+}
+
+test "CAMF rejects bad magic, truncated, FrameTooLarge, bad CRC, kind 0/9, key_len 0/1025, and bad flags" {
+    let f = camf_frame_new(CAMF_KIND_ASK, 1, 2, bytes_new(0), bytes_from_str("k"), bytes_from_str("b"));
+    var wire = bytes_with_cap(64);
+    check camf_encode(wire, f) is Ok(_);
+    let n = bytes_len(wire);
+
+    var i = 0;
+    while i < n {
+        check camf_decode(slice(wire, 0, i), 0) is Err(BadFrame);
+        i = i + 1;
+    }
+
+    // Wrong magic -> BadMagic
+    var bad_magic = bd_sub(wire, 0, n);
+    bytes_put_be(bad_magic, 8, 4, 1380274252);
+    bytes_put_be(bad_magic, 4, 4, widen(crc32c(bad_magic, 8, n - 8)));
+    check camf_decode_checked(bad_magic, 0) is Err(BadMagic);
+
+    // Bad CRC -> BadCrc
+    var bad_crc = bd_sub(wire, 0, n);
+    bytes_put_be(bad_crc, n - 1, 1, widen(bytes_get(bad_crc, n - 1)) ^ 1);
+    check camf_decode_checked(bad_crc, 0) is Err(BadCrc);
+
+    // Kind 0 and kind 9 invalid; kind 8 valid
+    var k0 = bd_sub(wire, 0, n);
+    bytes_put_be(k0, 12, 2, 0);
+    bytes_put_be(k0, 4, 4, widen(crc32c(k0, 8, n - 8)));
+    check camf_decode_checked(k0, 0) is Err(Malformed);
+
+    var k9 = bd_sub(wire, 0, n);
+    bytes_put_be(k9, 12, 2, 9);
+    bytes_put_be(k9, 4, 4, widen(crc32c(k9, 8, n - 8)));
+    check camf_decode_checked(k9, 0) is Err(Malformed);
+
+    var k8 = bd_sub(wire, 0, n);
+    bytes_put_be(k8, 12, 2, CAMF_KIND_DELTA_PUSH);
+    bytes_put_be(k8, 4, 4, widen(crc32c(k8, 8, n - 8)));
+    check camf_decode_checked(k8, 0) is Ok(_);
+
+    // Oversized > 16 MiB rejected BEFORE allocating payload
+    var over = bytes_new(8);
+    bytes_put_be(over, 0, 4, CAMF_MAX_FRAME + 1);
+    check camf_peek_len(over, 0) is Err(FrameTooLarge);
+    check camf_decode_checked(over, 0) is Err(FrameTooLarge);
+
+    // key_len == 0 (for Ask and strict) and key_len == 1025 rejected as Malformed
+    var empty_k_ask = camf_frame_new(CAMF_KIND_ASK, 1, 2, bytes_new(0), bytes_new(0), bytes_from_str("b"));
+    var w_empty = bytes_with_cap(64);
+    check camf_encode(w_empty, empty_k_ask) is Err(BadFrame);
+    var big_k = bytes_new(1025);
+    var big_f = camf_frame_new(CAMF_KIND_ASK, 1, 2, bytes_new(0), big_k, bytes_from_str("b"));
+    var w_big = bytes_with_cap(1100);
+    check camf_encode(w_big, big_f) is Err(BadFrame);
+
+    // Wire-crafted key_len == 0 on Ask -> Malformed
+    var wk0 = bd_sub(wire, 0, n);
+    bytes_put_be(wk0, 33, 2, 0);
+    bytes_put_be(wk0, 4, 4, widen(crc32c(wk0, 8, n - 8)));
+    check camf_decode_checked(wk0, 0) is Err(Malformed);
+
+    // Wire-crafted key_len == 1025 -> Malformed
+    var wk1025 = bytes_with_cap(8 + CAMF_MIN_BODY_LEN + 1025);
+    bytes_push_be(wk1025, 4, CAMF_MIN_BODY_LEN + 1025);
+    bytes_push_be(wk1025, 4, 0);
+    bytes_push_be(wk1025, 4, CAMF_MAGIC);
+    bytes_push_be(wk1025, 2, CAMF_KIND_ASK);
+    bytes_push_be(wk1025, 2, CAMF_VERSION);
+    bytes_push_be(wk1025, 8, 1);
+    bytes_push_be(wk1025, 8, 2);
+    bytes_push_be(wk1025, 1, 0);
+    bytes_push_be(wk1025, 2, 1025);
+    bytes_push_copy(wk1025, bytes_new(1025), 0, 1025);
+    bytes_put_be(wk1025, 4, 4, widen(crc32c(wk1025, 8, CAMF_MIN_BODY_LEN + 1025)));
+    check camf_decode_checked(wk1025, 0) is Err(Malformed);
+
+    // Bad flags (2) -> Malformed
+    var bad_fl = bd_sub(wire, 0, n);
+    bytes_put_be(bad_fl, 32, 1, 2);
+    bytes_put_be(bad_fl, 4, 4, widen(crc32c(bad_fl, 8, n - 8)));
+    check camf_decode_checked(bad_fl, 0) is Err(Malformed);
+}

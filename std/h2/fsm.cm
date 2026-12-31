@@ -1,0 +1,685 @@
+// std/h2/fsm.cm: Pure-Caiman HTTP/2 (RFC 9113) connection & stream FSM and flow control.
+// allow: file_too_long reason="RFC 9113 connection and stream FSM plus send and receive flow-control window accounting share the flat state-buffer layout"
+import std.data;
+import frame;
+
+static _FSM_MAGIC: Int = 911301;
+static _HDR_BYTES: Int = 136;
+static _SLOT_BYTES: Int = 32;
+
+static _ST_IDLE: Int = 0;
+static _ST_RES_LOCAL: Int = 1;
+static _ST_RES_REMOTE: Int = 2;
+static _ST_OPEN: Int = 3;
+static _ST_HC_LOCAL: Int = 4;
+static _ST_HC_REMOTE: Int = 5;
+static _ST_CLOSED: Int = 6;
+
+static _FL_GOAWAY_RECV: Int = 1;
+static _FL_GOAWAY_SENT: Int = 2;
+static _FL_SET_ACK_PEND: Int = 4;
+static _FL_PING_ACK_PEND: Int = 8;
+static _FL_PEER_SET_ACK: Int = 16;
+
+enum H2StreamState {
+    Idle,
+    ReservedLocal,
+    ReservedRemote,
+    Open,
+    HalfClosedLocal,
+    HalfClosedRemote,
+    Closed,
+}
+
+struct H2ConnState {
+    is_client: Bool,
+    conn_send_win: Int,
+    conn_recv_win: Int,
+    peer_init_win: Int,
+    local_init_win: Int,
+    peer_max_frame_size: Int,
+    max_streams: Int,
+    active_streams: Int,
+    last_peer_sid: Int,
+    last_local_sid: Int,
+    goaway_recv: Bool,
+    goaway_sent: Bool,
+    settings_ack_pending: Bool,
+    peer_settings_acked: Bool,
+    cont_stream_id: Int,
+}
+
+fn _rd(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _wr(b: var Bytes, off: Int, val: Int) { bytes_put_be(b, off, 8, val); }
+fn _slot_off(idx: Int): Int { _HDR_BYTES + idx * _SLOT_BYTES }
+fn _tbl_hash(sid: Int, slots: Int): Int { ((sid * 2654435761) & H2_MAX_WINDOW) % slots }
+fn _is_active(code: Int): Bool { code == _ST_OPEN || code == _ST_HC_LOCAL || code == _ST_HC_REMOTE }
+
+fn _code_to_state(code: Int): H2StreamState {
+    if code == _ST_RES_LOCAL { return H2StreamState::ReservedLocal; }
+    if code == _ST_RES_REMOTE { return H2StreamState::ReservedRemote; }
+    if code == _ST_OPEN { return H2StreamState::Open; }
+    if code == _ST_HC_LOCAL { return H2StreamState::HalfClosedLocal; }
+    if code == _ST_HC_REMOTE { return H2StreamState::HalfClosedRemote; }
+    if code == _ST_CLOSED { return H2StreamState::Closed; }
+    H2StreamState::Idle
+}
+
+fn _tbl_find(st: borrow Bytes, sid: Int): Int {
+    if sid <= 0 { return -1; }
+    let slots = _rd(st, 120);
+    var idx = _tbl_hash(sid, slots);
+    var i = 0;
+    while i < slots {
+        let cur = _rd(st, _slot_off(idx));
+        if cur == 0 { return -1; }
+        if cur == sid { return idx; }
+        idx = (idx + 1) % slots;
+        i = i + 1;
+    }
+    -1
+}
+
+fn _tbl_non_empty_count(st: borrow Bytes): Int {
+    let slots = _rd(st, 120);
+    var cnt = 0;
+    var i = 0;
+    while i < slots {
+        if _rd(st, _slot_off(i)) != 0 { cnt = cnt + 1; }
+        i = i + 1;
+    }
+    cnt
+}
+
+fn _tbl_place_entry(st: var Bytes, sid: Int, code: Int, sw: Int, rw: Int) {
+    let slots = _rd(st, 120);
+    var idx = _tbl_hash(sid, slots);
+    var i = 0;
+    while i < slots {
+        let off = _slot_off(idx);
+        if _rd(st, off) <= 0 {
+            _wr(st, off, sid);
+            _wr(st, off + 8, code);
+            _wr(st, off + 16, sw);
+            _wr(st, off + 24, rw);
+            break;
+        }
+        idx = (idx + 1) % slots;
+        i = i + 1;
+    }
+}
+
+fn _tbl_rehash(st: var Bytes) {
+    let slots = _rd(st, 120);
+    let tbl_bytes = slots * _SLOT_BYTES;
+    var tmp = bytes_new(tbl_bytes);
+    bytes_copy(tmp, 0, st, _HDR_BYTES, tbl_bytes);
+    var zero = bytes_new(tbl_bytes);
+    bytes_copy(st, _HDR_BYTES, zero, 0, tbl_bytes);
+    var i = 0;
+    while i < slots {
+        let toff = i * _SLOT_BYTES;
+        let sid = _rd(tmp, toff);
+        let code = _rd(tmp, toff + 8);
+        if sid > 0 && code != _ST_CLOSED {
+            _tbl_place_entry(st, sid, code, _rd(tmp, toff + 16), _rd(tmp, toff + 24));
+        }
+        i = i + 1;
+    }
+}
+
+fn _tbl_upsert(st: var Bytes, sid: Int, code: Int, sw: Int, rw: Int) {
+    let found = _tbl_find(st, sid);
+    if found >= 0 {
+        let off = _slot_off(found);
+        _wr(st, off + 8, code);
+        _wr(st, off + 16, sw);
+        _wr(st, off + 24, rw);
+    } else {
+        let slots = _rd(st, 120);
+        if _tbl_non_empty_count(st) > slots / 2 { _tbl_rehash(st); }
+        _tbl_place_entry(st, sid, code, sw, rw);
+    }
+}
+
+fn _stream_code(st: borrow Bytes, sid: Int): Int {
+    if sid <= 0 { return _ST_IDLE; }
+    let slot = _tbl_find(st, sid);
+    if slot >= 0 { return _rd(st, _slot_off(slot) + 8); }
+    let is_cli = _rd(st, 8) != 0;
+    let is_peer = (is_cli && sid % 2 == 0) || (!is_cli && sid % 2 == 1);
+    let last_sid = if is_peer { _rd(st, 80) } else { _rd(st, 88) };
+    if sid <= last_sid { _ST_CLOSED } else { _ST_IDLE }
+}
+
+fn _set_stream_code(st: var Bytes, sid: Int, old_code: Int, new_code: Int) {
+    let act = _rd(st, 72);
+    if !_is_active(old_code) && _is_active(new_code) { _wr(st, 72, act + 1); }
+    else if _is_active(old_code) && !_is_active(new_code) { _wr(st, 72, act - 1); }
+    let slot = _tbl_find(st, sid);
+    if slot >= 0 {
+        let off = _slot_off(slot);
+        if new_code == _ST_CLOSED {
+            _wr(st, off, -1);
+            _wr(st, off + 8, _ST_CLOSED);
+        } else {
+            _wr(st, off + 8, new_code);
+        }
+    }
+}
+
+// core: id=std.fsm.h2_conn_new cost=alloc alloc=yes syscalls=0 hot=none tune=single buffer allocation
+/// Allocates and initializes an HTTP/2 connection and stream state buffer.
+pub fn h2_conn_new(is_client: Bool, max_streams: Int, init_win: Int): Bytes {
+    let ms = cv_clamp(max_streams, 1, 4096);
+    let iw = cv_clamp(init_win, 0, H2_MAX_WINDOW);
+    var slots = 16;
+    while slots < ms * 4 { slots = slots * 2; }
+    var st = bytes_new(_HDR_BYTES + slots * _SLOT_BYTES);
+    _wr(st, 0, _FSM_MAGIC);
+    _wr(st, 8, if is_client { 1 } else { 0 });
+    _wr(st, 16, ms);
+    _wr(st, 24, iw);
+    _wr(st, 32, H2_DEFAULT_INIT_WINDOW);
+    _wr(st, 40, H2_DEFAULT_INIT_WINDOW);
+    _wr(st, 48, H2_DEFAULT_INIT_WINDOW);
+    _wr(st, 56, H2_DEFAULT_MAX_FRAME_SIZE);
+    _wr(st, 64, H2_DEFAULT_MAX_FRAME_SIZE);
+    _wr(st, 104, H2_MAX_WINDOW);
+    _wr(st, 120, slots);
+    st
+}
+
+fn _on_data(st: var Bytes, hdr: borrow H2FrameHeader): Result[H2Error, Int] {
+    let sid = hdr.stream_id;
+    let scode = _stream_code(st, sid);
+    if scode == _ST_IDLE || scode == _ST_RES_LOCAL || scode == _ST_RES_REMOTE {
+        return Err(H2Error::ProtocolError);
+    }
+    if scode == _ST_HC_REMOTE || scode == _ST_CLOSED { return Err(H2Error::StreamClosed); }
+    let slot = _tbl_find(st, sid);
+    let cwin = _rd(st, 48);
+    let swin = _rd(st, _slot_off(slot) + 24);
+    if cwin - hdr.length < 0 || swin - hdr.length < 0 { return Err(H2Error::FlowControlError); }
+    _wr(st, 48, cwin - hdr.length);
+    _wr(st, _slot_off(slot) + 24, swin - hdr.length);
+    if (hdr.flags & H2_FLAG_END_STREAM) != 0 {
+        _set_stream_code(st, sid, scode, if scode == _ST_OPEN { _ST_HC_REMOTE } else { _ST_CLOSED });
+    }
+    Ok(0)
+}
+
+fn _on_headers_idle(st: var Bytes, hdr: borrow H2FrameHeader): Result[H2Error, Int] {
+    let sid = hdr.stream_id;
+    if _rd(st, 8) != 0 || sid % 2 == 0 || sid <= _rd(st, 80) { return Err(H2Error::ProtocolError); }
+    let act = _rd(st, 72);
+    if act >= _rd(st, 16) { return Err(H2Error::RefusedStream); }
+    let end_s = (hdr.flags & H2_FLAG_END_STREAM) != 0;
+    let next_c = if end_s { _ST_HC_REMOTE } else { _ST_OPEN };
+    let sw = _rd(st, 32);
+    let rw = _rd(st, 24);
+    _tbl_upsert(st, sid, next_c, sw, rw);
+    _wr(st, 72, act + 1);
+    _wr(st, 80, sid);
+    if (hdr.flags & H2_FLAG_END_HEADERS) == 0 { _wr(st, 112, sid); }
+    Ok(0)
+}
+
+fn _on_headers(st: var Bytes, hdr: borrow H2FrameHeader): Result[H2Error, Int] {
+    let sid = hdr.stream_id;
+    let scode = _stream_code(st, sid);
+    if scode == _ST_IDLE { return _on_headers_idle(st, hdr); }
+    if scode == _ST_HC_REMOTE || scode == _ST_CLOSED { return Err(H2Error::StreamClosed); }
+    if scode == _ST_RES_LOCAL { return Err(H2Error::ProtocolError); }
+    let end_s = (hdr.flags & H2_FLAG_END_STREAM) != 0;
+    if scode == _ST_RES_REMOTE {
+        _set_stream_code(st, sid, scode, if end_s { _ST_CLOSED } else { _ST_HC_LOCAL });
+    } else if end_s {
+        _set_stream_code(st, sid, scode, if scode == _ST_OPEN { _ST_HC_REMOTE } else { _ST_CLOSED });
+    }
+    if (hdr.flags & H2_FLAG_END_HEADERS) == 0 { _wr(st, 112, sid); }
+    Ok(0)
+}
+
+fn _on_rst_stream(st: var Bytes, hdr: borrow H2FrameHeader): Result[H2Error, Int] {
+    let scode = _stream_code(st, hdr.stream_id);
+    if scode == _ST_IDLE { return Err(H2Error::ProtocolError); }
+    if scode != _ST_CLOSED { _set_stream_code(st, hdr.stream_id, scode, _ST_CLOSED); }
+    Ok(0)
+}
+
+fn _check_win_delta(st: borrow Bytes, delta: Int): Bool {
+    if delta <= 0 { return true; }
+    let slots = _rd(st, 120);
+    var i = 0;
+    while i < slots {
+        let off = _slot_off(i);
+        if _rd(st, off) > 0 && _rd(st, off + 8) != _ST_CLOSED {
+            if _rd(st, off + 16) > H2_MAX_WINDOW - delta { return false; }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _apply_win_delta(st: var Bytes, delta: Int) {
+    if delta != 0 {
+        let slots = _rd(st, 120);
+        var i = 0;
+        while i < slots {
+            let off = _slot_off(i);
+            if _rd(st, off) > 0 && _rd(st, off + 8) != _ST_CLOSED {
+                let sw = _rd(st, off + 16);
+                _wr(st, off + 16, sw + delta);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn _on_settings_item(st: var Bytes, sid: Int, val: Int): Result[H2Error, Int] {
+    if sid == H2_SET_ENABLE_PUSH && val > 1 { return Err(H2Error::ProtocolError); }
+    if sid == H2_SET_INITIAL_WINDOW_SIZE {
+        if val > H2_MAX_WINDOW { return Err(H2Error::FlowControlError); }
+        let delta = val - _rd(st, 32);
+        if !_check_win_delta(st, delta) { return Err(H2Error::FlowControlError); }
+        _apply_win_delta(st, delta);
+        _wr(st, 32, val);
+    } else if sid == H2_SET_MAX_FRAME_SIZE {
+        if val < H2_DEFAULT_MAX_FRAME_SIZE || val > H2_MAX_FRAME_SIZE_CAP { return Err(H2Error::ProtocolError); }
+        _wr(st, 56, val);
+    }
+    Ok(0)
+}
+
+fn _on_settings(st: var Bytes, hdr: borrow H2FrameHeader, payload: borrow Bytes): Result[H2Error, Int] {
+    if (hdr.flags & H2_FLAG_ACK) != 0 {
+        let f = _rd(st, 96) | _FL_PEER_SET_ACK;
+        _wr(st, 96, f);
+        return Ok(0);
+    }
+    var i = 0;
+    while i < hdr.length {
+        discard _on_settings_item(st, bytes_get_be(payload, i, 2), bytes_get_be(payload, i + 2, 4))?;
+        i = i + 6;
+    }
+    let f2 = _rd(st, 96) | _FL_SET_ACK_PEND;
+    _wr(st, 96, f2);
+    Ok(1)
+}
+
+fn _on_ping(st: var Bytes, hdr: borrow H2FrameHeader, payload: borrow Bytes): Result[H2Error, Int] {
+    if (hdr.flags & H2_FLAG_ACK) != 0 { return Ok(0); }
+    bytes_copy(st, 128, payload, 0, 8);
+    let f = _rd(st, 96) | _FL_PING_ACK_PEND;
+    _wr(st, 96, f);
+    Ok(2)
+}
+
+fn _on_goaway(st: var Bytes, payload: borrow Bytes): Result[H2Error, Int] {
+    let last_sid = bytes_get_be(payload, 0, 4) & H2_MAX_WINDOW;
+    let flags = _rd(st, 96);
+    if (flags & _FL_GOAWAY_RECV) != 0 && last_sid > _rd(st, 104) { return Err(H2Error::ProtocolError); }
+    _wr(st, 96, flags | _FL_GOAWAY_RECV);
+    _wr(st, 104, last_sid);
+    Ok(0)
+}
+
+fn _on_window_update(st: var Bytes, hdr: borrow H2FrameHeader, payload: borrow Bytes): Result[H2Error, Int] {
+    let inc = bytes_get_be(payload, 0, 4) & H2_MAX_WINDOW;
+    if inc == 0 { return Err(H2Error::ProtocolError); }
+    if hdr.stream_id == 0 {
+        let cw = _rd(st, 40);
+        if cw > H2_MAX_WINDOW - inc { return Err(H2Error::FlowControlError); }
+        _wr(st, 40, cw + inc);
+        return Ok(0);
+    }
+    let scode = _stream_code(st, hdr.stream_id);
+    if scode == _ST_IDLE || scode == _ST_RES_REMOTE { return Err(H2Error::ProtocolError); }
+    if scode == _ST_CLOSED { return Ok(0); }
+    let slot = _tbl_find(st, hdr.stream_id);
+    let sw = _rd(st, _slot_off(slot) + 16);
+    if sw > H2_MAX_WINDOW - inc { return Err(H2Error::FlowControlError); }
+    _wr(st, _slot_off(slot) + 16, sw + inc);
+    Ok(0)
+}
+
+fn _check_continuation(st: var Bytes, hdr: borrow H2FrameHeader): Result[H2Error, Int] {
+    let cont_sid = _rd(st, 112);
+    if cont_sid != 0 {
+        if hdr.frame_type != H2_CONTINUATION || hdr.stream_id != cont_sid { return Err(H2Error::ProtocolError); }
+        if (hdr.flags & H2_FLAG_END_HEADERS) != 0 { _wr(st, 112, 0); }
+        return Ok(1);
+    }
+    if hdr.frame_type == H2_CONTINUATION { return Err(H2Error::ProtocolError); }
+    Ok(0)
+}
+
+// core: id=std.fsm.h2_fsm_on_frame cost=On alloc=no syscalls=0 hot=hot tune=connection and stream FSM step
+/// Validates an incoming frame against connection and stream state and returns action code 0, 1, or 2.
+pub fn h2_fsm_on_frame(st: var Bytes, hdr: borrow H2FrameHeader, payload: borrow Bytes): Result[H2Error, Int] {
+    if hdr.length > _rd(st, 64) { return Err(H2Error::FrameSizeError); }
+    discard h2_frame_validate_payload(hdr, payload, 0)?;
+    if _check_continuation(st, hdr)? != 0 { return Ok(0); }
+    let ft = hdr.frame_type;
+    if ft == H2_DATA { return _on_data(st, hdr); }
+    if ft == H2_HEADERS { return _on_headers(st, hdr); }
+    if ft == H2_RST_STREAM { return _on_rst_stream(st, hdr); }
+    if ft == H2_SETTINGS { return _on_settings(st, hdr, payload); }
+    if ft == H2_PUSH_PROMISE { return Err(H2Error::ProtocolError); }
+    if ft == H2_PING { return _on_ping(st, hdr, payload); }
+    if ft == H2_GOAWAY { return _on_goaway(st, payload); }
+    if ft == H2_WINDOW_UPDATE { return _on_window_update(st, hdr, payload); }
+    Ok(0)
+}
+
+// core: id=std.fsm.h2_window_consume cost=O1 alloc=no syscalls=0 hot=hot tune=flow control send deduction
+/// Consumes n send-window bytes on the connection and stream_id, returning remaining send window.
+pub fn h2_window_consume(st: var Bytes, stream_id: Int, n: Int): Result[H2Error, Int] {
+    if n < 0 { return Err(H2Error::FlowControlError); }
+    if stream_id < 0 { return Err(H2Error::ProtocolError); }
+    if stream_id == 0 {
+        let cw = _rd(st, 40);
+        if n > cw { return Err(H2Error::FlowControlError); }
+        _wr(st, 40, cw - n);
+        return Ok(cw - n);
+    }
+    let scode = _stream_code(st, stream_id);
+    if scode == _ST_IDLE || scode == _ST_RES_LOCAL || scode == _ST_RES_REMOTE { return Err(H2Error::ProtocolError); }
+    if scode != _ST_OPEN && scode != _ST_HC_REMOTE { return Err(H2Error::StreamClosed); }
+    let slot = _tbl_find(st, stream_id);
+    let sw = _rd(st, _slot_off(slot) + 16);
+    if n == 0 { return Ok(sw); }
+    let cw = _rd(st, 40);
+    if n > cw || n > sw { return Err(H2Error::FlowControlError); }
+    _wr(st, 40, cw - n);
+    _wr(st, _slot_off(slot) + 16, sw - n);
+    Ok(sw - n)
+}
+
+// core: id=std.fsm.h2_window_replenish cost=O1 alloc=no syscalls=0 hot=hot tune=flow control window add
+/// Adds inc bytes to the send window of stream_id (0 for connection) and checks overflow.
+pub fn h2_window_replenish(st: var Bytes, stream_id: Int, inc: Int): Result[H2Error, Int] {
+    if inc < 1 || inc > H2_MAX_WINDOW || stream_id < 0 { return Err(H2Error::ProtocolError); }
+    if stream_id == 0 {
+        let cw = _rd(st, 40);
+        if cw > H2_MAX_WINDOW - inc { return Err(H2Error::FlowControlError); }
+        _wr(st, 40, cw + inc);
+        return Ok(cw + inc);
+    }
+    let scode = _stream_code(st, stream_id);
+    if scode == _ST_IDLE { return Err(H2Error::ProtocolError); }
+    if scode == _ST_CLOSED { return Err(H2Error::StreamClosed); }
+    let slot = _tbl_find(st, stream_id);
+    let sw = _rd(st, _slot_off(slot) + 16);
+    if sw > H2_MAX_WINDOW - inc { return Err(H2Error::FlowControlError); }
+    _wr(st, _slot_off(slot) + 16, sw + inc);
+    Ok(sw + inc)
+}
+
+// core: id=std.fsm.h2_recv_window_replenish cost=O1 alloc=no syscalls=0 hot=hot tune=flow control recv window add
+/// Adds inc bytes to the local receive window of stream_id (0 for connection) and checks overflow.
+pub fn h2_recv_window_replenish(st: var Bytes, stream_id: Int, inc: Int): Result[H2Error, Int] {
+    if inc < 1 || inc > H2_MAX_WINDOW || stream_id < 0 { return Err(H2Error::ProtocolError); }
+    if stream_id == 0 {
+        let cw = _rd(st, 48);
+        if cw > H2_MAX_WINDOW - inc { return Err(H2Error::FlowControlError); }
+        _wr(st, 48, cw + inc);
+        return Ok(cw + inc);
+    }
+    let scode = _stream_code(st, stream_id);
+    if scode == _ST_IDLE { return Err(H2Error::ProtocolError); }
+    if scode == _ST_CLOSED { return Err(H2Error::StreamClosed); }
+    let slot = _tbl_find(st, stream_id);
+    let rw = _rd(st, _slot_off(slot) + 24);
+    if rw > H2_MAX_WINDOW - inc { return Err(H2Error::FlowControlError); }
+    _wr(st, _slot_off(slot) + 24, rw + inc);
+    Ok(rw + inc)
+}
+
+// core: id=std.fsm.h2_stream_open_local cost=O1 alloc=no syscalls=0 hot=hot tune=open local stream
+/// Opens a locally initiated stream if GOAWAY was not received and concurrency allows.
+pub fn h2_stream_open_local(st: var Bytes, stream_id: Int, end_stream: Bool): Result[H2Error, Int] {
+    if (_rd(st, 96) & _FL_GOAWAY_RECV) != 0 { return Err(H2Error::ProtocolError); }
+    if stream_id <= 0 || stream_id > H2_MAX_WINDOW { return Err(H2Error::ProtocolError); }
+    let is_cli = _rd(st, 8) != 0;
+    let good_par = (is_cli && stream_id % 2 == 1) || (!is_cli && stream_id % 2 == 0);
+    if !good_par || stream_id <= _rd(st, 88) { return Err(H2Error::ProtocolError); }
+    let act = _rd(st, 72);
+    if act >= _rd(st, 16) { return Err(H2Error::RefusedStream); }
+    let code = if end_stream { _ST_HC_LOCAL } else { _ST_OPEN };
+    let sw = _rd(st, 32);
+    let rw = _rd(st, 24);
+    _tbl_upsert(st, stream_id, code, sw, rw);
+    _wr(st, 72, act + 1);
+    _wr(st, 88, stream_id);
+    Ok(stream_id)
+}
+
+// core: id=std.fsm.h2_stream_state cost=O1 alloc=no syscalls=0 hot=hot tune=hash lookup or parity infer
+/// Returns the current H2StreamState for stream_id.
+pub fn h2_stream_state(st: borrow Bytes, stream_id: Int): H2StreamState {
+    _code_to_state(_stream_code(st, stream_id))
+}
+
+// core: id=std.fsm.h2_stream_send_win cost=O1 alloc=no syscalls=0 hot=hot tune=window lookup
+/// Returns the current send window for stream_id (or connection window when stream_id is 0).
+pub fn h2_stream_send_win(st: borrow Bytes, stream_id: Int): Int {
+    if stream_id == 0 { return _rd(st, 40); }
+    let slot = _tbl_find(st, stream_id);
+    if slot >= 0 { return _rd(st, _slot_off(slot) + 16); }
+    if _stream_code(st, stream_id) == _ST_IDLE { _rd(st, 32) } else { 0 }
+}
+
+// core: id=std.fsm.h2_stream_recv_win cost=O1 alloc=no syscalls=0 hot=hot tune=window lookup
+/// Returns the current receive window for stream_id (or connection window when stream_id is 0).
+pub fn h2_stream_recv_win(st: borrow Bytes, stream_id: Int): Int {
+    if stream_id == 0 { return _rd(st, 48); }
+    let slot = _tbl_find(st, stream_id);
+    if slot >= 0 { return _rd(st, _slot_off(slot) + 24); }
+    if _stream_code(st, stream_id) == _ST_IDLE { _rd(st, 24) } else { 0 }
+}
+
+// core: id=std.fsm.h2_conn_info cost=O1 alloc=no syscalls=0 hot=none tune=header struct snapshot
+/// Returns a snapshot of connection-level counters, windows, and flags.
+pub fn h2_conn_info(st: borrow Bytes): H2ConnState {
+    let flags = _rd(st, 96);
+    H2ConnState {
+        is_client: _rd(st, 8) != 0,
+        conn_send_win: _rd(st, 40),
+        conn_recv_win: _rd(st, 48),
+        peer_init_win: _rd(st, 32),
+        local_init_win: _rd(st, 24),
+        peer_max_frame_size: _rd(st, 56),
+        max_streams: _rd(st, 16),
+        active_streams: _rd(st, 72),
+        last_peer_sid: _rd(st, 80),
+        last_local_sid: _rd(st, 88),
+        goaway_recv: (flags & _FL_GOAWAY_RECV) != 0,
+        goaway_sent: (flags & _FL_GOAWAY_SENT) != 0,
+        settings_ack_pending: (flags & _FL_SET_ACK_PEND) != 0,
+        peer_settings_acked: (flags & _FL_PEER_SET_ACK) != 0,
+        cont_stream_id: _rd(st, 112),
+    }
+}
+
+// core: id=std.fsm.h2_conn_take_ping_ack cost=O1 alloc=no syscalls=0 hot=none tune=8-byte opaque copy
+/// Clears a pending PING ACK and writes its 8-byte opaque payload to out_opaque.
+pub fn h2_conn_take_ping_ack(st: var Bytes, out_opaque: var Bytes): Bool {
+    let flags = _rd(st, 96);
+    if (flags & _FL_PING_ACK_PEND) == 0 { return false; }
+    _wr(st, 96, flags - _FL_PING_ACK_PEND);
+    bytes_clear(out_opaque);
+    bytes_push_copy(out_opaque, st, 128, 8);
+    true
+}
+
+// core: id=std.fsm.h2_conn_clear_settings_ack cost=O1 alloc=no syscalls=0 hot=none tune=clear flag bit
+/// Clears the pending SETTINGS ACK flag and returns true if one was pending.
+pub fn h2_conn_clear_settings_ack(st: var Bytes): Bool {
+    let flags = _rd(st, 96);
+    if (flags & _FL_SET_ACK_PEND) == 0 { return false; }
+    _wr(st, 96, flags - _FL_SET_ACK_PEND);
+    true
+}
+
+// core: id=std.fsm.h2_conn_mark_goaway_sent cost=O1 alloc=no syscalls=0 hot=none tune=set flag bit
+/// Marks that a GOAWAY frame was sent for last_sid when last_sid is valid.
+pub fn h2_conn_mark_goaway_sent(st: var Bytes, last_sid: Int): Bool {
+    if last_sid < 0 || last_sid > H2_MAX_WINDOW { return false; }
+    let f = _rd(st, 96) | _FL_GOAWAY_SENT;
+    _wr(st, 96, f);
+    true
+}
+
+examples h2_stream_state {
+    (h2_conn_new(true, 4, H2_DEFAULT_INIT_WINDOW), 1) => H2StreamState::Idle;
+    (h2_conn_new(true, 4, H2_DEFAULT_INIT_WINDOW), 0) => H2StreamState::Idle;
+}
+
+test "stream lifecycle and invalid state transitions" {
+    var srv = h2_conn_new(false, 4, 65535);
+    let h1 = H2FrameHeader { length: 4, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 1 };
+    check h2_fsm_on_frame(srv, h1, bytes_from_str("hdrs")) == Ok(0);
+    check h2_stream_state(srv, 1) is Open;
+    check h2_conn_info(srv).active_streams == 1;
+
+    let d1 = H2FrameHeader { length: 5, frame_type: H2_DATA, flags: H2_FLAG_END_STREAM, stream_id: 1 };
+    check h2_fsm_on_frame(srv, d1, bytes_from_str("hello")) == Ok(0);
+    check h2_stream_state(srv, 1) is HalfClosedRemote;
+    check h2_stream_recv_win(srv, 1) == 65530;
+    check h2_stream_recv_win(srv, 0) == 65530;
+
+    let d_closed = H2FrameHeader { length: 1, frame_type: H2_DATA, flags: 0, stream_id: 1 };
+    check h2_fsm_on_frame(srv, d_closed, bytes_from_str("x")) is Err(StreamClosed);
+    let h_closed = H2FrameHeader { length: 1, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 1 };
+    check h2_fsm_on_frame(srv, h_closed, bytes_from_str("x")) is Err(StreamClosed);
+
+    let r1 = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: 1 };
+    check h2_fsm_on_frame(srv, r1, bytes_new(4)) == Ok(0);
+    check h2_stream_state(srv, 1) is Closed;
+    check h2_conn_info(srv).active_streams == 0;
+    check h2_fsm_on_frame(srv, r1, bytes_new(4)) == Ok(0);
+
+    let d_idle = H2FrameHeader { length: 1, frame_type: H2_DATA, flags: 0, stream_id: 3 };
+    check h2_fsm_on_frame(srv, d_idle, bytes_from_str("a")) is Err(ProtocolError);
+    let r_idle = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: 3 };
+    check h2_fsm_on_frame(srv, r_idle, bytes_new(4)) is Err(ProtocolError);
+    let h_even = H2FrameHeader { length: 1, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 2 };
+    check h2_fsm_on_frame(srv, h_even, bytes_from_str("a")) is Err(ProtocolError);
+    let pp = H2FrameHeader { length: 4, frame_type: H2_PUSH_PROMISE, flags: 0, stream_id: 1 };
+    var ppp = bytes_new(4);
+    bytes_put_be(ppp, 0, 4, 2);
+    check h2_fsm_on_frame(srv, pp, ppp) is Err(ProtocolError);
+}
+
+test "SETTINGS ACK and INITIAL_WINDOW_SIZE negative delta and overflow" {
+    var cli = h2_conn_new(true, 8, 65535);
+    check h2_stream_open_local(cli, 1, false) == Ok(1);
+    check h2_window_consume(cli, 1, 2000) == Ok(63535);
+    check h2_stream_send_win(cli, 1) == 63535;
+    check h2_stream_send_win(cli, 0) == 63535;
+
+    var sp = bytes_new(12);
+    bytes_put_be(sp, 0, 2, H2_SET_INITIAL_WINDOW_SIZE);
+    bytes_put_be(sp, 2, 4, 1000);
+    bytes_put_be(sp, 6, 2, H2_SET_MAX_FRAME_SIZE);
+    bytes_put_be(sp, 8, 4, 32768);
+    let sh = H2FrameHeader { length: 12, frame_type: H2_SETTINGS, flags: 0, stream_id: 0 };
+    check h2_fsm_on_frame(cli, sh, sp) == Ok(1);
+    let info = h2_conn_info(cli);
+    check info.settings_ack_pending;
+    check info.peer_init_win == 1000;
+    check info.peer_max_frame_size == 32768;
+    check info.conn_send_win == 63535;
+    check h2_stream_send_win(cli, 1) == -1000;
+    check h2_window_consume(cli, 1, 0) == Ok(-1000);
+    check h2_window_consume(cli, 1, 1) is Err(FlowControlError);
+    check h2_window_replenish(cli, 1, 1500) == Ok(500);
+    check h2_conn_clear_settings_ack(cli);
+    check h2_conn_clear_settings_ack(cli) == false;
+
+    let sack = H2FrameHeader { length: 0, frame_type: H2_SETTINGS, flags: H2_FLAG_ACK, stream_id: 0 };
+    check h2_fsm_on_frame(cli, sack, bytes_new(0)) == Ok(0);
+    check h2_conn_info(cli).peer_settings_acked;
+
+    var sp_ov = bytes_new(6);
+    bytes_put_be(sp_ov, 0, 2, H2_SET_INITIAL_WINDOW_SIZE);
+    bytes_put_be(sp_ov, 2, 4, H2_MAX_WINDOW);
+    let sh_ov = H2FrameHeader { length: 6, frame_type: H2_SETTINGS, flags: 0, stream_id: 0 };
+    check h2_window_replenish(cli, 1, 2000) == Ok(2500);
+    check h2_fsm_on_frame(cli, sh_ov, sp_ov) is Err(FlowControlError);
+}
+
+test "CONTINUATION sequencing PING GOAWAY and WINDOW_UPDATE" {
+    var srv = h2_conn_new(false, 4, 65535);
+    let h_start = H2FrameHeader { length: 3, frame_type: H2_HEADERS, flags: H2_FLAG_END_STREAM, stream_id: 1 };
+    check h2_fsm_on_frame(srv, h_start, bytes_from_str("abc")) == Ok(0);
+    check h2_stream_state(srv, 1) is HalfClosedRemote;
+    check h2_conn_info(srv).cont_stream_id == 1;
+
+    let ping_in = H2FrameHeader { length: 8, frame_type: H2_PING, flags: 0, stream_id: 0 };
+    check h2_fsm_on_frame(srv, ping_in, bytes_from_str("12345678")) is Err(ProtocolError);
+    let c_wrong = H2FrameHeader { length: 2, frame_type: H2_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 3 };
+    check h2_fsm_on_frame(srv, c_wrong, bytes_from_str("de")) is Err(ProtocolError);
+    let c_ok = H2FrameHeader { length: 2, frame_type: H2_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 1 };
+    check h2_fsm_on_frame(srv, c_ok, bytes_from_str("de")) == Ok(0);
+    check h2_conn_info(srv).cont_stream_id == 0;
+    check h2_fsm_on_frame(srv, c_ok, bytes_from_str("de")) is Err(ProtocolError);
+
+    check h2_fsm_on_frame(srv, ping_in, bytes_from_str("abcdefgh")) == Ok(2);
+    var op_out = bytes_new(0);
+    check h2_conn_take_ping_ack(srv, op_out);
+    check bytes_eq(op_out, 0, bytes_from_str("abcdefgh"), 0, 8);
+    check h2_conn_take_ping_ack(srv, op_out) == false;
+    let ping_ack = H2FrameHeader { length: 8, frame_type: H2_PING, flags: H2_FLAG_ACK, stream_id: 0 };
+    check h2_fsm_on_frame(srv, ping_ack, bytes_from_str("abcdefgh")) == Ok(0);
+
+    var cli = h2_conn_new(true, 4, 65535);
+    var go1 = bytes_new(8);
+    bytes_put_be(go1, 0, 4, 5);
+    let gh = H2FrameHeader { length: 8, frame_type: H2_GOAWAY, flags: 0, stream_id: 0 };
+    check h2_fsm_on_frame(cli, gh, go1) == Ok(0);
+    check h2_conn_info(cli).goaway_recv;
+    check h2_stream_open_local(cli, 1, false) is Err(ProtocolError);
+    var go_up = bytes_new(8);
+    bytes_put_be(go_up, 0, 4, 7);
+    check h2_fsm_on_frame(cli, gh, go_up) is Err(ProtocolError);
+    check h2_conn_mark_goaway_sent(cli, 5);
+    check h2_conn_info(cli).goaway_sent;
+
+    var wu_pay = bytes_new(4);
+    bytes_put_be(wu_pay, 0, 4, H2_MAX_WINDOW);
+    let wuh = H2FrameHeader { length: 4, frame_type: H2_WINDOW_UPDATE, flags: 0, stream_id: 0 };
+    check h2_fsm_on_frame(cli, wuh, wu_pay) is Err(FlowControlError);
+    check h2_window_replenish(cli, 0, 0) is Err(ProtocolError);
+    check h2_window_consume(cli, 0, -1) is Err(FlowControlError);
+}
+
+test "MAX_CONCURRENT_STREAMS tombstone rehash and parity past table_slots" {
+    var srv = h2_conn_new(false, 2, 65535);
+    let h1 = H2FrameHeader { length: 1, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 1 };
+    check h2_fsm_on_frame(srv, h1, bytes_from_str("a")) == Ok(0);
+    var sid = 3;
+    while sid <= 51 {
+        let h_open = H2FrameHeader { length: 1, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: sid };
+        check h2_fsm_on_frame(srv, h_open, bytes_from_str("a")) == Ok(0);
+        let h_ref = H2FrameHeader { length: 1, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: sid + 2 };
+        check h2_fsm_on_frame(srv, h_ref, bytes_from_str("a")) is Err(RefusedStream);
+        let rst = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: sid };
+        check h2_fsm_on_frame(srv, rst, bytes_new(4)) == Ok(0);
+        sid = sid + 2;
+    }
+    check h2_conn_info(srv).active_streams == 1;
+    check h2_stream_state(srv, 1) is Open;
+    check h2_stream_state(srv, 5) is Closed;
+    check h2_stream_state(srv, 51) is Closed;
+    check h2_stream_state(srv, 53) is Idle;
+    check h2_stream_state(srv, 2) is Idle;
+
+    let r1 = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: 1 };
+    check h2_fsm_on_frame(srv, r1, bytes_new(4)) == Ok(0);
+    check h2_conn_info(srv).active_streams == 0;
+    check h2_stream_state(srv, 1) is Closed;
+}
+

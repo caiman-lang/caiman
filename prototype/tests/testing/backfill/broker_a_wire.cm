@@ -1,0 +1,413 @@
+import broker.broker;
+
+// Wire-level tests for the pure helpers of the Kafka-subset broker (ApiVersions v0, Metadata v1 responses,
+// READY line). Expected bytes are written by hand as hex (bw_hex) from the Kafka layout, not copied from output.
+
+// One hex digit value of a byte (0-9, a-f, A-F).
+fn bw_nib(c: UInt8): Int {
+    let v = widen(c);
+    if v > 96 {
+        v - 87
+    } else {
+        if v > 64 {
+            v - 55
+        } else {
+            v - 48
+        }
+    }
+}
+
+// The bytes of a hex string (two digits per byte, no spaces).
+fn bw_hex(s: Str): Bytes {
+    let t = bytes_from_str(s);
+    let n = bytes_len(t) / 2;
+    var out = bytes_new(n);
+    var i = 0;
+    while i < n {
+        let hi = bw_nib(bytes_get(t, 2 * i));
+        let lo = bw_nib(bytes_get(t, 2 * i + 1));
+        bytes_put_be(out, i, 1, hi * 16 + lo);
+        i = i + 1;
+    }
+    out
+}
+
+// True when a and b have the same length and the same bytes.
+fn bw_same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(b))
+}
+
+// The Metadata v1 broker part for port p: one broker, node 0, host 127.0.0.1 (9 bytes), then the rack (null) and
+// the controller id 0. Hex of "127.0.0.1" is 3132372e302e302e31.
+fn bw_meta_head_hex(port_hex: Str): Str {
+    "00000001" + "00000000" + "0009" + "3132372e302e302e31" + port_hex + "ffff" + "00000000"
+}
+
+// ---------- ge ----------
+
+examples ge {
+    (0, 0) => true;
+    (1, 0) => true;
+    (0, 1) => false;
+    (-1, 0) => false;
+    (0, -1) => true;
+    (-1, -1) => true;
+    (9223372036854775806, 9223372036854775807) => false;
+    (9223372036854775807, 9223372036854775807) => true;
+    (0, -9223372036854775807 - 1) => true;
+    (-9223372036854775807 - 1, 0) => false;
+}
+
+// ---------- cat ----------
+
+test "cat joins two buffers and leaves them unchanged" {
+    let e = bytes_new(0);
+    let x = bytes_from_str("ab");
+    let y = bytes_from_str("cde");
+    check bytes_len(cat(e, e)) == 0;
+    check bw_same(cat(e, x), x);
+    check bw_same(cat(x, e), x);
+    check bw_same(cat(x, y), bytes_from_str("abcde"));
+    check bw_same(cat(y, x), bytes_from_str("cdeab"));
+    check bytes_len(x) == 2 && bytes_len(y) == 3;
+    check bw_same(cat(bytes_from_str("a"), bytes_from_str("b")), bytes_from_str("ab"));
+}
+
+// ---------- is_events ----------
+
+test "is_events accepts exactly the six bytes of events" {
+    let ev = bytes_from_str("events");
+    check is_events(ev, 0, 6);
+    check is_events(bytes_from_str("xxeventsyy"), 2, 6);
+    check is_events(bytes_from_str("xevents"), 1, 6);
+    check !is_events(bytes_from_str("xevents"), 0, 6);
+    check !is_events(ev, 0, 5);
+    check !is_events(bytes_from_str("eventsx"), 0, 7);
+    check !is_events(ev, 0, 0);
+    check !is_events(bytes_new(0), 0, 0);
+    check !is_events(bytes_from_str("EVENTS"), 0, 6);
+    check !is_events(bytes_from_str("event"), 0, 5);
+}
+
+test "is_events rejects one wrong byte in each position" {
+    var i = 0;
+    while i < 6 {
+        var d = bytes_from_str("events");
+        bytes_put_be(d, i, 1, 88);
+        check !is_events(d, 0, 6);
+        i = i + 1;
+    }
+    check !is_events(bytes_from_str("fvents"), 0, 6);
+    check !is_events(bytes_from_str("eventX"), 0, 6);
+    check !is_events(bytes_from_str("evenTs"), 0, 6);
+}
+
+// ---------- parse_int (the broker's Str to Int helper) ----------
+
+examples parse_int {
+    "" => 0;
+    "0" => 0;
+    "7" => 7;
+    "10" => 10;
+    "99" => 99;
+    "007" => 7;
+    "1234567890" => 1234567890;
+    "9223372036854775807" => 9223372036854775807;
+}
+
+// ---------- take_data ----------
+
+test "take_data returns the data of a reply" {
+    let r = Reply { err: 0, base: 0, hw: 0, n: 0, data: bytes_from_str("abc") };
+    check bw_same(take_data(r), bytes_from_str("abc"));
+    let e = Reply { err: 0, base: 5, hw: 6, n: 0, data: bytes_new(0) };
+    check bytes_len(take_data(e)) == 0;
+}
+
+// ---------- frame_open and frame_close ----------
+
+test "frame_open writes a zero size and the correlation id" {
+    var out = bytes_with_cap(64);
+    bytes_push_be(out, 1, 171);
+    bytes_push_be(out, 1, 205);
+    bytes_push_be(out, 1, 239);
+    let mark = frame_open(out, 7);
+    check mark == 3;
+    check bytes_len(out) == 11;
+    check bw_same(out, bw_hex("abcdef" + "00000000" + "00000007"));
+    let m2 = frame_open(out, 2147483647);
+    check m2 == 11;
+    check bw_same(out, bw_hex("abcdef" + "00000000" + "00000007" + "00000000" + "7fffffff"));
+}
+
+test "frame_close writes the length of the correlation id and body" {
+    var out = bytes_with_cap(64);
+    let mark = frame_open(out, 7);
+    bytes_push_be(out, 1, 1);
+    bytes_push_be(out, 1, 2);
+    bytes_push_be(out, 1, 3);
+    bytes_push_be(out, 1, 4);
+    bytes_push_be(out, 1, 5);
+    check bytes_len(out) == 13;
+    frame_close(out, mark);
+    check bytes_get_be(out, 0, 4) == 9;
+    check bytes_get_be(out, 0, 4) + 4 == bytes_len(out) - mark;
+    check bw_same(out, bw_hex("00000009" + "00000007" + "0102030405"));
+}
+
+test "frame_close with no body writes the id length only" {
+    var out = bytes_with_cap(64);
+    let mark = frame_open(out, 1);
+    frame_close(out, mark);
+    check bw_same(out, bw_hex("00000004" + "00000001"));
+}
+
+test "frame_close measures from its mark, not from the buffer start" {
+    var out = bytes_with_cap(64);
+    bytes_push_be(out, 1, 170);
+    bytes_push_be(out, 1, 187);
+    bytes_push_be(out, 1, 204);
+    let mark = frame_open(out, 1);
+    bytes_push_be(out, 1, 17);
+    bytes_push_be(out, 1, 34);
+    frame_close(out, mark);
+    check bw_same(out, bw_hex("aabbcc" + "00000006" + "00000001" + "1122"));
+    check bytes_get_be(out, mark, 4) + 4 == bytes_len(out) - mark;
+}
+
+// The size prefix that frame_close writes for a frame whose body is `body` bytes.
+fn bw_frame(body: Int): Int {
+    var out = bytes_with_cap(512);
+    let mark = frame_open(out, 9);
+    var i = 0;
+    while i < body {
+        bytes_push_be(out, 1, 0);
+        i = i + 1;
+    }
+    frame_close(out, mark);
+    bytes_get_be(out, mark, 4)
+}
+
+test "frame_close size is exact at the one-byte and two-byte edges" {
+    check bw_frame(0) == 4;
+    check bw_frame(1) == 5;
+    check bw_frame(254) == 258;
+    check bw_frame(255) == 259;
+    check bw_frame(256) == 260;
+    check bw_frame(257) == 261;
+}
+
+// ---------- push_versions (ApiVersions v0 body) ----------
+
+test "push_versions writes error 0 and the four supported APIs" {
+    var out = bytes_with_cap(64);
+    push_versions(out);
+    check bytes_len(out) == 30;
+    check bw_same(out, bw_hex("0000" + "00000004" + "000000030003" + "000100040004" + "000300010001" + "001200000000"));
+}
+
+// ---------- push_topic ----------
+
+test "push_topic for the events topic when it is ok" {
+    var out = bytes_with_cap(128);
+    push_topic(out, bytes_from_str("xxevents"), 2, 6, true);
+    check bytes_len(out) == 41;
+    check bw_same(out, bw_hex("0000" + "0006" + "6576656e7473" + "00" + "00000001" + "0000" + "00000000" + "00000000" + "00000001" + "00000000" + "00000001" + "00000000"));
+}
+
+test "push_topic for a topic that is not ok has error 3 and no partitions" {
+    var out = bytes_with_cap(128);
+    push_topic(out, bytes_from_str("events"), 0, 6, false);
+    check bytes_len(out) == 15;
+    check bw_same(out, bw_hex("0003" + "0006" + "6576656e7473" + "00" + "00000000"));
+}
+
+test "push_topic with an empty name" {
+    var out = bytes_with_cap(128);
+    push_topic(out, bytes_from_str("x"), 0, 0, true);
+    check bytes_len(out) == 41 - 6;
+    check bw_same(out, bw_hex("0000" + "0000" + "00" + "00000001" + "0000" + "00000000" + "00000000" + "00000001" + "00000000" + "00000001" + "00000000"));
+    var bad = bytes_with_cap(128);
+    push_topic(bad, bytes_from_str("x"), 1, 0, false);
+    check bw_same(bad, bw_hex("0003" + "0000" + "00" + "00000000"));
+}
+
+test "push_topic appends after existing bytes" {
+    var out = bytes_with_cap(128);
+    bytes_push_be(out, 1, 255);
+    push_topic(out, bytes_from_str("events"), 0, 6, false);
+    check bytes_len(out) == 16;
+    check bw_same(out, bw_hex("ff" + "0003" + "0006" + "6576656e7473" + "00" + "00000000"));
+}
+
+// ---------- metadata_into (Metadata v1 body) ----------
+
+test "metadata_into for the events topic present in the request" {
+    let req = bw_hex("00000001" + "0006" + "6576656e7473");
+    var out = bytes_with_cap(256);
+    check metadata_into(req, 0, bytes_len(req), 9092, out) == Ok(0);
+    check bw_same(out, bw_hex(bw_meta_head_hex("00002384") + "00000001" + "0000" + "0006" + "6576656e7473" + "00" + "00000001" + "0000" + "00000000" + "00000000" + "00000001" + "00000000" + "00000001" + "00000000"));
+}
+
+test "metadata_into for a topic that is absent gives error 3 and no partitions" {
+    let req = bw_hex("00000001" + "0005" + "6f74686572");
+    var out = bytes_with_cap(256);
+    check metadata_into(req, 0, bytes_len(req), 9092, out) == Ok(0);
+    check bw_same(out, bw_hex(bw_meta_head_hex("00002384") + "00000001" + "0003" + "0005" + "6f74686572" + "00" + "00000000"));
+}
+
+test "metadata_into with all topics (count -1 or at least 2^31) answers events" {
+    let want = bw_hex(bw_meta_head_hex("00002384") + "00000001" + "0000" + "0006" + "6576656e7473" + "00" + "00000001" + "0000" + "00000000" + "00000000" + "00000001" + "00000000" + "00000001" + "00000000");
+    var a = bytes_with_cap(256);
+    let req1 = bw_hex("ffffffff");
+    check metadata_into(req1, 0, bytes_len(req1), 9092, a) == Ok(0);
+    check bw_same(a, want);
+    var b = bytes_with_cap(256);
+    let req2 = bw_hex("80000000");
+    check metadata_into(req2, 0, bytes_len(req2), 9092, b) == Ok(0);
+    check bw_same(b, want);
+}
+
+test "metadata_into with count 2147483647 is not all topics and runs out of request" {
+    let req = bw_hex("7fffffff");
+    var out = bytes_with_cap(256);
+    check is_err_bad(metadata_into(req, 0, bytes_len(req), 9092, out));
+}
+
+test "metadata_into with no topics answers an empty topic array" {
+    let req = bw_hex("00000000");
+    var out = bytes_with_cap(256);
+    check metadata_into(req, 0, bytes_len(req), 9092, out) == Ok(0);
+    check bw_same(out, bw_hex(bw_meta_head_hex("00002384") + "00000000"));
+}
+
+test "metadata_into with two topics answers each in request order" {
+    let req = bw_hex("00000002" + "0006" + "6576656e7473" + "0005" + "6f74686572");
+    var out = bytes_with_cap(256);
+    check metadata_into(req, 0, bytes_len(req), 9092, out) == Ok(0);
+    check bw_same(out, bw_hex(bw_meta_head_hex("00002384") + "00000002" + "0000" + "0006" + "6576656e7473" + "00" + "00000001" + "0000" + "00000000" + "00000000" + "00000001" + "00000000" + "00000001" + "00000000" + "0003" + "0005" + "6f74686572" + "00" + "00000000"));
+}
+
+test "metadata_into marks a name that differs in one byte as error 3" {
+    let req = bw_hex("00000001" + "0006" + "6576656e7474");
+    var out = bytes_with_cap(256);
+    check metadata_into(req, 0, bytes_len(req), 9092, out) == Ok(0);
+    check bw_same(out, bw_hex(bw_meta_head_hex("00002384") + "00000001" + "0003" + "0006" + "6576656e7474" + "00" + "00000000"));
+}
+
+test "metadata_into rejects requests that are too short" {
+    var out = bytes_with_cap(256);
+    let empty = bytes_new(0);
+    check is_err_bad(metadata_into(empty, 0, 0, 9092, out));
+    check bytes_len(out) == 0;
+    let three = bw_hex("000000");
+    check is_err_bad(metadata_into(three, 0, 3, 9092, out));
+    check bytes_len(out) == 0;
+    let no_len = bw_hex("00000001" + "00");
+    check is_err_bad(metadata_into(no_len, 0, 5, 9092, out));
+    let short_name = bw_hex("00000001" + "0006" + "657665");
+    check is_err_bad(metadata_into(short_name, 0, 9, 9092, out));
+    let full = bw_hex("00000001" + "0006" + "6576656e7473");
+    check is_err_bad(metadata_into(full, 0, 11, 9092, out));
+    check metadata_into(full, 0, 12, 9092, out) == Ok(0);
+}
+
+test "metadata_into reads from base and stops at end" {
+    let req = bw_hex("aaaaaaaa" + "00000001" + "0006" + "6576656e7473" + "ff");
+    var out = bytes_with_cap(256);
+    check metadata_into(req, 4, 16, 9092, out) == Ok(0);
+    check bw_same(out, bw_hex(bw_meta_head_hex("00002384") + "00000001" + "0000" + "0006" + "6576656e7473" + "00" + "00000001" + "0000" + "00000000" + "00000000" + "00000001" + "00000000" + "00000001" + "00000000"));
+    var short = bytes_with_cap(256);
+    check is_err_bad(metadata_into(req, 4, 15, 9092, short));
+}
+
+test "metadata_into writes the port big-endian at offset 19" {
+    let req = bw_hex("00000000");
+    var lo = bytes_with_cap(256);
+    check metadata_into(req, 0, 4, 0, lo) == Ok(0);
+    check bytes_get_be(lo, 19, 4) == 0;
+    var hi = bytes_with_cap(256);
+    check metadata_into(req, 0, 4, 65535, hi) == Ok(0);
+    check bytes_get_be(hi, 19, 4) == 65535;
+    check bytes_get_be(hi, 23, 2) == 65535;
+}
+
+fn is_err_bad(r: Result[BErr, Int]): Bool {
+    r is Err(_)
+}
+
+// ---------- dec and ready_line ----------
+
+test "dec gives the decimal text of non-negative values" {
+    check bw_same(dec(0), bytes_from_str("0"));
+    check bw_same(dec(1), bytes_from_str("1"));
+    check bw_same(dec(9), bytes_from_str("9"));
+    check bw_same(dec(10), bytes_from_str("10"));
+    check bw_same(dec(99), bytes_from_str("99"));
+    check bw_same(dec(100), bytes_from_str("100"));
+    check bw_same(dec(9999), bytes_from_str("9999"));
+    check bw_same(dec(10000), bytes_from_str("10000"));
+    check bw_same(dec(9223372036854775807), bytes_from_str("9223372036854775807"));
+}
+
+test "ready_line with sync true and false" {
+    check bw_same(ready_line(9092, true, 0), bytes_from_str("READY port=9092 policy=fsync next_offset=0"));
+    check bw_same(ready_line(9092, false, 0), bytes_from_str("READY port=9092 policy=none next_offset=0"));
+    check bw_same(ready_line(1, true, 10), bytes_from_str("READY port=1 policy=fsync next_offset=10"));
+    check bw_same(ready_line(65535, false, 9223372036854775807), bytes_from_str("READY port=65535 policy=none next_offset=9223372036854775807"));
+}
+
+// ---------- B-719 (also B-725): the argument text, appended at the end so the line numbers of the units above stay put ----------
+
+test "parse_int takes one leading minus" {
+    check parse_int("-5") == -5;
+    check parse_int("-0") == 0;
+    check parse_int("-1234567890") == -1234567890;
+    check parse_int("7") == 7;
+}
+
+// B-719 (also B-725): the argument text is checked before it is parsed; one leading '-' is allowed, then digits only.
+examples int_text_ok {
+    "" => false;
+    "-" => false;
+    "1x" => false;
+    "0x10" => false;
+    " 1" => false;
+    "--1" => false;
+    "1-" => false;
+    "7" => true;
+    "007" => true;
+    "-5" => true;
+    "-0" => true;
+    "9223372036854775807" => true;
+}
+
+// ---------- B-1084: the argument text must fit Int, and the port must name 0 to 65535 (appended at the end, same reason) ----------
+
+// B-1084: a text whose magnitude passes 9223372036854775807 does not fit Int and is refused (the smallest Int has no positive twin,
+// so "-9223372036854775808" is refused too); leading zeros stay legal.
+examples int_text_ok {
+    "9223372036854775807" => true;
+    "9223372036854775808" => false;
+    "99999999999999999999" => false;
+    "-9223372036854775807" => true;
+    "-9223372036854775808" => false;
+    "-99999999999999999999" => false;
+    "0" => true;
+    "0000000000000000000000007" => true;
+}
+
+// B-1084: the port is an Int text in 0 to 65535 ("-0" is 0).
+examples port_text_ok {
+    "0" => true;
+    "-0" => true;
+    "80" => true;
+    "007" => true;
+    "65535" => true;
+    "65536" => false;
+    "-1" => false;
+    "99999999999999999999" => false;
+    "" => false;
+    "-" => false;
+    "80x" => false;
+}

@@ -1,0 +1,493 @@
+// Internal HTTPS/1.1 GET/POST transport over std/tls + std/http for std/auth_client (B-2465).
+// Enforces https:// only, SSL_VERIFY_PEER, follow_redirects = false (3xx fails closed),
+// max_response_bytes cap, private-IP blocking before socket connect, and wipe on secret buffers.
+import std.data;
+import std.io;
+import std.http;
+import std.crypto.crypto;
+import std.tls.tls;
+import std.auth.auth;
+
+struct _ParsedHttpsUrl {
+    host: Str,
+    connect_ip: Str,
+    port: Int,
+    host_header: Str,
+    target: Str
+}
+
+fn _hw_ascii_lower(c: Int): Int {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn _hw_eq_ci(a: borrow Bytes, lit: Str): Bool {
+    let b = bytes_from_str(lit);
+    let n = bytes_len(a);
+    if n != bytes_len(b) { return false; }
+    var i = 0;
+    while i < n {
+        if _hw_ascii_lower(widen(bytes_get(a, i))) != widen(bytes_get(b, i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _hw_ends_ci(a: borrow Bytes, suffix: Str): Bool {
+    let b = bytes_from_str(suffix);
+    let na = bytes_len(a);
+    let nb = bytes_len(b);
+    if na < nb { return false; }
+    var i = 0;
+    while i < nb {
+        if _hw_ascii_lower(widen(bytes_get(a, na - nb + i))) != widen(bytes_get(b, i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// Parses IPv4 dotted-quad into packed o0*16777216 + o1*65536 + o2*256 + o3, or -1 if not IPv4.
+fn _hw_parse_ipv4(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    if n < 7 || n > 15 { return -1; }
+    var parts = 0;
+    var digits = 0;
+    var val = 0;
+    var acc = 0;
+    var i = 0;
+    while i <= n {
+        let c = if i < n { widen(bytes_get(b, i)) } else { 46 };
+        if c == 46 {
+            if digits == 0 || val > 255 { return -1; }
+            acc = acc * 256 + val;
+            parts = parts + 1;
+            digits = 0;
+            val = 0;
+        } else if c >= 48 && c <= 57 && digits < 3 {
+            if digits == 1 && val == 0 { return -1; }
+            digits = digits + 1;
+            val = val * 10 + (c - 48);
+        } else {
+            return -1;
+        }
+        i = i + 1;
+    }
+    if parts == 4 { acc } else { -1 }
+}
+
+fn _hw_is_private_ipv4_int(ip: Int): Bool {
+    let o0 = ip / 16777216;
+    let o1 = (ip / 65536) % 256;
+    if o0 == 0 || o0 == 10 || o0 == 127 || o0 >= 224 { return true; }
+    if o0 == 100 && o1 >= 64 && o1 <= 127 { return true; }
+    if o0 == 169 && o1 == 254 { return true; }
+    if o0 == 172 && o1 >= 16 && o1 <= 31 { return true; }
+    if o0 == 192 && o1 == 168 { return true; }
+    false
+}
+
+fn _hw_hex_val(c: Int): Int {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 97 + 10 }
+    else if c >= 65 && c <= 70 { c - 65 + 10 }
+    else { -1 }
+}
+
+// Parses IPv6 literal into 8 big-endian 16-bit words (16 bytes), returning empty Bytes if malformed.
+fn _hw_parse_ipv6_16(b: borrow Bytes): Bytes {
+    let n = bytes_len(b);
+    if n < 2 || n > 45 { return bytes_new(0); }
+    var head = bytes_with_cap(16);
+    var tail = bytes_with_cap(16);
+    var seen_dc = false;
+    var i = 0;
+    if widen(bytes_get(b, 0)) == 58 {
+        if widen(bytes_get(b, 1)) != 58 { return bytes_new(0); }
+        seen_dc = true;
+        i = 2;
+    }
+    while i < n {
+        if widen(bytes_get(b, i)) == 58 {
+            if seen_dc || i + 1 >= n || widen(bytes_get(b, i + 1)) != 58 { return bytes_new(0); }
+            seen_dc = true;
+            i = i + 2;
+            if i == n { break; }
+        }
+        var j = i;
+        var has_dot = false;
+        while j < n && widen(bytes_get(b, j)) != 58 {
+            if widen(bytes_get(b, j)) == 46 { has_dot = true; }
+            j = j + 1;
+        }
+        if has_dot {
+            if j != n { return bytes_new(0); }
+            let ip4 = _hw_parse_ipv4(bd_sub(b, i, j - i));
+            if ip4 < 0 { return bytes_new(0); }
+            if seen_dc { bytes_push_be(tail, 4, ip4); } else { bytes_push_be(head, 4, ip4); }
+            i = j;
+        } else {
+            if j == i || j - i > 4 { return bytes_new(0); }
+            var v = 0;
+            var k = i;
+            while k < j {
+                let hv = _hw_hex_val(widen(bytes_get(b, k)));
+                if hv < 0 { return bytes_new(0); }
+                v = v * 16 + hv;
+                k = k + 1;
+            }
+            if seen_dc { bytes_push_be(tail, 2, v); } else { bytes_push_be(head, 2, v); }
+            i = j;
+            if i < n {
+                if widen(bytes_get(b, i)) != 58 { return bytes_new(0); }
+                if i + 1 < n && widen(bytes_get(b, i + 1)) == 58 {
+                    if seen_dc { return bytes_new(0); }
+                    seen_dc = true;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                    if i == n { return bytes_new(0); }
+                }
+            }
+        }
+    }
+    let hl = bytes_len(head);
+    let tl = bytes_len(tail);
+    if (!seen_dc && hl != 16) || (seen_dc && hl + tl >= 16) { return bytes_new(0); }
+    var out = bytes_with_cap(16);
+    if hl > 0 { bytes_push_copy(out, head, 0, hl); }
+    var z = 16 - hl - tl;
+    while z > 0 { bytes_push_be(out, 1, 0); z = z - 1; }
+    if tl > 0 { bytes_push_copy(out, tail, 0, tl); }
+    out
+}
+
+fn _hw_is_private_ipv6(b: borrow Bytes): Bool {
+    let ip6 = _hw_parse_ipv6_16(b);
+    if bytes_len(ip6) != 16 { return true; }
+    let hi = bytes_get_be(ip6, 0, 8);
+    let mid = bytes_get_be(ip6, 8, 4);
+    let lo = bytes_get_be(ip6, 12, 4);
+    // Unspecified (::) and loopback (::1)
+    if hi == 0 && mid == 0 && (lo == 0 || lo == 1) { return true; }
+    // IPv4-mapped (::ffff:w.x.y.z) and IPv4-compatible (::w.x.y.z)
+    if hi == 0 && (mid == 65535 || mid == 0) { return _hw_is_private_ipv4_int(lo); }
+    let b0 = widen(bytes_get(ip6, 0));
+    let b1 = widen(bytes_get(ip6, 1));
+    // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8
+    if (b0 & 254) == 252 || b0 == 255 { return true; }
+    if b0 == 254 && (b1 & 192) == 128 { return true; }
+    false
+}
+
+/// True when `host` is loopback, link-local, metadata, RFC1918, ULA, non-canonical numeric IP, or reserved.
+fn _hw_is_private_host(host: Str): Bool {
+    let b = bytes_from_str(host);
+    let n = bytes_len(b);
+    if n == 0 { return true; }
+    if _hw_eq_ci(b, "localhost") || _hw_ends_ci(b, ".localhost") || _hw_ends_ci(b, ".local") {
+        return true;
+    }
+    var has_colon = false;
+    var all_num_dot = true;
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == 58 { has_colon = true; }
+        if !((c >= 48 && c <= 57) || c == 46) { all_num_dot = false; }
+        i = i + 1;
+    }
+    if has_colon {
+        let inner = if widen(bytes_get(b, 0)) == 91 && widen(bytes_get(b, n - 1)) == 93 && n >= 3 {
+            bd_sub(b, 1, n - 2)
+        } else {
+            bd_sub(b, 0, n)
+        };
+        return _hw_is_private_ipv6(inner);
+    }
+    let ip = _hw_parse_ipv4(b);
+    if ip < 0 { return all_num_dot; }
+    _hw_is_private_ipv4_int(ip)
+}
+
+fn _hw_parse_port(b: borrow Bytes, lo: Int, hi: Int): Int {
+    if lo >= hi || hi - lo > 5 { return -1; }
+    var v = 0;
+    var i = lo;
+    while i < hi {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        if v > 65535 { return -1; }
+        i = i + 1;
+    }
+    if v < 1 { -1 } else { v }
+}
+
+fn _hw_str_range(b: borrow Bytes, lo: Int, hi: Int): Result[AuthError, Str] {
+    match str_from_bytes(bd_sub(b, lo, hi - lo)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(AuthError::BadFormat),
+    }
+}
+
+/// Parses and validates an `https://` URL (no whitespace, credentials, fragments, or control chars).
+fn _hw_parse_https_url(url: Str): Result[AuthError, _ParsedHttpsUrl] {
+    let b = bytes_from_str(url);
+    let n = bytes_len(b);
+    if n < 9 || n > 2048 || !bytes_eq(b, 0, bytes_from_str("https://"), 0, 8) {
+        return Err(AuthError::BadFormat);
+    }
+    var i = 8;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 33 || c > 126 || c == 35 { return Err(AuthError::BadFormat); }
+        i = i + 1;
+    }
+    var auth_end = 8;
+    while auth_end < n && widen(bytes_get(b, auth_end)) != 47 && widen(bytes_get(b, auth_end)) != 63 {
+        if widen(bytes_get(b, auth_end)) == 64 { return Err(AuthError::BadFormat); }
+        auth_end = auth_end + 1;
+    }
+    if auth_end <= 8 { return Err(AuthError::BadFormat); }
+    var host_lo = 8;
+    var host_hi = auth_end;
+    var port = 443;
+    if widen(bytes_get(b, 8)) == 91 {
+        var rb = 9;
+        while rb < auth_end && widen(bytes_get(b, rb)) != 93 { rb = rb + 1; }
+        if rb >= auth_end { return Err(AuthError::BadFormat); }
+        host_lo = 9;
+        host_hi = rb;
+        if rb + 1 < auth_end {
+            if widen(bytes_get(b, rb + 1)) != 58 { return Err(AuthError::BadFormat); }
+            port = _hw_parse_port(b, rb + 2, auth_end);
+            if port < 1 { return Err(AuthError::BadFormat); }
+        }
+    } else {
+        var col = 8;
+        while col < auth_end && widen(bytes_get(b, col)) != 58 { col = col + 1; }
+        host_hi = col;
+        if col < auth_end {
+            port = _hw_parse_port(b, col + 1, auth_end);
+            if port < 1 { return Err(AuthError::BadFormat); }
+        }
+    }
+    if host_hi <= host_lo { return Err(AuthError::BadFormat); }
+    let host = _hw_str_range(b, host_lo, host_hi)?;
+    let host_header = _hw_str_range(b, 8, auth_end)?;
+    let target = if auth_end == n {
+        "/"
+    } else if widen(bytes_get(b, auth_end)) == 47 {
+        _hw_str_range(b, auth_end, n)?
+    } else {
+        "/" + _hw_str_range(b, auth_end, n)?
+    };
+    let connect_ip = if _hw_eq_ci(bytes_from_str(host), "localhost") { "127.0.0.1" } else { host };
+    Ok(_ParsedHttpsUrl { host: host, connect_ip: connect_ip, port: port, host_header: host_header, target: target })
+}
+
+fn _hw_hex_up(d: Int): Int {
+    if d < 10 { 48 + d } else { 55 + d }
+}
+
+/// Appends RFC 3986 / application/x-www-form-urlencoded percent-encoded bytes of `src` to `out`.
+fn _hw_form_encode_into(src: borrow Bytes, out: var Bytes) {
+    let n = bytes_len(src);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(src, i));
+        let unres = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 45 || c == 46 || c == 95 || c == 126;
+        if unres {
+            bytes_push_be(out, 1, c);
+        } else {
+            bytes_push_be(out, 1, 37);
+            bytes_push_be(out, 1, _hw_hex_up(c / 16));
+            bytes_push_be(out, 1, _hw_hex_up(c % 16));
+        }
+        i = i + 1;
+    }
+}
+
+fn _hw_left_ms(t0: Int, deadline_ms: Int): Int with Clock {
+    let left = deadline_ms - (monotonic_ms() - t0);
+    if left < 0 { 0 } else { left }
+}
+
+fn _hw_tls_write_all(c: borrow Conn, s: borrow TlsSession, buf: borrow Bytes, t0: Int, deadline_ms: Int): Result[AuthError, Unit] with Net, Clock, Suspend, Foreign[Tls] {
+    let n = bytes_len(buf);
+    var sent = 0;
+    while sent < n {
+        let left = _hw_left_ms(t0, deadline_ms);
+        if left <= 0 { return Err(AuthError::NetworkFailed); }
+        match tls_send(c, s, buf, sent, n - sent, left) {
+            Ok(k) => {
+                if k <= 0 { return Err(AuthError::TlsFailed); }
+                sent = sent + k;
+            },
+            Err(TlsError::Timeout) => { return Err(AuthError::NetworkFailed); },
+            Err(TlsError::Io) => { return Err(AuthError::NetworkFailed); },
+            Err(_) => { return Err(AuthError::TlsFailed); },
+        }
+    }
+    Ok({})
+}
+
+fn _hw_tls_read_resp(
+    c: borrow Conn,
+    s: borrow TlsSession,
+    max_resp_bytes: Int,
+    t0: Int,
+    deadline_ms: Int,
+    out_body: var Bytes
+): Result[AuthError, Int] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto] {
+    bytes_clear(out_body);
+    var st = http_new(1, 65536, 16384, 64, max_resp_bytes, 0);
+    var rbuf = match secret_new(16384) {
+        Ok(b) => b,
+        Err(_) => { return Err(AuthError::CryptoFailed); },
+    };
+    while bytes_len(rbuf) < 16384 { bytes_push_be(rbuf, 8, 0); }
+    var have = 0;
+    var pos = 0;
+    var ended = false;
+    var interim = 0;
+    var result = 9999;
+    while result == 9999 {
+        let ev = http_next(st);
+        if ev == 0 {
+            if pos < have {
+                pos = pos + http_feed(st, rbuf, pos, have - pos);
+            } else if ended {
+                result = -1;
+            } else {
+                let left = _hw_left_ms(t0, deadline_ms);
+                if left <= 0 {
+                    result = -1;
+                } else {
+                    match tls_recv(c, s, rbuf, left) {
+                        Ok(n) => {
+                            have = n;
+                            pos = http_feed(st, rbuf, 0, n);
+                        },
+                        Err(TlsError::Closed) => {
+                            http_end(st);
+                            ended = true;
+                        },
+                        Err(TlsError::Timeout) => { result = -1; },
+                        Err(TlsError::Io) => { result = -1; },
+                        Err(_) => { result = -2; },
+                    }
+                }
+            }
+        } else if ev == 4 {
+            discard http_body_into(st, out_body);
+            if bytes_len(out_body) > max_resp_bytes { result = -4; }
+        } else if ev == 5 {
+            let status = http_status(st);
+            if status < 200 && status != 101 {
+                interim = interim + 1;
+                if interim > 4 { result = -3; } else { http_reset(st); }
+            } else {
+                result = status;
+            }
+        } else if ev < 0 {
+            let e = http_err(st);
+            result = if e == 9 { -4 } else if e == 14 { -1 } else { -3 };
+        }
+    }
+    wipe(rbuf);
+    wipe(st);
+    if result == 200 {
+        Ok(200)
+    } else if result == -2 {
+        Err(AuthError::TlsFailed)
+    } else if result == -4 {
+        Err(AuthError::LimitExceeded)
+    } else if result == -3 {
+        Err(AuthError::DecodeFailed)
+    } else {
+        // Includes HTTP 3xx redirects (follow_redirects = false), non-200 status, and network timeout/errors.
+        Err(AuthError::NetworkFailed)
+    }
+}
+
+/// Executes one HTTPS/1.1 GET or POST over `std.tls` (`SSL_VERIFY_PEER`), wiping request bytes after send.
+fn _hw_https_request(
+    tls_ctx_id: Int,
+    url_str: Str,
+    is_post: Bool,
+    req_body: borrow Bytes,
+    allow_private_ips: Bool,
+    deadline_ms: Int,
+    max_resp_bytes: Int,
+    out_body: var Bytes
+): Result[AuthError, Int] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto] {
+    let u = _hw_parse_https_url(url_str)?;
+    if !allow_private_ips && _hw_is_private_host(u.host) {
+        return Err(AuthError::NetworkFailed);
+    }
+    let t0 = monotonic_ms();
+    net_deadline(deadline_ms);
+    let cr = tcp_connect_to(u.connect_ip, u.port);
+    net_deadline(0);
+    let conn = match cr {
+        Ok(c) => c,
+        Err(_) => { return Err(AuthError::NetworkFailed); },
+    };
+    let sess = match tls_session_new(tls_ctx_id, u.host) {
+        Some(s) => s,
+        None => {
+            discard conn.close();
+            return Err(AuthError::TlsFailed);
+        },
+    };
+    let left_hs = _hw_left_ms(t0, deadline_ms);
+    match tls_connect(conn, sess, left_hs) {
+        Ok(_) => {},
+        Err(TlsError::Timeout) => {
+            discard sess.close();
+            discard conn.close();
+            return Err(AuthError::NetworkFailed);
+        },
+        Err(_) => {
+            discard sess.close();
+            discard conn.close();
+            return Err(AuthError::TlsFailed);
+        },
+    }
+    let blen = bytes_len(req_body);
+    let wire_cap = 512 + len(u.target) + len(u.host_header) + blen;
+    var req_wire = match secret_new(wire_cap) {
+        Ok(b) => b,
+        Err(_) => {
+            discard sess.close();
+            discard conn.close();
+            return Err(AuthError::LimitExceeded);
+        },
+    };
+    let head = (if is_post { "POST " } else { "GET " }) + u.target + " HTTP/1.1\r\nHost: " + u.host_header
+        + "\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+        + (if is_post { "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + int_str(blen) + "\r\n\r\n" } else { "\r\n" });
+    discard secret_append(req_wire, bytes_from_str(head));
+    if is_post && blen > 0 {
+        discard secret_append(req_wire, req_body);
+    }
+    let wres = _hw_tls_write_all(conn, sess, req_wire, t0, deadline_ms);
+    wipe(req_wire);
+    match wres {
+        Ok(_) => {},
+        Err(e) => {
+            discard sess.close();
+            discard conn.close();
+            return Err(e);
+        },
+    }
+    let rres = _hw_tls_read_resp(conn, sess, max_resp_bytes, t0, deadline_ms, out_body);
+    let left_sd = _hw_left_ms(t0, deadline_ms);
+    if left_sd > 0 {
+        discard tls_shutdown_send(conn, sess, if left_sd > 200 { 200 } else { left_sd });
+    }
+    discard sess.close();
+    discard conn.close();
+    rres
+}

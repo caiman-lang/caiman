@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Caiman pre-push hook (ENGINEERING_SYSTEM.md section 3.4, item E8):
+# Reads ref lines on stdin, resolves base commit, runs verify.py from base commit,
+# enforces R11 ("needs its own goal") and public-repo noreply email guard.
+# Zero network commands; zero working-tree rules.json reads.
+set -eu
+export LC_ALL=C
+
+die() { echo "pre-push: $*" >&2; exit 2; }
+
+if [ $# -lt 1 ]; then
+  die "usage: pre-push <remote> [<url>]"
+fi
+
+REMOTE="$1"
+URL="${2:-}"
+ZERO="0000000000000000000000000000000000000000"
+VERIFY_REL=".claude/skills/verify/verify.py"
+
+REPO="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P))"
+if [ -z "$URL" ]; then
+  URL="$(git -C "$REPO" remote get-url "$REMOTE" 2>/dev/null || true)"
+fi
+
+IS_PUBLIC=0
+low_target="$(printf '%s/%s' "$REMOTE" "$URL" | tr '[:upper:]' '[:lower:]')"
+case "$low_target" in
+  *caiman-lang/caiman*) IS_PUBLIC=1 ;;
+esac
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/caiman-pre-push.XXXXXX")" || die "cannot create temp dir"
+trap 'rm -rf "$TMP"' EXIT
+
+log_line() {
+  local verdict="$1" ref="$2" base="$3" head="$4" rows="$5"
+  python3 - "$REPO" "$REMOTE" "$verdict" "$ref" "$base" "$head" "$rows" <<'PY'
+import os, subprocess, sys, time
+
+repo, remote, verdict, ref, base, head, rows = sys.argv[1:]
+path = os.environ.get("CAIMAN_HOOK_LOG")
+if not path:
+    p = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        sys.exit(0)
+    path = os.path.join(p.stdout.strip(), "caiman", "pre-push.log")
+
+fields = [
+    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "pre-push",
+    "observe",
+    verdict,
+    "remote=" + " ".join(remote.split())[:80],
+    "ref=" + " ".join(ref.split())[:120],
+    "base=" + (base[:12] if base else "none"),
+    "head=" + (head[:12] if head else "none"),
+    "rows=" + (rows or "none"),
+]
+line = "\t".join(fields) + "\n"
+try:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, line.encode("utf-8", "replace"))
+    finally:
+        os.close(fd)
+except Exception as e:
+    sys.stderr.write("pre-push: could not write log (%s): %s" % (e, line))
+PY
+}
+
+resolve_base() {
+  local local_sha="$1" remote_sha="$2" base=""
+  if [ "$remote_sha" != "$ZERO" ] && git -C "$REPO" rev-parse --verify -q "${remote_sha}^{commit}" >/dev/null 2>&1; then
+    base="$(git -C "$REPO" merge-base "$remote_sha" "$local_sha" 2>/dev/null || true)"
+    [ -n "$base" ] && { printf '%s\n' "$base"; return 0; }
+  fi
+  for cand in refs/remotes/origin/main refs/heads/main refs/remotes/origin/master refs/heads/master; do
+    if git -C "$REPO" rev-parse --verify -q "${cand}^{commit}" >/dev/null 2>&1; then
+      base="$(git -C "$REPO" merge-base "$cand" "$local_sha" 2>/dev/null || true)"
+      if [ -n "$base" ] && [ "$base" != "$local_sha" ]; then
+        printf '%s\n' "$base"
+        return 0
+      fi
+    fi
+  done
+  if git -C "$REPO" rev-parse --verify -q "${local_sha}^" >/dev/null 2>&1; then
+    git -C "$REPO" rev-parse --verify -q "${local_sha}^"
+    return 0
+  fi
+  git -C "$REPO" rev-list --max-parents=0 "$local_sha" | tail -n 1
+}
+
+check_public_emails() {
+  local base="$1" head="$2"
+  [ "$IS_PUBLIC" -eq 1 ] || return 0
+  python3 - "$REPO" "$base" "$head" <<'PY'
+import subprocess, sys
+
+repo, base, head = sys.argv[1], sys.argv[2], sys.argv[3]
+rng = f"{base}..{head}" if base and base != head else head
+out = subprocess.check_output(
+    ["git", "-C", repo, "log", "--format=%H%x09%ae%x09%ce", rng],
+    text=True,
+)
+bad = []
+suffix = "@users.noreply.github.com"
+for line in out.splitlines():
+    if not line.strip():
+        continue
+    sha, ae, ce = line.split("\t", 2)
+    if not ae.strip().lower().endswith(suffix):
+        bad.append(f"{sha[:12]} author={ae}")
+    if not ce.strip().lower().endswith(suffix):
+        bad.append(f"{sha[:12]} committer={ce}")
+if bad:
+    print("pre-push: refused push to public remote (caiman-lang/caiman): non-noreply email(s):", file=sys.stderr)
+    for b in bad[:10]:
+        print(f"  {b}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
+  [ -n "${local_ref:-}" ] || continue
+  if [ "${local_sha:-}" = "$ZERO" ] || [ -z "${local_sha:-}" ]; then
+    continue
+  fi
+  if ! git -C "$REPO" rev-parse --verify -q "${local_sha}^{commit}" >/dev/null 2>&1; then
+    die "local ref $local_ref ($local_sha) does not resolve to a commit"
+  fi
+
+  BASE="$(resolve_base "$local_sha" "${remote_sha:-$ZERO}")"
+  [ -n "$BASE" ] || die "cannot determine base commit for $local_ref ($local_sha)"
+  if [ "$BASE" = "$local_sha" ] && [ "${remote_sha:-$ZERO}" != "$ZERO" ]; then
+    continue
+  fi
+
+  # 1. Public-repository noreply email guard
+  check_public_emails "$BASE" "$local_sha" || exit 1
+
+  # 2. Load verify.py from the base commit (never reading working-tree rules.json)
+  BASE_VERIFY="$TMP/verify_${BASE}.py"
+  if ! git -C "$REPO" show "${BASE}:${VERIFY_REL}" > "$BASE_VERIFY" 2>/dev/null; then
+    echo "pre-push: no verify runner/rules at base ${BASE:0:12}; Verified: none"
+    log_line "none" "$local_ref" "$BASE" "$local_sha" "none"
+    continue
+  fi
+
+  SEL_JSON="$TMP/select_${local_sha}.json"
+  sel_rc=0
+  (cd "$REPO" && python3 "$BASE_VERIFY" select --base "$BASE" --diff-range "${BASE}..${local_sha}" --json > "$SEL_JSON") || sel_rc=$?
+  if [ "$sel_rc" -eq 3 ]; then
+    echo "pre-push: no rules at base ${BASE:0:12}; Verified: none"
+    log_line "none" "$local_ref" "$BASE" "$local_sha" "none"
+    continue
+  elif [ "$sel_rc" -ne 0 ]; then
+    die "verify select failed (rc=$sel_rc)"
+  fi
+
+  sel_summary="$(python3 - "$SEL_JSON" <<'PY'
+import json, sys
+
+data = json.load(open(sys.argv[1]))
+rows = data.get("rows", [])
+ids = ",".join(r["id"] for r in rows)
+refused = [r for r in rows if r.get("refuse")]
+if refused:
+    r = refused[0]
+    files = ", ".join(r.get("files", [])[:5])
+    print(f"REFUSE\t{ids}\t{r['id']}\t{r.get('answer') or 'needs its own goal'}\t{files}")
+else:
+    print(f"OK\t{ids}")
+PY
+)"
+  IFS=$'\t' read -r sel_status row_ids ref_id ref_ans ref_files <<< "$sel_summary"
+  echo "pre-push: base=${BASE:0:12} range=${BASE:0:12}..${local_sha:0:12} rows=${row_ids:-none}"
+  if [ "$sel_status" = "REFUSE" ]; then
+    echo "pre-push: refused (${ref_id}): ${ref_ans} (${ref_files})" >&2
+    log_line "needs-own-goal" "$local_ref" "$BASE" "$local_sha" "$row_ids"
+    exit 1
+  fi
+
+  # 3. Run verify.py from base commit with export-root under git-ignored scratch/pre-push
+  EXPORT_ROOT="$REPO/scratch/pre-push"
+  mkdir -p "$EXPORT_ROOT"
+  REC_FILE="$TMP/rec_${local_sha}.jsonl"
+  rm -f "$REC_FILE"
+  run_rc=0
+  (cd "$REPO" && python3 "$BASE_VERIFY" run --base "$BASE" --diff-range "${BASE}..${local_sha}" --export-root "$EXPORT_ROOT" --out "$REC_FILE") || run_rc=$?
+  if [ "$run_rc" -eq 3 ]; then
+    echo "pre-push: no rules at base ${BASE:0:12}; Verified: none"
+    log_line "none" "$local_ref" "$BASE" "$local_sha" "$row_ids"
+    continue
+  elif [ "$run_rc" -ne 0 ]; then
+    die "verify run failed (rc=$run_rc)"
+  fi
+
+  verdict="$(python3 - "$REC_FILE" <<'PY'
+import json, sys
+
+lines = [l for l in open(sys.argv[1]) if l.strip()]
+rec = json.loads(lines[-1]) if lines else {}
+print(rec.get("verdict", "unknown"))
+PY
+)"
+  log_line "$verdict" "$local_ref" "$BASE" "$local_sha" "$row_ids"
+  if [ "$verdict" = "needs-own-goal" ]; then
+    echo "pre-push: refused: needs its own goal" >&2
+    exit 1
+  fi
+done
+
+exit 0

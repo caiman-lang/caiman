@@ -1,0 +1,326 @@
+// std/actor_mesh/lease_port.cm: Standalone 256-slot LeasePort shim and pure-Caiman CH64 hash.
+import std.data;
+
+static LEASE_TTL_MS: Int = 2000;
+static LEASE_RENEW_MS: Int = 500;
+static LEASE_RHO_DEN: Int = 100;
+static LEASE_DELTA_MS: Int = 100;
+static LEASE_SLOTS: Int = 256;
+
+static _MASK32: Int = 4294967295;
+static _MASK16: Int = 65535;
+static _CH_K0: Int = -7046029254386353131;
+static _CH_K1: Int = -4417276706812531889;
+static _CH_K2: Int = 1609587929392839161;
+static _CH_F1: Int = -49064778989728563;
+static _CH_F2: Int = -4265267296055464877;
+
+struct LeaseGrant {
+    epoch: Int,
+    valid_until_ms: Int,
+}
+
+enum LeaseError {
+    Contended(Int),
+    NoQuorum,
+    Timeout,
+    Stale,
+}
+
+impl Error for LeaseError { code: "lease", retryable: false, personal: false }
+
+unique type LeasePort {
+    epochs: Vec[Int],
+    holders: Vec[Int],
+    valid_until: Vec[Int],
+    fault_modes: Vec[Int],
+    fault_epochs: Vec[Int],
+    fault_holders: Vec[Int],
+}
+
+pub fn u64_shl(x: Int, k: Int): Int {
+    if k == 0 { x }
+    else if k >= 64 || k < 0 { 0 }
+    else { x << k }
+}
+
+pub fn wrap_add(a: Int, b: Int): Int {
+    let a_lo = a & _MASK32;
+    let b_lo = b & _MASK32;
+    let sum_lo = a_lo + b_lo;
+    let carry = sum_lo >> 32;
+    let sum_hi = (u64_shr(a, 32) + u64_shr(b, 32) + carry) & _MASK32;
+    (sum_hi << 32) | (sum_lo & _MASK32)
+}
+
+pub fn wrap_mul(a: Int, b: Int): Int {
+    let a0 = a & _MASK16;
+    let a1 = u64_shr(a, 16) & _MASK16;
+    let a2 = u64_shr(a, 32) & _MASK16;
+    let a3 = u64_shr(a, 48) & _MASK16;
+    let b0 = b & _MASK16;
+    let b1 = u64_shr(b, 16) & _MASK16;
+    let b2 = u64_shr(b, 32) & _MASK16;
+    let b3 = u64_shr(b, 48) & _MASK16;
+    let c0 = a0 * b0;
+    let c1 = a0 * b1 + a1 * b0 + (c0 >> 16);
+    let c2 = a0 * b2 + a1 * b1 + a2 * b0 + (c1 >> 16);
+    let c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + (c2 >> 16);
+    ((c3 & _MASK16) << 48) | ((c2 & _MASK16) << 32) | ((c1 & _MASK16) << 16) | (c0 & _MASK16)
+}
+
+pub fn ch64(b: borrow Bytes, off: Int, len: Int): Int {
+    var h = _CH_K2 ^ wrap_mul(len, _CH_K0);
+    var p = off;
+    let end = off + len;
+    while end - p >= 8 {
+        let w = widen(bytes_get_i64(b, p));
+        h = wrap_mul(u64_rotl(h ^ wrap_mul(w, _CH_K1), 31), _CH_K0);
+        p = p + 8;
+    }
+    let r = end - p;
+    if r > 0 {
+        h = wrap_mul(u64_rotl(h ^ wrap_mul(bytes_get_be(b, p, r), _CH_K2), 27), _CH_K0);
+    }
+    _ch64_fmix(h)
+}
+
+pub fn mesh_slot_for_key(key: borrow Bytes): Int {
+    ch64(key, 0, bytes_len(key)) & 255
+}
+
+pub fn lease_valid(g: borrow LeaseGrant): Bool with Clock {
+    monotonic_ms() < g.valid_until_ms
+}
+
+pub fn lease_slot_key(slot: Int): Bytes {
+    var b = bytes_with_cap(12);
+    bytes_push_be(b, 4, 1936486260);
+    bytes_push_be(b, 1, 47);
+    let at = bytes_len(b);
+    var i = 0;
+    while i < 8 {
+        bytes_push_be(b, 1, 0);
+        i = i + 1;
+    }
+    let end = bytes_put_text_int(b, at, slot);
+    bytes_truncate(b, end);
+    b
+}
+
+pub fn lease_key_slot(key: borrow Bytes): Option[Int] {
+    let n = bytes_len(key);
+    if n < 6 || n > 8 { return None; }
+    if bytes_get_be(key, 0, 4) != 1936486260 || widen(bytes_get(key, 4)) != 47 {
+        return None;
+    }
+    var val = 0;
+    var i = 5;
+    while i < n {
+        let c = widen(bytes_get(key, i));
+        if c < 48 || c > 57 { return None; }
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    }
+    if val < 0 || val >= LEASE_SLOTS { return None; }
+    Some(val)
+}
+
+fn _lp_zeros(): Vec[Int] {
+    var v: Vec[Int] = [];
+    var i = 0;
+    while i < LEASE_SLOTS {
+        vec_push(v, 0);
+        i = i + 1;
+    }
+    v
+}
+
+fn _lp_deadline(now: Int, ttl_ms: Int, delta_ms: Int): Int {
+    now + ttl_ms - (ttl_ms / LEASE_RHO_DEN) - delta_ms
+}
+
+fn _lp_check_fault(lp: var LeasePort, slot: Int): Result[LeaseError, Int] {
+    let mode = lp.fault_modes[slot];
+    if mode == 2 { return Err(LeaseError::NoQuorum); }
+    if mode == 3 { return Err(LeaseError::Timeout); }
+    if mode == 1 {
+        let he = lp.fault_epochs[slot];
+        if he > lp.epochs[slot] {
+            lp.epochs[slot] = he;
+            lp.holders[slot] = lp.fault_holders[slot];
+        }
+        return Err(LeaseError::Contended(lp.epochs[slot]));
+    }
+    Ok(0)
+}
+
+pub fn lease_port_new(): LeasePort {
+    LeasePort {
+        epochs: _lp_zeros(),
+        holders: _lp_zeros(),
+        valid_until: _lp_zeros(),
+        fault_modes: _lp_zeros(),
+        fault_epochs: _lp_zeros(),
+        fault_holders: _lp_zeros(),
+    }
+}
+
+pub fn lease_inject_contended(lp: var LeasePort, slot: Int, higher_epoch: Int, holder_id: Int) {
+    if slot >= 0 && slot < LEASE_SLOTS {
+        lp.fault_modes[slot] = 1;
+        lp.fault_epochs[slot] = higher_epoch;
+        lp.fault_holders[slot] = holder_id;
+    }
+}
+
+pub fn lease_inject_no_quorum(lp: var LeasePort, slot: Int) {
+    if slot >= 0 && slot < LEASE_SLOTS { lp.fault_modes[slot] = 2; }
+}
+
+pub fn lease_inject_timeout(lp: var LeasePort, slot: Int) {
+    if slot >= 0 && slot < LEASE_SLOTS { lp.fault_modes[slot] = 3; }
+}
+
+pub fn lease_clear_fault(lp: var LeasePort, slot: Int) {
+    if slot >= 0 && slot < LEASE_SLOTS { lp.fault_modes[slot] = 0; }
+}
+
+pub fn lease_slot_epoch(lp: borrow LeasePort, slot: Int): Int {
+    if slot < 0 || slot >= LEASE_SLOTS { return 0; }
+    lp.epochs[slot]
+}
+
+pub fn lease_slot_holder(lp: borrow LeasePort, slot: Int): Int {
+    if slot < 0 || slot >= LEASE_SLOTS { return 0; }
+    lp.holders[slot]
+}
+
+pub fn lease_acquire(
+    lp: var LeasePort,
+    key: borrow Bytes,
+    holder_id: Int,
+    ttl_ms: Int,
+    delta_ms: Int
+): Result[LeaseError, LeaseGrant] with Clock {
+    let slot = match lease_key_slot(key) { Some(s) => s, None => { return Err(LeaseError::Stale); } };
+    if holder_id <= 0 || ttl_ms <= 0 || delta_ms < 0 { return Err(LeaseError::Stale); }
+    discard _lp_check_fault(lp, slot)?;
+    let now = monotonic_ms();
+    let cur_epoch = lp.epochs[slot];
+    let cur_holder = lp.holders[slot];
+    let cur_valid = lp.valid_until[slot];
+    if cur_holder != 0 && cur_holder != holder_id && now < cur_valid {
+        return Err(LeaseError::Contended(cur_epoch));
+    }
+    let next_epoch = cur_epoch + 1;
+    let valid_until = _lp_deadline(now, ttl_ms, delta_ms);
+    lp.epochs[slot] = next_epoch;
+    lp.holders[slot] = holder_id;
+    lp.valid_until[slot] = valid_until;
+    Ok(LeaseGrant { epoch: next_epoch, valid_until_ms: valid_until })
+}
+
+pub fn lease_renew(
+    lp: var LeasePort,
+    key: borrow Bytes,
+    holder_id: Int,
+    expected_epoch: Int,
+    ttl_ms: Int,
+    delta_ms: Int
+): Result[LeaseError, LeaseGrant] with Clock {
+    let slot = match lease_key_slot(key) { Some(s) => s, None => { return Err(LeaseError::Stale); } };
+    if holder_id <= 0 || ttl_ms <= 0 || delta_ms < 0 { return Err(LeaseError::Stale); }
+    discard _lp_check_fault(lp, slot)?;
+    let now = monotonic_ms();
+    let cur_epoch = lp.epochs[slot];
+    let cur_holder = lp.holders[slot];
+    let cur_valid = lp.valid_until[slot];
+    if cur_epoch > expected_epoch { return Err(LeaseError::Contended(cur_epoch)); }
+    if cur_epoch != expected_epoch || cur_holder != holder_id || now >= cur_valid {
+        return Err(LeaseError::Stale);
+    }
+    let valid_until = _lp_deadline(now, ttl_ms, delta_ms);
+    lp.valid_until[slot] = valid_until;
+    Ok(LeaseGrant { epoch: cur_epoch, valid_until_ms: valid_until })
+}
+
+pub fn lease_release(lp: var LeasePort, key: borrow Bytes, holder_id: Int, expected_epoch: Int): Result[LeaseError, Int] {
+    let slot = match lease_key_slot(key) { Some(s) => s, None => { return Err(LeaseError::Stale); } };
+    let cur_epoch = lp.epochs[slot];
+    let cur_holder = lp.holders[slot];
+    if cur_epoch > expected_epoch { return Err(LeaseError::Contended(cur_epoch)); }
+    if cur_epoch != expected_epoch || cur_holder != holder_id { return Err(LeaseError::Stale); }
+    lp.holders[slot] = 0;
+    lp.valid_until[slot] = 0;
+    Ok(cur_epoch)
+}
+
+examples lease_key_slot {
+    (bytes_from_str("slot/0")) => Some(0);
+    (bytes_from_str("slot/255")) => Some(255);
+    (bytes_from_str("slot/256")) => None;
+}
+
+test "CH64 matches HASH_MEM_SWISSTABLE_FASTPATH_SPEC 4.3 golden vectors bit-for-bit" {
+    check ch64(bytes_from_str(""), 0, 0) == -824098762345677140;
+    check ch64(bytes_from_str("a"), 0, 1) == -3127330916553147056;
+    check ch64(bytes_from_str("abc"), 0, 3) == 3218236997021831387;
+    check ch64(bytes_from_str("1234567"), 0, 7) == -5036129318924142111;
+    check ch64(bytes_from_str("12345678"), 0, 8) == -2593001979358468371;
+    check ch64(bytes_from_str("123456789"), 0, 9) == -489918922889719827;
+    check ch64(bytes_from_str("Hamburg"), 0, 7) == -7540497005965711248;
+    check ch64(bytes_from_str("Abha;-23.0"), 0, 10) == -4254439303687075668;
+    check ch64(bytes_from_str("hello, caiman! 0123456789"), 0, 25) == 6641630198443181731;
+
+    var b80 = bytes_new(8);
+    var i = 0;
+    while i < 8 { bytes_put_be(b80, i, 1, 128); i = i + 1; }
+    check ch64(b80, 0, 8) == 3678830332842362089;
+
+    var bff = bytes_new(16);
+    var j = 0;
+    while j < 16 { bytes_put_be(bff, j, 1, 255); j = j + 1; }
+    check ch64(bff, 0, 16) == 2544916515381006305;
+
+    check ch64(bytes_new(1), 0, 1) == -6032244981932861674;
+    check ch64(bytes_new(2), 0, 2) == 1878663733889113201;
+
+    var b42 = bytes_new(8);
+    bytes_put_be(b42, 0, 8, 42);
+    check ch64(b42, 0, 8) == -8887196231865825962;
+
+    let slot = mesh_slot_for_key(bytes_from_str("section/17"));
+    check slot >= 0 && slot < 256;
+    check slot == (ch64(bytes_from_str("section/17"), 0, 10) & 255);
+}
+
+test "LeasePort acquire renew release contention and fault injection" {
+    var lp = lease_port_new();
+    let sk = lease_slot_key(12);
+    check lease_key_slot(sk) == Some(12);
+
+    let g1 = match lease_acquire(lp, sk, 1, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(g) => g,
+        Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+    };
+    check g1.epoch == 1;
+    check lease_valid(g1);
+    check lease_acquire(lp, sk, 2, LEASE_TTL_MS, LEASE_DELTA_MS) is Err(Contended(1));
+    check lease_renew(lp, sk, 1, 1, LEASE_TTL_MS, LEASE_DELTA_MS) is Ok(_);
+    check lease_release(lp, sk, 1, 1) == Ok(1);
+    check lease_slot_holder(lp, 12) == 0;
+
+    let g2 = match lease_acquire(lp, sk, 2, LEASE_TTL_MS, LEASE_DELTA_MS) {
+        Ok(g) => g,
+        Err(_) => { check false; LeaseGrant { epoch: 0, valid_until_ms: 0 } },
+    };
+    check g2.epoch == 2;
+
+    lease_inject_no_quorum(lp, 12);
+    check lease_renew(lp, sk, 2, 2, LEASE_TTL_MS, LEASE_DELTA_MS) is Err(NoQuorum);
+    lease_inject_contended(lp, 12, 9, 5);
+    check lease_acquire(lp, sk, 2, LEASE_TTL_MS, LEASE_DELTA_MS) is Err(Contended(9));
+    lease_clear_fault(lp, 12);
+    check lease_slot_epoch(lp, 12) == 9;
+}

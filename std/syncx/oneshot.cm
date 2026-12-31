@@ -1,0 +1,68 @@
+// std/syncx/oneshot.cm: Zero-ring-buffer single-shot reply channel with linear OneshotTx/OneshotRx (B-2496).
+import std.ctx.ctx;
+import types;
+
+/// Creates a paired `(OneshotTx[T], OneshotRx[T])` backed by a freelist-recycled 48-byte cell.
+pub fn oneshot_new[T](): OneshotPair[T] {
+    __syncx_oneshot_new()
+}
+
+/// Consumes `tx` and delivers `val` to the paired receiver (`E0102` on double send).
+pub fn oneshot_send[T](own tx: OneshotTx[T], own val: T): Result[SyncxErr, Unit] {
+    if __syncx_oneshot_send(tx, val) { Ok({}) } else { Err(SyncxErr::AlreadyResolved) }
+}
+
+/// Explicitly aborts `tx`, resolving any waiting receiver with `Err(SyncxErr::RecvClosed)`.
+pub fn oneshot_abort[T](own tx: OneshotTx[T]) {
+    __syncx_oneshot_abort(tx);
+}
+
+/// Non-blocking poll of `rx`; returns `Ok(None)` if pending or `Err(SyncxErr::RecvClosed)` if aborted.
+pub fn oneshot_try_recv[T](rx: borrow OneshotRx[T]): Result[SyncxErr, Option[T]] {
+    match __syncx_oneshot_try_recv(rx) {
+        Ok(v) => Ok(Some(v)),
+        Err(SyncxErr::Full) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Explicitly closes `rx` without waiting, dropping any already-buffered value.
+pub fn oneshot_close_rx[T](own rx: OneshotRx[T]) {
+    __syncx_oneshot_close_rx(rx);
+}
+
+fn _oneshot_await[T](ctx: borrow Context, rx: borrow OneshotRx[T]): Result[SyncxErr, T] with Suspend, Clock {
+    while true {
+        match __syncx_oneshot_try_recv(rx) {
+            Ok(v) => { return Ok(v); },
+            Err(SyncxErr::Full) => {
+                let wch = __syncx_oneshot_wait_chan(rx);
+                select {
+                    _ <- recv(wch) => {},
+                    ce <- ctx_done(ctx) => {
+                        let se: SyncxErr = convert(ce);
+                        return Err(se);
+                    },
+                }
+            },
+            Err(e) => { return Err(e); },
+        }
+    }
+    Err(SyncxErr::RecvClosed)
+}
+
+/// Waits cooperatively for the oneshot value or `ctx` deadline/cancellation.
+pub fn oneshot_recv[T](ctx: borrow Context, own rx: OneshotRx[T]): Result[SyncxErr, T] with Suspend, Clock {
+    match ctx_check(ctx) {
+        Err(ce) => {
+            __syncx_oneshot_close_rx(rx);
+            let se: SyncxErr = convert(ce);
+            Err(se)
+        },
+        Ok(_) => {
+            let res = _oneshot_await(ctx, rx);
+            __syncx_oneshot_close_rx(rx);
+            res
+        },
+    }
+}

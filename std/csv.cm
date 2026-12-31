@@ -1,0 +1,796 @@
+// std/csv.cm: a CSV reader fed in chunks with bounded memory, a writer that round-trips, and typed reads of one field,
+// written in Caiman (lane 308; B-963; docs/spec/STD_CSV.md). The dialect is in D2 of the lane and in the first section of
+// the spec; the memory rule (D3): the reader state is ONE Bytes made by csv_new, laid out as a header of 8-byte slots, then a
+// field accumulator of max_field bytes, then the input window. Nothing allocates after csv_new except csv_field_into, which
+// writes into the caller's buffer. No function here stops the program on a bad argument or bad input: it answers an event
+// code, a count of zero, false or None, and an error code that csv_err reads.
+// allow: file_too_long reason="one flat file in package std (lane 308 F7; tools/core_map.py scans std/*.cm only, B-979): reader, writer and typed reads share the header slots"
+import std.data;
+import std.io;
+import std.text;
+
+// ---------- reader state ----------
+// Slot k is the 8-byte big-endian number at byte 8 * k. The header is 31 slots (248 bytes).
+//  0 delimiter   1 window   2 max_field   3 max_fields   4 flags
+//  5 parser state: 1 record start, 2 field start, 3 unquoted field, 4 quoted field, 5 after a quote inside a quoted field,
+//    6 end of input delivered, 7 error
+//  6 error code   7 error offset   8 bytes in the window   9 scan position in the window   10 absolute offset of the scan position
+//  11 input ended   12 field bytes in the accumulator   13 current field is quoted   14 absolute offset of its opening quote
+//  15 column of the current field   16 records finished   17 line feeds consumed   18 line where the current record began
+//  19 an end-of-record event is due   20 to 24 last event: column, record, line, quoted, has a field
+//  25 to 29 UTF-8 check: continuation bytes still due, lowest and highest value of the next one, offset of the lead byte,
+//    offset plus 1 of the first ill-formed sequence (0 for none)   30 byte order mark handled
+
+fn _csv_get(s: borrow Bytes, k: Int): Int {
+    bytes_get_be(s, k * 8, 8)
+}
+
+fn _csv_set(s: var Bytes, k: Int, v: Int) {
+    bytes_put_be(s, k * 8, 8, v);
+}
+
+fn _csv_fail(s: var Bytes, code: Int, off: Int) {
+    _csv_set(s, 5, 7);
+    _csv_set(s, 6, code);
+    _csv_set(s, 7, off);
+}
+
+// A state that is already in error 7: csv_new answers it for a bad argument; every later call answers -1 or 0.
+fn _csv_bad(): Bytes {
+    var b = bytes_new(248);
+    _csv_set(b, 5, 7);
+    _csv_set(b, 6, 7);
+    b
+}
+
+// A new reader. delim: a byte other than the quote, CR and LF; window: 64 to 1048576 bytes of unconsumed input;
+// max_field: 1 to window, the longest field in bytes after unquoting; max_fields: 1 to 1048576 fields in a record; flags:
+// bit 0 strict UTF-8 (then the delimiter must be below 128), bit 1 strict quotes, bit 2 keep blank lines. A bad argument gives a
+// reader in error 7.
+// core: id=std.csv.csv_new cost=alloc alloc=yes syscalls=0 hot=none tune=one allocation of 248 + max_field + window bytes
+fn csv_new(delim: Int, window: Int, max_field: Int, max_fields: Int, flags: Int): Bytes {
+    if delim < 0 || delim > 255 || delim == 34 || delim == 13 || delim == 10 {
+        return _csv_bad();
+    }
+    if window < 64 || window > 1048576 || max_field < 1 || max_field > window {
+        return _csv_bad();
+    }
+    if max_fields < 1 || max_fields > 1048576 || flags < 0 || flags > 7 {
+        return _csv_bad();
+    }
+    // a delimiter byte of 128 or more could be a lead or continuation byte, so the UTF-8 check would see it only after the
+    // field it ends was delivered: the events would depend on the chunking
+    if flags % 2 == 1 && delim >= 128 {
+        return _csv_bad();
+    }
+    var b = bytes_new(248 + max_field + window);
+    _csv_set(b, 0, delim);
+    _csv_set(b, 1, window);
+    _csv_set(b, 2, max_field);
+    _csv_set(b, 3, max_fields);
+    _csv_set(b, 4, flags);
+    _csv_set(b, 5, 1);
+    _csv_set(b, 26, 128);
+    _csv_set(b, 27, 191);
+    b
+}
+
+// Offers n bytes of chunk from off. Answers the number taken (the window may hold fewer); 0 when the window is full, when
+// n is 0 or when the reader is in error. A negative off or n, a range outside the chunk, or a feed after csv_end is error 7.
+// core: id=std.csv.csv_feed cost=On alloc=no syscalls=0 hot=none tune=copies the taken bytes into the window; a strict reader also runs the UTF-8 check on them
+fn csv_feed(s: var Bytes, chunk: borrow Bytes, off: Int, n: Int): Int {
+    if _csv_get(s, 5) == 7 {
+        return 0;
+    }
+    if off < 0 || n < 0 || n > bytes_len(chunk) - off || _csv_get(s, 11) == 1 {
+        let here = _csv_get(s, 10);
+        _csv_fail(s, 7, here);
+        return 0;
+    }
+    if n == 0 {
+        return 0;
+    }
+    let window = _csv_get(s, 1);
+    let wb = 248 + _csv_get(s, 2);
+    var blen = _csv_get(s, 8);
+    var pos = _csv_get(s, 9);
+    if pos >= blen {
+        pos = 0;
+        blen = 0;
+    } else if blen + n > window && pos > 0 {
+        var i = 0;
+        while pos + i < blen {
+            bytes_put_be(s, wb + i, 1, widen(bytes_get(s, wb + pos + i)));
+            i = i + 1;
+        }
+        blen = blen - pos;
+        pos = 0;
+    }
+    var take = window - blen;
+    if take > n {
+        take = n;
+    }
+    if take <= 0 {
+        _csv_set(s, 8, blen);
+        _csv_set(s, 9, pos);
+        return 0;
+    }
+    bytes_copy(s, wb + blen, chunk, off, take);
+    if _csv_get(s, 4) % 2 == 1 {
+        let at = _csv_get(s, 10) + blen - pos;
+        _csv_u8_run(s, chunk, off, take, at);
+    }
+    _csv_set(s, 8, blen + take);
+    _csv_set(s, 9, pos);
+    take
+}
+
+// The UTF-8 check over n bytes of chunk from off, the first of which is at absolute offset abs0. The state is in slots 25
+// to 29, so the answer does not depend on how the input is cut. The first ill-formed sequence is recorded once.
+// allow: too_long reason="the lead-byte table of RFC 3629 Table 3-7 kept in one place (as std/json.cm does)"
+// allow: too_complex reason="the lead-byte table of RFC 3629 Table 3-7 kept in one place (as std/json.cm does)"
+fn _csv_u8_run(s: var Bytes, chunk: borrow Bytes, off: Int, n: Int, abs0: Int) {
+    var need = _csv_get(s, 25);
+    var lo = _csv_get(s, 26);
+    var hi = _csv_get(s, 27);
+    var start = _csv_get(s, 28);
+    var bad = _csv_get(s, 29);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(chunk, off + i));
+        var lead = true;
+        if need > 0 {
+            if c < lo || c > hi {
+                if bad == 0 {
+                    bad = start + 1;
+                }
+                need = 0;
+            } else {
+                need = need - 1;
+                lo = 128;
+                hi = 191;
+                lead = false;
+            }
+        }
+        if lead {
+            if c < 128 {
+                need = 0;
+            } else if c >= 194 && c <= 223 {
+                need = 1;
+                lo = 128;
+                hi = 191;
+                start = abs0 + i;
+            } else if c >= 224 && c <= 239 {
+                need = 2;
+                lo = 128;
+                hi = 191;
+                if c == 224 {
+                    lo = 160;
+                }
+                if c == 237 {
+                    hi = 159;
+                }
+                start = abs0 + i;
+            } else if c >= 240 && c <= 244 {
+                need = 3;
+                lo = 128;
+                hi = 191;
+                if c == 240 {
+                    lo = 144;
+                }
+                if c == 244 {
+                    hi = 143;
+                }
+                start = abs0 + i;
+            } else {
+                if bad == 0 {
+                    bad = abs0 + i + 1;
+                }
+                need = 0;
+            }
+        }
+        i = i + 1;
+    }
+    _csv_set(s, 25, need);
+    _csv_set(s, 26, lo);
+    _csv_set(s, 27, hi);
+    _csv_set(s, 28, start);
+    _csv_set(s, 29, bad);
+}
+
+// Tells the reader that no more input comes. Later csv_next calls finish the last record and answer END_OF_INPUT (3), or
+// an error (an unterminated quote, or an incomplete UTF-8 tail under flag 1).
+// core: id=std.csv.csv_end cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_end(s: var Bytes) {
+    if _csv_get(s, 5) != 7 {
+        _csv_set(s, 11, 1);
+        if _csv_get(s, 4) % 2 == 1 && _csv_get(s, 25) > 0 && _csv_get(s, 29) == 0 {
+            let lead = _csv_get(s, 28);
+            _csv_set(s, 29, lead + 1);
+        }
+    }
+}
+
+// The next event: 0 NEED_MORE (feed more input, or call csv_end), 1 FIELD (read it with csv_field_into), 2 END_RECORD,
+// 3 END_OF_INPUT (answered again on every later call), -1 ERROR (answered on every later call; see csv_err).
+// core: id=std.csv.csv_next cost=On alloc=no syscalls=0 hot=none tune=one pass over the window; one byte per step
+fn csv_next(s: var Bytes): Int {
+    let st = _csv_get(s, 5);
+    if st == 7 {
+        return -1;
+    }
+    if st == 6 {
+        return 3;
+    }
+    _csv_set(s, 24, 0);
+    if _csv_get(s, 19) == 1 {
+        _csv_set(s, 19, 0);
+        let r = _csv_get(s, 16);
+        _csv_set(s, 16, r + 1);
+        _csv_set(s, 15, 0);
+        _csv_set(s, 5, 1);
+        return 2;
+    }
+    _csv_scan(s)
+}
+
+// The scanner behind csv_next. Parser states are in the table above; a state changes only when a byte is consumed, except
+// 1 to 2 and 2 to 3, which look at the same byte again. Lookahead of one byte is used only for CR (a CR before LF is part of
+// the line break) and for the byte order mark; when the byte is not there yet the answer is NEED_MORE and nothing changed.
+// allow: too_long reason="the scanner is one state machine; the transitions share the locals, and splitting it would copy the state through every call"
+// allow: too_deep reason="state, then byte class, then lookahead: the transitions of one parser state"
+// allow: too_complex reason="one branch per (state, byte class) pair of the dialect table in docs/spec/STD_CSV.md"
+fn _csv_scan(s: var Bytes): Int {
+    let delim = _csv_get(s, 0);
+    let maxf = _csv_get(s, 2);
+    let maxn = _csv_get(s, 3);
+    let flags = _csv_get(s, 4);
+    let strict = flags % 2 == 1;
+    let sq = (flags / 2) % 2 == 1;
+    let keep = (flags / 4) % 2 == 1;
+    let ended = _csv_get(s, 11);
+    let wb = 248 + maxf;
+    var blen = _csv_get(s, 8);
+    var pos = _csv_get(s, 9);
+    var abs = _csv_get(s, 10);
+    if _csv_get(s, 30) == 0 {
+        var i = 0;
+        var m = true;
+        while i < 3 && m {
+            if pos + i >= blen {
+                if ended == 0 {
+                    return 0;
+                }
+                m = false;
+            } else {
+                var want = 191;
+                if i == 0 {
+                    want = 239;
+                } else if i == 1 {
+                    want = 187;
+                }
+                if widen(bytes_get(s, wb + pos + i)) != want {
+                    m = false;
+                }
+            }
+            i = i + 1;
+        }
+        if m {
+            pos = pos + 3;
+            abs = abs + 3;
+        }
+        _csv_set(s, 30, 1);
+    }
+    var st = _csv_get(s, 5);
+    var flen = _csv_get(s, 12);
+    var quot = _csv_get(s, 13);
+    var col = _csv_get(s, 15);
+    var lf = _csv_get(s, 17);
+    var ev = -2;
+    var errc = 0;
+    var erro = 0;
+    var ecol = 0;
+    var due = 0;
+    while ev == -2 {
+        if strict {
+            let u = _csv_get(s, 29);
+            if u > 0 && abs >= u - 1 {
+                errc = 6;
+                erro = u - 1;
+                ev = -1;
+                break;
+            }
+        }
+        if pos >= blen {
+            if ended == 0 {
+                ev = 0;
+            } else if st == 1 {
+                st = 6;
+                ev = 3;
+            } else if st == 4 {
+                errc = 2;
+                erro = _csv_get(s, 14);
+                ev = -1;
+            } else {
+                if st == 2 {
+                    flen = 0;
+                    quot = 0;
+                }
+                ecol = col;
+                due = 1;
+                ev = 1;
+            }
+            break;
+        }
+        let c = widen(bytes_get(s, wb + pos));
+        var act = 0;
+        var take = 1;
+        var app = false;
+        var h = false;
+        if st == 1 {
+            var blank = 0;
+            if c == 10 {
+                blank = 1;
+            } else if c == 13 {
+                if pos + 1 < blen {
+                    if widen(bytes_get(s, wb + pos + 1)) == 10 {
+                        blank = 2;
+                    }
+                } else if ended == 0 {
+                    ev = 0;
+                    break;
+                }
+            }
+            _csv_set(s, 18, lf + 1);
+            if blank == 0 {
+                st = 2;
+            } else if keep {
+                act = 3;
+                take = blank;
+                h = true;
+            } else {
+                pos = pos + blank;
+                abs = abs + blank;
+                lf = lf + 1;
+                h = true;
+            }
+        }
+        if st == 2 && !h {
+            flen = 0;
+            if c == 34 {
+                quot = 1;
+                _csv_set(s, 14, abs);
+                st = 4;
+                pos = pos + 1;
+                abs = abs + 1;
+                h = true;
+            } else {
+                quot = 0;
+                st = 3;
+            }
+        }
+        if st == 3 && !h {
+            if c == delim {
+                act = 1;
+            } else if c == 10 {
+                act = 2;
+            } else if c == 13 {
+                if pos + 1 < blen {
+                    if widen(bytes_get(s, wb + pos + 1)) == 10 {
+                        act = 2;
+                        take = 2;
+                    } else {
+                        app = true;
+                    }
+                } else if ended == 0 {
+                    ev = 0;
+                    break;
+                } else {
+                    app = true;
+                }
+            } else if c == 34 && sq {
+                errc = 3;
+                erro = abs;
+                ev = -1;
+                break;
+            } else {
+                app = true;
+            }
+        } else if st == 4 && !h {
+            if c == 34 {
+                st = 5;
+                pos = pos + 1;
+                abs = abs + 1;
+            } else {
+                if c == 10 {
+                    lf = lf + 1;
+                }
+                app = true;
+            }
+        } else if st == 5 && !h {
+            if c == 34 {
+                if flen >= maxf {
+                    errc = 4;
+                    erro = abs - 1;
+                    ev = -1;
+                    break;
+                }
+                bytes_put_be(s, 248 + flen, 1, 34);
+                flen = flen + 1;
+                pos = pos + 1;
+                abs = abs + 1;
+                st = 4;
+            } else if c == delim {
+                act = 1;
+            } else if c == 10 {
+                act = 2;
+            } else if c == 13 {
+                if pos + 1 < blen {
+                    if widen(bytes_get(s, wb + pos + 1)) == 10 {
+                        act = 2;
+                        take = 2;
+                    } else {
+                        errc = 1;
+                        erro = abs;
+                        ev = -1;
+                        break;
+                    }
+                } else if ended == 0 {
+                    ev = 0;
+                    break;
+                } else {
+                    errc = 1;
+                    erro = abs;
+                    ev = -1;
+                    break;
+                }
+            } else {
+                errc = 1;
+                erro = abs;
+                ev = -1;
+                break;
+            }
+        }
+        if app {
+            if flen >= maxf {
+                errc = 4;
+                erro = abs;
+                ev = -1;
+                break;
+            }
+            bytes_put_be(s, 248 + flen, 1, c);
+            flen = flen + 1;
+            pos = pos + 1;
+            abs = abs + 1;
+        }
+        if act == 1 {
+            if col + 1 >= maxn {
+                errc = 5;
+                erro = abs;
+                ev = -1;
+                break;
+            }
+            ecol = col;
+            col = col + 1;
+            pos = pos + 1;
+            abs = abs + 1;
+            st = 2;
+            ev = 1;
+        } else if act == 2 {
+            ecol = col;
+            pos = pos + take;
+            abs = abs + take;
+            lf = lf + 1;
+            due = 1;
+            ev = 1;
+        } else if act == 3 {
+            flen = 0;
+            quot = 0;
+            ecol = 0;
+            pos = pos + take;
+            abs = abs + take;
+            lf = lf + 1;
+            due = 1;
+            ev = 1;
+        }
+    }
+    _csv_set(s, 5, st);
+    _csv_set(s, 9, pos);
+    _csv_set(s, 10, abs);
+    _csv_set(s, 12, flen);
+    _csv_set(s, 13, quot);
+    _csv_set(s, 15, col);
+    _csv_set(s, 17, lf);
+    if ev == 1 {
+        _csv_set(s, 20, ecol);
+        let rec = _csv_get(s, 16);
+        let rline = _csv_get(s, 18);
+        _csv_set(s, 21, rec);
+        _csv_set(s, 22, rline);
+        _csv_set(s, 23, quot);
+        _csv_set(s, 24, 1);
+        _csv_set(s, 19, due);
+    } else if ev == -1 {
+        _csv_fail(s, errc, erro);
+    }
+    ev
+}
+
+// Copies the current field (quotes removed, doubled quotes collapsed) into out, replacing what out held. False, with out
+// untouched, when the last event was not FIELD.
+// core: id=std.csv.csv_field_into cost=On alloc=bounded syscalls=0 hot=none tune=copies one field; growth doubling to 2^28 (R-BYT-10)
+fn csv_field_into(s: borrow Bytes, out: var Bytes): Bool {
+    if _csv_get(s, 24) != 1 {
+        return false;
+    }
+    bytes_clear(out);
+    bytes_push_copy(out, s, 248, _csv_get(s, 12));
+    true
+}
+
+// Length in bytes of the current field; -1 when the last event was not FIELD.
+// core: id=std.csv.csv_field_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_field_len(s: borrow Bytes): Int {
+    if _csv_get(s, 24) != 1 {
+        return -1;
+    }
+    _csv_get(s, 12)
+}
+
+// True when the current field was written in quotes.
+// core: id=std.csv.csv_field_quoted cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_field_quoted(s: borrow Bytes): Bool {
+    _csv_get(s, 24) == 1 && _csv_get(s, 23) == 1
+}
+
+// 0-based column of the last field.
+// core: id=std.csv.csv_col cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_col(s: borrow Bytes): Int {
+    _csv_get(s, 20)
+}
+
+// 0-based number of the record of the last FIELD or END_RECORD event.
+// core: id=std.csv.csv_record cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_record(s: borrow Bytes): Int {
+    _csv_get(s, 21)
+}
+
+// 1-based line on which the record of the last event began (a line break inside quotes counts as a line).
+// core: id=std.csv.csv_line cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_line(s: borrow Bytes): Int {
+    _csv_get(s, 22)
+}
+
+// 0 for none; 1 junk after a closing quote; 2 unterminated quote; 3 quote inside an unquoted field (strict quotes only);
+// 4 field longer than max_field; 5 more than max_fields fields in a record; 6 invalid UTF-8 (strict only); 7 bad argument.
+// core: id=std.csv.csv_err cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_err(s: borrow Bytes): Int {
+    _csv_get(s, 6)
+}
+
+// Absolute 0-based byte offset of the error (see the table in docs/spec/STD_CSV.md); 0 when there is no error.
+// core: id=std.csv.csv_offset cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_offset(s: borrow Bytes): Int {
+    _csv_get(s, 7)
+}
+
+// ---------- writer ----------
+// A field is quoted only when it holds the delimiter, a quote, CR or LF; a quote inside is doubled. The one record that
+// would otherwise read back wrongly is a record of one empty field, which as a bare line break is a blank line that the
+// reader skips: csv_w_lone_empty writes "" for it. Appending uses the growable `var Bytes` of std/io.
+
+// True when the n bytes of field at off hold the delimiter, a quote, CR or LF (or off, n are not inside the buffer: false).
+fn _csv_needs_quote(field: borrow Bytes, off: Int, n: Int, delim: Int): Bool {
+    if off < 0 || n < 0 || n > bytes_len(field) - off {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(field, off + i));
+        if c == delim || c == 34 || c == 13 || c == 10 {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// True when csv_w_field would quote field for this delimiter.
+// core: id=std.csv.csv_w_needs_quote cost=On alloc=no syscalls=0 hot=none tune=byte scan
+fn csv_w_needs_quote(field: borrow Bytes, delim: Int): Bool {
+    _csv_needs_quote(field, 0, bytes_len(field), delim)
+}
+
+fn _csv_w_range(w: var Bytes, field: borrow Bytes, off: Int, n: Int, delim: Int, force: Bool) {
+    if force || _csv_needs_quote(field, off, n, delim) {
+        bytes_push_be(w, 1, 34);
+        var i = 0;
+        while i < n {
+            let c = widen(bytes_get(field, off + i));
+            if c == 34 {
+                bytes_push_be(w, 1, 34);
+            }
+            bytes_push_be(w, 1, c);
+            i = i + 1;
+        }
+        bytes_push_be(w, 1, 34);
+    } else if n > 0 && off >= 0 && n <= bytes_len(field) - off {
+        bytes_push_copy(w, field, off, n);
+    }
+}
+
+// True when the n bytes at off start with a UTF-8 byte order mark, which the reader would skip at offset 0.
+fn _csv_starts_bom(field: borrow Bytes, off: Int, n: Int): Bool {
+    n >= 3 && off >= 0 && n <= bytes_len(field) - off && bytes_get(field, off) == 239 && bytes_get(field, off + 1) == 187 && bytes_get(field, off + 2) == 191
+}
+
+// True when the n bytes at off start with a spreadsheet formula or DDE trigger: '=', '+', '-', '@', '|', '\t', '\r',
+// '\n', or leading ASCII whitespace (space, '\t', '\r', '\n', 0x0B, 0x0C) before '=', '+', '-', '@', or '|'.
+fn _csv_starts_formula(field: borrow Bytes, off: Int, n: Int): Bool {
+    if n <= 0 || off < 0 || n > bytes_len(field) - off {
+        return false;
+    }
+    let c0 = widen(bytes_get(field, off));
+    if c0 == 61 || c0 == 43 || c0 == 45 || c0 == 64 || c0 == 124 || c0 == 9 || c0 == 13 || c0 == 10 {
+        return true;
+    }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(field, off + i));
+        if c == 32 || (c >= 9 && c <= 13) {
+            i = i + 1;
+        } else {
+            return c == 61 || c == 43 || c == 45 || c == 64 || c == 124;
+        }
+    }
+    false
+}
+
+// Appends field, quoted when it needs it. An empty field writes nothing (use csv_w_lone_empty when it is the only field).
+// core: id=std.csv.csv_w_field cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling to 2^28 (R-BYT-10)
+fn csv_w_field(w: var Bytes, field: borrow Bytes, delim: Int) {
+    _csv_w_range(w, field, 0, bytes_len(field), delim, false);
+}
+
+// Appends field like csv_w_field, prefixing a single quote (') when field starts with '=', '+', '-', '@', '|', '\t', '\r',
+// '\n', or leading whitespace before '=', '+', '-', '@', or '|' to defend against spreadsheet formula injection. Fields
+// without such triggers are written identically to csv_w_field.
+// core: id=std.csv.csv_w_field_safe cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling to 2^28 (R-BYT-10)
+fn csv_w_field_safe(w: var Bytes, field: borrow Bytes, delim: Int) {
+    let n = bytes_len(field);
+    if !_csv_starts_formula(field, 0, n) {
+        csv_w_field(w, field, delim);
+    } else if delim == 39 || _csv_needs_quote(field, 0, n, delim) {
+        bytes_push_be(w, 1, 34);
+        bytes_push_be(w, 1, 39);
+        var i = 0;
+        while i < n {
+            let c = widen(bytes_get(field, i));
+            if c == 34 {
+                bytes_push_be(w, 1, 34);
+            }
+            bytes_push_be(w, 1, c);
+            i = i + 1;
+        }
+        bytes_push_be(w, 1, 34);
+    } else {
+        bytes_push_be(w, 1, 39);
+        bytes_push_copy(w, field, 0, n);
+    }
+}
+
+// Appends field in quotes whether it needs them or not (a quote inside is doubled). For a first field that starts with a
+// UTF-8 byte order mark (the reader skips one at offset 0), or a text that must not look like a formula to a spreadsheet.
+// core: id=std.csv.csv_w_field_quoted cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling to 2^28 (R-BYT-10)
+fn csv_w_field_quoted(w: var Bytes, field: borrow Bytes) {
+    _csv_w_range(w, field, 0, bytes_len(field), 44, true);
+}
+
+// Appends "" : the only way to write a record of one empty field so that the reader returns it.
+// core: id=std.csv.csv_w_lone_empty cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn csv_w_lone_empty(w: var Bytes) {
+    bytes_push_be(w, 2, 8738);
+}
+
+// Appends the delimiter between two fields.
+// core: id=std.csv.csv_w_sep cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn csv_w_sep(w: var Bytes, delim: Int) {
+    bytes_push_be(w, 1, delim);
+}
+
+// Appends the line break that ends a record: LF, or CR LF when crlf is true.
+// core: id=std.csv.csv_w_end cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn csv_w_end(w: var Bytes, crlf: Bool) {
+    if crlf {
+        bytes_push_be(w, 2, 3338);
+    } else {
+        bytes_push_be(w, 1, 10);
+    }
+}
+
+// Appends one whole record: the items of the vb_ vector `fields`, separated by the delimiter, then the line break. A
+// vector of one empty item is written as "" (csv_w_lone_empty); a vector of no items is written as a bare line break. A first
+// item that starts with a byte order mark is quoted, so that the record reads back whatever its place in the file.
+// core: id=std.csv.csv_w_row cost=On alloc=bounded syscalls=0 hot=none tune=iterates items via vb_first/vb_next in O(bytes); growth doubling to 2^28 (R-BYT-10)
+fn csv_w_row(w: var Bytes, fields: borrow Bytes, delim: Int, crlf: Bool) {
+    let n = vb_len(fields);
+    if n == 1 && vb_item_len(fields, 0) == 0 {
+        csv_w_lone_empty(w);
+    } else {
+        var cur = vb_first(fields);
+        var i = 0;
+        while cur >= 0 {
+            if i > 0 {
+                csv_w_sep(w, delim);
+            }
+            let at = vb_cursor_offset(fields, cur);
+            let len = vb_cursor_len(fields, cur);
+            _csv_w_range(w, fields, at, len, delim, i == 0 && _csv_starts_bom(fields, at, len));
+            cur = vb_next(fields, cur);
+            i = i + 1;
+        }
+    }
+    csv_w_end(w, crlf);
+}
+
+// ---------- typed reads of one field ----------
+// Each trims ASCII white space (bytes 9 to 13 and 32) from both ends first, answers None for an empty or bad field and
+// never stops the program.
+
+// An Int in decimal with an optional sign; None for 1e3, 1_000, a bare sign, or a value outside the Int range.
+// core: id=std.csv.csv_int cost=On alloc=no syscalls=0 hot=none tune=none
+fn csv_int(field: borrow Bytes): Option[Int] {
+    let lo = text_trim_lo(field, 0, bytes_len(field));
+    let hi = text_trim_hi(field, lo, bytes_len(field));
+    text_parse_int_radix(field, lo, hi - lo, 10)
+}
+
+// A Float in the R-FLT-6 grammar (bytes_parse_float: no leading plus, no .5 or 1., no leading zero); None for a bad token, an
+// empty field, or a number too large for a Float (an infinity is bad data in a table).
+// core: id=std.csv.csv_float cost=On alloc=no syscalls=0 hot=none tune=none
+fn csv_float(field: borrow Bytes): Option[Float] {
+    let lo = text_trim_lo(field, 0, bytes_len(field));
+    let hi = text_trim_hi(field, lo, bytes_len(field));
+    match bytes_parse_float(field, lo, hi - lo) {
+        Some(x) => {
+            if x - x == 0.0 {
+                Some(x)
+            } else {
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+// An ISO date YYYY-MM-DD as days since 1970-01-01 (text_date_parse); None for any other text.
+// core: id=std.csv.csv_date cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_date(field: borrow Bytes): Option[Int] {
+    let lo = text_trim_lo(field, 0, bytes_len(field));
+    let hi = text_trim_hi(field, lo, bytes_len(field));
+    text_date_parse(field, lo, hi - lo)
+}
+
+// An RFC 3339 timestamp as milliseconds since the epoch, UTC (text_ts_parse); None for any other text.
+// core: id=std.csv.csv_ts cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn csv_ts(field: borrow Bytes): Option[Int] {
+    let lo = text_trim_lo(field, 0, bytes_len(field));
+    let hi = text_trim_hi(field, lo, bytes_len(field));
+    text_ts_parse(field, lo, hi - lo)
+}
+
+// The 0-based index of the first item of the vb_ vector `names` that equals `name` byte for byte; -1 when none is.
+// core: id=std.csv.csv_header_index cost=On alloc=no syscalls=0 hot=none tune=iterates items via vb_first/vb_next in O(bytes)
+fn csv_header_index(names: borrow Bytes, name: borrow Bytes): Int {
+    let want = bytes_len(name);
+    var cur = vb_first(names);
+    var i = 0;
+    while cur >= 0 {
+        if vb_cursor_len(names, cur) == want && bytes_eq(names, vb_cursor_offset(names, cur), name, 0, want) {
+            return i;
+        }
+        cur = vb_next(names, cur);
+        i = i + 1;
+    }
+    -1
+}

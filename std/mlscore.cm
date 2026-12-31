@@ -1,0 +1,1089 @@
+// std/mlscore.cm: a native scorer for linear, logistic, softmax and tree-ensemble models, written in Caiman (lane 339; B-969 second half;
+// DECISIONS 117.339; docs/spec/STD_MLSCORE.md; design: docs/design/ML_SCORER_DESIGN.md). Inference only: no training, no tensors.
+// A model is read from a text file of one fact per line (`ml_parse`), held as a `unique type Model` of Vec fields and scored by
+// `ml_score` into a caller's `var Vec[Float]` without allocating after the first call. The evaluation order is part of the contract
+// (docs/spec/STD_MLSCORE.md section 4) because it decides the last bit: bias or base first, then the features or the trees in file
+// order, then the link. Only IEEE operations and std/num.cm are used, so the interpreter and C print the same bits.
+// Nothing here stops the program: a bad file is an Err with a line number (ml_check), a bad row is a status code.
+// Prefixes: ml_ (public) and _ml_ (private). Layout of a Model (the reader fills local vectors and builds the record at the end,
+// because vec_push on a field of a record is E0113):
+//   hdr   [kind (0 linear, 1 trees), features, outputs, link (0 identity, 1 sigmoid, 2 softmax), compare f32 (0/1), trees, has center, has scale]
+//   fl    linear: outputs * features weights (row per output), outputs biases, then features centers and features scales when present;
+//         trees: outputs base values
+//   trees per tree two Ints (output, first node), then one closing pair (0, total nodes)
+//   nodes one Int per node: -1 for a leaf, else (left * 2^20 + right) * 2^18 + code with code = feature * 4 + (2 if `le`) + (1 if the missing
+//         direction is right); left and right are absolute node numbers (below 2^20, the node limit) and the feature is below 2^16, so a node
+//         is 8 bytes and the largest value is below 2^58
+//   nval  per node the threshold of a split or the value of a leaf (a threshold is already float32-rounded in `compare f32`)
+// allow: file_too_long reason="one flat file in package std like std/num.cm and std/text.cm; the split waits for the import lane (B-979)"
+import std.num;
+
+enum MlError { Syntax, Version, Unsupported, Limit, Shape, Value }
+impl Error for MlError { code: "ml", retryable: false, personal: false }
+
+unique type Model { hdr: Vec[Int], fl: Vec[Float], trees: Vec[Int], nodes: Vec[Int], nval: Vec[Float] }
+
+// ---------- float32 rounding ----------
+
+// The nearest float32 (ties to even) as a Float, with only + - * and comparisons (no builtin reads the bits of a Float, B-1013).
+// NaN is returned as it is; |x| >= 2^128 - 2^103 (the tie above the largest float32) is an infinity; |x| < 2^-126 is rounded on the
+// grid 2^-149 by adding and subtracting 1.5 * 2^-97; otherwise Veltkamp splitting with 2^29 + 1, written as x * 2^29 + x: that product
+// is exact, so a compiler that fuses the multiply and the add still rounds once, to the same value (x * (2^29 + 1) loses its first
+// rounding under -ffp-contract=fast and returns x unchanged). A tiny negative number rounds to +0.0.
+// core: id=std.mlscore.ml_f32_round cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn ml_f32_round(x: Float): Float {
+    if x != x {
+        return x;
+    }
+    let a = abs(x);
+    if a >= 3.4028235677973366e38 {
+        if x < 0.0 {
+            return 0.0 - 1.0 / 0.0;
+        }
+        return 1.0 / 0.0;
+    }
+    if a < 1.1754943508222875e-38 {
+        let m = 9.466330862652142e-30;
+        return (x + m) - m;
+    }
+    let c = x * 536870912.0 + x;
+    c - (c - x)
+}
+
+// ---------- the reader ----------
+
+// error classes as Ints inside the reader: 1 Syntax, 2 Version, 3 Unsupported, 4 Limit, 5 Shape, 6 Value
+fn _ml_err(ec: Int): MlError {
+    if ec == 2 {
+        return MlError::Version;
+    }
+    if ec == 3 {
+        return MlError::Unsupported;
+    }
+    if ec == 4 {
+        return MlError::Limit;
+    }
+    if ec == 5 {
+        return MlError::Shape;
+    }
+    if ec == 6 {
+        return MlError::Value;
+    }
+    MlError::Syntax
+}
+
+fn _ml_build(hdr: Vec[Int], fl: Vec[Float], trees: Vec[Int], nodes: Vec[Int], nval: Vec[Float]): unique Model {
+    let m: unique Model = Model { hdr: hdr, fl: fl, trees: trees, nodes: nodes, nval: nval };
+    m
+}
+
+fn _ml_blank(c: Int): Bool {
+    c == 32 || c == 9
+}
+
+// A token of 1 to 8 ASCII bytes as one Int, big endian; -1 for any other length.
+fn _ml_pack(b: borrow Bytes, s: Int, e: Int): Int {
+    if e <= s || e - s > 8 {
+        return -1;
+    }
+    var v = 0;
+    var i = s;
+    while i < e {
+        v = v * 256 + widen(bytes_get(b, i));
+        i = i + 1;
+    }
+    v
+}
+
+// A whole-token unsigned integer: digits only, no leading zero (except "0"); more than 18 digits saturate at 10^18 so a limit test refuses them.
+// -1 when the token is not an integer.
+fn _ml_int(b: borrow Bytes, s: Int, e: Int): Int {
+    if e <= s {
+        return -1;
+    }
+    if e - s > 1 && widen(bytes_get(b, s)) == 48 {
+        return -1;
+    }
+    var v = 0;
+    var i = s;
+    while i < e {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        if v < 100000000000000000 {
+            v = v * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    if e - s > 18 {
+        return 1000000000000000000;
+    }
+    v
+}
+
+// State vector st: 0 start of the next line, 1 line number, 2 and 3 content [lo, hi) of the current line, 4 first token packed,
+// 5 token cursor, 6 kind, 7 features, 8 outputs, 9 link, 10 compare f32, 11 trees, 12 has center, 13 has scale, 14 and 15 the last token, 16 and 17 scratch of _ml_scan.
+
+// Next token of the current line into st[14], st[15]; false when the line has no more tokens.
+fn _ml_tok(b: borrow Bytes, st: var Vec[Int]): Bool {
+    var s = st[5];
+    let hi = st[3];
+    while s < hi && _ml_blank(widen(bytes_get(b, s))) {
+        s = s + 1;
+    }
+    if s >= hi {
+        return false;
+    }
+    var e = s;
+    while e < hi && !_ml_blank(widen(bytes_get(b, e))) {
+        e = e + 1;
+    }
+    st[14] = s;
+    st[15] = e;
+    st[5] = e;
+    true
+}
+
+// The next token packed: -2 when there is none, -1 when it is longer than 8 bytes.
+fn _ml_word(b: borrow Bytes, st: var Vec[Int]): Int {
+    if !_ml_tok(b, st) {
+        return -2;
+    }
+    _ml_pack(b, st[14], st[15])
+}
+
+// The next token as an integer: -2 when there is none, -1 when it is not one.
+fn _ml_tint(b: borrow Bytes, st: var Vec[Int]): Int {
+    if !_ml_tok(b, st) {
+        return -2;
+    }
+    _ml_int(b, st[14], st[15])
+}
+
+// The single integer argument of a line; -1 for a missing, malformed or extra token.
+fn _ml_arg1(b: borrow Bytes, st: var Vec[Int]): Int {
+    let v = _ml_tint(b, st);
+    if v < 0 || _ml_tok(b, st) {
+        return -1;
+    }
+    v
+}
+
+// Length in bytes (2..=4) of a valid UTF-8 multi-byte sequence at `p`, or -1 when invalid (RFC 3629: no overlongs, no surrogates, <= U+10FFFF).
+fn _ml_utf8(b: borrow Bytes, p: Int, len: Int): Int {
+    let c = widen(bytes_get(b, p));
+    if c >= 194 && c <= 223 {
+        if p + 1 >= len { return -1; }
+        let b1 = widen(bytes_get(b, p + 1));
+        if b1 < 128 || b1 > 191 { return -1; }
+        return 2;
+    }
+    if c >= 224 && c <= 239 {
+        if p + 2 >= len { return -1; }
+        let b1 = widen(bytes_get(b, p + 1));
+        let b2 = widen(bytes_get(b, p + 2));
+        if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 { return -1; }
+        if (c == 224 && b1 < 160) || (c == 237 && b1 > 159) { return -1; }
+        return 3;
+    }
+    if c >= 240 && c <= 244 {
+        if p + 3 >= len { return -1; }
+        let b1 = widen(bytes_get(b, p + 1));
+        let b2 = widen(bytes_get(b, p + 2));
+        let b3 = widen(bytes_get(b, p + 3));
+        if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 { return -1; }
+        if (c == 240 && b1 < 144) || (c == 244 && b1 > 143) { return -1; }
+        return 4;
+    }
+    -1
+}
+
+// Scans one line from ls: validates every byte (printable ASCII, tab, CR directly before LF, and valid UTF-8 after `#`) and finds the end of the
+// line (st[16]) and the end of its content before any `#` comment (st[17]). 0 ok, 1 Syntax for a bad byte, 4 Limit for a line over 4,194,304 bytes.
+fn _ml_scan(b: borrow Bytes, ls: Int, st: var Vec[Int]): Int {
+    let len = bytes_len(b);
+    var p = ls;
+    var hash = false;
+    var last = ls;
+    while p < len {
+        let c = widen(bytes_get(b, p));
+        if c == 10 { break; }
+        if p - ls >= 4194304 { return 4; }
+        if c == 13 {
+            if p + 1 >= len || widen(bytes_get(b, p + 1)) != 10 { return 1; }
+            p = p + 1;
+        } else if hash && c >= 128 {
+            let u = _ml_utf8(b, p, len);
+            if u < 0 { return 1; }
+            if p + u - ls > 4194304 { return 4; }
+            p = p + u;
+        } else {
+            if c != 9 && (c < 32 || c > 126) { return 1; }
+            if c == 35 { hash = true; }
+            if !hash && c != 32 && c != 9 { last = p + 1; }
+            p = p + 1;
+        }
+    }
+    st[16] = p;
+    st[17] = last;
+    0
+}
+
+// Loads the next line that has content (not blank, not only a comment): 0 with st[2..5] set, -1 at the end of the buffer (st[1] is the line after
+// the last), 1 Syntax for a byte that is not printable ASCII, a tab or a CR before the LF, 4 Limit for a line over 4,194,304 bytes.
+fn _ml_next(b: borrow Bytes, st: var Vec[Int]): Int {
+    let len = bytes_len(b);
+    while st[0] < len {
+        let ls = st[0];
+        st[1] = st[1] + 1;
+        let ec = _ml_scan(b, ls, st);
+        if ec != 0 {
+            return ec;
+        }
+        let p = st[16];
+        let last = st[17];
+        if p < len {
+            st[0] = p + 1;
+        } else {
+            st[0] = len;
+        }
+        var lo = ls;
+        while lo < last && _ml_blank(widen(bytes_get(b, lo))) {
+            lo = lo + 1;
+        }
+        if lo < last {
+            st[2] = lo;
+            st[3] = last;
+            st[5] = lo;
+            st[4] = _ml_word(b, st);
+            return 0;
+        }
+    }
+    st[1] = st[1] + 1;
+    -1
+}
+
+// _ml_next where the end of the buffer is a Syntax fault on the line after the last.
+fn _ml_line(b: borrow Bytes, st: var Vec[Int]): Int {
+    let ec = _ml_next(b, st);
+    if ec == -1 {
+        return 1;
+    }
+    ec
+}
+
+fn _ml_finite(v: Float): Bool {
+    v - v == 0.0
+}
+
+// Reads n finite numbers of the current line into dst (rounded to float32 when `round`); 5 Shape when the line has fewer, 6 Value for a token that is
+// not a finite JSON number. Extra tokens are the caller's to refuse.
+fn _ml_nums(b: borrow Bytes, st: var Vec[Int], n: Int, dst: var Vec[Float], round: Bool): Int {
+    var i = 0;
+    while i < n {
+        if !_ml_tok(b, st) {
+            return 5;
+        }
+        match bytes_parse_float(b, st[14], st[15] - st[14]) {
+            Some(v) => {
+                if !_ml_finite(v) {
+                    return 6;
+                }
+                if round {
+                    vec_push(dst, ml_f32_round(v));
+                } else {
+                    vec_push(dst, v);
+                }
+            }
+            None => {
+                return 6;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// _ml_nums for a line that holds nothing after the numbers.
+fn _ml_nums_end(b: borrow Bytes, st: var Vec[Int], n: Int, dst: var Vec[Float]): Int {
+    let ec = _ml_nums(b, st, n, dst, false);
+    if ec != 0 {
+        return ec;
+    }
+    if _ml_tok(b, st) {
+        return 5;
+    }
+    0
+}
+
+// The five header lines: `caiman-model 1`, kind, features, outputs, link. Fills st[6..9].
+// allow: too_long reason="the five header lines are one straight sequence of checks"
+fn _ml_header(b: borrow Bytes, st: var Vec[Int]): Int {
+    var ec = _ml_next(b, st);
+    if ec == -1 {
+        st[1] = 1;
+        return 1;
+    }
+    if ec != 0 {
+        return ec;
+    }
+    if st[1] != 1 {
+        st[1] = 1;
+        return 1;
+    }
+    if st[15] - st[14] != 12 || !bytes_eq(b, st[14], bytes_from_str("caiman-model"), 0, 12) {
+        return 1;
+    }
+    let v = _ml_tint(b, st);
+    if v < 0 || _ml_tok(b, st) {
+        return 1;
+    }
+    if v != 1 {
+        return 2;
+    }
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] != _ml_k_kind() {
+        return 1;
+    }
+    let kind = _ml_word(b, st);
+    if kind == -2 || _ml_tok(b, st) {
+        return 1;
+    }
+    if kind == _ml_k_linear() {
+        st[6] = 0;
+    } else {
+        if kind == _ml_k_trees() {
+            st[6] = 1;
+        } else {
+            return 3;
+        }
+    }
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] != _ml_k_features() {
+        return 1;
+    }
+    let f = _ml_arg1(b, st);
+    if f < 0 {
+        return 1;
+    }
+    if f > 65536 {
+        return 4;
+    }
+    st[7] = f;
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] != _ml_k_outputs() {
+        return 1;
+    }
+    let k = _ml_arg1(b, st);
+    if k < 0 {
+        return 1;
+    }
+    if k > 1024 {
+        return 4;
+    }
+    if k == 0 {
+        return 5;
+    }
+    // A linear model holds features x outputs weights (8 bytes each in memory): above 2^24 of them (128 MiB) is a Limit at this line, before
+    // any vector grows. A trees model has no weights, so the rule does not apply to it.
+    if st[6] == 0 && st[7] * k > 16777216 {
+        return 4;
+    }
+    st[8] = k;
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] != _ml_k_link() {
+        return 1;
+    }
+    let link = _ml_word(b, st);
+    if link == -2 || _ml_tok(b, st) {
+        return 1;
+    }
+    if link == _ml_k_identity() {
+        st[9] = 0;
+    } else {
+        if link == _ml_k_sigmoid() {
+            if k != 1 {
+                return 5;
+            }
+            st[9] = 1;
+        } else {
+            if link == _ml_k_softmax() {
+                if k < 2 {
+                    return 5;
+                }
+                st[9] = 2;
+            } else {
+                return 3;
+            }
+        }
+    }
+    0
+}
+
+// A linear model: `weights`, one `w <o> ...` line per output, `bias`, optional `center` and `scale`, `end`.
+// allow: too_long reason="the linear sections follow the file order, one check per line kind"
+fn _ml_linear(b: borrow Bytes, st: var Vec[Int], fl: var Vec[Float]): Int {
+    let nf = st[7];
+    let k = st[8];
+    var ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] != _ml_k_weights() || _ml_tok(b, st) {
+        return 1;
+    }
+    var o = 0;
+    while o < k {
+        ec = _ml_line(b, st);
+        if ec != 0 {
+            return ec;
+        }
+        if st[4] != _ml_k_w() {
+            return 5;
+        }
+        let idx = _ml_tint(b, st);
+        if idx < 0 {
+            return 1;
+        }
+        if idx != o {
+            return 5;
+        }
+        ec = _ml_nums_end(b, st, nf, fl);
+        if ec != 0 {
+            return ec;
+        }
+        o = o + 1;
+    }
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] == _ml_k_w() {
+        return 5;
+    }
+    if st[4] != _ml_k_bias() {
+        return 1;
+    }
+    ec = _ml_nums_end(b, st, k, fl);
+    if ec != 0 {
+        return ec;
+    }
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] == _ml_k_center() {
+        st[12] = 1;
+        ec = _ml_nums_end(b, st, nf, fl);
+        if ec != 0 {
+            return ec;
+        }
+        ec = _ml_line(b, st);
+        if ec != 0 {
+            return ec;
+        }
+    }
+    if st[4] == _ml_k_scale() {
+        st[13] = 1;
+        let before = vec_len(fl);
+        ec = _ml_nums_end(b, st, nf, fl);
+        if ec != 0 {
+            return ec;
+        }
+        var i = before;
+        while i < before + nf {
+            if fl[i] == 0.0 {
+                return 6;
+            }
+            i = i + 1;
+        }
+        ec = _ml_line(b, st);
+        if ec != 0 {
+            return ec;
+        }
+    }
+    if st[4] != _ml_k_end() || _ml_tok(b, st) {
+        return 1;
+    }
+    0
+}
+
+// The n node lines of one tree whose first node is number `start` (absolute). A child must be above its parent and below n.
+// allow: too_long reason="a leaf and a split share the id and the end-of-block checks"
+fn _ml_nodes(b: borrow Bytes, st: var Vec[Int], nodes: var Vec[Int], nval: var Vec[Float], start: Int, n: Int): Int {
+    var i = 0;
+    while i < n {
+        var ec = _ml_line(b, st);
+        if ec != 0 {
+            return ec;
+        }
+        if st[4] == _ml_k_tree() || st[4] == _ml_k_end() {
+            return 5;
+        }
+        if st[4] != _ml_k_n() {
+            return 1;
+        }
+        let id = _ml_tint(b, st);
+        if id < 0 {
+            return 1;
+        }
+        if id != i {
+            return 5;
+        }
+        let what = _ml_word(b, st);
+        if what == _ml_k_leaf() {
+            ec = _ml_nums_end(b, st, 1, nval);
+            if ec != 0 {
+                return ec;
+            }
+            vec_push(nodes, -1);
+        } else {
+            if what != _ml_k_split() {
+                return 1;
+            }
+            let f = _ml_tint(b, st);
+            if f < 0 {
+                return 1;
+            }
+            if f >= st[7] {
+                return 5;
+            }
+            let op = _ml_word(b, st);
+            if op != _ml_k_lt() && op != _ml_k_le() {
+                return 1;
+            }
+            let rnd = st[10] == 1;
+            ec = _ml_nums(b, st, 1, nval, rnd);
+            if ec != 0 {
+                return ec;
+            }
+            let l = _ml_tint(b, st);
+            let r = _ml_tint(b, st);
+            let dir = _ml_word(b, st);
+            if l < 0 || r < 0 || (dir != _ml_k_l() && dir != _ml_k_r()) || _ml_tok(b, st) {
+                return 1;
+            }
+            if l <= i || l >= n || r <= i || r >= n {
+                return 5;
+            }
+            var code = f * 4;
+            if op == _ml_k_le() {
+                code = code + 2;
+            }
+            if dir == _ml_k_r() {
+                code = code + 1;
+            }
+            vec_push(nodes, ((start + l) * 1048576 + (start + r)) * 262144 + code);
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// A tree ensemble: optional `compare`, `base`, `trees <n>`, the tree blocks, `end`. The vectors grow one line at a time, so a header that
+// declares far more nodes than the file holds costs only the lines present (it is refused when the lines run out, or at once above the limit).
+// allow: too_long reason="the tree sections follow the file order, one check per line kind"
+fn _ml_trees(b: borrow Bytes, st: var Vec[Int], fl: var Vec[Float], trees: var Vec[Int], nodes: var Vec[Int], nval: var Vec[Float]): Int {
+    let k = st[8];
+    var ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] == _ml_k_compare() {
+        let w = _ml_word(b, st);
+        if w == -2 || _ml_tok(b, st) {
+            return 1;
+        }
+        if w == _ml_k_f32() {
+            st[10] = 1;
+        } else {
+            if w != _ml_k_f64() {
+                return 3;
+            }
+        }
+        ec = _ml_line(b, st);
+        if ec != 0 {
+            return ec;
+        }
+    }
+    if st[4] != _ml_k_base() {
+        return 1;
+    }
+    ec = _ml_nums_end(b, st, k, fl);
+    if ec != 0 {
+        return ec;
+    }
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] != _ml_k_trees() {
+        return 1;
+    }
+    let nt = _ml_arg1(b, st);
+    if nt < 0 {
+        return 1;
+    }
+    if nt > 65536 {
+        return 4;
+    }
+    st[11] = nt;
+    var t = 0;
+    var total = 0;
+    while t < nt {
+        ec = _ml_line(b, st);
+        if ec != 0 {
+            return ec;
+        }
+        if st[4] == _ml_k_end() {
+            return 5;
+        }
+        if st[4] != _ml_k_tree() {
+            return 1;
+        }
+        let out = _ml_tint(b, st);
+        if out < 0 || _ml_word(b, st) != _ml_k_nodes() {
+            return 1;
+        }
+        let n = _ml_arg1(b, st);
+        if n < 0 {
+            return 1;
+        }
+        if n > 1048576 - total {
+            return 4;
+        }
+        if out >= k || n == 0 {
+            return 5;
+        }
+        vec_push(trees, out);
+        vec_push(trees, total);
+        ec = _ml_nodes(b, st, nodes, nval, total, n);
+        if ec != 0 {
+            return ec;
+        }
+        total = total + n;
+        t = t + 1;
+    }
+    vec_push(trees, 0);
+    vec_push(trees, total);
+    ec = _ml_line(b, st);
+    if ec != 0 {
+        return ec;
+    }
+    if st[4] == _ml_k_tree() || st[4] == _ml_k_n() {
+        return 5;
+    }
+    if st[4] != _ml_k_end() || _ml_tok(b, st) {
+        return 1;
+    }
+    0
+}
+
+// After `end` only blank and comment lines may follow.
+fn _ml_finish(b: borrow Bytes, st: var Vec[Int]): Int {
+    let ec = _ml_next(b, st);
+    if ec == -1 {
+        return 0;
+    }
+    if ec == 0 {
+        return 1;
+    }
+    ec
+}
+
+// info[0] is the 1-based line of the first fault and info[1] its class (1 to 6) when the result is an Err.
+fn _ml_load(b: borrow Bytes, info: var Vec[Int]): Result[MlError, Model] {
+    var st: Vec[Int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var fl: Vec[Float] = [];
+    var trees: Vec[Int] = [];
+    var nodes: Vec[Int] = [];
+    var nval: Vec[Float] = [];
+    var ec = _ml_header(b, st);
+    if ec == 0 {
+        if st[6] == 0 {
+            ec = _ml_linear(b, st, fl);
+        } else {
+            ec = _ml_trees(b, st, fl, trees, nodes, nval);
+        }
+    }
+    if ec == 0 {
+        ec = _ml_finish(b, st);
+    }
+    if ec != 0 {
+        info[0] = st[1];
+        info[1] = ec;
+        return Err(_ml_err(ec));
+    }
+    let hdr: Vec[Int] = [st[6], st[7], st[8], st[9], st[10], st[11], st[12], st[13]];
+    Ok(_ml_build(hdr, fl, trees, nodes, nval))
+}
+
+// Reads a model file held in `text`. The error says which rule failed; ml_check gives the line.
+// core: id=std.mlscore.ml_parse cost=On alloc=yes syscalls=0 hot=none tune=none
+fn ml_parse(text: borrow Bytes): Result[MlError, Model] {
+    var info: Vec[Int] = [0, 0];
+    _ml_load(text, info)
+}
+
+// 0 when `text` is a valid model file, else the 1-based line of the first fault (the line after the last when the file ends early).
+// core: id=std.mlscore.ml_check cost=On alloc=yes syscalls=0 hot=none tune=none
+fn ml_check(text: borrow Bytes): Int {
+    var info: Vec[Int] = [0, 0];
+    match _ml_load(text, info) {
+        Ok(m) => _ml_eat(m), // moved into a sink: a model left in an Ok arm is never freed in C (B-887)
+        Err(e) => info[0],
+    }
+}
+
+// core: id=std.mlscore.ml_features cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn ml_features(m: borrow Model): Int {
+    m.hdr[1]
+}
+
+// core: id=std.mlscore.ml_outputs cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn ml_outputs(m: borrow Model): Int {
+    m.hdr[2]
+}
+
+// ---------- scoring ----------
+
+// One tree, a loop bounded by the tree's node count (children are above their parent, so it ends at a leaf); NaN for a broken model.
+fn _ml_walk(m: borrow Model, t: Int, x: borrow Vec[Float], off: Int, f32: Bool): Float {
+    var n = m.trees[2 * t + 1];
+    let limit = m.trees[2 * t + 3] - n;
+    var steps = 0;
+    while steps < limit {
+        let nd = m.nodes[n];
+        if nd < 0 {
+            return m.nval[n];
+        }
+        let c = nd % 262144;
+        let kids = nd / 262144;
+        var xv = x[off + c / 4];
+        if f32 {
+            xv = ml_f32_round(xv);
+        }
+        var left = false;
+        if xv != xv {
+            left = c % 2 == 0;
+        } else {
+            if (c / 2) % 2 == 0 {
+                left = xv < m.nval[n];
+            } else {
+                left = xv <= m.nval[n];
+            }
+        }
+        if left {
+            n = kids / 1048576;
+        } else {
+            n = kids % 1048576;
+        }
+        steps = steps + 1;
+    }
+    0.0 / 0.0
+}
+
+// Softmax over out[b0..], the order of nv_softmax: subtract the maximum, num_exp, divide by the sum taken in output order.
+fn _ml_softmax_tail(out: var Vec[Float], b0: Int) {
+    let len = vec_len(out);
+    var mx = out[b0];
+    var i = b0 + 1;
+    while i < len {
+        if out[i] > mx {
+            mx = out[i];
+        }
+        i = i + 1;
+    }
+    var s = 0.0;
+    i = b0;
+    while i < len {
+        out[i] = num_exp(out[i] - mx);
+        s = s + out[i];
+        i = i + 1;
+    }
+    i = b0;
+    while i < len {
+        out[i] = out[i] / s;
+        i = i + 1;
+    }
+}
+
+// Scores the row x[off..off+features) and appends `outputs` numbers to out; returns the status of ml_score. On a non-zero status out holds a partial
+// tail the caller clears.
+// allow: too_long reason="the linear and the tree scorer share the status checks and the link"
+fn _ml_row(m: borrow Model, x: borrow Vec[Float], off: Int, out: var Vec[Float]): Int {
+    let nf = m.hdr[1];
+    let k = m.hdr[2];
+    let b0 = vec_len(out);
+    var f = 0;
+    if m.hdr[0] == 0 {
+        while f < nf {
+            if !_ml_finite(x[off + f]) {
+                return 2;
+            }
+            f = f + 1;
+        }
+        let hc = m.hdr[6] == 1;
+        let hs = m.hdr[7] == 1;
+        let bo = k * nf;
+        let co = bo + k;
+        var so = co;
+        if hc {
+            so = co + nf;
+        }
+        var o = 0;
+        while o < k {
+            var s = m.fl[bo + o];
+            f = 0;
+            while f < nf {
+                var xv = x[off + f];
+                if hc {
+                    xv = xv - m.fl[co + f];
+                }
+                if hs {
+                    xv = xv / m.fl[so + f];
+                }
+                s = s + m.fl[o * nf + f] * xv;
+                f = f + 1;
+            }
+            vec_push(out, s);
+            o = o + 1;
+        }
+    } else {
+        let f32 = m.hdr[4] == 1;
+        if f32 {
+            while f < nf {
+                let v = x[off + f];
+                if v == v && abs(v) >= 3.4028235677973366e38 {
+                    return 3;
+                }
+                f = f + 1;
+            }
+        }
+        var o = 0;
+        while o < k {
+            vec_push(out, m.fl[o]);
+            o = o + 1;
+        }
+        var t = 0;
+        while t < m.hdr[5] {
+            let oi = b0 + m.trees[2 * t];
+            out[oi] = out[oi] + _ml_walk(m, t, x, off, f32);
+            t = t + 1;
+        }
+    }
+    var i = b0;
+    while i < b0 + k {
+        if !_ml_finite(out[i]) {
+            return 4;
+        }
+        i = i + 1;
+    }
+    if m.hdr[3] == 1 {
+        out[b0] = num_sigmoid(out[b0]);
+    }
+    if m.hdr[3] == 2 {
+        _ml_softmax_tail(out, b0);
+    }
+    0
+}
+
+// Scores one feature vector into `out` (cleared first, then `outputs` numbers). Status 0 ok; 1 the vector does not have `features` numbers; 2 a NaN or
+// infinity in a linear model; 3 a feature of at least 2^128 - 2^103 in magnitude (an infinity included) in a `compare f32` model; 4 a margin that is not
+// finite. On a non-zero status out is left empty. Allocates nothing once out has its capacity.
+// core: id=std.mlscore.ml_score cost=On alloc=no syscalls=0 hot=none tune=none
+fn ml_score(m: borrow Model, x: borrow Vec[Float], out: var Vec[Float]): Int {
+    vec_clear(out);
+    if vec_len(x) != m.hdr[1] {
+        return 1;
+    }
+    let st = _ml_row(m, x, 0, out);
+    if st != 0 {
+        vec_clear(out);
+    }
+    st
+}
+
+// The single output of a one-output model; NaN for a non-zero status or a model with other than one output. Allocates a small vector.
+// core: id=std.mlscore.ml_score1 cost=On alloc=yes syscalls=0 hot=none tune=none
+fn ml_score1(m: borrow Model, x: borrow Vec[Float]): Float {
+    var out: Vec[Float] = [];
+    if ml_score(m, x, out) != 0 || vec_len(out) != 1 {
+        return 0.0 / 0.0;
+    }
+    out[0]
+}
+
+// The index of the largest output (the first one on a tie); -1 for a non-zero status. A one-output model gives 0: compare the output with a cut yourself.
+// core: id=std.mlscore.ml_class cost=On alloc=yes syscalls=0 hot=none tune=none
+fn ml_class(m: borrow Model, x: borrow Vec[Float]): Int {
+    var out: Vec[Float] = [];
+    if ml_score(m, x, out) != 0 {
+        return -1;
+    }
+    nv_argmax(out)
+}
+
+// Scores n rows held row-major in `rows` (n * features numbers) into out (n * outputs numbers, row by row), bit for bit as ml_score does row by row.
+// Status 1 when the shape of the input is wrong: n is negative, the length of rows is not n * features, or the model has no features and n is above 0
+// (with 0 features the length of rows cannot certify n, so n cannot be checked and out would take n * outputs numbers for a caller-chosen n); n 0 with
+// an empty rows answers 0 with out empty. Otherwise the status of the first failing row. On a non-zero status out is left empty.
+// core: id=std.mlscore.ml_score_rows cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn ml_score_rows(m: borrow Model, rows: borrow Vec[Float], n: Int, out: var Vec[Float]): Int {
+    vec_clear(out);
+    let nf = m.hdr[1];
+    if n < 0 {
+        return 1;
+    }
+    if nf == 0 {
+        if n > 0 || vec_len(rows) != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if vec_len(rows) % nf != 0 || vec_len(rows) / nf != n {
+        return 1;
+    }
+    var r = 0;
+    while r < n {
+        let st = _ml_row(m, rows, r * nf, out);
+        if st != 0 {
+            vec_clear(out);
+            return st;
+        }
+        r = r + 1;
+    }
+    0
+}
+
+// A token of 1 to 8 ASCII bytes packed big endian into one Int by _ml_pack (Caiman has no hex literals); each function is the packed word in its name.
+fn _ml_k_kind(): Int {
+    1802071652
+}
+
+fn _ml_k_features(): Int {
+    7378410717330957683
+}
+
+fn _ml_k_outputs(): Int {
+    31372865378284659
+}
+
+fn _ml_k_link(): Int {
+    1818848875
+}
+
+fn _ml_k_compare(): Int {
+    27988538521907813
+}
+
+fn _ml_k_base(): Int {
+    1650553701
+}
+
+fn _ml_k_weights(): Int {
+    33607025609438323
+}
+
+fn _ml_k_bias(): Int {
+    1651073395
+}
+
+fn _ml_k_center(): Int {
+    109287295968626
+}
+
+fn _ml_k_scale(): Int {
+    495588568165
+}
+
+fn _ml_k_trees(): Int {
+    500135454067
+}
+
+fn _ml_k_tree(): Int {
+    1953654117
+}
+
+fn _ml_k_end(): Int {
+    6647396
+}
+
+fn _ml_k_n(): Int {
+    110
+}
+
+fn _ml_k_w(): Int {
+    119
+}
+
+fn _ml_k_linear(): Int {
+    119200079503730
+}
+
+fn _ml_k_identity(): Int {
+    7594306396727374969
+}
+
+fn _ml_k_sigmoid(): Int {
+    32485515260291428
+}
+
+fn _ml_k_softmax(): Int {
+    32492108152398200
+}
+
+fn _ml_k_lt(): Int {
+    27764
+}
+
+fn _ml_k_le(): Int {
+    27749
+}
+
+fn _ml_k_split(): Int {
+    495807392116
+}
+
+fn _ml_k_leaf(): Int {
+    1818583398
+}
+
+fn _ml_k_nodes(): Int {
+    474315253107
+}
+
+fn _ml_k_f32(): Int {
+    6697778
+}
+
+fn _ml_k_f64(): Int {
+    6698548
+}
+
+fn _ml_k_l(): Int {
+    108
+}
+
+fn _ml_k_r(): Int {
+    114
+}
+
+// Takes a model and drops it, answering 0. ml_check moves the model of a valid file here because a Model that an Ok arm only holds
+// is never freed in C (B-887), while a Model moved into an owning function is freed at the end of that function.
+fn _ml_eat(m: Model): Int {
+    0
+}

@@ -1,0 +1,561 @@
+// std/mltrees/rf_stack_dbscan.cm: Seeded CART Random Forest with OOB (>= 0.70) denoising filter,
+// Grouped 5-Fold OOF stacking (zero group leakage), and DBSCAN + medoid extraction.
+import std.num;
+import tree_fmt;
+
+struct RfCfg { n_trees: Int, max_depth: Int, max_features: Int, min_samples_leaf: Int, oob_threshold: Float, seed: Int }
+struct DbscanCfg { eps: Float, min_pts: Int }
+
+unique type RfTrained { ensemble: TreeEnsemble, oob_accuracy: Float, oob_probs: Vec[Float], clean_mask: Vec[Int], oob_passed: Bool }
+unique type GroupedFolds { fold_of_row: Vec[Int], n_folds: Int, n_rows: Int }
+unique type DbscanResult { labels: Vec[Int], medoids: Vec[Int], n_clusters: Int }
+
+struct _RfHyper { nf: Int, max_depth: Int, mtry: Int, min_leaf: Int, inv_trees: Float }
+
+fn _rf_gini_gain(pl: Int, nl: Int, tot_pos: Int, tot_n: Int): Float {
+    let nr = tot_n - nl;
+    let pr = tot_pos - pl;
+    let neg_l = nl - pl;
+    let neg_r = nr - pr;
+    let tot_neg = tot_n - tot_pos;
+    let s_l = float(pl * pl + neg_l * neg_l) / float(nl);
+    let s_r = float(pr * pr + neg_r * neg_r) / float(nr);
+    let s_p = float(tot_pos * tot_pos + tot_neg * tot_neg) / float(tot_n);
+    s_l + s_r - s_p
+}
+
+fn _rf_try_split(cand: borrow Vec[Float], counts: borrow Vec[Int], min_leaf: Int, best: var Vec[Float]) {
+    let nl = counts[0];
+    let tot_n = counts[2];
+    let nr = tot_n - nl;
+    if nl >= min_leaf && nr >= min_leaf {
+        let gain = _rf_gini_gain(counts[1], nl, counts[3], tot_n);
+        if gain > best[0] {
+            best[0] = gain;
+            best[1] = cand[0];
+            best[2] = cand[1];
+            best[3] = cand[2];
+        }
+    }
+}
+
+fn _rf_scan_nan(vals: borrow Vec[Float], counts: borrow Vec[Int], f: Int, min_leaf: Int, best: var Vec[Float]) {
+    let nan_n = counts[0];
+    let nan_p = counts[1];
+    let tot_n = counts[2];
+    let tot_p = counts[3];
+    let t_hi = tf_above_max_thresh(vals[vec_len(vals) - 1]);
+    if t_hi > vals[vec_len(vals) - 1] {
+        _rf_try_split([float(f), t_hi, 1.0], [tot_n - nan_n, tot_p - nan_p, tot_n, tot_p], min_leaf, best);
+    }
+    _rf_try_split([float(f), vals[0], 0.0], [nan_n, nan_p, tot_n, tot_p], min_leaf, best);
+}
+
+fn _rf_scan_feat(data: borrow TreeData, rows: borrow Vec[Int], span: borrow Vec[Int], min_leaf: Int, best: var Vec[Float]) {
+    let f = span[2];
+    var nan_n = 0;
+    var nan_p = 0;
+    var vals: Vec[Float] = [];
+    var frows: Vec[Int] = [];
+    var p = span[0];
+    while p < span[1] {
+        let r = rows[p];
+        let xv = data.x[r * data.n_features + f];
+        if xv != xv { nan_n = nan_n + 1; if data.y[r] == 1.0 { nan_p = nan_p + 1; } }
+        else { vec_push(vals, xv); vec_push(frows, r); }
+        p = p + 1;
+    }
+    let k = vec_len(vals);
+    if k > 0 {
+        tf_heapsort_pairs(vals, frows);
+        var fin_p = 0;
+        var i = 0;
+        while i < k { if data.y[frows[i]] == 1.0 { fin_p = fin_p + 1; } i = i + 1; }
+        let tot_n = k + nan_n;
+        let tot_p = fin_p + nan_p;
+        var lp = 0;
+        i = 0;
+        while i < k - 1 {
+            if data.y[frows[i]] == 1.0 { lp = lp + 1; }
+            if vals[i] < vals[i + 1] {
+                let th = tf_mid_thresh(vals[i], vals[i + 1]);
+                _rf_try_split([float(f), th, 0.0], [i + 1 + nan_n, lp + nan_p, tot_n, tot_p], min_leaf, best);
+                _rf_try_split([float(f), th, 1.0], [i + 1, lp, tot_n, tot_p], min_leaf, best);
+            }
+            i = i + 1;
+        }
+        if nan_n > 0 { _rf_scan_nan(vals, [nan_n, nan_p, tot_n, tot_p], f, min_leaf, best); }
+    }
+}
+
+fn _rf_best_split(data: borrow TreeData, rows: borrow Vec[Int], lo_hi: borrow Vec[Int], hyp: _RfHyper, rng_box: var Vec[Int]): Vec[Float] {
+    var best: Vec[Float] = [1.0e-12, -1.0, 0.0, 0.0];
+    var fpool: Vec[Int] = [];
+    var f = 0;
+    while f < hyp.nf { vec_push(fpool, f); f = f + 1; }
+    var i = 0;
+    while i < hyp.mtry {
+        let s = tf_rng_next(rng_box[0]);
+        rng_box[0] = s;
+        let rem = hyp.nf - i;
+        let pick = i + ((s & 2147483647) % rem);
+        vec_swap(fpool, i, pick);
+        _rf_scan_feat(data, rows, [lo_hi[0], lo_hi[1], fpool[i]], hyp.min_leaf, best);
+        i = i + 1;
+    }
+    best
+}
+
+fn _rf_alloc_kids(pack: var Vec[Int], tvals: var Vec[Float], nid: Int, bf: Int, best: borrow Vec[Float]): Int {
+    let lid = vec_len(tvals);
+    var j = 0;
+    while j < 2 {
+        vec_push(pack, -1); vec_push(pack, -1); vec_push(pack, -1); vec_push(pack, 0);
+        vec_push(tvals, 0.0);
+        j = j + 1;
+    }
+    pack[4 * nid] = bf;
+    pack[4 * nid + 1] = lid;
+    pack[4 * nid + 2] = lid + 1;
+    pack[4 * nid + 3] = to_int(best[3]);
+    tvals[nid] = best[2];
+    lid
+}
+
+fn _rf_find_split(data: borrow TreeData, rows: var Vec[Int], lo_hi: borrow Vec[Int], hyp: _RfHyper, rng_box: var Vec[Int]): Vec[Float] {
+    let lo = lo_hi[0];
+    let hi = lo_hi[1];
+    let best = _rf_best_split(data, rows, lo_hi, hyp, rng_box);
+    if best[1] < 0.0 { return [-1.0, 0.0, 0.0, -1.0]; }
+    let sp = TfSplitSpec { nf: hyp.nf, f: to_int(best[1]), thresh: best[2], miss_dir: to_int(best[3]) };
+    let mid = tf_partition_rows(data.x, sp, rows, lo_hi);
+    if mid <= lo || mid >= hi { return [-1.0, 0.0, 0.0, -1.0]; }
+    let out: Vec[Float] = [best[1], best[2], best[3], float(mid)];
+    out
+}
+
+fn _rf_leaf_val(y: borrow Vec[Float], rows: borrow Vec[Int], lo: Int, hi: Int, inv_trees: Float): Float {
+    var pos = 0;
+    var p = lo;
+    while p < hi { if y[rows[p]] == 1.0 { pos = pos + 1; } p = p + 1; }
+    (float(pos) / float(hi - lo)) * inv_trees
+}
+
+fn _rf_fit_tree(data: borrow TreeData, boot_rows: var Vec[Int], hyp: _RfHyper, rng_box: var Vec[Int], tvals: var Vec[Float]): Vec[Int] {
+    var pack: Vec[Int] = [-1, -1, -1, 0];
+    vec_clear(tvals);
+    vec_push(tvals, 0.0);
+    var stack: Vec[Int] = [0, 0, 0, vec_len(boot_rows)];
+    while vec_len(stack) > 0 {
+        let hi = match vec_pop(stack) { Some(v) => v, None => 0 };
+        let lo = match vec_pop(stack) { Some(v) => v, None => 0 };
+        let depth = match vec_pop(stack) { Some(v) => v, None => 0 };
+        let nid = match vec_pop(stack) { Some(v) => v, None => 0 };
+        var split_done = false;
+        if depth < hyp.max_depth && (hi - lo) >= 2 * hyp.min_leaf {
+            let res = _rf_find_split(data, boot_rows, [lo, hi], hyp, rng_box);
+            let mid = to_int(res[3]);
+            if mid > lo {
+                let lid = _rf_alloc_kids(pack, tvals, nid, to_int(res[0]), [0.0, res[0], res[1], res[2]]);
+                vec_push(stack, lid + 1); vec_push(stack, depth + 1); vec_push(stack, mid); vec_push(stack, hi);
+                vec_push(stack, lid); vec_push(stack, depth + 1); vec_push(stack, lo); vec_push(stack, mid);
+                split_done = true;
+            }
+        }
+        if !split_done { tvals[nid] = _rf_leaf_val(data.y, boot_rows, lo, hi, hyp.inv_trees); }
+    }
+    pack
+}
+
+fn _rf_walk_local(pack: borrow Vec[Int], tvals: borrow Vec[Float], x: borrow Vec[Float], off: Int): Float {
+    let limit = vec_len(tvals);
+    var n = 0;
+    var steps = 0;
+    while steps < limit {
+        let f = pack[4 * n];
+        if f < 0 { return tvals[n]; }
+        let xv = x[off + f];
+        let go_left = if xv != xv { pack[4 * n + 3] == 0 } else { xv < tvals[n] };
+        n = if go_left { pack[4 * n + 1] } else { pack[4 * n + 2] };
+        steps = steps + 1;
+    }
+    0.0 / 0.0
+}
+
+fn _rf_x_no_inf(x: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(x) {
+        let xv = x[i];
+        if xv == xv && !tf_is_finite(xv) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _rf_validate(data: borrow TreeData, cfg: RfCfg): Result[TreeError, Int] {
+    if data.n_rows < 1 || data.n_features < 1 { return Err(TreeError::InvalidShape); }
+    if vec_len(data.x) != data.n_rows * data.n_features || vec_len(data.y) != data.n_rows { return Err(TreeError::InvalidShape); }
+    if cfg.n_trees < 1 || cfg.max_depth < 1 || cfg.min_samples_leaf < 1 || cfg.max_features < 0 || cfg.max_features > data.n_features {
+        return Err(TreeError::InvalidParam);
+    }
+    if cfg.n_trees > 64 || cfg.max_depth > 4 { return Err(TreeError::LimitExceeded); }
+    if !tf_is_finite(cfg.oob_threshold) { return Err(TreeError::NonFinite); }
+    if cfg.oob_threshold < 0.0 || cfg.oob_threshold > 1.0 { return Err(TreeError::InvalidParam); }
+    if !_rf_x_no_inf(data.x) { return Err(TreeError::NonFinite); }
+    var i = 0;
+    while i < data.n_rows {
+        let yi = data.y[i];
+        if !tf_is_finite(yi) { return Err(TreeError::NonFinite); }
+        if yi != 0.0 && yi != 1.0 { return Err(TreeError::InvalidParam); }
+        i = i + 1;
+    }
+    var mtry = cfg.max_features;
+    if mtry == 0 {
+        mtry = to_int(sqrt(float(data.n_features)));
+        if mtry < 1 { mtry = 1; }
+    }
+    Ok(mtry)
+}
+
+fn _rf_build_oob_result(data: borrow TreeData, cfg: RfCfg, ens: TreeEnsemble, oob_sum: borrow Vec[Float], oob_cnt: borrow Vec[Int]): RfTrained {
+    var oob_probs = vec_fill(data.n_rows, 0.5);
+    var clean_mask = vec_fill(data.n_rows, 0);
+    var correct = 0;
+    var eval_cnt = 0;
+    var r = 0;
+    while r < data.n_rows {
+        if oob_cnt[r] > 0 {
+            let p = oob_sum[r] / float(oob_cnt[r]);
+            oob_probs[r] = p;
+            eval_cnt = eval_cnt + 1;
+            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
+            if pred == data.y[r] { correct = correct + 1; }
+            let conf = if data.y[r] == 1.0 { p } else { 1.0 - p };
+            if conf >= cfg.oob_threshold { clean_mask[r] = 1; }
+        }
+        r = r + 1;
+    }
+    let acc = if eval_cnt > 0 { float(correct) / float(eval_cnt) } else { 0.0 };
+    RfTrained { ensemble: ens, oob_accuracy: acc, oob_probs: oob_probs, clean_mask: clean_mask, oob_passed: acc >= cfg.oob_threshold }
+}
+
+fn _rf_train_body(data: borrow TreeData, cfg: RfCfg, mtry: Int): Result[TreeError, RfTrained] {
+    var rng_box: Vec[Int] = [tf_rng_seed(cfg.seed)];
+    var oob_sum = vec_fill(data.n_rows, 0.0);
+    var oob_cnt = vec_fill(data.n_rows, 0);
+    var tree_out: Vec[Int] = [];
+    var tree_off: Vec[Int] = [0];
+    var feat: Vec[Int] = [];
+    var thresh: Vec[Float] = [];
+    var left: Vec[Int] = [];
+    var right: Vec[Int] = [];
+    var miss_dir: Vec[Int] = [];
+    var tvals: Vec[Float] = [];
+    let hyp = _RfHyper { nf: data.n_features, max_depth: cfg.max_depth, mtry: mtry, min_leaf: cfg.min_samples_leaf, inv_trees: 1.0 / float(cfg.n_trees) };
+    var t = 0;
+    while t < cfg.n_trees {
+        var in_bag = vec_fill(data.n_rows, 0);
+        var boot: Vec[Int] = [];
+        var i = 0;
+        while i < data.n_rows {
+            let s = tf_rng_next(rng_box[0]);
+            rng_box[0] = s;
+            let row = (s & 2147483647) % data.n_rows;
+            vec_push(boot, row);
+            in_bag[row] = 1;
+            i = i + 1;
+        }
+        let pack = _rf_fit_tree(data, boot, hyp, rng_box, tvals);
+        i = 0;
+        while i < data.n_rows {
+            if in_bag[i] == 0 {
+                oob_sum[i] = oob_sum[i] + _rf_walk_local(pack, tvals, data.x, i * data.n_features) * float(cfg.n_trees);
+                oob_cnt[i] = oob_cnt[i] + 1;
+            }
+            i = i + 1;
+        }
+        tf_append_tree_ints(feat, left, right, miss_dir, pack);
+        tf_append_tree_vals(thresh, tvals);
+        vec_push(tree_out, 0);
+        vec_push(tree_off, vec_len(feat));
+        t = t + 1;
+    }
+    let ens = TreeEnsemble { n_features: data.n_features, n_outputs: 1, link: 0, base: [0.0], tree_out: tree_out, tree_off: tree_off, feat: feat, thresh: thresh, left: left, right: right, miss_dir: miss_dir };
+    Ok(_rf_build_oob_result(data, cfg, ens, oob_sum, oob_cnt))
+}
+
+// core: id=std.rf_stack_dbscan.rf_train_oob cost=On alloc=yes syscalls=0 hot=none tune=seeded CART Random Forest with OOB evaluation
+pub fn rf_train_oob(data: borrow TreeData, cfg: RfCfg): Result[TreeError, RfTrained] {
+    match _rf_validate(data, cfg) { Ok(mtry) => _rf_train_body(data, cfg, mtry), Err(e) => Err(e) }
+}
+
+// core: id=std.rf_stack_dbscan.rf_to_caiman_model cost=On alloc=yes syscalls=0 hot=none tune=exports RF ensemble to caiman-model 1
+pub fn rf_to_caiman_model(rf: borrow RfTrained): Result[TreeError, Bytes] { tf_to_caiman_model(rf.ensemble) }
+
+// core: id=std.rf_stack_dbscan.rf_filter_clean_rows cost=On alloc=yes syscalls=0 hot=none tune=retains rows passing OOB confidence filter
+pub fn rf_filter_clean_rows(data: borrow TreeData, rf: borrow RfTrained): TreeData {
+    var nx: Vec[Float] = [];
+    var ny: Vec[Float] = [];
+    var n_clean = 0;
+    if vec_len(rf.clean_mask) == data.n_rows && vec_len(data.x) == data.n_rows * data.n_features && vec_len(data.y) == data.n_rows {
+        var r = 0;
+        while r < data.n_rows {
+            if rf.clean_mask[r] == 1 {
+                var f = 0;
+                while f < data.n_features { vec_push(nx, data.x[r * data.n_features + f]); f = f + 1; }
+                vec_push(ny, data.y[r]);
+                n_clean = n_clean + 1;
+            }
+            r = r + 1;
+        }
+    }
+    TreeData { x: nx, y: ny, n_rows: n_clean, n_features: data.n_features }
+}
+
+// ---------- Grouped K-Fold & OOF Stacking ----------
+
+// core: id=std.rf_stack_dbscan.grouped_kfold_assign cost=On alloc=yes syscalls=0 hot=none tune=zero-leakage grouped k-fold assignment
+pub fn grouped_kfold_assign(group_ids: borrow Vec[Int], n_folds: Int, seed: Int): Result[TreeError, GroupedFolds] {
+    let n = vec_len(group_ids);
+    if n_folds < 2 || n < n_folds { return Err(TreeError::InvalidParam); }
+    var keys: Vec[Int] = [];
+    var idxs: Vec[Int] = [];
+    var i = 0;
+    while i < n { vec_push(keys, group_ids[i]); vec_push(idxs, i); i = i + 1; }
+    tf_sort_int_pairs(keys, idxs);
+    var g_starts: Vec[Int] = [0];
+    i = 1;
+    while i < n { if keys[i] != keys[i - 1] { vec_push(g_starts, i); } i = i + 1; }
+    vec_push(g_starts, n);
+    let ng = vec_len(g_starts) - 1;
+    if ng < n_folds { return Err(TreeError::InvalidParam); }
+    var g_perm: Vec[Int] = [];
+    var g = 0;
+    while g < ng { vec_push(g_perm, g); g = g + 1; }
+    var rng = tf_rng_seed(seed);
+    g = ng - 1;
+    while g > 0 {
+        rng = tf_rng_next(rng);
+        let j = (rng & 2147483647) % (g + 1);
+        vec_swap(g_perm, g, j);
+        g = g - 1;
+    }
+    var fold_of_row = vec_fill(n, 0);
+    g = 0;
+    while g < ng {
+        let f_id = g_perm[g] % n_folds;
+        var p = g_starts[g];
+        while p < g_starts[g + 1] { fold_of_row[idxs[p]] = f_id; p = p + 1; }
+        g = g + 1;
+    }
+    Ok(GroupedFolds { fold_of_row: fold_of_row, n_folds: n_folds, n_rows: n })
+}
+
+fn _oof_fold_subset(data: borrow TreeData, folds: borrow GroupedFolds, hold_k: Int): TreeData {
+    var tx: Vec[Float] = [];
+    var ty: Vec[Float] = [];
+    var tr_n = 0;
+    var r = 0;
+    while r < data.n_rows {
+        if folds.fold_of_row[r] != hold_k {
+            var f = 0;
+            while f < data.n_features { vec_push(tx, data.x[r * data.n_features + f]); f = f + 1; }
+            vec_push(ty, data.y[r]);
+            tr_n = tr_n + 1;
+        }
+        r = r + 1;
+    }
+    TreeData { x: tx, y: ty, n_rows: tr_n, n_features: data.n_features }
+}
+
+fn _oof_fill_fold(data: borrow TreeData, folds: borrow GroupedFolds, hold_k: Int, trained: borrow RfTrained, oof: var Vec[Float]): Bool {
+    var out: Vec[Float] = [];
+    var r = 0;
+    while r < data.n_rows {
+        if folds.fold_of_row[r] == hold_k {
+            if tf_score_row(trained.ensemble, data.x, r * data.n_features, out) != 0 { return false; }
+            oof[r] = out[0];
+        }
+        r = r + 1;
+    }
+    true
+}
+
+// core: id=std.rf_stack_dbscan.grouped_oof_rf_stack cost=On alloc=yes syscalls=0 hot=none tune=out-of-fold RF stacking predictions
+pub fn grouped_oof_rf_stack(data: borrow TreeData, folds: borrow GroupedFolds, cfg: RfCfg): Result[TreeError, Vec[Float]] {
+    if data.n_rows < 1 || data.n_features < 1 || vec_len(data.x) != data.n_rows * data.n_features || vec_len(data.y) != data.n_rows {
+        return Err(TreeError::InvalidShape);
+    }
+    if folds.n_rows != data.n_rows || folds.n_folds < 2 || vec_len(folds.fold_of_row) != data.n_rows {
+        return Err(TreeError::InvalidShape);
+    }
+    if !_rf_x_no_inf(data.x) { return Err(TreeError::NonFinite); }
+    var oof = vec_fill(data.n_rows, 0.0);
+    var k = 0;
+    while k < folds.n_folds {
+        let sub = _oof_fold_subset(data, folds, k);
+        if sub.n_rows < 1 { return Err(TreeError::InvalidShape); }
+        let kcfg = RfCfg { n_trees: cfg.n_trees, max_depth: cfg.max_depth, max_features: cfg.max_features, min_samples_leaf: cfg.min_samples_leaf, oob_threshold: cfg.oob_threshold, seed: tf_rng_next(tf_rng_seed(cfg.seed) + k) };
+        let res = rf_train_oob(sub, kcfg);
+        let step = match res {
+            Ok(trained) => if _oof_fill_fold(data, folds, k, trained, oof) { Ok(0) } else { Err(TreeError::NonFinite) },
+            Err(e) => Err(e),
+        };
+        if step is Err(e) { return Err(e); }
+        k = k + 1;
+    }
+    Ok(oof)
+}
+
+// ---------- DBSCAN + Medoid Extraction ----------
+
+struct _DbShape { n_rows: Int, nf: Int, eps: Float, min_pts: Int }
+
+fn _db_dist(x: borrow Vec[Float], nf: Int, a: Int, b: Int): Float {
+    var s = 0.0;
+    var f = 0;
+    while f < nf {
+        let d = x[a * nf + f] - x[b * nf + f];
+        s = s + d * d;
+        f = f + 1;
+    }
+    sqrt(s)
+}
+
+fn _db_region_query(x: borrow Vec[Float], sh: _DbShape, p: Int): Vec[Int] {
+    var nbrs: Vec[Int] = [];
+    var j = 0;
+    while j < sh.n_rows {
+        if _db_dist(x, sh.nf, p, j) <= sh.eps { vec_push(nbrs, j); }
+        j = j + 1;
+    }
+    nbrs
+}
+
+fn _db_expand(x: borrow Vec[Float], sh: _DbShape, seed_q: var Vec[Int], labels: var Vec[Int], cid: Int) {
+    var head = 0;
+    while head < vec_len(seed_q) {
+        let cur = seed_q[head];
+        head = head + 1;
+        let nbrs = _db_region_query(x, sh, cur);
+        if vec_len(nbrs) >= sh.min_pts {
+            var k = 0;
+            while k < vec_len(nbrs) {
+                let nb = nbrs[k];
+                if labels[nb] == -2 { labels[nb] = cid; vec_push(seed_q, nb); }
+                else if labels[nb] == -1 { labels[nb] = cid; }
+                k = k + 1;
+            }
+        }
+    }
+}
+
+fn _db_try_cluster(x: borrow Vec[Float], sh: _DbShape, i: Int, labels: var Vec[Int], cid: Int): Bool {
+    let nbrs = _db_region_query(x, sh, i);
+    if vec_len(nbrs) < sh.min_pts {
+        labels[i] = -1;
+        return false;
+    }
+    var q: Vec[Int] = [];
+    var k = 0;
+    while k < vec_len(nbrs) {
+        let nb = nbrs[k];
+        if labels[nb] == -2 { vec_push(q, nb); }
+        labels[nb] = cid;
+        k = k + 1;
+    }
+    _db_expand(x, sh, q, labels, cid);
+    true
+}
+
+fn _db_cluster_medoid(x: borrow Vec[Float], nf: Int, labels: borrow Vec[Int], n_rows: Int, cid: Int): Int {
+    var members: Vec[Int] = [];
+    var r = 0;
+    while r < n_rows { if labels[r] == cid { vec_push(members, r); } r = r + 1; }
+    var best_r = members[0];
+    var best_sum = 1.0e308;
+    var i = 0;
+    while i < vec_len(members) {
+        let a = members[i];
+        var sum_d = 0.0;
+        var j = 0;
+        while j < vec_len(members) { sum_d = sum_d + _db_dist(x, nf, a, members[j]); j = j + 1; }
+        if sum_d < best_sum || (sum_d == best_sum && a < best_r) { best_sum = sum_d; best_r = a; }
+        i = i + 1;
+    }
+    best_r
+}
+
+// core: id=std.rf_stack_dbscan.dbscan_cluster_medoids cost=On alloc=yes syscalls=0 hot=none tune=DBSCAN clustering with deterministic medoid extraction
+pub fn dbscan_cluster_medoids(x: borrow Vec[Float], n_rows: Int, n_features: Int, cfg: DbscanCfg): Result[TreeError, DbscanResult] {
+    if n_rows < 1 || n_features < 1 || vec_len(x) != n_rows * n_features { return Err(TreeError::InvalidShape); }
+    if !tf_is_finite(cfg.eps) { return Err(TreeError::NonFinite); }
+    if cfg.eps < 0.0 || cfg.min_pts < 1 { return Err(TreeError::InvalidParam); }
+    var i = 0;
+    while i < vec_len(x) { if !tf_is_finite(x[i]) { return Err(TreeError::NonFinite); } i = i + 1; }
+    let sh = _DbShape { n_rows: n_rows, nf: n_features, eps: cfg.eps, min_pts: cfg.min_pts };
+    var labels = vec_fill(n_rows, -2);
+    var n_clusters = 0;
+    i = 0;
+    while i < n_rows {
+        if labels[i] == -2 && _db_try_cluster(x, sh, i, labels, n_clusters) {
+            n_clusters = n_clusters + 1;
+        }
+        i = i + 1;
+    }
+    var medoids: Vec[Int] = [];
+    var c = 0;
+    while c < n_clusters { vec_push(medoids, _db_cluster_medoid(x, n_features, labels, n_rows, c)); c = c + 1; }
+    Ok(DbscanResult { labels: labels, medoids: medoids, n_clusters: n_clusters })
+}
+
+fn _bench_dbscan_once(n_pts: Int): Int {
+    var x: Vec[Float] = [];
+    var i = 0;
+    while i < n_pts { vec_push(x, float(i % 2) * 10.0); vec_push(x, 0.0); i = i + 1; }
+    match dbscan_cluster_medoids(x, n_pts, 2, DbscanCfg { eps: 0.5, min_pts: 2 }) { Ok(r) => r.n_clusters, Err(_) => -1 }
+}
+
+bench _bench_dbscan_once { (8) => 2; }
+
+test "rf oob filter, grouped 5-fold oof, and dbscan medoids" {
+    let x: Vec[Float] = [
+        0.05, 0.1, 0.1, 0.05, 0.15, 0.1, 0.05, 0.2, 0.2, 0.05,
+        0.1, 0.15, 0.12, 0.08, 0.08, 0.12, 0.18, 0.12, 0.06, 0.14,
+        0.9, 0.85, 0.85, 0.9, 0.95, 0.8, 0.8, 0.95, 0.88, 0.92,
+        0.92, 0.88, 0.86, 0.84, 0.94, 0.91, 0.82, 0.89, 0.91, 0.87
+    ];
+    let y: Vec[Float] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let d = TreeData { x: x, y: y, n_rows: 20, n_features: 2 };
+    let cfg = RfCfg { n_trees: 16, max_depth: 3, max_features: 2, min_samples_leaf: 1, oob_threshold: 0.70, seed: 42 };
+    match rf_train_oob(d, cfg) {
+        Ok(rf) => {
+            check rf.oob_passed && rf.oob_accuracy >= 0.70;
+            check rf_to_caiman_model(rf) is Ok(_);
+            let clean = rf_filter_clean_rows(d, rf);
+            check clean.n_rows >= 15;
+        }
+        Err(_) => { check false; },
+    }
+    let gids: Vec[Int] = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5];
+    match grouped_kfold_assign(gids, 5, 7) {
+        Ok(folds) => {
+            check folds.fold_of_row[0] == folds.fold_of_row[1];
+            check folds.fold_of_row[0] == folds.fold_of_row[10];
+            match grouped_oof_rf_stack(d, folds, cfg) {
+                Ok(oof) => { check vec_len(oof) == 20; },
+                Err(_) => { check false; },
+            }
+        }
+        Err(_) => { check false; },
+    }
+    let dx: Vec[Float] = [0.0, 0.0, 0.1, 0.0, 0.2, 0.0, 10.0, 0.0, 10.1, 0.0, 10.2, 0.0, 50.0, 50.0];
+    match dbscan_cluster_medoids(dx, 7, 2, DbscanCfg { eps: 0.25, min_pts: 2 }) {
+        Ok(res) => {
+            check res.n_clusters == 2;
+            check res.labels[0] == 0 && res.labels[3] == 1 && res.labels[6] == -1;
+            check res.medoids[0] == 1 && res.medoids[1] == 4;
+        }
+        Err(_) => { check false; },
+    }
+}

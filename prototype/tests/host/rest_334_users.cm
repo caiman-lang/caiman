@@ -1,0 +1,459 @@
+// Lane 334 (B-966, router half): a users service on real sockets, C backend only. The application owns the accept loop (one
+// acceptor riverflow, permit taken after the accept), one riverflow per connection (a loop of hn_read_request, a `match` on this
+// program's own sealed Route enum, hn_respond), ONE store riverflow that owns the users and is reached through a Channel[Req]
+// (each request carries its own reply channel, so no shared state and no Cell), and the drain (POST /shutdown makes main cancel
+// the acceptor, take every permit back and cancel the store). The test prototype/tests/rest_334.rs replaces __PORT__ and __CONNS__
+// and drives the server from raw TcpStreams on 127.0.0.1.
+// Routes: GET /health; POST /users (a JSON object name, age, optional email: 201 with Location); GET /users?limit=N; GET and
+// DELETE /users/:id; POST /users/batch (a JSON array of such objects: all or nothing); POST /shutdown.
+// The store keeps at most 4,096 users (a bounded test service); a create beyond that answers 507-free 500 "internal".
+import std.rest;
+import std.http;
+import std.httpnet;
+import std.jsondecode;
+import std.json;
+import std.data;
+import std.io;
+import std.text;
+
+enum Route { Health, UserList, UserCreate, UserBatch, UserGet(Int), UserDelete(Int), Shutdown, NotFound, NotAllowed(Int), Options(Int) }
+
+// Methods: 1 GET, 2 HEAD, 3 POST, 5 DELETE, 7 OPTIONS (std/http.cm codes). Each template that matches the path combines its
+// methods into `known` with bitwise OR; the first whose methods hold the request method answers; HEAD is routed as GET and
+// hn_respond drops its body.
+fn route(method: Int, path: borrow Bytes): Route {
+    var caps = rest_caps();
+    var known = 0;
+    let m = rest_route_method(method);
+    if rest_match(path, "/health", caps) {
+        known = rest_union(known, rest_bit(1));
+        if m == 1 {
+            return Route::Health;
+        }
+    }
+    if rest_match(path, "/shutdown", caps) {
+        known = rest_union(known, rest_bit(3));
+        if m == 3 {
+            return Route::Shutdown;
+        }
+    }
+    if rest_match(path, "/users", caps) {
+        known = rest_union(known, rest_bit(1) | rest_bit(3));
+        if m == 1 {
+            return Route::UserList;
+        }
+        if m == 3 {
+            return Route::UserCreate;
+        }
+    }
+    if rest_match(path, "/users/batch", caps) {
+        known = rest_union(known, rest_bit(3));
+        if m == 3 {
+            return Route::UserBatch;
+        }
+    }
+    if rest_match(path, "/users/:id", caps) {
+        match rest_cap_int(path, caps, 0) {
+            Some(id) => {
+                known = rest_union(known, rest_bit(1) | rest_bit(5));
+                if m == 1 {
+                    return Route::UserGet(id);
+                }
+                if m == 5 {
+                    return Route::UserDelete(id);
+                }
+            },
+            None => {},
+        }
+    }
+    if known == 0 {
+        Route::NotFound
+    } else if method == 7 {
+        Route::Options(rest_allow_full(known))
+    } else {
+        Route::NotAllowed(known)
+    }
+}
+
+// name: required Str of at most 16 bytes, age: required Int from 0 to 150, email: optional Str of at most 32 bytes.
+fn user_schema(): Bytes {
+    var sc = jd_schema(4);
+    discard jd_add_str(sc, -1, "name", 0, 16);
+    discard jd_add_int_range(sc, -1, "age", 0, 0, 150);
+    discard jd_add_str(sc, -1, "email", 1, 32);
+    sc
+}
+
+// ---------- the store riverflow ----------
+
+// op 1 create (doc is the JSON object without an id; the reply is the id as 8 bytes and then the stored document), 2 get, 3
+// delete (a reply of one byte, or empty when there is no such user), 4 list (key is the limit; the reply is the whole body).
+// A counted struct holds only counted fields (a Bytes is not), so the document travels on the connection's own one-slot channel
+// `docin` (sent just before the request, received by the store at once) and the request carries that channel and its reply channel.
+struct Req { op: Int, key: Int, docin: Channel[Bytes], reply: Channel[Bytes] }
+
+// A connection's two channels. They are made ONCE per permit in main and lent to the connections through a pool channel: a
+// channel made per connection leaks its handle in the C runtime (it frees none), which the flat-memory test of rest_334.rs shows
+// as a growth of about 270 bytes per connection.
+struct Slot { docin: Channel[Bytes], reply: Channel[Bytes] }
+
+fn store_list(blob: borrow Bytes, idx: borrow Bytes, n: Int, limit: Int): Bytes {
+    var docs = bytes_with_cap(256);
+    var k = 0;
+    var id = 1;
+    while id <= n && k < limit {
+        let len = bytes_get_be(idx, (id - 1) * 16 + 8, 8);
+        if len > 0 {
+            if k > 0 {
+                io_w_text(docs, ",");
+            }
+            io_w_bytes(docs, bd_sub(blob, bytes_get_be(idx, (id - 1) * 16, 8), len));
+            k = k + 1;
+        }
+        id = id + 1;
+    }
+    var out = bytes_with_cap(bytes_len(docs) + 48);
+    io_w_text(out, "{\"count\":");
+    io_w_int(out, k);
+    io_w_text(out, ",\"users\":[");
+    io_w_bytes(out, docs);
+    io_w_text(out, "]}");
+    out
+}
+
+fn store_create(blob: var Bytes, idx: var Bytes, n: Int, doc: borrow Bytes): Bytes {
+    var out = bytes_with_cap(8);
+    if n >= 4096 || bytes_len(doc) < 2 {
+        return out;
+    }
+    let id = n + 1;
+    let off = bytes_len(blob);
+    io_w_text(blob, "{\"id\":");
+    io_w_int(blob, id);
+    io_w_text(blob, ",");
+    io_w_bytes(blob, bd_sub(doc, 1, bytes_len(doc) - 1));
+    bytes_put_be(idx, (id - 1) * 16, 8, off);
+    bytes_put_be(idx, (id - 1) * 16 + 8, 8, bytes_len(blob) - off);
+    bytes_push_be(out, 8, id);
+    io_w_bytes(out, bd_sub(blob, off, bytes_len(blob) - off));
+    out
+}
+
+fn store(inbox: Channel[Req]) with Suspend {
+    var blob = bytes_with_cap(65536);
+    var idx = bytes_new(4096 * 16);
+    var n = 0;
+    while true {
+        let r = recv(inbox);
+        let doc = recv(r.docin);
+        var out = bytes_with_cap(8);
+        if r.op == 1 {
+            out = store_create(blob, idx, n, doc);
+            if bytes_len(out) > 0 {
+                n = n + 1;
+            }
+        } else if r.op == 2 {
+            if r.key >= 1 && r.key <= n {
+                let len = bytes_get_be(idx, (r.key - 1) * 16 + 8, 8);
+                if len > 0 {
+                    out = bd_sub(blob, bytes_get_be(idx, (r.key - 1) * 16, 8), len);
+                }
+            }
+        } else if r.op == 3 {
+            if r.key >= 1 && r.key <= n && bytes_get_be(idx, (r.key - 1) * 16 + 8, 8) > 0 {
+                bytes_put_be(idx, (r.key - 1) * 16 + 8, 8, 0);
+                bytes_push_be(out, 1, 1);
+            }
+        } else if r.op == 4 {
+            out = store_list(blob, idx, n, r.key);
+        }
+        discard send(r.reply, out);
+    }
+}
+
+fn ask(inbox: Channel[Req], docin: Channel[Bytes], reply: Channel[Bytes], op: Int, key: Int, doc: Bytes): Bytes with Suspend {
+    discard send(docin, doc);
+    discard send(inbox, Req { op: op, key: key, docin: docin.clone(), reply: reply.clone() });
+    recv(reply)
+}
+
+// ---------- handlers ----------
+
+fn fail(out: var Bytes, status: Int): Int {
+    rest_error_plain(out, status, rest_code_of_status(status));
+    status
+}
+
+// The JSON document of a decoded user, without an id.
+fn user_doc(o: borrow Bytes): Bytes {
+    var b = bytes_with_cap(160);
+    js_w_open_obj(b);
+    js_w_member_str(b, bytes_from_str("name"), bytes_from_str(jd_get_str(o, 0)));
+    js_w_member_int(b, bytes_from_str("age"), jd_get_int(o, 1));
+    if jd_has(o, 2) {
+        js_w_member_str(b, bytes_from_str("email"), bytes_from_str(jd_get_str(o, 2)));
+    }
+    js_w_close_obj(b);
+    b
+}
+
+fn id_of(reply: borrow Bytes): Int {
+    bytes_get_be(reply, 0, 8)
+}
+
+// POST /users. Answers the status; out holds the body, h may get a Location header.
+fn create(inbox: Channel[Req], docin: Channel[Bytes], reply: Channel[Bytes], st: borrow Bytes, body: borrow Bytes, h: var Bytes, out: var Bytes): Int with Suspend {
+    let ct = rest_body_status(st, true);
+    if ct != 0 {
+        return fail(out, ct);
+    }
+    let sc = user_schema();
+    let o = rest_decode(body, sc, 1);
+    if !jd_ok(o) {
+        let status = rest_status_of(o);
+        rest_error_json(out, status, rest_code_of(jd_err(o)), o, sc);
+        return status;
+    }
+    let made = ask(inbox, docin, reply, 1, 0, user_doc(o));
+    if bytes_len(made) < 9 {
+        return fail(out, 500);
+    }
+    var loc = bytes_with_cap(24);
+    io_w_text(loc, "/users/");
+    io_w_int(loc, id_of(made));
+    discard http_w_header(h, bytes_from_str("Location"), loc);
+    io_w_bytes(out, bd_sub(made, 8, bytes_len(made) - 8));
+    201
+}
+
+// POST /users/batch: a JSON array of user objects. Every row is checked first (rest_rows_scan); one bad row makes the whole
+// request 422 (or 400 for bad JSON) naming the row, and nothing is applied. Only then are the rows created, in order.
+fn batch(inbox: Channel[Req], docin: Channel[Bytes], reply: Channel[Bytes], st: borrow Bytes, body: borrow Bytes, out: var Bytes): Int with Suspend {
+    let ct = rest_body_status(st, true);
+    if ct != 0 {
+        return fail(out, ct);
+    }
+    let sc = user_schema();
+    var o = bytes_with_cap(64);
+    let n = rest_rows_scan(body, sc, 1, o);
+    if n < 0 {
+        let status = rest_status_of(o);
+        rest_error_row_json(out, status, rest_code_of(jd_err(o)), 0 - n - 1, o, sc);
+        return status;
+    }
+    var rd = jd_rows_open(body, false);
+    var first = 0;
+    var last = 0;
+    var made_n = 0;
+    while true {
+        let k = jd_rows_next(rd, sc, o, 1);
+        if k != 1 {
+            break;
+        }
+        let made = ask(inbox, docin, reply, 1, 0, user_doc(o));
+        if bytes_len(made) < 9 {
+            return fail(out, 500);
+        }
+        if made_n == 0 {
+            first = id_of(made);
+        }
+        last = id_of(made);
+        made_n = made_n + 1;
+    }
+    io_w_text(out, "{\"created\":");
+    io_w_int(out, made_n);
+    io_w_text(out, ",\"first\":");
+    io_w_int(out, first);
+    io_w_text(out, ",\"last\":");
+    io_w_int(out, last);
+    io_w_text(out, "}");
+    201
+}
+
+// The limit of GET /users: the query parameter `limit` (1 to 1,000), 1,000 when absent; a value that is not in that range is -1.
+fn list_limit(target: borrow Bytes): Int {
+    var raw = bytes_with_cap(24);
+    if !http_query_get(target, bytes_from_str("limit"), raw) {
+        return 1000;
+    }
+    match rest_query_int(target, bytes_from_str("limit")) {
+        Some(v) => if v >= 1 && v <= 1000 { v } else { -1 },
+        None => -1,
+    }
+}
+
+// Answers one request; false when the connection must not be used again. ctl gets a token on /shutdown.
+fn handle(c: borrow Conn, st: borrow Bytes, body: borrow Bytes, lim: var Bytes, drain: Channel[Int], ctl: Channel[Int], inbox: Channel[Req], docin: Channel[Bytes], reply: Channel[Bytes]): Bool with Net, Suspend, Clock {
+    var h = bytes_with_cap(128);
+    var out = bytes_with_cap(128);
+    var status = 200;
+    var tg = bytes_with_cap(64);
+    http_target_into(st, tg);
+    var path = bytes_with_cap(64);
+    rest_path_into(tg, path);
+    match route(http_method(st), path) {
+        Route::Health => {
+            rest_json_headers(h);
+            io_w_text(out, "{\"status\":\"ok\"}");
+        },
+        Route::UserList => {
+            rest_json_headers(h);
+            let limit = list_limit(tg);
+            if limit < 0 {
+                status = fail(out, 400);
+            } else {
+                out = ask(inbox, docin, reply, 4, limit, bytes_new(0));
+            }
+        },
+        Route::UserCreate => {
+            rest_json_headers(h);
+            status = create(inbox, docin, reply, st, body, h, out);
+        },
+        Route::UserBatch => {
+            rest_json_headers(h);
+            status = batch(inbox, docin, reply, st, body, out);
+        },
+        Route::UserGet(id) => {
+            rest_json_headers(h);
+            let d = ask(inbox, docin, reply, 2, id, bytes_new(0));
+            if bytes_len(d) == 0 {
+                status = fail(out, 404);
+            } else {
+                out = d;
+            }
+        },
+        Route::UserDelete(id) => {
+            let d = ask(inbox, docin, reply, 3, id, bytes_new(0));
+            if bytes_len(d) == 0 {
+                rest_json_headers(h);
+                status = fail(out, 404);
+            } else {
+                status = 204;
+            }
+        },
+        Route::Shutdown => {
+            rest_json_headers(h);
+            io_w_text(out, "{\"status\":\"bye\"}");
+            discard send(ctl, 1);
+        },
+        Route::NotFound => {
+            rest_json_headers(h);
+            status = fail(out, 404);
+        },
+        Route::NotAllowed(known) => {
+            rest_json_headers(h);
+            var al = bytes_with_cap(48);
+            rest_allow_into(al, rest_allow_full(known));
+            discard http_w_header(h, bytes_from_str("Allow"), al);
+            status = fail(out, 405);
+        },
+        Route::Options(mask) => {
+            var al = bytes_with_cap(48);
+            rest_allow_into(al, mask);
+            discard http_w_header(h, bytes_from_str("Allow"), al);
+            status = 204;
+        },
+    }
+    match try_recv(drain) {
+        Some(v) => {
+            discard send(drain, v);
+            hn_lim_close(lim);
+        },
+        None => {},
+    }
+    discard hn_respond(c, st, lim, status, h, out);
+    hn_keep_going(st, lim)
+}
+
+// A failure of the request itself (a parse error, a deadline) answered with the same JSON error body.
+fn refuse(c: borrow Conn, st: borrow Bytes, lim: var Bytes, status: Int) {
+    var h = bytes_with_cap(64);
+    rest_json_headers(h);
+    var out = bytes_with_cap(96);
+    rest_error_plain(out, status, rest_code_of_status(status));
+    discard hn_respond(c, st, lim, status, h, out);
+}
+
+fn conn_loop(c: borrow Conn, drain: Channel[Int], ctl: Channel[Int], inbox: Channel[Req], docin: Channel[Bytes], reply: Channel[Bytes]): Int with Net, Suspend, Clock {
+    var st = http_new(0, 65536, 16384, 64, 262144, 0);
+    var body = bytes_with_cap(256);
+    var lim = hn_lim_new(20000, 20000, 20000, 30000, 10000, 1000);
+    var go = true;
+    while go {
+        let r = hn_read_request(c, st, body, lim);
+        if r == 1 {
+            go = handle(c, st, body, lim, drain, ctl, inbox, docin, reply);
+        } else {
+            if r == -2 {
+                refuse(c, st, lim, http_err_status(st));
+            } else if r == -3 {
+                refuse(c, st, lim, 408);
+            }
+            go = false;
+        }
+    }
+    hn_lim_served(lim)
+}
+
+fn serve_conn(c: Conn, permits: Channel[Int], drain: Channel[Int], served: Channel[Int], ctl: Channel[Int], inbox: Channel[Req], pool: Channel[Slot]) with Net, Suspend, Clock {
+    let slot = recv(pool);
+    let n = conn_loop(c, drain, ctl, inbox, slot.docin.clone(), slot.reply.clone());
+    discard send(pool, slot);
+    discard c.close();
+    // one token that carries the totals (connections * 1,000,000 + requests): memory does not grow with the connections
+    let total = recv(served);
+    discard send(served, total + 1000000 + n);
+    discard send(permits, 1);
+}
+
+// The accept loop; the permit is taken after the accept (see tests/host/http_333_server.cm).
+fn acceptor(l: Listener, permits: Channel[Int], drain: Channel[Int], served: Channel[Int], ctl: Channel[Int], inbox: Channel[Req], pool: Channel[Slot]) with Net, Suspend, Spawn, Clock {
+    while true {
+        match tcp_accept(l) {
+            Ok(c) => {
+                discard recv(permits);
+                let h = spawn serve_conn(c, permits.clone(), drain.clone(), served.clone(), ctl.clone(), inbox.clone(), pool.clone());
+                discard h;
+            },
+            Err(_) => {
+                yield();
+            },
+        }
+    }
+    discard l.close();
+}
+
+pub fn main() with Net, Suspend, Spawn, Clock {
+    match tcp_listen_at("127.0.0.1", __PORT__) {
+        Ok(l) => {
+            let permits = hn_permits_new(__CONNS__);
+            let drain = channel(1, Block);
+            let ctl = channel(4, Block);
+            let served = channel(1, Block);
+            let inbox = channel(16, Block);
+            let pool = channel(__CONNS__, Block);
+            var k = 0;
+            while k < __CONNS__ {
+                discard send(pool, Slot { docin: channel(1, Block), reply: channel(1, Block) });
+                k = k + 1;
+            }
+            discard send(served, 0);
+            let s = spawn store(inbox.clone());
+            let a = spawn acceptor(l, permits.clone(), drain.clone(), served.clone(), ctl.clone(), inbox.clone(), pool.clone());
+            print("READY");
+            discard recv(ctl);
+            discard send(drain, 1);
+            cancel(a);
+            var i = 0;
+            while i < __CONNS__ {
+                discard recv(permits);
+                i = i + 1;
+            }
+            cancel(s);
+            yield();
+            let total = recv(served);
+            print("DRAINED connections", total / 1000000, "requests", total % 1000000);
+        },
+        Err(_) => print("listen failed"),
+    }
+}

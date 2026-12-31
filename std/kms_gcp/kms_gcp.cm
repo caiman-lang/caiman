@@ -1,0 +1,303 @@
+// std/kms_gcp/kms_gcp.cm: Layer-5 GCP Cloud KMS backend over TLS + std/auth_client OAuth2 M2M.
+import std.data;
+import std.io;
+import std.json;
+import std.crypto.crypto;
+import std.crypto.paseto_kdf;
+import std.auth.auth;
+import std.auth_client.auth_client;
+import std.kms.kms;
+
+unique type KmsGcpClient {
+    endpoint_https: Str,
+    crypto_key_resource: Str,
+    ca_cert_path: Str,
+    alg: KmsAlg,
+    oauth_ch: Channel[OAuthTokenClient],
+    request_timeout_ms: Int,
+}
+
+fn _gcp_url_ok(u: Str): Bool {
+    let b = bytes_from_str(u);
+    bytes_len(b) >= 9 && bytes_eq(b, 0, bytes_from_str("https://"), 0, 8)
+}
+
+pub fn kms_gcp_client_open_with_ca(
+    endpoint_https: Str,
+    crypto_key_resource: Str,
+    alg: KmsAlg,
+    oauth_cfg: borrow OAuthClientConfig,
+    ca_cert_path: Str
+): Result[KmsError, KmsGcpClient] with Foreign[Crypto], Suspend {
+    if !_gcp_url_ok(endpoint_https) || len(crypto_key_resource) == 0 || len(crypto_key_resource) > 512 {
+        return Err(KmsError::InvalidInput);
+    }
+    let oauth = match oauth_client_new(oauth_cfg) {
+        Ok(c) => c,
+        Err(_) => { return Err(KmsError::AuthFailed); },
+    };
+    let ch: Channel[OAuthTokenClient] = channel(1, Block);
+    discard send(ch, oauth);
+    Ok(KmsGcpClient {
+        endpoint_https: endpoint_https,
+        crypto_key_resource: crypto_key_resource,
+        ca_cert_path: ca_cert_path,
+        alg: alg,
+        oauth_ch: ch,
+        request_timeout_ms: 10000,
+    })
+}
+
+pub fn kms_gcp_client_open(
+    endpoint_https: Str,
+    crypto_key_resource: Str,
+    alg: KmsAlg,
+    oauth_cfg: borrow OAuthClientConfig
+): Result[KmsError, KmsGcpClient] with Foreign[Crypto], Suspend {
+    kms_gcp_client_open_with_ca(endpoint_https, crypto_key_resource, alg, oauth_cfg, "")
+}
+
+pub fn kms_gcp_client_close(client: borrow KmsGcpClient) with Foreign[Crypto] {
+    match try_recv(client.oauth_ch) {
+        Some(oa) => {
+            var x = oa;
+            oauth_client_wipe(x);
+        },
+        None => {},
+    }
+}
+
+fn _gcp_bearer_hdrs(client: borrow KmsGcpClient, secret: borrow ClientSecret): Result[KmsError, Bytes] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[Auth] {
+    var tok = match secret_new(4096) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    var oa = recv(client.oauth_ch);
+    let res = oauth_fetch_token_into(oa, secret, tok);
+    discard send(client.oauth_ch, oa);
+    let tl = match res {
+        Ok(n) => n,
+        Err(_) => { wipe(tok); return Err(KmsError::AuthFailed); },
+    };
+    if tl <= 0 || tl > 4096 {
+        wipe(tok);
+        return Err(KmsError::AuthFailed);
+    }
+    bytes_truncate(tok, tl);
+    var hdrs = match secret_new(96 + tl) {
+        Ok(b) => b,
+        Err(_) => { wipe(tok); return Err(KmsError::InternalError); },
+    };
+    discard secret_append(hdrs, bytes_from_str("Content-Type: application/json\r\nAuthorization: Bearer "));
+    discard secret_append(hdrs, tok);
+    discard secret_append(hdrs, bytes_from_str("\r\n"));
+    wipe(tok);
+    Ok(hdrs)
+}
+
+fn _gcp_contains_ci(hay: borrow Bytes, needle: Str): Bool {
+    let nb = bytes_from_str(needle);
+    let hn = bytes_len(hay);
+    let nn = bytes_len(nb);
+    if nn == 0 || nn > hn { return false; }
+    var i = 0;
+    while i + nn <= hn {
+        var j = 0;
+        var ok = true;
+        while j < nn && ok {
+            var a = widen(bytes_get(hay, i + j));
+            var b = widen(bytes_get(nb, j));
+            if a >= 65 && a <= 90 { a = a + 32; }
+            if b >= 65 && b <= 90 { b = b + 32; }
+            if a != b { ok = false; }
+            j = j + 1;
+        }
+        if ok { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn _gcp_map_err(status: Int, body: borrow Bytes): KmsError {
+    if status == 429 { return KmsError::RateLimited; }
+    if status == 401 || status == 403 { return KmsError::AuthFailed; }
+    if status >= 500 || (status >= 300 && status < 400) { return KmsError::BackendUnavailable; }
+    if _gcp_contains_ci(body, "destroyed") || _gcp_contains_ci(body, "disabled")
+        || _gcp_contains_ci(body, "failed_precondition") || _gcp_contains_ci(body, "shredded")
+        || _gcp_contains_ci(body, "not_found") {
+        return KmsError::KeyShredded;
+    }
+    if _gcp_contains_ci(body, "additionalauthenticateddata") || _gcp_contains_ci(body, "decryption failed")
+        || _gcp_contains_ci(body, "invalid_argument") || _gcp_contains_ci(body, "integrity") {
+        return KmsError::IntegrityFailed;
+    }
+    KmsError::InvalidInput
+}
+
+fn _gcp_alg_same(a: KmsAlg, b: KmsAlg): Bool {
+    match a {
+        KmsAlg::Aes256GcmHkdf => match b { KmsAlg::Aes256GcmHkdf => true, _ => false },
+        KmsAlg::XChaCha20Poly1305 => match b { KmsAlg::XChaCha20Poly1305 => true, _ => false },
+    }
+}
+
+fn _gcp_json_secret_str(body: borrow Bytes, key: Str): Option[Bytes] with Foreign[Crypto] {
+    let root = js_skip_ws(body, 0);
+    let vpos = js_obj_get(body, root, bytes_from_str(key));
+    if vpos < 0 { return None; }
+    var out = match secret_new(bytes_len(body) + 1) { Ok(b) => b, Err(_) => { return None; } };
+    if !js_str_into(body, vpos, out) { wipe(out); return None; }
+    Some(out)
+}
+
+fn _gcp_encrypt_b64(
+    client: borrow KmsGcpClient,
+    secret: borrow ClientSecret,
+    pt_b64: borrow Bytes,
+    subject_key_id: borrow Bytes
+): Result[KmsError, WrappedDek] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth], Foreign[Kms] {
+    discard crypto_ext_ready();
+    let kh = match sha256(bytes_from_str(client.crypto_key_resource)) {
+        Ok(h) => h,
+        Err(_) => { return Err(KmsError::InternalError); },
+    };
+    let aad_b64 = kms_b64_encode(subject_key_id);
+    var hdrs = _gcp_bearer_hdrs(client, secret)?;
+    var body = match secret_new(128 + bytes_len(pt_b64) + bytes_len(aad_b64)) {
+        Ok(b) => b,
+        Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    discard secret_append(body, bytes_from_str("{\"plaintext\":\""));
+    discard secret_append(body, pt_b64);
+    discard secret_append(body, bytes_from_str("\",\"additionalAuthenticatedData\":\""));
+    discard secret_append(body, aad_b64);
+    discard secret_append(body, bytes_from_str("\"}"));
+    var resp = match secret_new(65536) {
+        Ok(b) => b,
+        Err(_) => { wipe(hdrs); wipe(body); return Err(KmsError::InternalError); },
+    };
+    let url = client.endpoint_https + "/v1/" + client.crypto_key_resource + ":encrypt";
+    let st_res = kms_https_post_json(url, client.ca_cert_path, hdrs, body, client.request_timeout_ms, resp);
+    wipe(hdrs);
+    wipe(body);
+    let status = match st_res { Ok(s) => s, Err(e) => { wipe(resp); return Err(e); } };
+    if status != 200 {
+        let e = _gcp_map_err(status, resp);
+        wipe(resp);
+        return Err(e);
+    }
+    let ct_b64_opt = _gcp_json_secret_str(resp, "ciphertext");
+    wipe(resp);
+    var ct_b64 = match ct_b64_opt { Some(b) => b, None => { return Err(KmsError::BackendUnavailable); } };
+    let ct_opt = kms_b64_decode(ct_b64);
+    wipe(ct_b64);
+    let ct = match ct_opt { Some(b) => b, None => { return Err(KmsError::BackendUnavailable); } };
+    kms_wrapped_dek_new(subject_key_id, kh, client.alg, ct)
+}
+
+pub fn kms_gcp_generate_dek(
+    client: borrow KmsGcpClient,
+    secret: borrow ClientSecret,
+    subject_key_id: borrow Bytes
+): Result[KmsError, WrappedDek] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth], Foreign[Kms] {
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    var raw = match random_bytes(32) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    let b64_opt = kms_b64_encode_secret(raw);
+    wipe(raw);
+    var b64 = match b64_opt { Some(b) => b, None => { return Err(KmsError::InternalError); } };
+    let r = _gcp_encrypt_b64(client, secret, b64, subject_key_id);
+    wipe(b64);
+    r
+}
+
+pub fn kms_gcp_wrap_dek(
+    client: borrow KmsGcpClient,
+    secret: borrow ClientSecret,
+    dek: borrow Dek,
+    subject_key_id: borrow Bytes
+): Result[KmsError, WrappedDek] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth], Foreign[Kms] {
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    var b64 = match secret_new(44) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    match kms_dek_export_b64_into(dek, b64) {
+        Ok(_) => {},
+        Err(e) => { wipe(b64); return Err(e); },
+    }
+    let r = _gcp_encrypt_b64(client, secret, b64, subject_key_id);
+    wipe(b64);
+    r
+}
+
+pub fn kms_gcp_unwrap_dek(
+    client: borrow KmsGcpClient,
+    secret: borrow ClientSecret,
+    wrapped: borrow WrappedDek,
+    expected_subject_key_id: borrow Bytes
+): Result[KmsError, Dek] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth], Foreign[Kms] {
+    discard crypto_ext_ready();
+    if bytes_len(expected_subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    let w_subj = kms_wrapped_dek_subject_id(wrapped);
+    if !ct_equal(w_subj, expected_subject_key_id) {
+        return Err(KmsError::IntegrityFailed);
+    }
+    let kh = match sha256(bytes_from_str(client.crypto_key_resource)) {
+        Ok(h) => h,
+        Err(_) => { return Err(KmsError::InternalError); },
+    };
+    if !ct_equal(kms_wrapped_dek_kek_hash(wrapped), kh) || !_gcp_alg_same(kms_wrapped_dek_alg(wrapped), client.alg) {
+        return Err(KmsError::IntegrityFailed);
+    }
+    let ct_b64 = kms_b64_encode(kms_wrapped_dek_ciphertext(wrapped));
+    let aad_b64 = kms_b64_encode(expected_subject_key_id);
+    var hdrs = _gcp_bearer_hdrs(client, secret)?;
+    var body = bytes_with_cap(128 + bytes_len(ct_b64) + bytes_len(aad_b64));
+    io_w_text(body, "{\"ciphertext\":\"");
+    io_w_bytes(body, ct_b64);
+    io_w_text(body, "\",\"additionalAuthenticatedData\":\"");
+    io_w_bytes(body, aad_b64);
+    io_w_text(body, "\"}");
+    var resp = match secret_new(65536) {
+        Ok(b) => b,
+        Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    let url = client.endpoint_https + "/v1/" + client.crypto_key_resource + ":decrypt";
+    let st_res = kms_https_post_json(url, client.ca_cert_path, hdrs, body, client.request_timeout_ms, resp);
+    wipe(hdrs);
+    let status = match st_res { Ok(s) => s, Err(e) => { wipe(resp); return Err(e); } };
+    if status != 200 {
+        let e = _gcp_map_err(status, resp);
+        wipe(resp);
+        return Err(e);
+    }
+    let pt_b64_opt = _gcp_json_secret_str(resp, "plaintext");
+    wipe(resp);
+    var pt_b64 = match pt_b64_opt { Some(b) => b, None => { return Err(KmsError::IntegrityFailed); } };
+    let dec_opt = kms_b64_decode_secret(pt_b64);
+    wipe(pt_b64);
+    var raw_dek = match dec_opt { Some(b) => b, None => { return Err(KmsError::IntegrityFailed); } };
+    kms_dek_from_bytes(raw_dek, expected_subject_key_id, kh, client.alg)
+}
+
+pub fn kms_gcp_shred_subject(
+    client: borrow KmsGcpClient,
+    secret: borrow ClientSecret,
+    subject_key_id: borrow Bytes
+): Result[KmsError, Unit] with Net, Clock, Suspend, Foreign[Tls], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth], Foreign[Kms] {
+    discard crypto_ext_ready();
+    if bytes_len(subject_key_id) != 32 { return Err(KmsError::InvalidInput); }
+    discard kms_evict_subject(subject_key_id);
+    var hdrs = _gcp_bearer_hdrs(client, secret)?;
+    let aad_b64 = kms_b64_encode(subject_key_id);
+    var body = bytes_with_cap(64 + bytes_len(aad_b64));
+    io_w_text(body, "{\"subject_key_id\":\"");
+    io_w_bytes(body, aad_b64);
+    io_w_text(body, "\"}");
+    var resp = match secret_new(65536) {
+        Ok(b) => b,
+        Err(_) => { wipe(hdrs); return Err(KmsError::InternalError); },
+    };
+    let url = client.endpoint_https + "/v1/" + client.crypto_key_resource + ":destroy";
+    let st_res = kms_https_post_json(url, client.ca_cert_path, hdrs, body, client.request_timeout_ms, resp);
+    wipe(hdrs);
+    let status = match st_res { Ok(s) => s, Err(e) => { wipe(resp); return Err(e); } };
+    let ok = status == 200 || status == 204;
+    let err = _gcp_map_err(status, resp);
+    wipe(resp);
+    if ok { Ok({}) } else { Err(err) }
+}

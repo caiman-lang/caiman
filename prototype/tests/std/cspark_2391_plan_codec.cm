@@ -1,0 +1,185 @@
+// expect: ok
+import std.data;
+import std.cspark.plan_proto;
+
+fn t(c: Bool, id: Int) { if !c { print("FAIL", id); } }
+
+fn add_col_expr(p: var CsparkPlan, col: Int): Int {
+    let idx = vec_len(p.expr_ops);
+    vec_push(p.expr_ops, ExprOp::Col(col));
+    idx
+}
+
+fn add_field(p: var CsparkPlan, nm: Str, ct: ColType, nul: Bool, sc: Int) {
+    let ni = csp_plan_str(p, nm);
+    vec_push(p.fields, FieldSpec { name_idx: ni, col_type: ct, nullable: nul, scale: sc });
+}
+
+fn add_full_plan(): CsparkPlan {
+    var p = csp_plan_new(bytes_from_str("plan_v0_digest_0123456789abcdef"), PlanBudget {
+        memory_bytes: 268435456, batch_rows: 4096, fanout_bits: 6, chunk_bytes: 67108864,
+    }, 30000);
+    // 0: Scan CSV with all 7 ColTypes
+    let f0 = vec_len(p.fields);
+    add_field(p, "id", ColType::INT64, false, 0);
+    add_field(p, "ok", ColType::BOOL, true, 0);
+    add_field(p, "tag", ColType::UTF8, true, 0);
+    add_field(p, "d", ColType::DATE32, false, 0);
+    add_field(p, "ts", ColType::TIMESTAMP_MS, false, 0);
+    add_field(p, "amt", ColType::DECIMAL64, false, 2);
+    add_field(p, "temp", ColType::FLOAT64, false, 0);
+    let sp0 = csp_plan_str(p, "data/in.csv");
+    vec_push(p.nodes, Node::Scan(ScanNode {
+        source: SourceKind::LocalPath(sp0), schema_ver: 1, field_off: f0, field_len: 7,
+        format: DataFormat::CSV, csv: CsvOptions { delimiter: 59, header: true, max_field: 256 },
+    }));
+    // 1: Filter gt(temp, 12.5)
+    let c_temp = add_col_expr(p, 6);
+    let l_temp = vec_len(p.expr_ops);
+    vec_push(p.expr_ops, ExprOp::Lit(ExprLit::F64(12.5)));
+    let aoff = vec_len(p.expr_args);
+    vec_push(p.expr_args, c_temp);
+    vec_push(p.expr_args, l_temp);
+    let pred_r = vec_len(p.expr_ops);
+    vec_push(p.expr_ops, ExprOp::Call(5, aoff, 2));
+    vec_push(p.nodes, Node::Filter(FilterNode { input: 0, pred_root: pred_r }));
+    // 2: Project (id, temp, udf_1005(id))
+    let p_id = add_col_expr(p, 0);
+    let p_tm = add_col_expr(p, 6);
+    let p_u_arg = add_col_expr(p, 0);
+    let ua = vec_len(p.expr_args);
+    vec_push(p.expr_args, p_u_arg);
+    let p_udf = vec_len(p.expr_ops);
+    vec_push(p.expr_ops, ExprOp::Call(1005, ua, 1));
+    let er0 = vec_len(p.expr_roots);
+    vec_push(p.expr_roots, p_id);
+    vec_push(p.expr_roots, p_tm);
+    vec_push(p.expr_roots, p_udf);
+    let np0 = csp_plan_str(p, "id");
+    discard csp_plan_str(p, "temp");
+    discard csp_plan_str(p, "u");
+    vec_push(p.nodes, Node::Project(ProjectNode { input: 1, expr_off: er0, expr_len: 3, name_off: np0, name_len: 3 }));
+    // 3: ExchangeShuffle
+    let ek = vec_len(p.int_pool);
+    vec_push(p.int_pool, 0);
+    vec_push(p.nodes, Node::Exchange(ExchangeNode { input: 2, key_off: ek, key_len: 1, partition_bits: 4 }));
+    // 4: Scan build side (HttpRange, NDJSON)
+    let bf0 = vec_len(p.fields);
+    add_field(p, "bid", ColType::INT64, false, 0);
+    let hi = csp_plan_str(p, "127.0.0.1");
+    let ti = csp_plan_str(p, "/build.ndjson");
+    vec_push(p.nodes, Node::Scan(ScanNode {
+        source: SourceKind::HttpRange(HttpRangeRef { host_idx: hi, port: 8080, target_idx: ti, tls: false, object_bytes: 4096 }),
+        schema_ver: 2, field_off: bf0, field_len: 1, format: DataFormat::NDJSON,
+        csv: CsvOptions { delimiter: 44, header: false, max_field: 128 },
+    }));
+    // 5: HashJoin
+    let bko = vec_len(p.int_pool); vec_push(p.int_pool, 0);
+    let pko = vec_len(p.int_pool); vec_push(p.int_pool, 0);
+    vec_push(p.nodes, Node::Join(JoinNode { build: 4, probe: 3, bk_off: bko, bk_len: 1, pk_off: pko, pk_len: 1, join_type: JoinType::INNER }));
+    // 6: HashAggregate
+    let gko = vec_len(p.int_pool); vec_push(p.int_pool, 0);
+    let ago = vec_len(p.agg_pool);
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::COUNT, column: 0 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::MEAN, column: 1 });
+    vec_push(p.nodes, Node::Aggregate(AggNode { input: 5, key_off: gko, key_len: 1, agg_off: ago, agg_len: 2, phase: AggPhase::SINGLE }));
+    // 7: Sink
+    let out_p = csp_plan_str(p, "out.csv");
+    vec_push(p.nodes, Node::Sink(SinkNode { input: 6, target: SinkTarget::LocalPath(out_p), format: DataFormat::CSPARK_BATCH }));
+    p.root = 7;
+    p
+}
+
+fn check_roundtrip() {
+    let p = add_full_plan();
+    var wire = bytes_with_cap(512);
+    csp_plan_encode(p, wire);
+    match csp_plan_decode(wire) {
+        Ok(dp) => {
+            t(dp.version == 0, 1);
+            t(dp.plan_digest == p.plan_digest, 2);
+            t(vec_len(dp.nodes) == 8, 3);
+            t(dp.budget.memory_bytes == 268435456 && dp.budget.batch_rows == 4096 && dp.budget.fanout_bits == 6, 4);
+            t(dp.deadline_ms == 30000, 5);
+            let sc1 = csp_plan_node_schema(dp, 1);
+            t(csp_schema_len(sc1) == 7 && sc1.scales[5] == 2, 6);
+            match sc1.types[6] { ColType::FLOAT64 => t(true, 7), _ => t(false, 8) }
+            match dp.nodes[2] {
+                Node::Filter(fn1) => match dp.expr_ops[fn1.pred_root - 1] {
+                    ExprOp::Lit(ExprLit::F64(fv)) => t(float_bits(fv) == float_bits(12.5), 9),
+                    _ => t(false, 10),
+                },
+                _ => t(false, 11),
+            }
+            var wire2 = bytes_with_cap(512);
+            csp_plan_encode(dp, wire2);
+            t(wire == wire2, 12);
+        },
+        Err(_) => t(false, 13),
+    }
+}
+
+fn check_rejections() {
+    match csp_plan_decode(bytes_new(0)) { Err(PlanError::Malformed(_)) => t(true, 20), _ => t(false, 21) }
+    var bad_trunc = bytes_new(3);
+    bytes_put_be(bad_trunc, 0, 1, 26); bytes_put_be(bad_trunc, 1, 1, 50); bytes_put_be(bad_trunc, 2, 1, 1);
+    match csp_plan_decode(bad_trunc) { Err(PlanError::Malformed(_)) => t(true, 22), _ => t(false, 23) }
+
+    var p_unsup = add_full_plan();
+    p_unsup.version = 9;
+    var w_unsup = bytes_with_cap(512); csp_plan_encode(p_unsup, w_unsup);
+    match csp_plan_decode(w_unsup) { Err(PlanError::Unsupported(_, _)) => t(true, 24), _ => t(false, 25) }
+
+    var p_unk = add_full_plan();
+    let bad_c = add_col_expr(p_unk, 0);
+    let ba = vec_len(p_unk.expr_args); vec_push(p_unk.expr_args, bad_c);
+    let bad_r = vec_len(p_unk.expr_ops); vec_push(p_unk.expr_ops, ExprOp::Call(99, ba, 1));
+    p_unk.nodes[1] = Node::Filter(FilterNode { input: 0, pred_root: bad_r });
+    var w_unk = bytes_with_cap(512); csp_plan_encode(p_unk, w_unk);
+    match csp_plan_decode(w_unk) { Err(PlanError::UnknownFunction(99)) => t(true, 26), _ => t(false, 27) }
+
+    var p_tm = add_full_plan();
+    let int_col = add_col_expr(p_tm, 0);
+    p_tm.nodes[1] = Node::Filter(FilterNode { input: 0, pred_root: int_col });
+    var w_tm = bytes_with_cap(512); csp_plan_encode(p_tm, w_tm);
+    match csp_plan_decode(w_tm) { Err(PlanError::TypeMismatch(_)) => t(true, 28), _ => t(false, 29) }
+
+    var p_cyc = add_full_plan();
+    p_cyc.nodes[1] = Node::Filter(FilterNode { input: 1, pred_root: 0 });
+    match csp_plan_validate(p_cyc) { Err(PlanError::Cycle) => t(true, 30), _ => t(false, 31) }
+
+    var p_bdg = add_full_plan();
+    p_bdg.budget.memory_bytes = 0;
+    var w_bdg = bytes_with_cap(512); csp_plan_encode(p_bdg, w_bdg);
+    match csp_plan_decode(w_bdg) { Err(PlanError::Budget) => t(true, 32), _ => t(false, 33) }
+}
+
+fn check_cspk_frames() {
+    let body = bytes_from_str("hello-cspk-frame");
+    var fw = bytes_with_cap(64);
+    csp_frame_encode(1, 0, body, fw);
+    csp_frame_encode(16, 0, body, fw);
+    match csp_frame_decode(fw, 0) {
+        Ok(f1) => {
+            t(f1.kind == 1 && f1.version == 0 && f1.body == body, 40);
+            match csp_frame_decode(fw, f1.next_off) {
+                Ok(f2) => t(f2.kind == 16 && f2.body == body && f2.next_off == bytes_len(fw), 41),
+                Err(_) => t(false, 42),
+            }
+        },
+        Err(_) => t(false, 43),
+    }
+    var bad_crc = bytes_new(bytes_len(fw));
+    bytes_copy(bad_crc, 0, fw, 0, bytes_len(fw));
+    bytes_put_be(bad_crc, 10, 1, widen(bytes_get(bad_crc, 10)) ^ 255);
+    match csp_frame_decode(bad_crc, 0) { Err(PlanError::Malformed(_)) => t(true, 44), _ => t(false, 45) }
+    var big = bytes_new(16); bytes_put_be(big, 0, 4, 16777217);
+    match csp_frame_decode(big, 0) { Err(PlanError::Budget) => t(true, 46), Err(PlanError::Malformed(_)) => t(true, 46), _ => t(false, 47) }
+}
+
+pub fn main() {
+    check_roundtrip();
+    check_rejections();
+    check_cspk_frames();
+    print("done");
+}

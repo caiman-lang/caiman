@@ -1,0 +1,394 @@
+// std/workflow/timer_wheel.cm: 4-level coarse hierarchical timer wheel (64x1s, 64x1m, 64x1h, 32x1d > 30d).
+// Zero socket-deadline calls, zero per-tick allocations, bitmask O(1) empty-slot skipping, journal-before-arm & fire.
+import std.data;
+import core;
+import journal;
+
+static TW_SLOTS: Int = 224;
+static TW_STRIDE: Int = 7;
+static TW_MAX_MONO_MS: Int = 4503599627370496;
+static TW_STATE_MAGIC: Int = 1414999089;
+
+struct TwArmReq { timer_id: Int, seq_no: Int, delay_ms: Int, now_mono_ms: Int, wall_now_ms: Int, schema_ver: Int }
+
+// Node layout in timer_pool (7 Ints = 56B stride):
+//   +0 timer_id, +1 seq_no, +2 fire_mono_ms, +3 fire_wall_ms, +4 delay_ms, +5 next_idx, +6 (schema_ver<<8)|flags
+unique type TimerWheel {
+    max_timers: Int, active_count: Int, free_head: Int,
+    now_mono_ms: Int, min_fire_ms: Int, idle_wakeups: Int,
+    wheel_heads: Vec[Int], level_masks: Vec[Int], timer_pool: Vec[Int],
+}
+
+fn _tw_lvl_base(lvl: Int): Int { if lvl == 0 { 0 } else if lvl == 1 { 64 } else if lvl == 2 { 128 } else { 192 } }
+fn _tw_lvl_slots(lvl: Int): Int { if lvl == 3 { 32 } else { 64 } }
+
+fn _tw_bucket_for(now_mono: Int, fire_mono: Int): Int {
+    let delta = fire_mono - now_mono;
+    if delta <= 0 { return 0; }
+    if delta < 64000 { return (fire_mono / 1000) & 63; }
+    if delta < 3840000 { return 64 + ((fire_mono / 60000) & 63); }
+    if delta < 230400000 { return 128 + ((fire_mono / 3600000) & 63); }
+    192 + ((fire_mono / 86400000) & 31)
+}
+
+fn _tw_link_node(tw: var TimerWheel, idx: Int, fire_mono: Int) {
+    let bkt = _tw_bucket_for(tw.now_mono_ms, fire_mono);
+    tw.timer_pool[idx * TW_STRIDE + 5] = tw.wheel_heads[bkt];
+    tw.wheel_heads[bkt] = idx;
+    let lvl = bkt / 64;
+    let slot = bkt - lvl * 64;
+    tw.level_masks[lvl] = tw.level_masks[lvl] | (1 << slot);
+}
+
+fn _tw_free_node(tw: var TimerWheel, idx: Int) {
+    let base = idx * TW_STRIDE;
+    tw.timer_pool[base + 5] = tw.free_head;
+    tw.timer_pool[base + 6] = 0;
+    tw.free_head = idx;
+}
+
+/// core: id=std.workflow.tw_new cost=On alloc=yes syscalls=0 hot=none tune=pre-allocates 224 heads + 4 masks + 56B*max pool
+pub fn tw_new(max_timers: Int, start_mono_ms: Int): Result[WfErr, TimerWheel] {
+    if max_timers <= 0 || max_timers > 1000000 || start_mono_ms < 0 || start_mono_ms > TW_MAX_MONO_MS {
+        return Err(WfErr::InvalidTimerDuration);
+    }
+    var heads: Vec[Int] = [];
+    var i = 0;
+    while i < TW_SLOTS { vec_push(heads, -1); i = i + 1; }
+    let masks: Vec[Int] = [0, 0, 0, 0];
+    var pool: Vec[Int] = [];
+    var j = 0;
+    while j < max_timers {
+        let nxt = if j + 1 < max_timers { j + 1 } else { -1 };
+        vec_push(pool, 0); vec_push(pool, 0); vec_push(pool, 0); vec_push(pool, 0);
+        vec_push(pool, 0); vec_push(pool, nxt); vec_push(pool, 0);
+        j = j + 1;
+    }
+    Ok(TimerWheel {
+        max_timers: max_timers, active_count: 0, free_head: 0,
+        now_mono_ms: start_mono_ms, min_fire_ms: -1, idle_wakeups: 0,
+        wheel_heads: heads, level_masks: masks, timer_pool: pool,
+    })
+}
+
+/// core: id=std.workflow.tw_active_count cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn tw_active_count(tw: borrow TimerWheel): Int { tw.active_count }
+
+/// core: id=std.workflow.tw_next_deadline_ms cost=O1 alloc=no syscalls=0 hot=none tune=single earliest deadline wakeup
+pub fn tw_next_deadline_ms(tw: borrow TimerWheel): Int { tw.min_fire_ms }
+
+/// core: id=std.workflow.tw_idle_wakeups cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn tw_idle_wakeups(tw: borrow TimerWheel): Int { tw.idle_wakeups }
+
+fn _tw_arm_valid(tw: borrow TimerWheel, wf_id: borrow Bytes, req: borrow TwArmReq): Result[WfErr, Unit] {
+    if bytes_len(wf_id) != 16 || req.seq_no <= 0 || req.schema_ver < 1 || req.schema_ver > 65535 {
+        return Err(WfErr::MalformedEvent);
+    }
+    if req.delay_ms < 0 || req.now_mono_ms < 0 || req.wall_now_ms < 0 { return Err(WfErr::InvalidTimerDuration); }
+    if req.now_mono_ms > TW_MAX_MONO_MS - req.delay_ms { return Err(WfErr::InvalidTimerDuration); }
+    if req.wall_now_ms > 9223372036854775807 - req.delay_ms { return Err(WfErr::InvalidTimerDuration); }
+    if tw.free_head < 0 { return Err(WfErr::Overloaded); }
+    Ok({})
+}
+
+/// core: id=std.workflow.tw_journal_and_arm cost=O1 alloc=bounded syscalls=0 hot=none tune=journals WFJ1 TimerArmed before arming wheel
+pub fn tw_journal_and_arm(tw: var TimerWheel, jbuf: var Bytes, wf_id: borrow Bytes, req: borrow TwArmReq): Result[WfErr, Int] {
+    _tw_arm_valid(tw, wf_id, req)?;
+    let fire_mono = req.now_mono_ms + req.delay_ms;
+    let fire_wall = req.wall_now_ms + req.delay_ms;
+    var pay = bytes_with_cap(32);
+    bytes_push_be(pay, 8, req.timer_id); bytes_push_be(pay, 8, fire_mono);
+    bytes_push_be(pay, 8, fire_wall); bytes_push_be(pay, 8, req.delay_ms);
+    let rec = Wfj1Record {
+        record_kind: WFJ_TIMER_ARMED, schema_ver: req.schema_ver, flags: 0,
+        workflow_id: bd_sub(wf_id, 0, 16), seq_no: req.seq_no, logical_ts_ms: req.now_mono_ms, payload: pay,
+    };
+    wfj1_encode_into(jbuf, rec)?;
+    if req.now_mono_ms > tw.now_mono_ms { tw.now_mono_ms = req.now_mono_ms; }
+    let idx = tw.free_head;
+    let b = idx * TW_STRIDE;
+    tw.free_head = tw.timer_pool[b + 5];
+    tw.timer_pool[b] = req.timer_id; tw.timer_pool[b + 1] = req.seq_no;
+    tw.timer_pool[b + 2] = fire_mono; tw.timer_pool[b + 3] = fire_wall;
+    tw.timer_pool[b + 4] = req.delay_ms; tw.timer_pool[b + 6] = (req.schema_ver << 8) | 1;
+    _tw_link_node(tw, idx, fire_mono);
+    tw.active_count = tw.active_count + 1;
+    if tw.min_fire_ms < 0 || fire_mono < tw.min_fire_ms { tw.min_fire_ms = fire_mono; }
+    Ok(fire_mono)
+}
+
+fn _tw_min_in_bkt(tw: borrow TimerWheel, bkt: Int, best_in: Int): Int {
+    var best = best_in;
+    var idx = tw.wheel_heads[bkt];
+    while idx >= 0 {
+        let b = idx * TW_STRIDE;
+        if (tw.timer_pool[b + 6] & 255) == 1 {
+            let fm = tw.timer_pool[b + 2];
+            if best < 0 || fm < best { best = fm; }
+        }
+        idx = tw.timer_pool[b + 5];
+    }
+    best
+}
+
+fn _tw_min_in_level(tw: borrow TimerWheel, lvl: Int, mask: Int, best_in: Int): Int {
+    var best = best_in;
+    let base = _tw_lvl_base(lvl);
+    let nslots = _tw_lvl_slots(lvl);
+    var s = 0;
+    while s < nslots { if (mask & (1 << s)) != 0 { best = _tw_min_in_bkt(tw, base + s, best); } s = s + 1; }
+    best
+}
+
+fn _tw_recompute_min(tw: var TimerWheel) {
+    if tw.active_count <= 0 { tw.min_fire_ms = -1; return {}; }
+    var best = -1;
+    var lvl = 0;
+    while lvl < 4 {
+        let mask = tw.level_masks[lvl];
+        if mask != 0 { best = _tw_min_in_level(tw, lvl, mask, best); }
+        lvl = lvl + 1;
+    }
+    tw.min_fire_ms = best;
+}
+
+fn _tw_unlink_in_bkt(tw: var TimerWheel, bkt: Int, lvl: Int, slot: Int, timer_id: Int): Int {
+    var prev = -1;
+    var idx = tw.wheel_heads[bkt];
+    while idx >= 0 {
+        let b = idx * TW_STRIDE;
+        let nxt = tw.timer_pool[b + 5];
+        if (tw.timer_pool[b + 6] & 255) == 1 && tw.timer_pool[b] == timer_id {
+            if prev < 0 { tw.wheel_heads[bkt] = nxt; } else { tw.timer_pool[prev * TW_STRIDE + 5] = nxt; }
+            if tw.wheel_heads[bkt] < 0 { tw.level_masks[lvl] = tw.level_masks[lvl] & (~(1 << slot)); }
+            return idx;
+        }
+        prev = idx;
+        idx = nxt;
+    }
+    -1
+}
+
+fn _tw_unlink_in_level(tw: var TimerWheel, lvl: Int, mask: Int, timer_id: Int): Int {
+    let base = _tw_lvl_base(lvl); let nslots = _tw_lvl_slots(lvl); var s = 0;
+    while s < nslots {
+        if (mask & (1 << s)) != 0 { let hit = _tw_unlink_in_bkt(tw, base + s, lvl, s, timer_id); if hit >= 0 { return hit; } }
+        s = s + 1;
+    }
+    -1
+}
+fn _tw_unlink_active(tw: var TimerWheel, timer_id: Int): Int {
+    var lvl = 0;
+    while lvl < 4 {
+        let mask = tw.level_masks[lvl];
+        if mask != 0 { let hit = _tw_unlink_in_level(tw, lvl, mask, timer_id); if hit >= 0 { return hit; } }
+        lvl = lvl + 1;
+    }
+    -1
+}
+/// core: id=std.workflow.tw_cancel cost=O1 alloc=no syscalls=0 hot=none tune=immediate bucket unlink and pool slot reclamation
+pub fn tw_cancel(tw: var TimerWheel, timer_id: Int): Bool {
+    let idx = _tw_unlink_active(tw, timer_id);
+    if idx < 0 { return false; }
+    let fm = tw.timer_pool[idx * TW_STRIDE + 2]; _tw_free_node(tw, idx);
+    tw.active_count = tw.active_count - 1;
+    if tw.active_count == 0 { tw.min_fire_ms = -1; } else if fm == tw.min_fire_ms { _tw_recompute_min(tw); }
+    true
+}
+fn _tw_due_less(pool: borrow Vec[Int], a: Int, b: Int): Bool {
+    let fa = pool[a * TW_STRIDE + 2]; let fb = pool[b * TW_STRIDE + 2];
+    if fa != fb { return fa < fb; }
+    pool[a * TW_STRIDE + 1] < pool[b * TW_STRIDE + 1]
+}
+fn _tw_sift_down(due: var Vec[Int], pool: borrow Vec[Int], start: Int, end: Int) {
+    var root = start;
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1;
+        if child + 1 < end && _tw_due_less(pool, due[child], due[child + 1]) { child = child + 1; }
+        if !_tw_due_less(pool, due[root], due[child]) { return {}; }
+        let tmp = due[root]; due[root] = due[child]; due[child] = tmp; root = child;
+    }
+}
+fn _tw_sort_due(due: var Vec[Int], pool: borrow Vec[Int]) {
+    let n = vec_len(due);
+    if n < 2 { return {}; }
+    var start = (n - 2) / 2;
+    while start >= 0 { _tw_sift_down(due, pool, start, n); start = start - 1; }
+    var end = n - 1;
+    while end > 0 { let tmp = due[0]; due[0] = due[end]; due[end] = tmp; _tw_sift_down(due, pool, 0, end); end = end - 1; }
+}
+fn _tw_drain_bucket(tw: var TimerWheel, bkt: Int, now_mono_ms: Int, due: var Vec[Int], keep: var Vec[Int]) {
+    var idx = tw.wheel_heads[bkt]; tw.wheel_heads[bkt] = -1;
+    let lvl = bkt / 64; let slot = bkt - lvl * 64;
+    tw.level_masks[lvl] = tw.level_masks[lvl] & (~(1 << slot));
+    while idx >= 0 {
+        let b = idx * TW_STRIDE; let nxt = tw.timer_pool[b + 5];
+        if (tw.timer_pool[b + 6] & 255) == 1 {
+            if tw.timer_pool[b + 2] <= now_mono_ms { vec_push(due, idx); } else { vec_push(keep, idx); }
+        } else { _tw_free_node(tw, idx); }
+        idx = nxt;
+    }
+}
+fn _tw_collect_all(tw: var TimerWheel, now_mono_ms: Int, due: var Vec[Int], keep: var Vec[Int]) {
+    var lvl = 3;
+    while lvl >= 0 {
+        let mask = tw.level_masks[lvl];
+        if mask != 0 {
+            let base = _tw_lvl_base(lvl); let nslots = _tw_lvl_slots(lvl); var s = 0;
+            while s < nslots { if (mask & (1 << s)) != 0 { _tw_drain_bucket(tw, base + s, now_mono_ms, due, keep); } s = s + 1; }
+        }
+        lvl = lvl - 1;
+    }
+}
+fn _tw_reinsert_kept(tw: var TimerWheel, keep: borrow Vec[Int]) {
+    var best = -1; var i = 0; let nk = vec_len(keep);
+    while i < nk {
+        let idx = keep[i]; let fm = tw.timer_pool[idx * TW_STRIDE + 2];
+        _tw_link_node(tw, idx, fm);
+        if best < 0 || fm < best { best = fm; }
+        i = i + 1;
+    }
+    tw.min_fire_ms = best;
+}
+fn _tw_emit_fired(tw: var TimerWheel, jbuf: var Bytes, wf_id: borrow Bytes, seq_start: Int, due: borrow Vec[Int], out_fired: var Bytes): Result[WfErr, Int] {
+    let nd = vec_len(due); var i = 0;
+    while i < nd {
+        let idx = due[i]; let b = idx * TW_STRIDE;
+        let tid = tw.timer_pool[b]; let fm = tw.timer_pool[b + 2]; let sver = tw.timer_pool[b + 6] >> 8;
+        var pay = bytes_with_cap(16); bytes_push_be(pay, 8, tid); bytes_push_be(pay, 8, fm);
+        let rec = Wfj1Record { record_kind: WFJ_TIMER_FIRED, schema_ver: sver, flags: 0, workflow_id: bd_sub(wf_id, 0, 16), seq_no: seq_start + i, logical_ts_ms: fm, payload: pay };
+        wfj1_encode_into(jbuf, rec)?; bytes_push_be(out_fired, 8, tid); bytes_push_be(out_fired, 8, fm);
+        tw.active_count = tw.active_count - 1; _tw_free_node(tw, idx); i = i + 1;
+    }
+    Ok(nd)
+}
+/// core: id=std.workflow.tw_advance_and_journal cost=Olog alloc=bounded syscalls=0 hot=none tune=O(1) fast path + bitmask cascade + journal-before-fire
+pub fn tw_advance_and_journal(tw: var TimerWheel, jbuf: var Bytes, wf_id: borrow Bytes, seq_start: Int, now_mono_ms: Int, out_fired: var Bytes): Result[WfErr, Int] {
+    if bytes_len(wf_id) != 16 || seq_start <= 0 { return Err(WfErr::MalformedEvent); }
+    if now_mono_ms < tw.now_mono_ms || now_mono_ms > TW_MAX_MONO_MS { return Err(WfErr::InvalidTimerDuration); }
+    tw.now_mono_ms = now_mono_ms;
+    if tw.active_count == 0 || tw.min_fire_ms < 0 || now_mono_ms < tw.min_fire_ms { return Ok(0); }
+    var due: Vec[Int] = []; var keep: Vec[Int] = [];
+    _tw_collect_all(tw, now_mono_ms, due, keep); _tw_reinsert_kept(tw, keep);
+    if vec_len(due) == 0 { tw.idle_wakeups = tw.idle_wakeups + 1; return Ok(0); }
+    _tw_sort_due(due, tw.timer_pool); _tw_emit_fired(tw, jbuf, wf_id, seq_start, due, out_fired)
+}
+/// core: id=std.workflow.tw_recover_remaining_ms cost=O1 alloc=no syscalls=0 hot=none tune=NTP jump safe [0, delay_ms] clamp
+pub fn tw_recover_remaining_ms(fire_wall_ms: Int, recovered_wall_ms: Int, delay_ms: Int): Int {
+    if delay_ms <= 0 { return 0; }
+    let rem = fire_wall_ms - recovered_wall_ms;
+    if rem < 0 { 0 } else if rem > delay_ms { delay_ms } else { rem }
+}
+fn _tw_enc_bkt(tw: borrow TimerWheel, bkt: Int, out: var Bytes) {
+    var idx = tw.wheel_heads[bkt];
+    while idx >= 0 {
+        let b = idx * TW_STRIDE;
+        if (tw.timer_pool[b + 6] & 255) == 1 {
+            bytes_push_be(out, 8, tw.timer_pool[b]); bytes_push_be(out, 8, tw.timer_pool[b + 1]);
+            bytes_push_be(out, 8, tw.timer_pool[b + 2]); bytes_push_be(out, 8, tw.timer_pool[b + 3]);
+            bytes_push_be(out, 8, tw.timer_pool[b + 4]); bytes_push_be(out, 4, tw.timer_pool[b + 6] >> 8);
+        }
+        idx = tw.timer_pool[b + 5];
+    }
+}
+fn _tw_enc_level(tw: borrow TimerWheel, lvl: Int, mask: Int, out: var Bytes) {
+    let base = _tw_lvl_base(lvl); let nslots = _tw_lvl_slots(lvl); var s = 0;
+    while s < nslots { if (mask & (1 << s)) != 0 { _tw_enc_bkt(tw, base + s, out); } s = s + 1; }
+}
+/// core: id=std.workflow.tw_encode_state cost=On alloc=yes syscalls=0 hot=none tune=compact active-timer snapshot section
+pub fn tw_encode_state(tw: borrow TimerWheel): Bytes {
+    var out = bytes_with_cap(16 + tw.active_count * 44);
+    bytes_push_be(out, 4, TW_STATE_MAGIC); bytes_push_be(out, 4, tw.active_count); bytes_push_be(out, 8, tw.now_mono_ms);
+    var lvl = 0;
+    while lvl < 4 { let mask = tw.level_masks[lvl]; if mask != 0 { _tw_enc_level(tw, lvl, mask, out); } lvl = lvl + 1; }
+    out
+}
+fn _tw_decode_entry(tw: var TimerWheel, buf: borrow Bytes, bo: Int): Result[WfErr, Unit] {
+    let fm = bytes_get_be(buf, bo + 16, 8); let delay = bytes_get_be(buf, bo + 24, 8); let sver = bytes_get_be(buf, bo + 40, 4);
+    if fm < 0 || fm > TW_MAX_MONO_MS || delay < 0 || sver < 1 || sver > 65535 { return Err(WfErr::Corrupt); }
+    let idx = tw.free_head;
+    if idx < 0 { return Err(WfErr::Corrupt); }
+    let b = idx * TW_STRIDE; tw.free_head = tw.timer_pool[b + 5];
+    tw.timer_pool[b] = bytes_get_be(buf, bo, 8); tw.timer_pool[b + 1] = bytes_get_be(buf, bo + 8, 8);
+    tw.timer_pool[b + 2] = fm; tw.timer_pool[b + 3] = delay;
+    tw.timer_pool[b + 4] = bytes_get_be(buf, bo + 32, 8); tw.timer_pool[b + 6] = (sver << 8) | 1;
+    _tw_link_node(tw, idx, fm); tw.active_count = tw.active_count + 1;
+    if tw.min_fire_ms < 0 || fm < tw.min_fire_ms { tw.min_fire_ms = fm; }
+    Ok({})
+}
+/// core: id=std.workflow.tw_decode_state cost=On alloc=yes syscalls=0 hot=none tune=restores active wheel from snapshot section
+pub fn tw_decode_state(buf: borrow Bytes, max_timers: Int, now_mono_ms: Int): Result[WfErr, TimerWheel] {
+    let n = bytes_len(buf);
+    if n < 16 || bytes_get_be(buf, 0, 4) != TW_STATE_MAGIC { return Err(WfErr::Corrupt); }
+    let cnt = bytes_get_be(buf, 4, 4);
+    if cnt < 0 || cnt > max_timers || n != 16 + cnt * 44 { return Err(WfErr::Corrupt); }
+    var tw = tw_new(max_timers, now_mono_ms)?; var i = 0;
+    while i < cnt { _tw_decode_entry(tw, buf, 16 + i * 44)?; i = i + 1; }
+    Ok(tw)
+}
+
+fn _tw_bench_30d(empty_days: Int): Int {
+    let wfid = wf_id_make(1, 2);
+    var tw = match tw_new(16, 0) { Ok(w) => w, Err(_) => { return -1; } };
+    var jbuf = bytes_with_cap(256);
+    var fired = bytes_with_cap(64);
+    discard tw_journal_and_arm(tw, jbuf, wfid, TwArmReq { timer_id: 7, seq_no: 1, delay_ms: 2592000000, now_mono_ms: 0, wall_now_ms: 1700000000000, schema_ver: 1 });
+    var d = 1;
+    while d <= empty_days { discard tw_advance_and_journal(tw, jbuf, wfid, 2, d * 86400000, fired); d = d + 1; }
+    match tw_advance_and_journal(tw, jbuf, wfid, 2, 2592000000, fired) { Ok(n) => n, Err(_) => -1 }
+}
+
+bench _tw_bench_30d { (29) => 1; }
+
+test "30-day timer wheel has 0 idle wakeups across 29 empty days and journals before arm/fire" {
+    let wfid = wf_id_make(9, 10);
+    var tw = match tw_new(32, 1000) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var jbuf = bytes_with_cap(512);
+    var fired = bytes_with_cap(64);
+    let req = TwArmReq { timer_id: 7, seq_no: 1, delay_ms: 2592000000, now_mono_ms: 1000, wall_now_ms: 1700000000000, schema_ver: 1 };
+    check tw_journal_and_arm(tw, jbuf, wfid, req) == Ok(2592001000);
+    check tw_active_count(tw) == 1 && tw_next_deadline_ms(tw) == 2592001000 && wfj1_verify_tail(jbuf, wfid, 0) == Ok(1);
+    var day = 1;
+    while day <= 29 { check tw_advance_and_journal(tw, jbuf, wfid, 2, 1000 + day * 86400000, fired) == Ok(0); day = day + 1; }
+    check tw_idle_wakeups(tw) == 0 && bytes_len(fired) == 0;
+    check tw_advance_and_journal(tw, jbuf, wfid, 2, 2592001000, fired) == Ok(1);
+    check tw_active_count(tw) == 0 && tw_next_deadline_ms(tw) == -1 && tw_idle_wakeups(tw) == 0;
+    check bytes_len(fired) == 16 && bytes_get_be(fired, 0, 8) == 7 && bytes_get_be(fired, 8, 8) == 2592001000;
+    check wfj1_verify_tail(jbuf, wfid, 0) == Ok(2);
+}
+
+test "timer wheel cancel, deterministic order, NTP clamp, 2^52 boundary, and snapshot roundtrip" {
+    let wfid = wf_id_make(1, 3);
+    var tw = match tw_new(16, 0) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var jbuf = bytes_with_cap(512);
+    var fired = bytes_with_cap(64);
+    check tw_journal_and_arm(tw, jbuf, wfid, TwArmReq { timer_id: 20, seq_no: 2, delay_ms: 5000, now_mono_ms: 0, wall_now_ms: 1000, schema_ver: 1 }) == Ok(5000);
+    check tw_journal_and_arm(tw, jbuf, wfid, TwArmReq { timer_id: 10, seq_no: 1, delay_ms: 5000, now_mono_ms: 0, wall_now_ms: 1000, schema_ver: 1 }) == Ok(5000);
+    check tw_journal_and_arm(tw, jbuf, wfid, TwArmReq { timer_id: 30, seq_no: 3, delay_ms: 2000, now_mono_ms: 0, wall_now_ms: 1000, schema_ver: 1 }) == Ok(2000);
+    check tw_cancel(tw, 30) && !tw_cancel(tw, 999) && tw_active_count(tw) == 2 && tw_next_deadline_ms(tw) == 5000;
+    var tw2 = match tw_decode_state(tw_encode_state(tw), 16, 0) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    check tw_advance_and_journal(tw2, jbuf, wfid, 4, 5000, fired) == Ok(2);
+    check bytes_get_be(fired, 0, 8) == 10 && bytes_get_be(fired, 16, 8) == 20;
+    let delay = 2592000000; let w0 = 1700000000000;
+    check tw_recover_remaining_ms(w0 + delay, w0 - 21600000, delay) == delay;
+    check tw_recover_remaining_ms(w0 + delay, w0 + 43200000, delay) == delay - 43200000;
+    check tw_recover_remaining_ms(w0 + 1000, w0 + 43200000, 1000) == 0;
+    check tw_journal_and_arm(tw2, jbuf, wfid, TwArmReq { timer_id: 1, seq_no: 1, delay_ms: -1, now_mono_ms: 0, wall_now_ms: 0, schema_ver: 1 }) is Err(InvalidTimerDuration);
+    check tw_journal_and_arm(tw2, jbuf, wfid, TwArmReq { timer_id: 2, seq_no: 2, delay_ms: 10, now_mono_ms: TW_MAX_MONO_MS - 5, wall_now_ms: 0, schema_ver: 1 }) is Err(InvalidTimerDuration);
+    // Repeated arm+cancel cycles past max_timers reclaim slots immediately with 0 pool leak
+    var cyc = 0;
+    while cyc < 30 {
+        var cj = bytes_with_cap(96);
+        check tw_journal_and_arm(tw2, cj, wfid, TwArmReq { timer_id: 100 + cyc, seq_no: 1, delay_ms: 3000, now_mono_ms: 5000, wall_now_ms: 5000, schema_ver: 1 }) == Ok(8000);
+        check tw_cancel(tw2, 100 + cyc);
+        cyc = cyc + 1;
+    }
+    check tw_active_count(tw2) == 0 && tw_next_deadline_ms(tw2) == -1;
+    // Corrupt negative fire_mono and sver=0 fail closed
+    var bad_snap = tw_encode_state(tw);
+    bytes_put_be(bad_snap, 16 + 16, 8, -1);
+    check tw_decode_state(bad_snap, 16, 0) is Err(Corrupt);
+    var bad_sver = tw_encode_state(tw);
+    bytes_put_be(bad_sver, 16 + 40, 4, 0);
+    check tw_decode_state(bad_sver, 16, 0) is Err(Corrupt);
+}

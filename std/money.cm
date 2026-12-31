@@ -1,0 +1,376 @@
+// std/money.cm: checked money in minor units, written in Caiman (lane 310; docs/spec/STD_MONEY.md, BANKING_FRAMEWORK.md 2.2).
+// A Money is an amount in minor units (an Int, for example cents) and a currency code (an Int; an ISO 4217 numeric
+// code such as 840 is the convention, and which codes are valid is the caller's table). Money is never a Float: no
+// function here reads, makes or prints a Float, and no conversion to or from one exists. Every operation that can
+// leave the Int range, mix currencies, divide by zero or read bad text returns a Result and never stops the program.
+// Amounts are signed and lie in -9223372036854775807 .. 9223372036854775807. The fields of Money are public, so a value
+// written by hand can hold the most negative Int (and any currency code, which no function here checks): every function
+// that takes a Money answers Err(Overflow) for such an amount (money_cmp orders it below zero, the writers write its exact
+// text), so none of them stops the program on it (lane 377, B-1160). All names start money_ (functions) or are MoneyError
+// and Rounding (types).
+// Cross-currency conversion needs an explicit FxRate (fx_convert, lane 378). Not covered: tax rules, calendars, rate sources (spec).
+
+import std.io;
+
+struct Money { minor: Int, ccy: Int }
+enum MoneyError { Overflow, CurrencyMismatch, DivideByZero, BadText, BadRate }
+impl Error for MoneyError { code: "E_MONEY", retryable: false, personal: false }
+// Down: toward zero. HalfUp: nearest, a tie goes away from zero. HalfEven: nearest, a tie goes to the even result.
+enum Rounding { Down, HalfUp, HalfEven }
+
+// The most parts money_split makes in one call: a larger n is Err(Overflow) before the Vec is made.
+static MONEY_SPLIT_MAX: Int = 100000;
+
+// Decimal places of a currency code: a small fixed table, 2 for any other code. Callers with other currencies use the
+// _places variants of parse and show and pass the places themselves.
+// core: id=std.money.money_places cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_places(ccy: Int): Int {
+    // 0 places: JPY 392, KRW 410, CLP 152. 3 places: BHD 48, KWD 414, OMR 512.
+    if ccy == 392 || ccy == 410 || ccy == 152 {
+        0
+    } else if ccy == 48 || ccy == 414 || ccy == 512 {
+        3
+    } else {
+        2
+    }
+}
+
+// Is the amount of m in -9223372036854775807 .. 9223372036854775807? A Money written by hand may hold the most negative Int.
+fn _mn_ok(m: Money): Bool {
+    m.minor >= 0 - _mn_max()
+}
+
+fn _mn_max(): Int {
+    9223372036854775807
+}
+
+fn _mn_abs(n: Int): Int {
+    if n < 0 { 0 - n } else { n }
+}
+
+fn _mn_signed(mag: Int, neg: Bool): Int {
+    if neg { 0 - mag } else { mag }
+}
+
+// magnitude x plus y; both are 0 or more
+fn _mn_addm(x: Int, y: Int): Result[MoneyError, Int] {
+    if x > _mn_max() - y { return Err(MoneyError::Overflow); }
+    Ok(x + y)
+}
+
+// magnitude x times y; both are 0 or more
+fn _mn_mulm(x: Int, y: Int): Result[MoneyError, Int] {
+    if x != 0 && y > _mn_max() / x { return Err(MoneyError::Overflow); }
+    Ok(x * y)
+}
+
+fn _mn_pow10(p: Int): Int {
+    var r = 1;
+    var i = 0;
+    while i < p {
+        r = r * 10;
+        i = i + 1;
+    }
+    r
+}
+
+// With q the truncated quotient and r the remainder (0 <= r < d) of a magnitude divided by d: does the rounding add 1?
+fn _mn_up(q: Int, r: Int, d: Int, mode: Rounding): Bool {
+    if r == 0 { return false; }
+    let rest = d - r;
+    match mode {
+        Rounding::Down => false,
+        Rounding::HalfUp => r >= rest,
+        Rounding::HalfEven => r > rest || (r == rest && q % 2 == 1),
+    }
+}
+
+// The rounded magnitude of q + r/d.
+fn _mn_round(q: Int, r: Int, d: Int, mode: Rounding): Result[MoneyError, Int] {
+    if _mn_up(q, r, d, mode) { _mn_addm(q, 1) } else { Ok(q) }
+}
+
+// A Money from an amount and a currency; the most negative Int is Err(Overflow).
+// core: id=std.money.money_new cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_new(minor: Int, ccy: Int): Result[MoneyError, Money] {
+    if minor < 0 - _mn_max() { return Err(MoneyError::Overflow); }
+    Ok(Money { minor: minor, ccy: ccy })
+}
+
+// Err(Overflow) for an amount below -9223372036854775807 (a hand-written Money).
+// core: id=std.money.money_neg cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_neg(m: Money): Result[MoneyError, Money] {
+    if !_mn_ok(m) { return Err(MoneyError::Overflow); }
+    Ok(Money { minor: 0 - m.minor, ccy: m.ccy })
+}
+
+// A currency mismatch is answered first, then an amount below -9223372036854775807 (Overflow), then the sum.
+// core: id=std.money.money_add cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_add(a: Money, b: Money): Result[MoneyError, Money] {
+    if a.ccy != b.ccy { return Err(MoneyError::CurrencyMismatch); }
+    if !_mn_ok(a) || !_mn_ok(b) { return Err(MoneyError::Overflow); }
+    if b.minor > 0 && a.minor > _mn_max() - b.minor { return Err(MoneyError::Overflow); }
+    if b.minor < 0 && a.minor < 0 - _mn_max() - b.minor { return Err(MoneyError::Overflow); }
+    Ok(Money { minor: a.minor + b.minor, ccy: a.ccy })
+}
+
+// core: id=std.money.money_sub cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_sub(a: Money, b: Money): Result[MoneyError, Money] {
+    if a.ccy != b.ccy { return Err(MoneyError::CurrencyMismatch); }
+    if !_mn_ok(a) || !_mn_ok(b) { return Err(MoneyError::Overflow); }
+    money_add(a, Money { minor: 0 - b.minor, ccy: b.ccy })
+}
+
+// -1, 0 or 1; Err(CurrencyMismatch) when the currencies differ.
+// core: id=std.money.money_cmp cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_cmp(a: Money, b: Money): Result[MoneyError, Int] {
+    if a.ccy != b.ccy { return Err(MoneyError::CurrencyMismatch); }
+    if a.minor < b.minor { Ok(0 - 1) } else if a.minor > b.minor { Ok(1) } else { Ok(0) }
+}
+
+// Times a whole number; Err(Overflow) when the product leaves the range.
+// core: id=std.money.money_mul_int cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_mul_int(m: Money, k: Int): Result[MoneyError, Money] {
+    if !_mn_ok(m) { return Err(MoneyError::Overflow); }
+    if m.minor == 0 || k == 0 { return Ok(Money { minor: 0, ccy: m.ccy }); }
+    if k < 0 - _mn_max() { return Err(MoneyError::Overflow); }
+    let mag = _mn_mulm(_mn_abs(m.minor), _mn_abs(k))?;
+    Ok(Money { minor: _mn_signed(mag, (m.minor < 0) != (k < 0)), ccy: m.ccy })
+}
+
+// Times a rate in basis points (10000 is one, a negative rate is allowed), rounded by mode.
+// The product is exact: a = qa*10000 + ra and b = qb*10000 + rb give a*b/10000 = a*qb + qa*rb + ra*rb/10000, and no
+// step leaves the Int range unless the result does. Err(BadRate) for the most negative Int as a rate.
+// core: id=std.money.money_mul_rate_bp cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_mul_rate_bp(m: Money, bp: Int, mode: Rounding): Result[MoneyError, Money] {
+    if bp < 0 - _mn_max() { return Err(MoneyError::BadRate); }
+    if !_mn_ok(m) { return Err(MoneyError::Overflow); }
+    let a = _mn_abs(m.minor);
+    let b = _mn_abs(bp);
+    let qa = a / 10000;
+    let ra = a % 10000;
+    let qb = b / 10000;
+    let rb = b % 10000;
+    let part1 = _mn_mulm(a, qb)?;
+    let part2 = qa * rb;
+    let low = ra * rb;
+    let sum = _mn_addm(_mn_addm(part1, part2)?, low / 10000)?;
+    let mag = _mn_round(sum, low % 10000, 10000, mode)?;
+    Ok(Money { minor: _mn_signed(mag, (m.minor < 0) != (bp < 0)), ccy: m.ccy })
+}
+
+// Divided by a whole number n (not 0), rounded by mode.
+// core: id=std.money.money_div_int cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn money_div_int(m: Money, n: Int, mode: Rounding): Result[MoneyError, Money] {
+    if n == 0 { return Err(MoneyError::DivideByZero); }
+    if !_mn_ok(m) { return Err(MoneyError::Overflow); }
+    if n < 0 - _mn_max() { return Err(MoneyError::Overflow); }
+    let a = _mn_abs(m.minor);
+    let d = _mn_abs(n);
+    let mag = _mn_round(a / d, a % d, d, mode)?;
+    Ok(Money { minor: _mn_signed(mag, (m.minor < 0) != (n < 0)), ccy: m.ccy })
+}
+
+// n parts (n is 1 or more) in minor units that add up to m exactly: the first (|m| mod n) parts have one unit more.
+// The sign is applied after the split of the absolute value. Err(DivideByZero) when n is below 1; then Err(Overflow) for an
+// amount below -9223372036854775807, then Err(Overflow) for n above MONEY_SPLIT_MAX, before any part is made (B-1161).
+// core: id=std.money.money_split cost=On alloc=yes syscalls=0 hot=none tune=none
+fn money_split(m: Money, n: Int): Result[MoneyError, Vec[Int]] {
+    if n < 1 { return Err(MoneyError::DivideByZero); }
+    if !_mn_ok(m) { return Err(MoneyError::Overflow); }
+    if n > MONEY_SPLIT_MAX { return Err(MoneyError::Overflow); }
+    let a = _mn_abs(m.minor);
+    let q = a / n;
+    let r = a % n;
+    let neg = m.minor < 0;
+    var parts: Vec[Int] = vec_new();
+    var i = 0;
+    while i < n {
+        let mag = if i < r { q + 1 } else { q };
+        vec_push(parts, _mn_signed(mag, neg));
+        i = i + 1;
+    }
+    Ok(parts)
+}
+
+// Text such as 123.45, -0.05, +7 or 12: an optional sign, one or more digits, and optionally a point followed by 1 to
+// `places` digits (fewer digits than places are padded with zeros). Nothing else: `.5`, `1.`, `1.234` for two places,
+// an empty input, a sign alone and trailing bytes are Err(BadText); an amount past the range is Err(Overflow).
+// Places outside 0 .. 18 are Err(Overflow). Errors are found left to right, so the first fault wins.
+// core: id=std.money.money_parse_places cost=On alloc=no syscalls=0 hot=none tune=none
+fn money_parse_places(b: borrow Bytes, ccy: Int, places: Int): Result[MoneyError, Money] {
+    if places < 0 || places > 18 { return Err(MoneyError::Overflow); }
+    let n = bytes_len(b);
+    var i = 0;
+    var neg = false;
+    if n > 0 {
+        let c0 = widen(bytes_get(b, 0));
+        if c0 == 45 {
+            neg = true;
+            i = 1;
+        } else if c0 == 43 {
+            i = 1;
+        }
+    }
+    var acc = 0;
+    var whole = 0;
+    var frac = 0;
+    var dot = false;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c >= 48 && c <= 57 {
+            if dot {
+                if frac >= places { return Err(MoneyError::BadText); }
+                frac = frac + 1;
+            } else {
+                whole = whole + 1;
+            }
+            let d = c - 48;
+            if acc > (_mn_max() - d) / 10 { return Err(MoneyError::Overflow); }
+            acc = acc * 10 + d;
+        } else if c == 46 {
+            if dot || whole == 0 { return Err(MoneyError::BadText); }
+            dot = true;
+        } else {
+            return Err(MoneyError::BadText);
+        }
+        i = i + 1;
+    }
+    if whole == 0 || (dot && frac == 0) { return Err(MoneyError::BadText); }
+    var k = frac;
+    while k < places {
+        acc = _mn_mulm(acc, 10)?;
+        k = k + 1;
+    }
+    Ok(Money { minor: _mn_signed(acc, neg), ccy: ccy })
+}
+
+// core: id=std.money.money_parse cost=On alloc=no syscalls=0 hot=none tune=none
+fn money_parse(b: borrow Bytes, ccy: Int): Result[MoneyError, Money] {
+    money_parse_places(b, ccy, money_places(ccy))
+}
+
+// Appends the text of m with the stated number of decimal places, no currency code, to a growable `var Bytes`:
+// -123.45, 0.05, 7 (0 places), and answers the number of bytes appended. Places are 0 .. 18; any other places is
+// Err(Overflow) with nothing appended. The text of any amount is exact, the most negative Int included (the whole part
+// and the remainder come from the signed division, so the amount is never negated). This path makes no Str: a Str is
+// never freed in the C build (B-700), so a loop that formats many amounts uses this writer and reads the Bytes, not
+// money_show.
+// core: id=std.money.money_write_places cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn money_write_places(w: var Bytes, m: Money, places: Int): Result[MoneyError, Int] {
+    if places < 0 || places > 18 { return Err(MoneyError::Overflow); }
+    let before = bytes_len(w);
+    if m.minor < 0 { io_w_byte(w, 45); }
+    if places == 0 {
+        if m.minor < 0 - _mn_max() {
+            io_w_int(w, 0 - m.minor / 10);
+            io_w_byte(w, 48 + (0 - m.minor % 10));
+        } else {
+            io_w_int(w, _mn_abs(m.minor));
+        }
+    } else {
+        let scale = _mn_pow10(places);
+        io_w_int(w, _mn_abs(m.minor / scale));
+        io_w_byte(w, 46);
+        io_w_int_zpad(w, _mn_abs(m.minor % scale), places);
+    }
+    Ok(bytes_len(w) - before)
+}
+
+// core: id=std.money.money_write cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn money_write(w: var Bytes, m: Money) {
+    discard money_write_places(w, m, money_places(m.ccy));
+}
+
+// The same text as a Str; "" for places outside 0 .. 18. The Str is not freed in the C build (B-700); prefer money_write
+// in a loop.
+// core: id=std.money.money_show_places cost=On alloc=yes syscalls=0 hot=none tune=none
+fn money_show_places(m: Money, places: Int): Str {
+    if places < 0 || places > 18 { return ""; }
+    var w = io_w_new(24);
+    discard money_write_places(w, m, places);
+    match str_from_bytes(w) {
+        Ok(s) => s,
+        Err(e) => "",
+    }
+}
+
+// core: id=std.money.money_show cost=On alloc=yes syscalls=0 hot=none tune=none
+fn money_show(m: Money): Str {
+    money_show_places(m, money_places(m.ccy))
+}
+
+// ---- Exchange rates (lane 378, B-1107; docs/spec/STD_MONEY.md section 5) ----
+
+// A rate: one major unit of `from` is `scaled` / 10^8 major units of `to` (1 USD = 0.92345678 EUR is scaled 92345678), quoted
+// at `at`, whole seconds since 1970-01-01 UTC (a convention: the library only compares two instants and never reads a clock).
+struct FxRate { from: Int, to: Int, scaled: Int, at: Int }
+
+// A rate from its parts. Err(BadRate) for scaled below 1, from equal to to, or at below 0.
+// core: id=std.money.fx_rate_new cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn fx_rate_new(from: Int, to: Int, scaled: Int, at: Int): Result[MoneyError, FxRate] {
+    if scaled < 1 || from == to || at < 0 { return Err(MoneyError::BadRate); }
+    Ok(FxRate { from: from, to: to, scaled: scaled, at: at })
+}
+
+// A rate from decimal text such as 0.92345678 or 149.5 (at most 8 places), then the checks of fx_rate_new: BadText and
+// Overflow are the answers of money_parse_places, then BadRate for a rate below 0.00000001.
+// core: id=std.money.fx_rate_parse cost=On alloc=no syscalls=0 hot=none tune=none
+fn fx_rate_parse(b: borrow Bytes, from: Int, to: Int, at: Int): Result[MoneyError, FxRate] {
+    let p = money_parse_places(b, 0, 8)?;
+    fx_rate_new(from, to, p.minor, at)
+}
+
+// Is the quote no later than now and at most max_age seconds old? False for now before the quote, a negative max_age or a
+// quote before the epoch. The conversion never asks this: the caller decides what stale means.
+// core: id=std.money.fx_fresh cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn fx_fresh(r: FxRate, now: Int, max_age: Int): Bool {
+    r.at >= 0 && now >= r.at && max_age >= 0 && now - r.at <= max_age
+}
+
+// The rounded magnitude of a * s / 10^k for a and s of 0 or more and k in -1 .. 17; Err(Overflow) when it leaves the range.
+// For k of 1 or more, a = qa*d + ra with d = 10^k gives a*s/d = qa*s + ra*s/d. Both ra and every running remainder are below d,
+// so ra*s/d is built digit by digit over the decimal digits of s, most significant first: (q, r) holds the exact quotient and
+// remainder so far, and each step is t = 10*r + ra*digit (below 19*d, at most 1.9e18), q = 10*q + t/d, r = t mod d. Nothing is
+// rounded before the end, and no step leaves the Int range unless the result does.
+fn _mn_scale(a: Int, s: Int, k: Int, mode: Rounding): Result[MoneyError, Int] {
+    if k <= 0 {
+        return _mn_mulm(_mn_mulm(a, s)?, _mn_pow10(0 - k));
+    }
+    let d = _mn_pow10(k);
+    let ra = a % d;
+    var q = 0;
+    var r = 0;
+    var p = 1000000000000000000;
+    while p > 0 {
+        let t = r * 10 + ra * ((s / p) % 10);
+        let c = t / d;
+        if q > (_mn_max() - c) / 10 { return Err(MoneyError::Overflow); }
+        q = q * 10 + c;
+        r = t % d;
+        p = p / 10;
+    }
+    let whole = _mn_addm(_mn_mulm(a / d, s)?, q)?;
+    _mn_round(whole, r, d, mode)
+}
+
+// Converts m, an amount of r.from with from_places decimal places, to r.to with to_places: the exact value
+// |m| * scaled / 10^8 * 10^(to_places - from_places), rounded once by mode in the minor units of the target, the sign applied
+// after rounding. Order of faults: Err(CurrencyMismatch) when m.ccy is not r.from; Err(BadRate) for scaled below 1, from equal
+// to to, or at below 0 (a hand-written rate); Err(Overflow) for an amount below -9223372036854775807 or places outside 0 .. 9;
+// Err(Overflow) when the rounded result leaves the range.
+// core: id=std.money.fx_convert_places cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn fx_convert_places(m: Money, r: FxRate, from_places: Int, to_places: Int, mode: Rounding): Result[MoneyError, Money] {
+    if m.ccy != r.from { return Err(MoneyError::CurrencyMismatch); }
+    if r.scaled < 1 || r.from == r.to || r.at < 0 { return Err(MoneyError::BadRate); }
+    if !_mn_ok(m) { return Err(MoneyError::Overflow); }
+    if from_places < 0 || from_places > 9 || to_places < 0 || to_places > 9 { return Err(MoneyError::Overflow); }
+    let mag = _mn_scale(_mn_abs(m.minor), r.scaled, 8 + from_places - to_places, mode)?;
+    Ok(Money { minor: _mn_signed(mag, m.minor < 0), ccy: r.to })
+}
+
+// The same with the places of money_places for the two currencies.
+// core: id=std.money.fx_convert cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn fx_convert(m: Money, r: FxRate, mode: Rounding): Result[MoneyError, Money] {
+    fx_convert_places(m, r, money_places(r.from), money_places(r.to), mode)
+}

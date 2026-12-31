@@ -1,0 +1,330 @@
+// Pure-Caiman proto3 binary wire codec (0 @foreign, 0 lines of C).
+// Uses std.data varint/ZigZag/LE/Slice primitives and lexical arena regions.
+import std.data;
+
+enum OneofVal { TextTag(Str), NumTag(Int), FlagTag(Bool) }
+struct ProtoSubMsg { id: Int, tag_code: Int }
+
+unique type ProtoWireMsg {
+    id: Int, count: Int, signed_delta: Int, fixed_id: Int, fixed_ts: Int,
+    payload: Bytes, note_text: Str, nested: ProtoSubMsg, choice: OneofVal, packed_vals: Bytes,
+}
+
+enum ProtoErr {
+    TruncatedVarint, InvalidWireType, TruncatedPayload, WireMismatch,
+    BadUtf8, BadSubmsg, BadPacked, InvalidValue,
+}
+impl Error for ProtoErr { code: "E_PROTO", retryable: false, personal: false }
+
+// ---------- Wire primitives: Varint, ZigZag, Fixed32, Fixed64 ----------
+
+pub fn proto_encode_varint(w: var Bytes, val: Int): Bool { vr_put(w, val) }
+pub fn proto_varint_len(b: borrow Bytes, pos: Int): Int { vr_len(b, pos) }
+pub fn proto_decode_varint(b: borrow Bytes, pos: Int): Option[Int] {
+    if vr_len(b, pos) < 0 { return None; }
+    Some(vr_get(b, pos))
+}
+pub fn proto_encode_zigzag(w: var Bytes, val: Int): Bool { vr_put_signed(w, val) }
+pub fn proto_decode_zigzag(b: borrow Bytes, pos: Int): Option[Int] {
+    if vr_len(b, pos) < 0 { return None; }
+    Some(vr_get_signed(b, pos))
+}
+pub fn proto_put_fixed32(w: var Bytes, val: Int) {
+    let off = bytes_len(w);
+    bytes_push_be(w, 4, 0);
+    bd_put_le(w, off, 4, val);
+}
+pub fn proto_get_fixed32(b: borrow Bytes, pos: Int): Int { bd_le(b, pos, 4) }
+
+// 64-bit LE split into two 32-bit halves because std.data.bd_le caps width at 1..=7.
+pub fn proto_put_fixed64(w: var Bytes, lo32: Int, hi32: Int) {
+    proto_put_fixed32(w, lo32);
+    proto_put_fixed32(w, hi32);
+}
+pub fn proto_get_fixed64_lo(b: borrow Bytes, pos: Int): Int { bd_le(b, pos, 4) }
+pub fn proto_get_fixed64_hi(b: borrow Bytes, pos: Int): Int { bd_le(b, pos + 4, 4) }
+
+// ---------- Packed repeated Ints ----------
+
+pub fn proto_encode_packed_ints(w: var Bytes, field_num: Int, vi: borrow Bytes) {
+    let n = vi_len(vi);
+    if n > 0 && field_num > 0 {
+        var body = bytes_with_cap(n * 2);
+        var i = 0;
+        var ok = true;
+        while i < n && ok {
+            let v = vi_get(vi, i);
+            if v < 0 {
+                ok = false;
+            } else {
+                discard vr_put(body, v);
+                i = i + 1;
+            }
+        }
+        if ok {
+            discard vr_put(w, (field_num << 3) | 2);
+            discard vr_put(w, bytes_len(body));
+            bytes_push_copy(w, body, 0, bytes_len(body));
+        }
+    }
+}
+
+pub fn proto_decode_packed_ints(b: borrow Bytes, pos: Int, byte_len: Int): Bytes {
+    if pos < 0 || byte_len <= 0 || pos + byte_len > bytes_len(b) {
+        return vi_new(0);
+    }
+    var out = vi_new(byte_len);
+    var cur = pos;
+    let end = pos + byte_len;
+    while cur < end {
+        let vlen = vr_len(b, cur);
+        if vlen <= 0 || cur + vlen > end {
+            return vi_new(0);
+        }
+        discard vi_push(out, vr_get(b, cur));
+        cur = cur + vlen;
+    }
+    out
+}
+
+// ---------- Internal encode helpers ----------
+
+fn _encode_submsg(sub: ProtoSubMsg, out: var Bytes): Bool {
+    if sub.id < 0 || sub.tag_code < 0 { return false; }
+    if sub.id != 0 {
+        discard vr_put(out, (1 << 3) | 0);
+        if !vr_put(out, sub.id) { return false; }
+    }
+    if sub.tag_code != 0 {
+        discard vr_put(out, (2 << 3) | 0);
+        if !vr_put(out, sub.tag_code) { return false; }
+    }
+    true
+}
+
+fn _encode_len_bytes(out: var Bytes, field_num: Int, data: borrow Bytes) {
+    let n = bytes_len(data);
+    discard vr_put(out, (field_num << 3) | 2);
+    discard vr_put(out, n);
+    if n > 0 { bytes_push_copy(out, data, 0, n); }
+}
+
+fn _check_packed_nonneg(vi: borrow Bytes): Bool {
+    let n = vi_len(vi);
+    var i = 0;
+    while i < n {
+        if vi_get(vi, i) < 0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _encode_oneof(choice: OneofVal, out: var Bytes): Bool {
+    match choice {
+        OneofVal::TextTag(s) => { _encode_len_bytes(out, 9, bytes_from_str(s)); true },
+        OneofVal::NumTag(n) => {
+            if n < 0 { return false; }
+            discard vr_put(out, (10 << 3) | 0);
+            vr_put(out, n)
+        },
+        OneofVal::FlagTag(b) => {
+            discard vr_put(out, (11 << 3) | 0);
+            vr_put(out, if b { 1 } else { 0 })
+        },
+    }
+}
+
+pub fn proto_encode_demo(msg: borrow ProtoWireMsg, out: var Bytes): Bool {
+    if msg.id < 0 || msg.count < 0 || !_check_packed_nonneg(msg.packed_vals) { return false; }
+    if msg.id != 0 {
+        discard vr_put(out, 8);
+        if !vr_put(out, msg.id) { return false; }
+    }
+    if msg.count != 0 {
+        discard vr_put(out, 16);
+        if !vr_put(out, msg.count) { return false; }
+    }
+    if msg.signed_delta != 0 {
+        discard vr_put(out, 24);
+        if !vr_put_signed(out, msg.signed_delta) { return false; }
+    }
+    if msg.fixed_id != 0 {
+        discard vr_put(out, 37);
+        proto_put_fixed32(out, msg.fixed_id);
+    }
+    if msg.fixed_ts != 0 {
+        discard vr_put(out, 41);
+        proto_put_fixed64(out, msg.fixed_ts & 4294967295, (msg.fixed_ts >> 32) & 4294967295);
+    }
+    if bytes_len(msg.payload) > 0 { _encode_len_bytes(out, 6, msg.payload); }
+    if msg.note_text != "" { _encode_len_bytes(out, 7, bytes_from_str(msg.note_text)); }
+    if msg.nested.id != 0 || msg.nested.tag_code != 0 {
+        var sub = bytes_with_cap(16);
+        if !_encode_submsg(msg.nested, sub) { return false; }
+        _encode_len_bytes(out, 8, sub);
+    }
+    if !_encode_oneof(msg.choice, out) { return false; }
+    proto_encode_packed_ints(out, 12, msg.packed_vals);
+    true
+}
+
+// ---------- Internal decode helpers ----------
+
+fn _skip_field(wire: borrow Bytes, pos: Int, wtype: Int): Int {
+    let total = bytes_len(wire);
+    if wtype == 0 {
+        let vl = vr_len(wire, pos);
+        if vl <= 0 { return -1; }
+        return pos + vl;
+    }
+    if wtype == 1 { if pos + 8 > total { return -1; } return pos + 8; }
+    if wtype == 2 {
+        let ll = vr_len(wire, pos);
+        if ll <= 0 { return -1; }
+        let flen = vr_get(wire, pos);
+        if flen < 0 || pos + ll + flen > total { return -1; }
+        return pos + ll + flen;
+    }
+    if wtype == 5 { if pos + 4 > total { return -1; } return pos + 4; }
+    -1
+}
+
+fn _decode_submsg(wire: borrow Bytes, start: Int, blen: Int): Result[ProtoErr, ProtoSubMsg] {
+    if start < 0 || blen < 0 || start + blen > bytes_len(wire) { return Err(ProtoErr::TruncatedPayload); }
+    var sub_id = 0;
+    var sub_tag = 0;
+    var cur = start;
+    let end = start + blen;
+    let ok = arena sub_a budget 512 {
+        var scratch = bytes_new_in(sub_a, 16);
+        bytes_put_be(scratch, 0, 8, blen);
+        while cur < end {
+            let tl = vr_len(wire, cur);
+            if tl <= 0 || cur + tl > end { break; }
+            let tag = vr_get(wire, cur);
+            cur = cur + tl;
+            let fnum = tag >> 3;
+            let wt = tag & 7;
+            if fnum <= 0 { break; }
+            if fnum == 1 && wt == 0 {
+                let vl = vr_len(wire, cur);
+                if vl <= 0 || cur + vl > end { break; }
+                sub_id = vr_get(wire, cur);
+                cur = cur + vl;
+            } else if fnum == 2 && wt == 0 {
+                let vl = vr_len(wire, cur);
+                if vl <= 0 || cur + vl > end { break; }
+                sub_tag = vr_get(wire, cur);
+                cur = cur + vl;
+            } else {
+                let nxt = _skip_field(wire, cur, wt);
+                if nxt < 0 || nxt > end { break; }
+                cur = nxt;
+            }
+        }
+        cur == end && bytes_get_be(scratch, 0, 8) == blen
+    };
+    if !ok { return Err(ProtoErr::BadSubmsg); }
+    Ok(ProtoSubMsg { id: sub_id, tag_code: sub_tag })
+}
+
+fn _decode_packed_strict(wire: borrow Bytes, start: Int, blen: Int): Result[ProtoErr, Bytes] {
+    if start < 0 || blen < 0 || start + blen > bytes_len(wire) { return Err(ProtoErr::TruncatedPayload); }
+    if blen == 0 { return Ok(vi_new(0)); }
+    var out = vi_new(blen);
+    var cur = start;
+    let end = start + blen;
+    while cur < end {
+        let vl = vr_len(wire, cur);
+        if vl <= 0 || cur + vl > end { return Err(ProtoErr::BadPacked); }
+        discard vi_push(out, vr_get(wire, cur));
+        cur = cur + vl;
+    }
+    Ok(out)
+}
+
+fn _decode_str_slice(wire: borrow Bytes, start: Int, blen: Int): Result[ProtoErr, Str] {
+    if start < 0 || blen < 0 || start + blen > bytes_len(wire) { return Err(ProtoErr::TruncatedPayload); }
+    match str_from_bytes(slice(wire, start, blen)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(ProtoErr::BadUtf8),
+    }
+}
+
+fn _copy_slice_bytes(wire: borrow Bytes, start: Int, blen: Int): Bytes {
+    arena view_a budget 256 {
+        let sv = slice(wire, start, blen);
+        var scratch = bytes_new_in(view_a, 8);
+        bytes_put_be(scratch, 0, 8, bytes_len(sv));
+        if bytes_get_be(scratch, 0, 8) == blen { bd_sub(wire, start, blen) } else { bytes_new(0) }
+    }
+}
+
+pub fn proto_decode_demo(wire: borrow Bytes): Result[ProtoErr, ProtoWireMsg] {
+    let total = bytes_len(wire);
+    var id = 0;
+    var count = 0;
+    var signed_delta = 0;
+    var fixed_id = 0;
+    var fixed_ts = 0;
+    var payload = bytes_new(0);
+    var note_text = "";
+    var nested = ProtoSubMsg { id: 0, tag_code: 0 };
+    var choice = OneofVal::NumTag(0);
+    var packed_vals = vi_new(0);
+    var pos = 0;
+    while pos < total {
+        let tl = vr_len(wire, pos);
+        if tl <= 0 { return Err(ProtoErr::TruncatedVarint); }
+        let tag = vr_get(wire, pos);
+        pos = pos + tl;
+        let fnum = tag >> 3;
+        let wt = tag & 7;
+        if fnum <= 0 || (wt != 0 && wt != 1 && wt != 2 && wt != 5) {
+            return Err(ProtoErr::InvalidWireType);
+        }
+        if fnum == 1 || fnum == 2 || fnum == 3 || fnum == 10 || fnum == 11 {
+            if wt != 0 { return Err(ProtoErr::WireMismatch); }
+            let vl = vr_len(wire, pos);
+            if vl <= 0 { return Err(ProtoErr::TruncatedVarint); }
+            let v = vr_get(wire, pos);
+            pos = pos + vl;
+            if fnum == 1 { id = v; }
+            else if fnum == 2 { count = v; }
+            else if fnum == 3 { signed_delta = vr_unzigzag(v); }
+            else if fnum == 10 { choice = OneofVal::NumTag(v); }
+            else {
+                if v != 0 && v != 1 { return Err(ProtoErr::InvalidValue); }
+                choice = OneofVal::FlagTag(v == 1);
+            }
+        } else if fnum == 4 {
+            if wt != 5 { return Err(ProtoErr::WireMismatch); }
+            if pos + 4 > total { return Err(ProtoErr::TruncatedPayload); }
+            fixed_id = proto_get_fixed32(wire, pos);
+            pos = pos + 4;
+        } else if fnum == 5 {
+            if wt != 1 { return Err(ProtoErr::WireMismatch); }
+            if pos + 8 > total { return Err(ProtoErr::TruncatedPayload); }
+            fixed_ts = (proto_get_fixed64_hi(wire, pos) << 32) | proto_get_fixed64_lo(wire, pos);
+            pos = pos + 8;
+        } else if fnum == 6 || fnum == 7 || fnum == 8 || fnum == 9 || fnum == 12 {
+            if wt != 2 { return Err(ProtoErr::WireMismatch); }
+            let ll = vr_len(wire, pos);
+            if ll <= 0 { return Err(ProtoErr::TruncatedVarint); }
+            let flen = vr_get(wire, pos);
+            pos = pos + ll;
+            if flen < 0 || pos + flen > total { return Err(ProtoErr::TruncatedPayload); }
+            if fnum == 6 { payload = _copy_slice_bytes(wire, pos, flen); }
+            else if fnum == 7 { note_text = _decode_str_slice(wire, pos, flen)?; }
+            else if fnum == 8 { nested = _decode_submsg(wire, pos, flen)?; }
+            else if fnum == 9 { choice = OneofVal::TextTag(_decode_str_slice(wire, pos, flen)?); }
+            else { packed_vals = _decode_packed_strict(wire, pos, flen)?; }
+            pos = pos + flen;
+        } else {
+            let nxt = _skip_field(wire, pos, wt);
+            if nxt < 0 { return Err(ProtoErr::InvalidWireType); }
+            pos = nxt;
+        }
+    }
+    Ok(ProtoWireMsg { id: id, count: count, signed_delta: signed_delta, fixed_id: fixed_id, fixed_ts: fixed_ts, payload: payload, note_text: note_text, nested: nested, choice: choice, packed_vals: packed_vals })
+}

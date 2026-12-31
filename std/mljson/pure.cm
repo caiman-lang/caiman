@@ -1,0 +1,200 @@
+// std/mljson/pure.cm: Pure JSON model parsing, validation, std/mlscore adapter, and sequence/conformal scoring.
+import std.data;
+import std.audit;
+import std.mlscore;
+import decode;
+import decode_seq;
+import score;
+
+enum MlJsonError {
+    BadHash,
+    SizeLimit,
+    JsonSyntax,
+    JsonSchema,
+    BadDimension,
+    InvalidNumber,
+    UnsupportedKind,
+    CryptoUnavailable,
+}
+impl Error for MlJsonError { code: "E_MLJSON", retryable: false, personal: false }
+
+enum MlJsonKind { Linear, Trees, Crf, Fm, Conformal }
+
+struct ConformalInterval { lo: Float, hi: Float }
+
+unique type MlJsonBundle {
+    kind: MlJsonKind,
+    hdr: Vec[Int],
+    fl: Vec[Float],
+    trees: Vec[Int],
+    nodes: Vec[Int],
+    nval: Vec[Float],
+}
+
+pub fn mljson_err_from_code(ec: Int): MlJsonError {
+    match ec {
+        1 => MlJsonError::BadHash,
+        2 => MlJsonError::SizeLimit,
+        3 => MlJsonError::JsonSyntax,
+        4 => MlJsonError::JsonSchema,
+        5 => MlJsonError::BadDimension,
+        6 => MlJsonError::InvalidNumber,
+        7 => MlJsonError::UnsupportedKind,
+        _ => MlJsonError::CryptoUnavailable,
+    }
+}
+
+fn _mjp_kind_of(k: Int): MlJsonKind {
+    match k {
+        0 => MlJsonKind::Linear,
+        1 => MlJsonKind::Trees,
+        2 => MlJsonKind::Crf,
+        3 => MlJsonKind::Fm,
+        _ => MlJsonKind::Conformal,
+    }
+}
+
+fn _mjp_make_bundle(k: Int, hdr: Vec[Int], fl: Vec[Float], trees: Vec[Int], nodes: Vec[Int], nval: Vec[Float]): unique MlJsonBundle {
+    let b: unique MlJsonBundle = MlJsonBundle {
+        kind: _mjp_kind_of(k),
+        hdr: hdr,
+        fl: fl,
+        trees: trees,
+        nodes: nodes,
+        nval: nval,
+    };
+    b
+}
+
+// Pure JSON parse and validation (no Foreign[Crypto]; runs on both interpreter and --from-mir C).
+pub fn mljson_parse_pure(raw: borrow Bytes): Result[MlJsonError, MlJsonBundle] {
+    let k = mlj_decode_kind(raw);
+    if k < 0 {
+        return Err(mljson_err_from_code(0 - k));
+    }
+    var hdr: Vec[Int] = [];
+    var fl: Vec[Float] = [];
+    var trees: Vec[Int] = [];
+    var nodes: Vec[Int] = [];
+    var nval: Vec[Float] = [];
+    var ec = 0;
+    if k == 0 {
+        ec = mlj_decode_linear(raw, hdr, fl);
+    } else if k == 1 {
+        ec = mlj_decode_trees(raw, hdr, fl, trees, nodes, nval);
+    } else if k == 2 {
+        ec = mlj_decode_crf(raw, hdr, fl);
+    } else if k == 3 {
+        ec = mlj_decode_fm(raw, hdr, fl);
+    } else {
+        ec = mlj_decode_conformal(raw, hdr, fl);
+    }
+    if ec != 0 {
+        return Err(mljson_err_from_code(ec));
+    }
+    Ok(_mjp_make_bundle(k, hdr, fl, trees, nodes, nval))
+}
+
+pub fn mljson_kind(b: borrow MlJsonBundle): MlJsonKind {
+    b.kind
+}
+
+pub fn mljson_features(b: borrow MlJsonBundle): Int {
+    b.hdr[1]
+}
+
+pub fn mljson_outputs(b: borrow MlJsonBundle): Int {
+    b.hdr[2]
+}
+
+// Adapts a validated Linear or Trees bundle into a std/mlscore Model.
+pub fn mljson_to_mlscore_model(b: borrow MlJsonBundle): Result[MlJsonError, Model] {
+    if b.hdr[0] != 0 && b.hdr[0] != 1 {
+        return Err(MlJsonError::UnsupportedKind);
+    }
+    Ok(mlj_build_mlscore(b.hdr, b.fl, b.trees, b.nodes, b.nval))
+}
+
+// Scores a CRF sequence with Viterbi DP, writing the label path to path_out and returning the best total score.
+pub fn mljson_crf_viterbi(b: borrow MlJsonBundle, obs: borrow Vec[Float], steps: Int, path_out: var Vec[Int]): Result[MlJsonError, Float] {
+    var score_out: Vec[Float] = [];
+    let ec = mlj_crf_viterbi(b.hdr, b.fl, obs, steps, path_out, score_out);
+    if ec != 0 {
+        return Err(mljson_err_from_code(ec));
+    }
+    Ok(score_out[0])
+}
+
+// Scores a Factorization Machine input x; writes [margin, output] into out and returns output.
+pub fn mljson_fm_score(b: borrow MlJsonBundle, x: borrow Vec[Float], out: var Vec[Float]): Result[MlJsonError, Float] {
+    let ec = mlj_fm_score(b.hdr, b.fl, x, out);
+    if ec != 0 {
+        return Err(mljson_err_from_code(ec));
+    }
+    Ok(out[1])
+}
+
+// Computes the Split Conformal regression prediction interval [y_hat - qhat, y_hat + qhat].
+pub fn mljson_conformal_interval(b: borrow MlJsonBundle, y_hat: Float): Result[MlJsonError, ConformalInterval] {
+    var out: Vec[Float] = [];
+    let ec = mlj_conformal_interval(b.hdr, b.fl, y_hat, out);
+    if ec != 0 {
+        return Err(mljson_err_from_code(ec));
+    }
+    Ok(ConformalInterval { lo: out[0], hi: out[1] })
+}
+
+// Computes the Split Conformal classification prediction set mask (0/1 per class) and returns set cardinality.
+pub fn mljson_conformal_set(b: borrow MlJsonBundle, probs: borrow Vec[Float], mask_out: var Vec[Int]): Result[MlJsonError, Int] {
+    let rc = mlj_conformal_set(b.hdr, b.fl, probs, mask_out);
+    if rc < 0 {
+        return Err(mljson_err_from_code(0 - rc));
+    }
+    Ok(rc)
+}
+
+// Parses 64 lowercase hex characters into a 32-byte digest.
+pub fn mljson_parse_hex32(hex: borrow Bytes): Result[MlJsonError, Bytes] {
+    let out = mlj_hex32(hex);
+    if bytes_len(out) != 32 {
+        return Err(MlJsonError::BadHash);
+    }
+    Ok(out)
+}
+
+// Extracts the embedded 32-byte SHA-256 digest and writes the zero-masked JSON bytes into masked_out.
+pub fn mljson_prepare_embedded_hash(raw: borrow Bytes, masked_out: var Bytes): Result[MlJsonError, Bytes] {
+    var span: Vec[Int] = [];
+    let ec = mlj_find_sha_span(raw, span);
+    if ec != 0 {
+        return Err(mljson_err_from_code(ec));
+    }
+    let start = span[0];
+    let hex_slice = bd_sub(raw, start, 64);
+    let expected = mlj_hex32(hex_slice);
+    if bytes_len(expected) != 32 {
+        return Err(MlJsonError::BadHash);
+    }
+    let masked = mlj_mask_sha(raw, start, 64);
+    bytes_clear(masked_out);
+    bytes_push_copy(masked_out, masked, 0, bytes_len(masked));
+    Ok(expected)
+}
+
+// Builds a std/audit AuEntry binding the 32-byte SHA-256 model digest into input_digest.
+pub fn mljson_audit_entry(seq: Int, time_utc: Int, principal: Int, object_id: Int, digest32: borrow Bytes): Result[MlJsonError, AuEntry] {
+    if bytes_len(digest32) != 32 {
+        return Err(MlJsonError::BadHash);
+    }
+    Ok(AuEntry {
+        seq: seq,
+        time_utc: time_utc,
+        principal: principal,
+        action: AuAction::Read,
+        object: object_id,
+        link: 0,
+        outcome: 0,
+        reason: 0,
+        input_digest: bytes_get_be(digest32, 24, 8),
+    })
+}

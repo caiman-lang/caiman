@@ -1,0 +1,116 @@
+// Example (lane 349, B-972): observability with std/obs.cm. A fixed timestamp keeps the output identical in both engines.
+// 1. Log lines at several levels, filtered with obs_level_ok, with fields (a Str, an Int and a Bool) and a message that has a quote.
+// 2. A registry with a counter, a gauge and a histogram, updated by three workers through one owner riverflow: the workers send
+//    packed Int messages on a Fail channel (obs_send), the owner applies them (obs_serve), main asks for a snapshot.
+// 3. One request id (obs_rid_next) carried through two channels and three riverflows; each logs a line with it.
+// 4. A lost-update case: a Fail channel of capacity 2 with no owner yet takes 2 of 5 updates, the other 3 are counted as lost, and
+//    the count reaches the owner (op 4) once it runs.
+// The metrics are shown as the Prometheus text exposition. Nothing here is random or timed; no performance claim is made.
+import std.obs;
+import std.sync;
+import std.io;
+
+fn log_line(level: Int, ts: Int, msg: Str, who: Str, n: Int, ok: Bool) {
+    if obs_level_ok(20, level) {
+        var w = io_w_new(256);
+        obs_log_begin(w, level, ts, msg);
+        discard obs_f_str(w, "who", who);
+        discard obs_f_int(w, "n", n);
+        discard obs_f_bool(w, "ok", ok);
+        discard obs_log_end(w);
+        raw_line(w);
+    }
+}
+
+// Ids in the registry: 0 requests_total (counter), 1 in_flight (gauge), 2 latency_ms (histogram).
+fn worker(upd: Channel[Int], done: Channel[Int], id: Int) with Suspend {
+    var lost = 0;
+    var i = 0;
+    while i < 10 {
+        discard obs_send(upd, obs_msg(0, 1, 1), lost);
+        discard obs_send(upd, obs_msg(2, 3, (id * 7 + i * 13) % 120), lost);
+        yield();
+        i = i + 1;
+    }
+    obs_flush(upd, lost);
+    discard send(done, id);
+}
+
+fn stage(name: Str, ts: Int, inp: Channel[Int], out: Channel[Int]) with Suspend {
+    let rid = recv(inp);
+    var w = io_w_new(160);
+    obs_log_begin(w, 20, ts, "request step");
+    discard obs_f_rid(w, rid);
+    discard obs_f_str(w, "stage", name);
+    discard obs_log_end(w);
+    raw_line(w);
+    discard send(out, rid);
+}
+
+pub fn main() with Spawn, Suspend {
+    // 1. log lines; the debug line is dropped by the level filter
+    log_line(10, 1700000000000, "cache probe", "ana", 1, true);
+    log_line(20, 1700000000001, "payment accepted", "ana", 250, true);
+    log_line(30, 1700000000002, "slow \"upstream\"", "bob", 1800, false);
+    log_line(40, 1700000000003, "payment refused", "eve", 0, false);
+
+    // 2. three workers, one owner
+    var reg = obs_reg_new(4);
+    discard obs_counter(reg, "requests_total");
+    let gauge = obs_gauge(reg, "in_flight");
+    discard obs_histogram(reg, "latency_ms", obs_bounds_ms());
+    let upd = ch_int_try_new(64);
+    let reply = ch_bytes_new(1);
+    let done = ch_int_new(4);
+    spawn obs_serve(upd.clone(), reply.clone(), reg);
+    spawn worker(upd.clone(), done.clone(), 1);
+    spawn worker(upd.clone(), done.clone(), 2);
+    spawn worker(upd.clone(), done.clone(), 3);
+    discard recv(done);
+    discard recv(done);
+    discard recv(done);
+    var main_lost = 0;
+    discard obs_send(upd, obs_msg(gauge, 2, 3), main_lost);
+
+    // 3. one request id through two channels and three riverflows
+    var gen = obs_rid_new(349);
+    let rid = obs_rid_next(gen);
+    let ab = ch_int_new(1);
+    let bc = ch_int_new(1);
+    let end = ch_int_new(1);
+    spawn stage("gateway", 1700000000010, ab.clone(), bc.clone());
+    spawn stage("ledger", 1700000000011, bc.clone(), end.clone());
+    discard send(ab, rid);
+    let back = recv(end);
+    var w = io_w_new(160);
+    obs_log_begin(w, 20, 1700000000012, "request done");
+    discard obs_f_rid(w, back);
+    discard obs_f_bool(w, "same_id", back == rid);
+    discard obs_log_end(w);
+    raw_line(w);
+
+    // the snapshot of the registry the three workers filled
+    let text = obs_snapshot(upd, reply);
+    raw_line(text);
+    obs_stop(upd);
+
+    // 4. lost updates: capacity 2, nobody receiving yet
+    let tiny = ch_int_try_new(2);
+    var lost = 0;
+    var accepted = 0;
+    var k = 0;
+    while k < 5 {
+        if obs_send(tiny, obs_msg(0, 1, 10), lost) {
+            accepted = accepted + 1;
+        }
+        k = k + 1;
+    }
+    print("tiny channel: accepted", accepted, "lost", lost);
+    var reg2 = obs_reg_new(2);
+    discard obs_counter(reg2, "audited_total");
+    let reply2 = ch_bytes_new(1);
+    spawn obs_serve(tiny.clone(), reply2.clone(), reg2);
+    obs_flush(tiny, lost);
+    raw_line(obs_snapshot(tiny, reply2));
+    obs_stop(tiny);
+}

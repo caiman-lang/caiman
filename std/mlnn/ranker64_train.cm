@@ -1,0 +1,588 @@
+import std.num;
+import layers;
+import transformer;
+import train_adamw;
+import ranker64;
+
+fn _rt_rng(s: Int): Int {
+    var x = s & 4294967295; if x == 0 { x = 2463534242; }
+    x = x ^ ((x << 13) & 4294967295); x = x ^ (x >> 17); x = x ^ ((x << 5) & 4294967295);
+    if x == 0 { 2463534242 } else { x }
+}
+
+fn _rt_cs(th: borrow Vec[Float], off: Int, len: Int): Vec[Float] {
+    var out = vec_fill(len, 0.0); var i = 0; while i < len { out[i] = th[off + i]; i = i + 1; } out
+}
+
+fn _rt_qs(th: borrow Vec[Float], off: Int, len: Int, scale: Float): Vec[Int] {
+    var out = vec_fill(len, 0); var i = 0;
+    while i < len {
+        let s = th[off + i] * scale;
+        out[i] = if s - s != 0.0 { 0 } else if s <= -32767.0 { -32767 } else if s >= 32767.0 { 32767 } else { to_int(round(s)) };
+        i = i + 1;
+    } out
+}
+
+fn _rt_adamw_step(th: var Vec[Float], grad: borrow Vec[Float], m: var Vec[Float], v: var Vec[Float], cfg: MlnnTrainCfg, st: borrow Vec[Int]) {
+    let step = st[0]; let total = st[1]; var lr = cfg.lr;
+    if step <= cfg.warmup_steps && cfg.warmup_steps > 0 { lr = cfg.lr * float(step) / float(cfg.warmup_steps); }
+    else if total - cfg.warmup_steps > 0 {
+        let p = float(step - cfg.warmup_steps) / float(total - cfg.warmup_steps);
+        let u = (if p >= 1.0 { 1.0 } else { p }) * 3.141592653589793 - 1.5707963267948966; let u2 = u * u;
+        lr = cfg.lr * 0.5 * (1.0 - u * (1.0 - u2 * (0.16666666666666666 - u2 * (0.008333333333333333 - u2 * (0.0001984126984126984 - u2 * 2.7557319223985893e-6)))));
+    }
+    let n = vec_len(th); var gn2 = 0.0; var i = 0; while i < n { gn2 = gn2 + grad[i] * grad[i]; i = i + 1; }
+    let sc = if sqrt(gn2) > cfg.grad_clip && cfg.grad_clip > 0.0 { cfg.grad_clip / sqrt(gn2) } else { 1.0 };
+    let sf = float(step); let bc1 = 1.0 - num_pow(0.9, sf); let bc2 = 1.0 - num_pow(0.999, sf);
+    i = 0; while i < n { let g = grad[i] * sc; m[i] = 0.9 * m[i] + 0.1 * g; v[i] = 0.999 * v[i] + 0.001 * g * g; th[i] = th[i] * (1.0 - lr * cfg.weight_decay) - lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + 1e-8); i = i + 1; }
+}
+
+/// Returns the flat trainable parameter count (33 * d_feat + 2131) for MlnnResRanker64.
+pub fn mlnn_ranker64_param_count(d_feat: Int): Int { 33 * d_feat + 2131 }
+
+/// Packs a flat trainable parameter vector into MlnnResRanker64.
+pub fn mlnn_pack_ranker64(th: borrow Vec[Float], d_feat: Int, act: MlnnAct, tau: Float): MlnnResRanker64 {
+    let b = 32 * d_feat;
+    MlnnResRanker64 {
+        d_feat: d_feat, act: act, w0: _rt_cs(th, 0, b), b0: _rt_cs(th, b, 32),
+        ln0_g: _rt_cs(th, b + 32, 32), ln0_b: _rt_cs(th, b + 64, 32), ln1_g: _rt_cs(th, b + 96, 32), ln1_b: _rt_cs(th, b + 128, 32),
+        w1: _rt_cs(th, b + 160, 1024), b1: _rt_cs(th, b + 1184, 32), ln2_g: _rt_cs(th, b + 1216, 32), ln2_b: _rt_cs(th, b + 1248, 32),
+        w2: _rt_cs(th, b + 1280, 512), b2: _rt_cs(th, b + 1792, 16), ln3_g: _rt_cs(th, b + 1808, 16), ln3_b: _rt_cs(th, b + 1824, 16),
+        w3: _rt_cs(th, b + 1840, 256), b3: _rt_cs(th, b + 2096, 16), w_deep_out: _rt_cs(th, b + 2112, 16),
+        b_deep_out: th[b + 2128], w_wide: _rt_cs(th, b + 2129, d_feat), b_wide: th[33 * d_feat + 2129],
+        null_logit: th[33 * d_feat + 2130], temp: tau,
+    }
+}
+
+/// Deterministic ranker64 initialization for finite-difference verification away from ReLU kinks.
+pub fn mlnn_test_ranker64_init(d_feat: Int, seed: Int): Vec[Float] {
+    let n_p = mlnn_ranker64_param_count(d_feat); let b = 32 * d_feat;
+    var th = vec_fill(n_p, 0.0); var rng = _rt_rng(seed + 71); var i = 0;
+    while i < n_p { rng = _rt_rng(rng); th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.02; i = i + 1; }
+    i = 0; while i < 32 {
+        let sh = if i % 2 == 0 { 0.25 } else { -0.20 }; th[b + i] = if i % 2 == 0 { 0.5 } else { -0.5 };
+        rng = _rt_rng(rng); th[b + 32 + i] = 1.0 + (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04; th[b + 64 + i] = sh;
+        rng = _rt_rng(rng); th[b + 96 + i] = 1.0 + (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04; th[b + 1184 + i] = sh;
+        rng = _rt_rng(rng); th[b + 1216 + i] = 1.0 + (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04; i = i + 1;
+    }
+    i = 0; while i < 16 {
+        let sh = if i % 2 == 0 { 0.25 } else { -0.20 }; th[b + 1792 + i] = sh; th[b + 2096 + i] = sh;
+        rng = _rt_rng(rng); th[b + 1808 + i] = 1.0 + (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04;
+        rng = _rt_rng(rng); th[b + 2112 + i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.1; i = i + 1;
+    }
+    i = 0; while i < d_feat { rng = _rt_rng(rng); th[b + 2129 + i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.1; i = i + 1; }
+    th[b + 2128] = 0.03; th[33 * d_feat + 2129] = -0.02; th[33 * d_feat + 2130] = 0.05; th
+}
+
+fn _rt_r64_ln(th: borrow Vec[Float], meta: borrow Vec[Int], acts: var Vec[Float]): Float {
+    let go = meta[0]; let xo = meta[1]; let yo = meta[2]; let dim = meta[3];
+    var mu = 0.0; var i = 0; while i < dim { mu = mu + acts[xo + i]; i = i + 1; } mu = mu / float(dim);
+    var vs = 0.0; i = 0; while i < dim { let df = acts[xo + i] - mu; vs = vs + df * df; i = i + 1; }
+    let inv = 1.0 / sqrt(vs / float(dim) + 1e-5);
+    i = 0; while i < dim { acts[yo + i] = ((acts[xo + i] - mu) * inv) * th[go + i] + th[go + dim + i]; i = i + 1; } inv
+}
+
+fn _rt_ln_bwd(d_y: borrow Vec[Float], x: borrow Vec[Float], inv: borrow Vec[Float], meta: borrow Vec[Int], th: borrow Vec[Float], grad: var Vec[Float]): Vec[Float] {
+    let nt = meta[0]; let xo = meta[1]; let go = meta[2]; let dim = meta[3]; let df = float(dim);
+    var d_x = vec_fill(nt * dim, 0.0); var t = 0;
+    while t < nt {
+        let xb = xo + t * dim; let ob = t * dim; var mu = 0.0; var d = 0;
+        while d < dim { mu = mu + x[xb + d]; d = d + 1; } mu = mu / df; var s1 = 0.0; var s2 = 0.0; d = 0;
+        while d < dim {
+            let xh = (x[xb + d] - mu) * inv[t]; let dy = d_y[ob + d];
+            grad[go + d] = grad[go + d] + dy * xh; grad[go + dim + d] = grad[go + dim + d] + dy;
+            let dxh = dy * th[go + d]; s1 = s1 + dxh; s2 = s2 + dxh * xh; d = d + 1;
+        }
+        d = 0; while d < dim { let xh = (x[xb + d] - mu) * inv[t]; d_x[ob + d] = (inv[t] / df) * (df * d_y[ob + d] * th[go + d] - s1 - xh * s2); d = d + 1; }
+        t = t + 1;
+    } d_x
+}
+
+fn _rt_r64_fwd_one(th: borrow Vec[Float], x: borrow Vec[Float], meta: borrow Vec[Int], act: MlnnAct, a: var Vec[Float]): Float {
+    let xo = meta[0]; let d = meta[1]; let b = 32 * d; var i = 0;
+    while i < 32 { var s = th[b + i]; var j = 0; while j < d { s = s + th[i * d + j] * x[xo + j]; j = j + 1; } a[i] = s; i = i + 1; }
+    a[32] = _rt_r64_ln(th, [b + 32, 0, 33, 32], a);
+    i = 0; while i < 32 { a[65 + i] = mlnn_act_eval(act, a[33 + i]); i = i + 1; }
+    a[97] = _rt_r64_ln(th, [b + 96, 65, 98, 32], a);
+    i = 0; while i < 32 { var s = th[b + 1184 + i]; var j = 0; while j < 32 { s = s + th[b + 160 + i * 32 + j] * a[98 + j]; j = j + 1; } a[130 + i] = s; a[162 + i] = mlnn_act_eval(act, s) + a[65 + i]; i = i + 1; }
+    a[194] = _rt_r64_ln(th, [b + 1216, 162, 195, 32], a);
+    i = 0; while i < 16 { var s = th[b + 1792 + i]; var j = 0; while j < 32 { s = s + th[b + 1280 + i * 32 + j] * a[195 + j]; j = j + 1; } a[227 + i] = s; a[243 + i] = mlnn_act_eval(act, s) + 0.5 * (a[162 + 2 * i] + a[162 + 2 * i + 1]); i = i + 1; }
+    a[259] = _rt_r64_ln(th, [b + 1808, 243, 260, 16], a);
+    var deep = th[b + 2128]; i = 0;
+    while i < 16 { var s = th[b + 2096 + i]; var j = 0; while j < 16 { s = s + th[b + 1840 + i * 16 + j] * a[260 + j]; j = j + 1; } a[276 + i] = s; a[292 + i] = mlnn_act_eval(act, s) + a[243 + i]; deep = deep + th[b + 2112 + i] * a[292 + i]; i = i + 1; }
+    var wide = th[33 * d + 2129]; i = 0; while i < d { wide = wide + th[b + 2129 + i] * x[xo + i]; i = i + 1; } deep + wide
+}
+
+fn _rt_r64_bwd_one(th: borrow Vec[Float], x: borrow Vec[Float], a: borrow Vec[Float], meta: borrow Vec[Int], dz: Float, grad: var Vec[Float]) {
+    let xo = meta[0]; let d = meta[1]; let b = 32 * d;
+    let act = if meta[2] == 0 { MlnnAct::Gelu } else if meta[2] == 1 { MlnnAct::LeakyRelu64 } else { MlnnAct::Relu };
+    var j = 0; while j < d { grad[b + 2129 + j] = grad[b + 2129 + j] + dz * x[xo + j]; j = j + 1; }
+    grad[33 * d + 2129] = grad[33 * d + 2129] + dz; grad[b + 2128] = grad[b + 2128] + dz;
+    var dh3 = vec_fill(16, 0.0); var dh2 = vec_fill(16, 0.0); var dy3 = vec_fill(16, 0.0);
+    var i = 0; while i < 16 { grad[b + 2112 + i] = grad[b + 2112 + i] + dz * a[292 + i]; dh3[i] = dz * th[b + 2112 + i]; i = i + 1; }
+    i = 0; while i < 16 { dh2[i] = dh3[i]; let g = dh3[i] * mlnn_act_grad(act, a[276 + i]); grad[b + 2096 + i] = grad[b + 2096 + i] + g; j = 0; while j < 16 { grad[b + 1840 + i * 16 + j] = grad[b + 1840 + i * 16 + j] + g * a[260 + j]; dy3[j] = dy3[j] + g * th[b + 1840 + i * 16 + j]; j = j + 1; } i = i + 1; }
+    let dl3 = _rt_ln_bwd(dy3, a, [a[259]], [1, 243, b + 1808, 16], th, grad); i = 0; while i < 16 { dh2[i] = dh2[i] + dl3[i]; i = i + 1; }
+    var dh1 = vec_fill(32, 0.0); var dy2 = vec_fill(32, 0.0);
+    i = 0; while i < 16 { dh1[2 * i] = 0.5 * dh2[i]; dh1[2 * i + 1] = 0.5 * dh2[i]; let g = dh2[i] * mlnn_act_grad(act, a[227 + i]); grad[b + 1792 + i] = grad[b + 1792 + i] + g; j = 0; while j < 32 { grad[b + 1280 + i * 32 + j] = grad[b + 1280 + i * 32 + j] + g * a[195 + j]; dy2[j] = dy2[j] + g * th[b + 1280 + i * 32 + j]; j = j + 1; } i = i + 1; }
+    let dl2 = _rt_ln_bwd(dy2, a, [a[194]], [1, 162, b + 1216, 32], th, grad); i = 0; while i < 32 { dh1[i] = dh1[i] + dl2[i]; i = i + 1; }
+    var dh0 = vec_fill(32, 0.0); var dy1 = vec_fill(32, 0.0);
+    i = 0; while i < 32 { dh0[i] = dh1[i]; let g = dh1[i] * mlnn_act_grad(act, a[130 + i]); grad[b + 1184 + i] = grad[b + 1184 + i] + g; j = 0; while j < 32 { grad[b + 160 + i * 32 + j] = grad[b + 160 + i * 32 + j] + g * a[98 + j]; dy1[j] = dy1[j] + g * th[b + 160 + i * 32 + j]; j = j + 1; } i = i + 1; }
+    let dl1 = _rt_ln_bwd(dy1, a, [a[97]], [1, 65, b + 96, 32], th, grad);
+    var dy0 = vec_fill(32, 0.0); i = 0; while i < 32 { dy0[i] = (dh0[i] + dl1[i]) * mlnn_act_grad(act, a[33 + i]); i = i + 1; }
+    let dp0 = _rt_ln_bwd(dy0, a, [a[32]], [1, 0, b + 32, 32], th, grad);
+    i = 0; while i < 32 { grad[b + i] = grad[b + i] + dp0[i]; j = 0; while j < d { grad[i * d + j] = grad[i * d + j] + dp0[i] * x[xo + j]; j = j + 1; } i = i + 1; }
+}
+
+fn _rt_r64_group(th: borrow Vec[Float], batch: borrow MlnnRankBatch, cfg: MlnnTrainCfg, meta: borrow Vec[Int], grad: var Vec[Float]): Float {
+    let qid = meta[0]; let want_cal = meta[1]; let atag = meta[2]; let do_bwd = meta[3] != 0 && vec_len(grad) > 0;
+    let act = if atag == 0 { MlnnAct::Gelu } else if atag == 1 { MlnnAct::LeakyRelu64 } else { MlnnAct::Relu };
+    let d = batch.d_feat; let n_p = vec_len(th); var rows: Vec[Int] = []; var i = 0;
+    while i < vec_len(batch.labels) {
+        let ok = if want_cal < 0 { true } else if want_cal == 0 { batch.is_cal[i] == 0 } else { batch.is_cal[i] != 0 };
+        if ok && batch.qids[i] == qid { vec_push(rows, i); } i = i + 1;
+    }
+    let m = vec_len(rows); if m == 0 { return 0.0; }
+    var raw = vec_fill(m, 0.0); var acts_all = vec_fill(if do_bwd { m * 308 } else { 1 }, 0.0);
+    var mx = th[n_p - 1] / cfg.tau; var lsum = 0.0; i = 0;
+    while i < m {
+        let r = rows[i]; var a = vec_fill(308, 0.0); raw[i] = _rt_r64_fwd_one(th, batch.feats, [r * d, d], act, a);
+        if do_bwd { var k = 0; while k < 308 { acts_all[i * 308 + k] = a[k]; k = k + 1; } }
+        if raw[i] / cfg.tau > mx { mx = raw[i] / cfg.tau; } if batch.labels[r] > 0.0 { lsum = lsum + batch.labels[r]; } i = i + 1;
+    }
+    let enull = num_exp(th[n_p - 1] / cfg.tau - mx); var den = enull;
+    i = 0; while i < m { den = den + num_exp(raw[i] / cfg.tau - mx); i = i + 1; }
+    let pnull = enull / den; let tnull = if lsum > 0.0 { 0.0 } else { 1.0 };
+    var loss = 0.0 - tnull * num_ln(pnull + 1e-12);
+    if do_bwd { grad[n_p - 1] = grad[n_p - 1] + (pnull - tnull) / cfg.tau; }
+    i = 0; while i < m {
+        let r = rows[i]; let p = num_exp(raw[i] / cfg.tau - mx) / den;
+        let tgt = if lsum > 0.0 && batch.labels[r] > 0.0 { batch.labels[r] / lsum } else { 0.0 };
+        loss = loss - tgt * num_ln(p + 1e-12); var dz = (p - tgt) / cfg.tau;
+        if batch.hard_conflict[r] != 0 && raw[i] > th[n_p - 1] - cfg.margin {
+            loss = loss + raw[i] - (th[n_p - 1] - cfg.margin);
+            if do_bwd { dz = dz + 1.0; grad[n_p - 1] = grad[n_p - 1] - 1.0; }
+        }
+        if do_bwd { let a = _rt_cs(acts_all, i * 308, 308); _rt_r64_bwd_one(th, batch.feats, a, [r * d, d, atag], dz, grad); }
+        i = i + 1;
+    } loss
+}
+
+/// Trains MlnnResRanker64 (d_feat 1..=64, 4 Pre-LNs, MlnnAct) with analytical ListNet+margin backprop and AdamW.
+pub fn mlnn_train_ranker64_adamw(cfg: MlnnTrainCfg, batch: borrow MlnnRankBatch, act: MlnnAct, seed: Int): Result[MlnnError, MlnnResRanker64] {
+    let nr = vec_len(batch.labels); let d = batch.d_feat;
+    if d < 1 || d > 64 || nr < 1 || vec_len(batch.feats) != nr * d || vec_len(batch.qids) != nr || vec_len(batch.hard_conflict) != nr || vec_len(batch.is_cal) != nr { return Err(MlnnError::InvalidShape); }
+    var i = 0; while i < vec_len(batch.feats) { if batch.feats[i] - batch.feats[i] != 0.0 { return Err(MlnnError::NonFinite); } i = i + 1; }
+    i = 0; while i < nr { if batch.labels[i] - batch.labels[i] != 0.0 { return Err(MlnnError::NonFinite); } i = i + 1; }
+    if cfg.lr - cfg.lr != 0.0 || cfg.weight_decay - cfg.weight_decay != 0.0 || cfg.grad_clip - cfg.grad_clip != 0.0 || cfg.dropout_p - cfg.dropout_p != 0.0 || cfg.tau - cfg.tau != 0.0 || cfg.dae_weight - cfg.dae_weight != 0.0 || cfg.margin - cfg.margin != 0.0 || cfg.epochs < 1 || cfg.warmup_steps < 0 || cfg.patience < 0 || cfg.lr <= 0.0 || cfg.tau <= 0.0 || cfg.grad_clip < 0.0 || cfg.weight_decay < 0.0 || cfg.dropout_p < 0.0 || cfg.dropout_p >= 1.0 || cfg.dae_weight < 0.0 || cfg.margin < 0.0 { return Err(MlnnError::InvalidParam); }
+    var tr_q: Vec[Int] = []; var cal_q: Vec[Int] = []; i = 0;
+    while i < nr {
+        let q = batch.qids[i]; let cal = batch.is_cal[i] != 0; var seen = false; var j = 0;
+        let ln = if cal { vec_len(cal_q) } else { vec_len(tr_q) };
+        while j < ln { if (if cal { cal_q[j] } else { tr_q[j] }) == q { seen = true; break; } j = j + 1; }
+        if !seen { if cal { vec_push(cal_q, q); } else { vec_push(tr_q, q); } } i = i + 1;
+    }
+    let tr_flag = if vec_len(tr_q) > 0 { 0 } else { -1 };
+    if vec_len(tr_q) == 0 { i = 0; while i < vec_len(cal_q) { vec_push(tr_q, cal_q[i]); i = i + 1; } }
+    let has_cal = tr_flag == 0 && vec_len(cal_q) > 0; let n_p = mlnn_ranker64_param_count(d); let b = 32 * d; let atag = mlnn_act_to_tag(act);
+    var th = vec_fill(n_p, 0.0); var rng = _rt_rng(seed + 71);
+    i = 0; while i < n_p { rng = _rt_rng(rng); th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.1; i = i + 1; }
+    i = 0; while i < 32 { th[b + i] = 0.0; th[b + 32 + i] = 1.0; th[b + 64 + i] = 0.0; th[b + 96 + i] = 1.0; th[b + 128 + i] = 0.0; th[b + 1184 + i] = 0.0; th[b + 1216 + i] = 1.0; th[b + 1248 + i] = 0.0; i = i + 1; }
+    i = 0; while i < 16 { th[b + 1792 + i] = 0.0; th[b + 1808 + i] = 1.0; th[b + 1824 + i] = 0.0; th[b + 2096 + i] = 0.0; i = i + 1; }
+    th[b + 2128] = 0.0; th[33 * d + 2129] = 0.0; th[33 * d + 2130] = 0.0;
+    var best = _rt_cs(th, 0, n_p); var m = vec_fill(n_p, 0.0); var v = vec_fill(n_p, 0.0);
+    var best_cal = 1e30; var bad_ep = 0; var step = 0; let total = cfg.epochs * vec_len(tr_q); var ep = 0;
+    while ep < cfg.epochs {
+        var sr = _rt_rng(seed + ep * 1000003 + 31); var sk = vec_len(tr_q) - 1;
+        while sk > 0 { sr = _rt_rng(sr); vec_swap(tr_q, sk, (sr & 2147483647) % (sk + 1)); sk = sk - 1; }
+        var qi = 0; while qi < vec_len(tr_q) {
+            step = step + 1; var grad = vec_fill(n_p, 0.0); discard _rt_r64_group(th, batch, cfg, [tr_q[qi], tr_flag, atag, 1], grad);
+            _rt_adamw_step(th, grad, m, v, cfg, [step, total]); qi = qi + 1;
+        }
+        if has_cal {
+            var closs = 0.0; var ci = 0; var dummy: Vec[Float] = [];
+            while ci < vec_len(cal_q) { closs = closs + _rt_r64_group(th, batch, cfg, [cal_q[ci], 1, atag, 0], dummy); ci = ci + 1; }
+            if closs < best_cal { best_cal = closs; best = _rt_cs(th, 0, n_p); bad_ep = 0; }
+            else { bad_ep = bad_ep + 1; if cfg.patience > 0 && bad_ep >= cfg.patience { break; } }
+        } else { best = _rt_cs(th, 0, n_p); }
+        ep = ep + 1;
+    }
+    let out_rk = mlnn_pack_ranker64(best, d, act, cfg.tau);
+    if !mlnn_ranker64_fin_ok(out_rk) { return Err(MlnnError::NonFinite); }
+    Ok(out_rk)
+}
+
+/// Analytical ListNet + null_logit + hard_conflict loss and gradient for MlnnResRanker64 finite-diff checks.
+pub fn mlnn_test_ranker64_loss_grad(th: borrow Vec[Float], batch: borrow MlnnRankBatch, cfg: MlnnTrainCfg, act: MlnnAct, qid: Int, grad: var Vec[Float]): Float {
+    let bwd = if vec_len(grad) > 0 { 1 } else { 0 };
+    _rt_r64_group(th, batch, cfg, [qid, -1, mlnn_act_to_tag(act), bwd], grad)
+}
+
+fn _rt_enc_tok_cnn(th: borrow Vec[Float], s: borrow Str, drop_p: Float, meta: borrow Vec[Int], acts: var MlnnEncActs) {
+    let act = if meta[1] == 0 { MlnnAct::Gelu } else if meta[1] == 1 { MlnnAct::LeakyRelu64 } else { MlnnAct::Relu };
+    let b = bytes_from_str(s); let n = bytes_len(b); var rng = _rt_rng(meta[0]); var nt = 0; var i = 0;
+    while i < n && nt < 12 {
+        while i < n { let c = widen(bytes_get(b, i)); if c != 32 && c != 9 && c != 10 && c != 13 { break; } i = i + 1; }
+        if i >= n { break; }
+        var len = 0; while i < n {
+            let c = widen(bytes_get(b, i)); if c == 32 || c == 9 || c == 10 || c == 13 { break; }
+            rng = _rt_rng(rng);
+            if len < 32 && (drop_p <= 0.0 || float(rng & 4294967295) / 4294967296.0 >= drop_p) {
+                let fc = if c >= 97 && c <= 122 { c - 32 } else { c }; acts.tok_ids[nt * 32 + len] = (fc ^ (fc >> 6)) & 63; len = len + 1;
+            } i = i + 1;
+        }
+        if len > 0 { acts.tok_lens[nt] = len; nt = nt + 1; }
+    }
+    if nt == 0 && n > 0 {
+        var j = 0; while j < n {
+            let c0 = widen(bytes_get(b, j)); if c0 != 32 && c0 != 9 && c0 != 10 && c0 != 13 {
+                let fc0 = if c0 >= 97 && c0 <= 122 { c0 - 32 } else { c0 }; acts.tok_ids[0] = (fc0 ^ (fc0 >> 6)) & 63; acts.tok_lens[0] = 1; nt = 1; break;
+            } j = j + 1;
+        }
+    }
+    acts.n_tok = nt; var t = 0;
+    while t < nt {
+        let tl = acts.tok_lens[t]; var ch = 0;
+        while ch < 64 {
+            let k = if ch < 22 { 3 } else if ch < 43 { 4 } else { 5 }; let f = if ch < 22 { ch } else if ch < 43 { ch - 22 } else { ch - 43 };
+            let wo = if k == 3 { 512 } else if k == 4 { 1040 } else { 1712 }; let span = if tl >= k { tl - k + 1 } else { 1 };
+            var best = -1e30; var bp = 0; var p = 0;
+            while p < span {
+                let et = if tl - p < k { tl - p } else { k }; var acc = th[2552 + ch]; var td = 0;
+                while td < et * 8 { acc = acc + th[wo + f * k * 8 + td] * th[acts.tok_ids[t * 32 + p + td / 8] * 8 + td % 8]; td = td + 1; }
+                if acc > best { best = acc; bp = p; } p = p + 1;
+            }
+            acts.argmax_p[t * 64 + ch] = bp; acts.cnn_pre[t * 64 + ch] = best; acts.tok_emb[t * 64 + ch] = mlnn_act_eval(act, best); ch = ch + 1;
+        }
+        let base = t * 64; var mu = 0.0; var d = 0; while d < 64 { mu = mu + acts.tok_emb[base + d]; d = d + 1; } mu = mu / 64.0;
+        var vs = 0.0; d = 0; while d < 64 { let df = acts.tok_emb[base + d] - mu; vs = vs + df * df; d = d + 1; }
+        let inv = 1.0 / sqrt(vs / 64.0 + 1e-5); acts.ln1_inv[t] = inv;
+        d = 0; while d < 64 { acts.ln1_out[base + d] = ((acts.tok_emb[base + d] - mu) * inv) * th[2616 + d] + th[2680 + d]; d = d + 1; }
+        t = t + 1;
+    }
+}
+
+fn _rt_enc_fwd_act(th: borrow Vec[Float], s: borrow Str, drop_p: Float, meta: borrow Vec[Int], acts: var MlnnEncActs) {
+    _rt_enc_tok_cnn(th, s, drop_p, meta, acts);
+    let nt = acts.n_tok; let act = if meta[1] == 0 { MlnnAct::Gelu } else if meta[1] == 1 { MlnnAct::LeakyRelu64 } else { MlnnAct::Relu };
+    var t = 0; while t < nt {
+        var r = 0; while r < 64 {
+            var sq = 0.0; var sk = 0.0; var sv = 0.0; var c = 0;
+            while c < 64 { let x = acts.ln1_out[t * 64 + c]; sq = sq + th[2744 + r * 64 + c] * x; sk = sk + th[6840 + r * 64 + c] * x; sv = sv + th[10936 + r * 64 + c] * x; c = c + 1; }
+            acts.qkv[t * 192 + r] = sq; acts.qkv[t * 192 + 64 + r] = sk; acts.qkv[t * 192 + 128 + r] = sv; r = r + 1;
+        } t = t + 1;
+    }
+    var h = 0; while h < 4 {
+        let ho = h * 16; var qi = 0; while qi < nt {
+            let ab = h * 144 + qi * 12; var mx = -1e30; var kj = 0;
+            while kj < nt { var dot = 0.0; var d = 0; while d < 16 { dot = dot + acts.qkv[qi * 192 + ho + d] * acts.qkv[kj * 192 + 64 + ho + d]; d = d + 1; } let sc = dot * 0.25; acts.attn_p[ab + kj] = sc; if sc > mx { mx = sc; } kj = kj + 1; }
+            var den = 0.0; kj = 0; while kj < nt { let e = num_exp(acts.attn_p[ab + kj] - mx); acts.attn_p[ab + kj] = e; den = den + e; kj = kj + 1; }
+            kj = 0; while kj < nt { acts.attn_p[ab + kj] = acts.attn_p[ab + kj] / den; kj = kj + 1; }
+            var d = 0; while d < 16 { var sm = 0.0; kj = 0; while kj < nt { sm = sm + acts.attn_p[ab + kj] * acts.qkv[kj * 192 + 128 + ho + d]; kj = kj + 1; } acts.attn_out[qi * 64 + ho + d] = sm; d = d + 1; }
+            qi = qi + 1;
+        } h = h + 1;
+    }
+    var pmx = -1e30; t = 0; while t < nt {
+        var r = 0; while r < 64 { var sm = 0.0; var c = 0; while c < 64 { sm = sm + th[15032 + r * 64 + c] * acts.attn_out[t * 64 + c]; c = c + 1; } acts.res1[t * 64 + r] = sm + acts.tok_emb[t * 64 + r]; r = r + 1; }
+        let base = t * 64; var mu = 0.0; var d = 0; while d < 64 { mu = mu + acts.res1[base + d]; d = d + 1; } mu = mu / 64.0;
+        var vs = 0.0; d = 0; while d < 64 { let df = acts.res1[base + d] - mu; vs = vs + df * df; d = d + 1; }
+        let inv = 1.0 / sqrt(vs / 64.0 + 1e-5); acts.ln2_inv[t] = inv;
+        d = 0; while d < 64 { acts.ln2_out[base + d] = ((acts.res1[base + d] - mu) * inv) * th[19128 + d] + th[19192 + d]; d = d + 1; }
+        r = 0; while r < 32 { var sm = th[21304 + r]; var c = 0; while c < 64 { sm = sm + th[19256 + r * 64 + c] * acts.ln2_out[base + c]; c = c + 1; } acts.ffn_pre[t * 32 + r] = sm; acts.ffn_hid[t * 32 + r] = mlnn_act_eval(act, sm); r = r + 1; }
+        var pl = 0.0; r = 0; while r < 64 { var sm = th[23384 + r]; var c = 0; while c < 32 { sm = sm + th[21336 + r * 32 + c] * acts.ffn_hid[t * 32 + c]; c = c + 1; } let rv = acts.res1[base + r] + sm; acts.res2[base + r] = rv; pl = pl + rv * th[23448 + r]; r = r + 1; }
+        acts.pool_p[t] = pl; if pl > pmx { pmx = pl; } t = t + 1;
+    }
+    var pden = 0.0; t = 0; while t < nt { let e = num_exp(acts.pool_p[t] - pmx); acts.pool_p[t] = e; pden = pden + e; t = t + 1; }
+    t = 0; while t < nt { acts.pool_p[t] = acts.pool_p[t] / pden; t = t + 1; }
+    var d = 0; var n2 = 1e-12; while d < 64 { var acc = 0.0; t = 0; while t < nt { acc = acc + acts.pool_p[t] * acts.res2[t * 64 + d]; t = t + 1; } acts.raw_emb[d] = acc; n2 = n2 + acc * acc; d = d + 1; }
+    acts.norm = sqrt(n2); d = 0; while d < 64 { acts.out_emb[d] = acts.raw_emb[d] / acts.norm; d = d + 1; }
+}
+
+fn _rt_bwd_pool_ffn(th: borrow Vec[Float], acts: borrow MlnnEncActs, d_out: borrow Vec[Float], act: MlnnAct, grad: var Vec[Float]): Vec[Float] {
+    let nt = acts.n_tok; var dot = 0.0; var d = 0; while d < 64 { dot = dot + d_out[d] * acts.out_emb[d]; d = d + 1; }
+    var d_r2 = vec_fill(768, 0.0); var d_p = vec_fill(12, 0.0); var sdp = 0.0; var t = 0;
+    while t < nt {
+        var s = 0.0; d = 0; while d < 64 { let dr = (d_out[d] - dot * acts.out_emb[d]) / acts.norm; d_r2[t * 64 + d] = acts.pool_p[t] * dr; s = s + dr * acts.res2[t * 64 + d]; d = d + 1; }
+        d_p[t] = s; sdp = sdp + acts.pool_p[t] * s; t = t + 1;
+    }
+    t = 0; while t < nt { let dl = acts.pool_p[t] * (d_p[t] - sdp); d = 0; while d < 64 { grad[23448 + d] = grad[23448 + d] + dl * acts.res2[t * 64 + d]; d_r2[t * 64 + d] = d_r2[t * 64 + d] + dl * th[23448 + d]; d = d + 1; } t = t + 1; }
+    var d_ln2 = vec_fill(768, 0.0); t = 0;
+    while t < nt {
+        var dh = vec_fill(32, 0.0); var r = 0;
+        while r < 64 { let dr = d_r2[t * 64 + r]; grad[23384 + r] = grad[23384 + r] + dr; var c = 0; while c < 32 { grad[21336 + r * 32 + c] = grad[21336 + r * 32 + c] + dr * acts.ffn_hid[t * 32 + c]; dh[c] = dh[c] + dr * th[21336 + r * 32 + c]; c = c + 1; } r = r + 1; }
+        r = 0; while r < 32 { let dg = dh[r] * mlnn_act_grad(act, acts.ffn_pre[t * 32 + r]); grad[21304 + r] = grad[21304 + r] + dg; var c = 0; while c < 64 { grad[19256 + r * 64 + c] = grad[19256 + r * 64 + c] + dg * acts.ln2_out[t * 64 + c]; d_ln2[t * 64 + c] = d_ln2[t * 64 + c] + dg * th[19256 + r * 64 + c]; c = c + 1; } r = r + 1; }
+        t = t + 1;
+    }
+    let d_r1 = _rt_ln_bwd(d_ln2, acts.res1, acts.ln2_inv, [nt, 0, 19128, 64], th, grad);
+    var out = vec_fill(768, 0.0); var i = 0; while i < nt * 64 { out[i] = d_r2[i] + d_r1[i]; i = i + 1; } out
+}
+
+fn _rt_enc_bwd_act(th: borrow Vec[Float], acts: borrow MlnnEncActs, d_out: borrow Vec[Float], act: MlnnAct, grad: var Vec[Float]) {
+    let d_r1 = _rt_bwd_pool_ffn(th, acts, d_out, act, grad); let nt = acts.n_tok;
+    var d_tok = vec_fill(768, 0.0); var d_attn = vec_fill(768, 0.0); var t = 0;
+    while t < nt {
+        var r = 0; while r < 64 { let dr = d_r1[t * 64 + r]; d_tok[t * 64 + r] = dr; var c = 0; while c < 64 { grad[15032 + r * 64 + c] = grad[15032 + r * 64 + c] + dr * acts.attn_out[t * 64 + c]; d_attn[t * 64 + c] = d_attn[t * 64 + c] + dr * th[15032 + r * 64 + c]; c = c + 1; } r = r + 1; } t = t + 1;
+    }
+    var d_qkv = vec_fill(2304, 0.0); var h = 0;
+    while h < 4 {
+        let ho = h * 16; var qi = 0; while qi < nt {
+            let ab = h * 144 + qi * 12; var sda = 0.0; var dar = vec_fill(12, 0.0); var kj = 0;
+            while kj < nt { var da = 0.0; var d = 0; while d < 16 { let g = d_attn[qi * 64 + ho + d]; da = da + g * acts.qkv[kj * 192 + 128 + ho + d]; d_qkv[kj * 192 + 128 + ho + d] = d_qkv[kj * 192 + 128 + ho + d] + acts.attn_p[ab + kj] * g; d = d + 1; } dar[kj] = da; sda = sda + acts.attn_p[ab + kj] * da; kj = kj + 1; }
+            kj = 0; while kj < nt { let ds = acts.attn_p[ab + kj] * (dar[kj] - sda) * 0.25; var d = 0; while d < 16 { d_qkv[qi * 192 + ho + d] = d_qkv[qi * 192 + ho + d] + ds * acts.qkv[kj * 192 + 64 + ho + d]; d_qkv[kj * 192 + 64 + ho + d] = d_qkv[kj * 192 + 64 + ho + d] + ds * acts.qkv[qi * 192 + ho + d]; d = d + 1; } kj = kj + 1; }
+            qi = qi + 1;
+        } h = h + 1;
+    }
+    var d_ln1 = vec_fill(768, 0.0); t = 0; while t < nt {
+        var r = 0; while r < 64 {
+            let dq = d_qkv[t * 192 + r]; let dk = d_qkv[t * 192 + 64 + r]; let dv = d_qkv[t * 192 + 128 + r]; var c = 0;
+            while c < 64 { let xv = acts.ln1_out[t * 64 + c]; grad[2744 + r * 64 + c] = grad[2744 + r * 64 + c] + dq * xv; grad[6840 + r * 64 + c] = grad[6840 + r * 64 + c] + dk * xv; grad[10936 + r * 64 + c] = grad[10936 + r * 64 + c] + dv * xv; d_ln1[t * 64 + c] = d_ln1[t * 64 + c] + dq * th[2744 + r * 64 + c] + dk * th[6840 + r * 64 + c] + dv * th[10936 + r * 64 + c]; c = c + 1; } r = r + 1;
+        } t = t + 1;
+    }
+    let d_t2 = _rt_ln_bwd(d_ln1, acts.tok_emb, acts.ln1_inv, [nt, 0, 2616, 64], th, grad);
+    var i = 0; while i < nt * 64 { d_tok[i] = d_tok[i] + d_t2[i]; i = i + 1; }
+    t = 0; while t < nt {
+        let tl = acts.tok_lens[t]; var ch = 0; while ch < 64 {
+            let k = if ch < 22 { 3 } else if ch < 43 { 4 } else { 5 }; let f = if ch < 22 { ch } else if ch < 43 { ch - 22 } else { ch - 43 };
+            let wo = if k == 3 { 512 } else if k == 4 { 1040 } else { 1712 };
+            let g = d_tok[t * 64 + ch] * mlnn_act_grad(act, acts.cnn_pre[t * 64 + ch]); grad[2552 + ch] = grad[2552 + ch] + g;
+            let bp = acts.argmax_p[t * 64 + ch]; let et = if tl - bp < k { tl - bp } else { k }; var td = 0;
+            while td < et * 8 { let ci = acts.tok_ids[t * 32 + bp + td / 8] * 8 + td % 8; let wi = wo + f * k * 8 + td; grad[wi] = grad[wi] + g * th[ci]; grad[ci] = grad[ci] + g * th[wi]; td = td + 1; }
+            ch = ch + 1;
+        } t = t + 1;
+    }
+}
+
+fn _rt_batch_nce_bwd(th: borrow Vec[Float], pairs: borrow MlnnPairBatch, cfg: MlnnTrainCfg, bidx: borrow Vec[Int], meta: borrow Vec[Int], grad: var Vec[Float]): Float {
+    let bs = vec_len(bidx); let seed = meta[0]; let atag = meta[1]; let do_bwd = vec_len(grad) > 0;
+    let act = if atag == 0 { MlnnAct::Gelu } else if atag == 1 { MlnnAct::LeakyRelu64 } else { MlnnAct::Relu };
+    let po = bs * 64; let no = 2 * bs * 64; var embs = vec_fill(3 * bs * 64, 0.0); var grads = vec_fill(if do_bwd { 3 * bs * 64 } else { 1 }, 0.0);
+    var acts = mlnn_enc_acts_new(); var bi = 0;
+    while bi < bs {
+        let idx = bidx[bi]; let s = seed + bi * 53;
+        _rt_enc_fwd_act(th, pairs.anchors[idx], cfg.dropout_p, [s, atag], acts); var d = 0; while d < 64 { embs[bi * 64 + d] = acts.out_emb[d]; d = d + 1; }
+        _rt_enc_fwd_act(th, pairs.positives[idx], cfg.dropout_p, [s + 17, atag], acts); d = 0; while d < 64 { embs[po + bi * 64 + d] = acts.out_emb[d]; d = d + 1; }
+        _rt_enc_fwd_act(th, pairs.hard_negs[idx], cfg.dropout_p, [s + 31, atag], acts); d = 0; while d < 64 { embs[no + bi * 64 + d] = acts.out_emb[d]; d = d + 1; }
+        bi = bi + 1;
+    }
+    var loss = 0.0; bi = 0;
+    while bi < bs {
+        var pr = vec_fill(bs + 1, 0.0); var mx = -1e30; var k = 0;
+        while k <= bs {
+            let off = if k == 0 { po + bi * 64 } else if k == 1 { no + bi * 64 } else { po + (if k - 2 < bi { k - 2 } else { k - 1 }) * 64 };
+            var sc = 0.0; var d = 0; while d < 64 { sc = sc + embs[bi * 64 + d] * embs[off + d]; d = d + 1; }
+            pr[k] = sc / cfg.tau; if pr[k] > mx { mx = pr[k]; } k = k + 1;
+        }
+        let p0s = pr[0] - mx; var den = 0.0; k = 0; while k <= bs { let e = num_exp(pr[k] - mx); pr[k] = e; den = den + e; k = k + 1; }
+        loss = loss + (num_ln(den) - p0s) / float(bs);
+        if !do_bwd { bi = bi + 1; continue; }
+        k = 0; while k <= bs {
+            let off = if k == 0 { po + bi * 64 } else if k == 1 { no + bi * 64 } else { po + (if k - 2 < bi { k - 2 } else { k - 1 }) * 64 };
+            let w = (pr[k] / den - (if k == 0 { 1.0 } else { 0.0 })) / (cfg.tau * float(bs)); var d = 0;
+            while d < 64 { grads[bi * 64 + d] = grads[bi * 64 + d] + w * embs[off + d]; grads[off + d] = grads[off + d] + w * embs[bi * 64 + d]; d = d + 1; } k = k + 1;
+        } bi = bi + 1;
+    }
+    if !do_bwd { return loss; }
+    var ac = mlnn_enc_acts_new(); bi = 0;
+    while bi < bs {
+        let idx = bidx[bi]; let s = seed + bi * 53;
+        var da = _rt_cs(grads, bi * 64, 64); var dp = _rt_cs(grads, po + bi * 64, 64); var dn = _rt_cs(grads, no + bi * 64, 64);
+        _rt_enc_fwd_act(th, pairs.anchors[idx], cfg.dropout_p, [s, atag], acts);
+        if cfg.dae_weight > 0.0 {
+            _rt_enc_fwd_act(th, pairs.anchors[idx], 0.0, [s, atag], ac); var r = 0;
+            while r < 64 { var pred = 0.0; var c = 0; while c < 64 { pred = pred + th[23512 + r * 64 + c] * acts.out_emb[c]; c = c + 1; } let dw = cfg.dae_weight * (pred - ac.out_emb[r]); c = 0; while c < 64 { grad[23512 + r * 64 + c] = grad[23512 + r * 64 + c] + dw * acts.out_emb[c]; da[c] = da[c] + dw * th[23512 + r * 64 + c]; c = c + 1; } r = r + 1; }
+        }
+        _rt_enc_bwd_act(th, acts, da, act, grad);
+        _rt_enc_fwd_act(th, pairs.positives[idx], cfg.dropout_p, [s + 17, atag], acts); _rt_enc_bwd_act(th, acts, dp, act, grad);
+        _rt_enc_fwd_act(th, pairs.hard_negs[idx], cfg.dropout_p, [s + 31, atag], acts); _rt_enc_bwd_act(th, acts, dn, act, grad);
+        bi = bi + 1;
+    } loss
+}
+
+/// Trains MlnnBiEncoder with configurable MlnnAct, analytical backprop, AdamW, mini-batch InfoNCE, DAE, and cal early stop.
+pub fn mlnn_train_biencoder_act_adamw(cfg: MlnnTrainCfg, pairs: borrow MlnnPairBatch, act: MlnnAct, seed: Int): Result[MlnnError, MlnnBiEncoder] {
+    let n = vec_len(pairs.anchors);
+    if n == 0 || vec_len(pairs.positives) != n || vec_len(pairs.hard_negs) != n || vec_len(pairs.is_cal) != n { return Err(MlnnError::InvalidShape); }
+    if cfg.lr - cfg.lr != 0.0 || cfg.weight_decay - cfg.weight_decay != 0.0 || cfg.grad_clip - cfg.grad_clip != 0.0 || cfg.dropout_p - cfg.dropout_p != 0.0 || cfg.tau - cfg.tau != 0.0 || cfg.dae_weight - cfg.dae_weight != 0.0 || cfg.margin - cfg.margin != 0.0 || cfg.epochs < 1 || cfg.warmup_steps < 0 || cfg.patience < 0 || cfg.lr <= 0.0 || cfg.tau <= 0.0 || cfg.grad_clip < 0.0 || cfg.weight_decay < 0.0 || cfg.dropout_p < 0.0 || cfg.dropout_p >= 1.0 || cfg.dae_weight < 0.0 || cfg.margin < 0.0 { return Err(MlnnError::InvalidParam); }
+    var ti = 0; while ti < n {
+        let ba = bytes_from_str(pairs.anchors[ti]); let bp = bytes_from_str(pairs.positives[ti]); let bn = bytes_from_str(pairs.hard_negs[ti]);
+        var ha = false; var hp = false; var hn = false; var j = 0;
+        while j < bytes_len(ba) { let c = widen(bytes_get(ba, j)); if c != 32 && c != 9 && c != 10 && c != 13 { ha = true; break; } j = j + 1; }
+        j = 0; while j < bytes_len(bp) { let c = widen(bytes_get(bp, j)); if c != 32 && c != 9 && c != 10 && c != 13 { hp = true; break; } j = j + 1; }
+        j = 0; while j < bytes_len(bn) { let c = widen(bytes_get(bn, j)); if c != 32 && c != 9 && c != 10 && c != 13 { hn = true; break; } j = j + 1; }
+        if !ha || !hp || !hn { return Err(MlnnError::EmptyInput); } ti = ti + 1;
+    }
+    var tr: Vec[Int] = []; var i = 0; while i < n { if pairs.is_cal[i] == 0 { vec_push(tr, i); } i = i + 1; }
+    let has_cal = vec_len(tr) > 0 && vec_len(tr) < n; if vec_len(tr) == 0 { i = 0; while i < n { vec_push(tr, i); i = i + 1; } }
+    let m_tr = vec_len(tr); let total_steps = cfg.epochs * ((m_tr + 7) / 8); let atag = mlnn_act_to_tag(act);
+    var th = mlnn_test_enc_init(seed); var best = _rt_cs(th, 0, 27608); var m = vec_fill(27608, 0.0); var v = vec_fill(27608, 0.0);
+    var best_cal = 1e30; var bad_ep = 0; var step = 0; var ep = 0;
+    var aa = mlnn_enc_acts_new(); var ap = mlnn_enc_acts_new(); var an = mlnn_enc_acts_new();
+    while ep < cfg.epochs {
+        var sr = _rt_rng(seed + ep * 1000003 + 17); var sk = m_tr - 1;
+        while sk > 0 { sr = _rt_rng(sr); vec_swap(tr, sk, (sr & 2147483647) % (sk + 1)); sk = sk - 1; }
+        var b0 = 0; while b0 < m_tr {
+            var bidx: Vec[Int] = []; var j = b0; while j < m_tr && j < b0 + 8 { vec_push(bidx, tr[j]); j = j + 1; }
+            step = step + 1; var grad = vec_fill(27608, 0.0); discard _rt_batch_nce_bwd(th, pairs, cfg, bidx, [seed + step * 97, atag], grad);
+            _rt_adamw_step(th, grad, m, v, cfg, [step, total_steps]); b0 = b0 + 8;
+        }
+        if has_cal {
+            var tot = 0.0; var nc = 0; var ci = 0; while ci < n {
+                if pairs.is_cal[ci] == 0 { ci = ci + 1; continue; }
+                _rt_enc_fwd_act(th, pairs.anchors[ci], 0.0, [1, atag], aa); _rt_enc_fwd_act(th, pairs.positives[ci], 0.0, [1, atag], ap); _rt_enc_fwd_act(th, pairs.hard_negs[ci], 0.0, [1, atag], an);
+                var sp = 0.0; var sn = 0.0; var d = 0; while d < 64 { sp = sp + aa.out_emb[d] * ap.out_emb[d]; sn = sn + aa.out_emb[d] * an.out_emb[d]; d = d + 1; }
+                let mx = if sp > sn { sp / cfg.tau } else { sn / cfg.tau };
+                tot = tot - num_ln(num_exp(sp / cfg.tau - mx) / (num_exp(sp / cfg.tau - mx) + num_exp(sn / cfg.tau - mx)) + 1e-12); nc = nc + 1; ci = ci + 1;
+            }
+            let cal = if nc == 0 { 0.0 } else { tot / float(nc) };
+            if cal < best_cal { best_cal = cal; best = _rt_cs(th, 0, 27608); bad_ep = 0; }
+            else { bad_ep = bad_ep + 1; if cfg.patience > 0 && bad_ep >= cfg.patience { break; } }
+        } else { best = _rt_cs(th, 0, 27608); }
+        ep = ep + 1;
+    }
+    let cnn = MlnnCharCnn { char_emb: _rt_qs(best, 0, 512, 64.0), conv3_w: _rt_qs(best, 512, 528, 128.0), conv4_w: _rt_qs(best, 1040, 672, 128.0), conv5_w: _rt_qs(best, 1712, 840, 128.0), conv_b: _rt_qs(best, 2552, 64, 8192.0), use_gelu: atag == 0 };
+    let out_enc = MlnnBiEncoder { cnn: cnn, ln1_g: _rt_cs(best, 2616, 64), ln1_b: _rt_cs(best, 2680, 64), wq: _rt_qs(best, 2744, 4096, 128.0), wk: _rt_qs(best, 6840, 4096, 128.0), wv: _rt_qs(best, 10936, 4096, 128.0), wo: _rt_qs(best, 15032, 4096, 128.0), ln2_g: _rt_cs(best, 19128, 64), ln2_b: _rt_cs(best, 19192, 64), ffn_w1: _rt_qs(best, 19256, 2048, 128.0), ffn_b1: _rt_qs(best, 21304, 32, 8192.0), ffn_w2: _rt_qs(best, 21336, 2048, 128.0), ffn_b2: _rt_qs(best, 23384, 64, 8192.0), attn_pool_w: _rt_cs(best, 23448, 64) };
+    if !mlnn_tr_fin_ok(out_enc) { return Err(MlnnError::NonFinite); }
+    Ok(out_enc)
+}
+
+/// Deterministic 27,608-param bi-encoder initialization for finite-diff verification away from ReLU kinks & max-pool ties.
+pub fn mlnn_test_biencoder_act_init(seed: Int): Vec[Float] {
+    var th = vec_fill(27608, 0.0); var rng = _rt_rng(seed + 1337); var i = 0;
+    while i < 27608 { rng = _rt_rng(rng); th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.12; i = i + 1; }
+    i = 0; while i < 2552 { rng = _rt_rng(rng); th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.16; i = i + 1; }
+    i = 19256; while i < 21304 { rng = _rt_rng(rng); th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.02; i = i + 1; }
+    i = 0; while i < 64 {
+        let sh = if i % 2 == 0 { 0.25 } else { -0.20 }; th[2552 + i] = sh;
+        rng = _rt_rng(rng); th[2616 + i] = 1.0 + (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04;
+        rng = _rt_rng(rng); th[2680 + i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04;
+        rng = _rt_rng(rng); th[19128 + i] = 1.0 + (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04;
+        rng = _rt_rng(rng); th[19192 + i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04;
+        rng = _rt_rng(rng); th[23384 + i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.04; i = i + 1;
+    }
+    i = 0; while i < 32 { th[21304 + i] = if i % 2 == 0 { 0.25 } else { -0.20 }; i = i + 1; } th
+}
+
+/// Analytical mini-batch InfoNCE loss and gradient (dropout=0, dae=0) for configurable MlnnAct finite-diff checks.
+pub fn mlnn_test_biencoder_act_nce_loss_grad(th: borrow Vec[Float], pairs: borrow MlnnPairBatch, act: MlnnAct, tau: Float, grad: var Vec[Float]): Float {
+    let bs = vec_len(pairs.anchors); var bidx = vec_fill(bs, 0); var i = 0; while i < bs { bidx[i] = i; i = i + 1; }
+    let cfg = MlnnTrainCfg { epochs: 1, warmup_steps: 0, lr: 0.01, weight_decay: 0.0, grad_clip: 0.0, dropout_p: 0.0, tau: tau, dae_weight: 0.0, margin: 0.0, patience: 0 };
+    _rt_batch_nce_bwd(th, pairs, cfg, bidx, [1, mlnn_act_to_tag(act)], grad)
+}
+
+test "ranker64_train: finite-diff gradcheck across all 3 acts and d_feat 17 & 64" {
+    let cfg = MlnnTrainCfg { epochs: 2, warmup_steps: 1, lr: 0.01, weight_decay: 0.0, grad_clip: 0.0, dropout_p: 0.0, tau: 0.5, dae_weight: 0.0, margin: 1.0, patience: 0 };
+    let dims: Vec[Int] = [17, 64];
+    var di = 0;
+    while di < vec_len(dims) {
+        let d = dims[di]; let n_p = mlnn_ranker64_param_count(d); let b = 32 * d;
+        var feats = vec_fill(3 * d, 0.0); var fi = 0;
+        while fi < 3 * d { feats[fi] = float(((fi * 13 + 5) % 11) - 5) * 0.15; fi = fi + 1; }
+        let rb = MlnnRankBatch { feats: feats, labels: [1.0, 0.0, 0.0], qids: [0, 0, 0], hard_conflict: [0, 1, 0], is_cal: [0, 0, 0], d_feat: d };
+        let idxs: Vec[Int] = [0, 17, b, b + 1, b + 32, b + 64, b + 96, b + 128, b + 160, b + 1184, b + 1216, b + 1248, b + 1280, b + 1792, b + 1808, b + 1824, b + 1840, b + 2096, b + 2112, b + 2128, b + 2129, b + 2129 + d - 1, 33 * d + 2129, 33 * d + 2130];
+        var ai = 0;
+        while ai < 3 {
+            let act = match mlnn_act_from_tag(ai) { Ok(a) => a, Err(_) => MlnnAct::Gelu };
+            var th = mlnn_test_ranker64_init(d, 101 + ai * 7 + d);
+            var grad = vec_fill(n_p, 0.0); discard mlnn_test_ranker64_loss_grad(th, rb, cfg, act, 0, grad);
+            let eps = 1e-5; var dg: Vec[Float] = []; var ii = 0;
+            while ii < vec_len(idxs) {
+                let idx = idxs[ii]; let orig = th[idx];
+                th[idx] = orig + eps; let lp = mlnn_test_ranker64_loss_grad(th, rb, cfg, act, 0, dg);
+                th[idx] = orig - eps; let lm = mlnn_test_ranker64_loss_grad(th, rb, cfg, act, 0, dg);
+                th[idx] = orig; let gnum = (lp - lm) / (2.0 * eps);
+                let diff = if grad[idx] > gnum { grad[idx] - gnum } else { gnum - grad[idx] };
+                check diff < 1e-5; ii = ii + 1;
+            }
+            ai = ai + 1;
+        }
+        di = di + 1;
+    }
+}
+
+test "ranker64_train: biencoder_act InfoNCE finite-diff gradcheck (Gelu)" {
+    let pairs = MlnnPairBatch { anchors: ["alpha cat", "gamma"], positives: ["alpha fox", "owl"], hard_negs: ["omega", "theta"], is_cal: [0, 0] };
+    let idxs: Vec[Int] = [0, 512, 1040, 1712, 2552, 2616, 2744, 6840, 15032, 19128, 19256, 21304, 21336, 23448];
+    var th = mlnn_test_biencoder_act_init(55);
+    var grad = vec_fill(27608, 0.0); discard mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::Gelu, 0.3, grad);
+    let eps = 1e-5; var dg: Vec[Float] = []; var ii = 0;
+    while ii < vec_len(idxs) {
+        let idx = idxs[ii]; let orig = th[idx];
+        th[idx] = orig + eps; let lp = mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::Gelu, 0.3, dg);
+        th[idx] = orig - eps; let lm = mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::Gelu, 0.3, dg);
+        th[idx] = orig; let gnum = (lp - lm) / (2.0 * eps);
+        let diff = if grad[idx] > gnum { grad[idx] - gnum } else { gnum - grad[idx] };
+        check diff < 1e-5; ii = ii + 1;
+    }
+}
+
+test "ranker64_train: biencoder_act InfoNCE finite-diff gradcheck (LeakyRelu64)" {
+    let pairs = MlnnPairBatch { anchors: ["alpha cat", "gamma"], positives: ["alpha fox", "owl"], hard_negs: ["omega", "theta"], is_cal: [0, 0] };
+    let idxs: Vec[Int] = [0, 512, 1040, 1712, 2552, 2553, 2680, 10936, 15032, 19192, 19256, 21304, 21305, 23384];
+    var th = mlnn_test_biencoder_act_init(68);
+    var grad = vec_fill(27608, 0.0); discard mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::LeakyRelu64, 0.3, grad);
+    let eps = 1e-5; var dg: Vec[Float] = []; var ii = 0;
+    while ii < vec_len(idxs) {
+        let idx = idxs[ii]; let orig = th[idx];
+        th[idx] = orig + eps; let lp = mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::LeakyRelu64, 0.3, dg);
+        th[idx] = orig - eps; let lm = mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::LeakyRelu64, 0.3, dg);
+        th[idx] = orig; let gnum = (lp - lm) / (2.0 * eps);
+        let diff = if grad[idx] > gnum { grad[idx] - gnum } else { gnum - grad[idx] };
+        check diff < 1e-5; ii = ii + 1;
+    }
+}
+
+test "ranker64_train: biencoder_act InfoNCE finite-diff gradcheck (Relu)" {
+    let pairs = MlnnPairBatch { anchors: ["alpha cat", "gamma"], positives: ["alpha fox", "owl"], hard_negs: ["omega", "theta"], is_cal: [0, 0] };
+    let idxs: Vec[Int] = [0, 512, 1040, 1712, 2552, 2553, 2616, 2744, 15032, 19128, 19256, 21304, 21305, 21336, 23448];
+    var th = mlnn_test_biencoder_act_init(81);
+    var grad = vec_fill(27608, 0.0); discard mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::Relu, 0.3, grad);
+    let eps = 1e-5; var dg: Vec[Float] = []; var ii = 0;
+    while ii < vec_len(idxs) {
+        let idx = idxs[ii]; let orig = th[idx];
+        th[idx] = orig + eps; let lp = mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::Relu, 0.3, dg);
+        th[idx] = orig - eps; let lm = mlnn_test_biencoder_act_nce_loss_grad(th, pairs, MlnnAct::Relu, 0.3, dg);
+        th[idx] = orig; let gnum = (lp - lm) / (2.0 * eps);
+        let diff = if grad[idx] > gnum { grad[idx] - gnum } else { gnum - grad[idx] };
+        check diff < 1e-5; ii = ii + 1;
+    }
+}
+
+test "ranker64_train: ranker64 AdamW determinism, convergence, and validation" {
+    let cfg = MlnnTrainCfg { epochs: 3, warmup_steps: 1, lr: 0.02, weight_decay: 0.01, grad_clip: 1.0, dropout_p: 0.0, tau: 0.2, dae_weight: 0.0, margin: 0.5, patience: 2 };
+    var feats = vec_fill(4 * 24, 0.0); var i = 0;
+    while i < 24 { feats[i] = 1.5; feats[24 + i] = -1.2; feats[48 + i] = 1.3; feats[72 + i] = -1.0; i = i + 1; }
+    let rb = MlnnRankBatch { feats: feats, labels: [1.0, 0.0, 1.0, 0.0], qids: [0, 0, 1, 1], hard_conflict: [0, 1, 0, 1], is_cal: [0, 0, 1, 1], d_feat: 24 };
+    let r1 = match mlnn_train_ranker64_adamw(cfg, rb, MlnnAct::LeakyRelu64, 42) { Ok(r) => r, Err(_) => { check false; return {}; } };
+    let r2 = match mlnn_train_ranker64_adamw(cfg, rb, MlnnAct::LeakyRelu64, 42) { Ok(r) => r, Err(_) => { check false; return {}; } };
+    var rws = match mlnn_ranker64_ws_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var p1 = vec_fill(3, 0.0); var p2 = vec_fill(3, 0.0);
+    var c2 = vec_fill(48, 0.0); i = 0; while i < 24 { c2[i] = 1.5; c2[24 + i] = -1.2; i = i + 1; }
+    check mlnn_ranker64_score(c2, 2, 24, r1, rws, p1) == Ok(2) && mlnn_ranker64_score(c2, 2, 24, r2, rws, p2) == Ok(2);
+    check p1[0] == p2[0] && p1[1] == p2[1] && p1[2] == p2[2] && p1[0] > p1[1];
+    let bad_rb = MlnnRankBatch { feats: vec_fill(65, 0.0), labels: [1.0], qids: [0], hard_conflict: [0], is_cal: [0], d_feat: 65 };
+    check mlnn_train_ranker64_adamw(cfg, bad_rb, MlnnAct::Gelu, 1) is Err(InvalidShape);
+    var nan_f = vec_fill(2, 0.0); nan_f[0] = 0.0 / 0.0;
+    let nan_rb = MlnnRankBatch { feats: nan_f, labels: [1.0], qids: [0], hard_conflict: [0], is_cal: [0], d_feat: 2 };
+    check mlnn_train_ranker64_adamw(cfg, nan_rb, MlnnAct::Relu, 1) is Err(NonFinite);
+    let bad_cfg = MlnnTrainCfg { epochs: 0, warmup_steps: 0, lr: 0.01, weight_decay: 0.0, grad_clip: 0.0, dropout_p: 0.0, tau: 0.2, dae_weight: 0.0, margin: 0.0, patience: 0 };
+    check mlnn_train_ranker64_adamw(bad_cfg, rb, MlnnAct::Gelu, 1) is Err(InvalidParam);
+}
+
+test "ranker64_train: biencoder_act AdamW Gelu parity, determinism, Relu, and validation" {
+    let cfg = MlnnTrainCfg { epochs: 1, warmup_steps: 1, lr: 0.02, weight_decay: 0.01, grad_clip: 1.0, dropout_p: 0.1, tau: 0.2, dae_weight: 0.25, margin: 0.5, patience: 1 };
+    let pairs = MlnnPairBatch { anchors: ["alpha", "gamma", "zeta"], positives: ["alpha", "gamma", "zeta"], hard_negs: ["omega", "theta", "kappa"], is_cal: [0, 0, 1] };
+    let e_ref = match mlnn_train_biencoder_adamw(cfg, pairs, 42) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    let e_g = match mlnn_train_biencoder_act_adamw(cfg, pairs, MlnnAct::Gelu, 42) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    let cfg_r = MlnnTrainCfg { epochs: 1, warmup_steps: 0, lr: 0.02, weight_decay: 0.01, grad_clip: 1.0, dropout_p: 0.0, tau: 0.2, dae_weight: 0.0, margin: 0.5, patience: 1 };
+    let e_r1 = match mlnn_train_biencoder_act_adamw(cfg_r, pairs, MlnnAct::Relu, 42) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    let e_r2 = match mlnn_train_biencoder_act_adamw(cfg_r, pairs, MlnnAct::Relu, 42) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var b_ref = bytes_new(64); var b_g = bytes_new(64); var b_r1 = bytes_new(64); var b_r2 = bytes_new(64);
+    let q = bytes_from_str("alpha");
+    check mlnn_biencoder_act_encode(q, e_ref, MlnnAct::Gelu, ws, b_ref) is Ok(_) && mlnn_biencoder_act_encode(q, e_g, MlnnAct::Gelu, ws, b_g) is Ok(_);
+    check mlnn_biencoder_act_encode(q, e_r1, MlnnAct::Relu, ws, b_r1) is Ok(_) && mlnn_biencoder_act_encode(q, e_r2, MlnnAct::Relu, ws, b_r2) is Ok(_);
+    check bytes_eq(b_ref, 0, b_g, 0, 64) && bytes_eq(b_r1, 0, b_r2, 0, 64) && e_g.cnn.use_gelu && !e_r1.cnn.use_gelu;
+    let empty_p = MlnnPairBatch { anchors: ["  "], positives: ["ok"], hard_negs: ["no"], is_cal: [0] };
+    check mlnn_train_biencoder_act_adamw(cfg, empty_p, MlnnAct::Relu, 1) is Err(EmptyInput);
+    let bad_p = MlnnPairBatch { anchors: ["a"], positives: ["b", "c"], hard_negs: ["d"], is_cal: [0] };
+    check mlnn_train_biencoder_act_adamw(cfg, bad_p, MlnnAct::Gelu, 1) is Err(InvalidShape);
+}

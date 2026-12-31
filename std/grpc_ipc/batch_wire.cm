@@ -1,0 +1,552 @@
+// std/grpc_ipc/batch_wire.cm: Zero-alloc proto3 repeated-message batching and HTTP/2 + gRPC *_into wire framing.
+import std.data;
+import std.h2.frame;
+import std.h2.hpack;
+import protobuf;
+import grpc_wire;
+static _PREF_0: Int = 0x505249202a204854; static _PREF_1: Int = 0x54502f322e300d0a; static _PREF_2: Int = 0x0d0a534d0d0a0d0a;
+unique type GrpcBatchWorkspace { offs: Vec[Int], lens: Vec[Int], count: Int, cap: Int, max_msg_len: Int }
+struct GrpcFastView { stream_id: Int, http_status: Int, grpc_status: GrpcStatus, msg_off: Int, msg_len: Int, next_pos: Int }
+struct _HStr { huff: Bool, off: Int, len: Int, next_pos: Int }
+struct _HField { idx: Int, nidx: Int, ns: _HStr, vs: _HStr, next_p: Int }
+struct _RespScan { http_status: Int, grpc_code: Int }
+struct _ChunkCur { sid: Int, end_fl: Int, rem_all: Int, room: Int }
+struct _H2Hdr { flen: Int, ftype: Int, flags: Int, sid: Int }
+struct _BodyAcc { hdr_got: Int, want_len: Int }
+
+// --- 1. Batch Workspace & Repeated-Message (tag = 1, wire_type = 2, 0x0a) Framing ---
+fn _span_ok(blen: Int, off: Int, len: Int): Bool { off >= 0 && len >= 0 && off <= blen && len <= blen - off }
+pub fn grpc_batch_workspace_new(max_items: Int, max_msg_len: Int): GrpcBatchWorkspace {
+    let cap = if max_items < 1 { 1 } else { max_items };
+    GrpcBatchWorkspace { offs: vec_fill(cap, 0), lens: vec_fill(cap, 0), count: 0, cap: cap, max_msg_len: max_msg_len } }
+pub fn grpc_batch_ws_clear(ws: var GrpcBatchWorkspace) { ws.count = 0; }
+pub fn grpc_batch_ws_count(ws: borrow GrpcBatchWorkspace): Int { ws.count }
+pub fn grpc_batch_ws_add(ws: var GrpcBatchWorkspace, off: Int, len: Int): Result[ProtoError, Int] {
+    if off < 0 || len < 0 || len > 2147483647 || off > 9223372036854775807 - len { return Err(ProtoError::LengthMismatch); }
+    let idx = ws.count; if idx >= ws.cap { return Err(ProtoError::BufferTooSmall); }
+    ws.offs[idx] = off; ws.lens[idx] = len; ws.count = idx + 1; Ok(idx + 1) }
+pub fn grpc_batch_ws_span(ws: borrow GrpcBatchWorkspace, idx: Int): Result[ProtoError, ProtoSpan] {
+    if idx < 0 || idx >= ws.count { return Err(ProtoError::Truncated); }
+    let off = ws.offs[idx]; let slen = ws.lens[idx];
+    if off < 0 || slen < 0 || off > 9223372036854775807 - slen { return Err(ProtoError::LengthMismatch); }
+    Ok(ProtoSpan { off: off, len: slen, next_pos: off + slen }) }
+fn _varint_u32_len(v: Int): Int { if v < 128 { 1 } else if v < 16384 { 2 } else if v < 2097152 { 3 } else if v < 268435456 { 4 } else { 5 } }
+pub fn grpc_batch_proto_size(items: borrow Bytes, ws: borrow GrpcBatchWorkspace): Result[ProtoError, Int] {
+    if ws.count < 0 || ws.count > ws.cap { return Err(ProtoError::LengthMismatch); }
+    let lim = bytes_len(items); var total = 0; var i = 0;
+    while i < ws.count {
+        let off = ws.offs[i]; let slen = ws.lens[i];
+        if off < 0 || slen < 0 || slen > 2147483647 { return Err(ProtoError::LengthMismatch); }
+        if off > lim || slen > lim - off { return Err(ProtoError::Truncated); }
+        let add = 1 + _varint_u32_len(slen) + slen;
+        if total > 2147483647 - add { return Err(ProtoError::Overflow); }
+        total = total + add; i = i + 1; }
+    Ok(total) }
+fn _write_batch_items(items: borrow Bytes, ws: borrow GrpcBatchWorkspace, out: var Bytes) {
+    var i = 0;
+    while i < ws.count {
+        let off = ws.offs[i]; let slen = ws.lens[i];
+        bytes_push_be(out, 1, 10); discard proto_encode_varint64(out, 0, slen);
+        if slen > 0 { bytes_push_copy(out, items, off, slen); }
+        i = i + 1; } }
+fn _checked_batch_proto_len(items: borrow Bytes, ws: borrow GrpcBatchWorkspace): Result[GrpcStatus, Int] {
+    if ws.max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    let plen = match grpc_batch_proto_size(items, ws) { Ok(n) => n, Err(_) => { return Err(GrpcStatus::InvalidArgument); } };
+    if plen > ws.max_msg_len { return Err(GrpcStatus::ResourceExhausted); }
+    Ok(plen) }
+pub fn grpc_batch_pack_proto_into(items: borrow Bytes, ws: borrow GrpcBatchWorkspace, out: var Bytes): Result[GrpcStatus, Int] {
+    let plen = _checked_batch_proto_len(items, ws)?;
+    if bytes_cap(out) - bytes_len(out) < plen { return Err(GrpcStatus::Internal); }
+    _write_batch_items(items, ws, out); Ok(plen) }
+pub fn grpc_batch_pack_into(items: borrow Bytes, ws: borrow GrpcBatchWorkspace, out: var Bytes): Result[GrpcStatus, Int] {
+    let plen = _checked_batch_proto_len(items, ws)?; let need = 5 + plen;
+    if bytes_cap(out) - bytes_len(out) < need { return Err(GrpcStatus::Internal); }
+    bytes_push_be(out, 1, 0); bytes_push_be(out, 4, plen); _write_batch_items(items, ws, out); Ok(need) }
+fn _dec_batch_item(sub: borrow Bytes, pos: Int): Result[ProtoError, ProtoSpan] {
+    let tg = proto_decode_tag(sub, pos)?;
+    if tg.wire_type != PROTO_WIRE_LEN { return Err(ProtoError::InvalidWireType); }
+    if tg.field_num != 1 { return Err(ProtoError::InvalidTag); }
+    proto_decode_len_span(sub, tg.next_pos) }
+pub fn grpc_batch_count(buf: borrow Bytes, off: Int, len: Int): Result[ProtoError, Int] {
+    if !_span_ok(bytes_len(buf), off, len) { return Err(ProtoError::Truncated); }
+    let end = off + len; let sub = slice(buf, 0, end); var p = off; var cnt = 0;
+    while p < end { p = _dec_batch_item(sub, p)?.next_pos; cnt = cnt + 1; }
+    Ok(cnt) }
+pub fn grpc_batch_item_span(buf: borrow Bytes, off: Int, len: Int, idx: Int): Result[ProtoError, ProtoSpan] {
+    if !_span_ok(bytes_len(buf), off, len) { return Err(ProtoError::Truncated); }
+    if idx < 0 { return Err(ProtoError::LengthMismatch); }
+    let end = off + len; let sub = slice(buf, 0, end); var p = off; var i = 0;
+    while p < end { let sp = _dec_batch_item(sub, p)?; if i == idx { return Ok(sp); } p = sp.next_pos; i = i + 1; }
+    Err(ProtoError::Truncated) }
+pub fn grpc_batch_unpack_into(buf: borrow Bytes, off: Int, len: Int, ws: var GrpcBatchWorkspace): Result[ProtoError, Int] {
+    ws.count = 0; if !_span_ok(bytes_len(buf), off, len) { return Err(ProtoError::Truncated); }
+    let end = off + len; let sub = slice(buf, 0, end); var p = off; var cnt = 0;
+    while p < end {
+        let sp = _dec_batch_item(sub, p)?; if cnt >= ws.cap { return Err(ProtoError::BufferTooSmall); }
+        ws.offs[cnt] = sp.off; ws.lens[cnt] = sp.len; cnt = cnt + 1; p = sp.next_pos; }
+    ws.count = cnt; Ok(cnt) }
+
+// --- 2. Zero-Alloc HTTP/2 + gRPC Preface, Stateless HPACK Setup, and *_into Encoders ---
+fn _hpack_int_len(pbits: Int, val: Int): Int {
+    let max_p = (1 << pbits) - 1; if val < max_p { return 1; }
+    var v = val - max_p; var n = 2; while v >= 128 { v = v >> 7; n = n + 1; } n }
+fn _hdr_val_ok(b: borrow Bytes): Bool {
+    let n = bytes_len(b); var i = 0;
+    while i < n { let c = widen(bytes_get(b, i)); if (c < 32 && c != 9) || c == 127 { return false; } i = i + 1; }
+    true }
+fn _timeout_ok(b: borrow Bytes): Bool {
+    let n = bytes_len(b); if n < 2 || n > 9 { return false; }
+    let u = widen(bytes_get(b, n - 1)); if !(u == 72 || u == 77 || u == 83 || u == 109 || u == 117 || u == 110) { return false; }
+    var i = 0; while i < n - 1 { let c = widen(bytes_get(b, i)); if c < 48 || c > 57 { return false; } i = i + 1; }
+    true }
+pub fn grpc_h2_client_preface_into(out: var Bytes): Bool {
+    if bytes_cap(out) - bytes_len(out) < 51 { return false; }
+    bytes_push_be(out, 8, _PREF_0); bytes_push_be(out, 8, _PREF_1); bytes_push_be(out, 8, _PREF_2);
+    discard h2_frame_encode_header(out, 18, H2_SETTINGS, 0, 0);
+    bytes_push_be(out, 2, H2_SET_ENABLE_PUSH); bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, H2_SET_INITIAL_WINDOW_SIZE); bytes_push_be(out, 4, H2_DEFAULT_INIT_WINDOW);
+    bytes_push_be(out, 2, H2_SET_MAX_FRAME_SIZE); bytes_push_be(out, 4, H2_DEFAULT_MAX_FRAME_SIZE); true }
+pub fn grpc_h2_server_preface_into(out: var Bytes): Bool {
+    if bytes_cap(out) - bytes_len(out) < 21 { return false; }
+    discard h2_frame_encode_header(out, 12, H2_SETTINGS, 0, 0);
+    bytes_push_be(out, 2, H2_SET_INITIAL_WINDOW_SIZE); bytes_push_be(out, 4, H2_DEFAULT_INIT_WINDOW);
+    bytes_push_be(out, 2, H2_SET_MAX_FRAME_SIZE); bytes_push_be(out, 4, H2_DEFAULT_MAX_FRAME_SIZE); true }
+fn _push_ct_grpc_proto(out: var Bytes) {
+    bytes_push_be(out, 2, 0x0f10); bytes_push_be(out, 1, 22);
+    bytes_push_be(out, 8, 0x6170706c69636174); bytes_push_be(out, 8, 0x696f6e2f67727063); bytes_push_be(out, 6, 0x2b70726f746f); }
+fn _push_hpack_raw(out: var Bytes, s: borrow Bytes) {
+    let n = bytes_len(s); discard hpack_encode_int(out, 7, 0, n); if n > 0 { bytes_push_copy(out, s, 0, n); } }
+pub fn grpc_h2_prepare_req_headers_into(out_hblk: var Bytes, authority: borrow Bytes, method_path: borrow Bytes, timeout_ascii: borrow Bytes): Bool {
+    let alen = bytes_len(authority); let plen = bytes_len(method_path); let tlen = bytes_len(timeout_ascii);
+    if plen <= 0 || !_hdr_val_ok(authority) || !_hdr_val_ok(method_path) || (tlen > 0 && !_timeout_ok(timeout_ascii)) { return false; }
+    let t_need = if tlen > 0 { 14 + _hpack_int_len(7, tlen) + tlen } else { 0 };
+    let need = 40 + (1 + _hpack_int_len(7, alen) + alen) + (1 + _hpack_int_len(7, plen) + plen) + t_need;
+    if bytes_cap(out_hblk) < need { return false; }
+    bytes_clear(out_hblk); bytes_push_be(out_hblk, 2, 0x8387);
+    bytes_push_be(out_hblk, 1, 1); _push_hpack_raw(out_hblk, authority);
+    bytes_push_be(out_hblk, 1, 4); _push_hpack_raw(out_hblk, method_path); _push_ct_grpc_proto(out_hblk);
+    bytes_push_be(out_hblk, 4, 0x00027465); bytes_push_be(out_hblk, 1, 8); bytes_push_be(out_hblk, 8, 0x747261696c657273);
+    if tlen > 0 {
+        bytes_push_be(out_hblk, 2, 0x000c); bytes_push_be(out_hblk, 8, 0x677270632d74696d); bytes_push_be(out_hblk, 4, 0x656f7574);
+        _push_hpack_raw(out_hblk, timeout_ascii); }
+    true }
+pub fn grpc_h2_prepare_resp_headers_into(out_hblk: var Bytes): Bool {
+    if bytes_cap(out_hblk) < 26 { return false; }
+    bytes_clear(out_hblk); bytes_push_be(out_hblk, 1, 0x88); _push_ct_grpc_proto(out_hblk); true }
+pub fn grpc_h2_prepare_trailers_into(out_hblk: var Bytes, status: GrpcStatus): Bool {
+    let code = grpc_status_code(status); let dlen = if code >= 10 { 2 } else { 1 };
+    if bytes_cap(out_hblk) < 14 + dlen { return false; }
+    bytes_clear(out_hblk); bytes_push_be(out_hblk, 2, 0x000b); bytes_push_be(out_hblk, 8, 0x677270632d737461);
+    bytes_push_be(out_hblk, 3, 0x747573); bytes_push_be(out_hblk, 1, dlen);
+    if code >= 10 { bytes_push_be(out_hblk, 1, 48 + (code / 10)); }
+    bytes_push_be(out_hblk, 1, 48 + (code % 10)); true }
+fn _h2_data_wire_len(framed_len: Int): Int { 9 * ((framed_len + 16383) / 16384) + framed_len }
+fn _valid_sid_hblk(sid: Int, hlen: Int): Bool { sid > 0 && sid <= H2_MAX_WINDOW && sid % 2 == 1 && hlen > 0 && hlen <= H2_DEFAULT_MAX_FRAME_SIZE }
+fn _cur_open(out: var Bytes, cur: var _ChunkCur) {
+    let chunk = if cur.rem_all > 16384 { 16384 } else { cur.rem_all };
+    discard h2_frame_encode_header(out, chunk, H2_DATA, if chunk == cur.rem_all { cur.end_fl } else { 0 }, cur.sid);
+    cur.rem_all = cur.rem_all - chunk; cur.room = chunk; }
+fn _cur_u8(out: var Bytes, cur: var _ChunkCur, b: Int) {
+    if cur.room == 0 { _cur_open(out, cur); } bytes_push_be(out, 1, b); cur.room = cur.room - 1; }
+fn _cur_copy(out: var Bytes, cur: var _ChunkCur, src: borrow Bytes, off: Int, len: Int) {
+    var done = 0;
+    while done < len {
+        if cur.room == 0 { _cur_open(out, cur); }
+        let rem = len - done; let take = if rem > cur.room { cur.room } else { rem };
+        bytes_push_copy(out, src, off + done, take); cur.room = cur.room - take; done = done + take; } }
+fn _cur_init5(out: var Bytes, sid: Int, end_fl: Int, plen: Int): _ChunkCur {
+    var cur = _ChunkCur { sid: sid, end_fl: end_fl, rem_all: 5 + plen, room: 0 };
+    _cur_u8(out, cur, 0); _cur_u8(out, cur, (plen >> 24) & 255); _cur_u8(out, cur, (plen >> 16) & 255);
+    _cur_u8(out, cur, (plen >> 8) & 255); _cur_u8(out, cur, plen & 255); cur }
+fn _emit_unary_data(out: var Bytes, sid: Int, end_fl: Int, payload: borrow Bytes) {
+    let plen = bytes_len(payload);
+    if 5 + plen <= 16384 {
+        discard h2_frame_encode_header(out, 5 + plen, H2_DATA, end_fl, sid);
+        bytes_push_be(out, 1, 0); bytes_push_be(out, 4, plen);
+        if plen > 0 { bytes_push_copy(out, payload, 0, plen); }
+    } else { var cur = _cur_init5(out, sid, end_fl, plen); _cur_copy(out, cur, payload, 0, plen); } }
+fn _emit_batch_data(out: var Bytes, sid: Int, end_fl: Int, items: borrow Bytes, ws: borrow GrpcBatchWorkspace, plen: Int) {
+    if 5 + plen <= 16384 {
+        discard h2_frame_encode_header(out, 5 + plen, H2_DATA, end_fl, sid);
+        bytes_push_be(out, 1, 0); bytes_push_be(out, 4, plen); _write_batch_items(items, ws, out);
+    } else {
+        var cur = _cur_init5(out, sid, end_fl, plen); var i = 0;
+        while i < ws.count {
+            var v = ws.lens[i]; _cur_u8(out, cur, 10);
+            while v >= 128 { _cur_u8(out, cur, (v & 127) | 128); v = v >> 7; }
+            _cur_u8(out, cur, v & 127); _cur_copy(out, cur, items, ws.offs[i], ws.lens[i]); i = i + 1; } } }
+pub fn grpc_unary_encode_into(out: var Bytes, stream_id: Int, req_hblk: borrow Bytes, payload: borrow Bytes, max_msg_len: Int): Result[GrpcStatus, Int] {
+    let hlen = bytes_len(req_hblk); let plen = bytes_len(payload);
+    if !_valid_sid_hblk(stream_id, hlen) || max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if plen > max_msg_len { return Err(GrpcStatus::ResourceExhausted); }
+    if bytes_cap(out) - bytes_len(out) < 9 + hlen + _h2_data_wire_len(5 + plen) { return Err(GrpcStatus::Internal); }
+    discard h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, req_hblk);
+    _emit_unary_data(out, stream_id, H2_FLAG_END_STREAM, payload); Ok(bytes_len(out)) }
+pub fn grpc_batch_encode_into(out: var Bytes, stream_id: Int, req_hblk: borrow Bytes, items: borrow Bytes, ws: borrow GrpcBatchWorkspace): Result[GrpcStatus, Int] {
+    let hlen = bytes_len(req_hblk); if !_valid_sid_hblk(stream_id, hlen) { return Err(GrpcStatus::InvalidArgument); }
+    let plen = _checked_batch_proto_len(items, ws)?;
+    if bytes_cap(out) - bytes_len(out) < 9 + hlen + _h2_data_wire_len(5 + plen) { return Err(GrpcStatus::Internal); }
+    discard h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, req_hblk);
+    _emit_batch_data(out, stream_id, H2_FLAG_END_STREAM, items, ws, plen); Ok(bytes_len(out)) }
+pub fn grpc_unary_response_into(out: var Bytes, stream_id: Int, resp_hblk: borrow Bytes, trl_hblk: borrow Bytes, payload: borrow Bytes, max_msg_len: Int): Result[GrpcStatus, Int] {
+    let rhlen = bytes_len(resp_hblk); let thlen = bytes_len(trl_hblk); let plen = bytes_len(payload);
+    if !_valid_sid_hblk(stream_id, rhlen) || thlen <= 0 || thlen > H2_DEFAULT_MAX_FRAME_SIZE || max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if plen > max_msg_len { return Err(GrpcStatus::ResourceExhausted); }
+    if bytes_cap(out) - bytes_len(out) < 18 + rhlen + thlen + _h2_data_wire_len(5 + plen) { return Err(GrpcStatus::Internal); }
+    discard h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, resp_hblk); _emit_unary_data(out, stream_id, 0, payload);
+    discard h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trl_hblk); Ok(bytes_len(out)) }
+pub fn grpc_batch_response_into(out: var Bytes, stream_id: Int, resp_hblk: borrow Bytes, trl_hblk: borrow Bytes, items: borrow Bytes, ws: borrow GrpcBatchWorkspace): Result[GrpcStatus, Int] {
+    let rhlen = bytes_len(resp_hblk); let thlen = bytes_len(trl_hblk);
+    if !_valid_sid_hblk(stream_id, rhlen) || thlen <= 0 || thlen > H2_DEFAULT_MAX_FRAME_SIZE { return Err(GrpcStatus::InvalidArgument); }
+    let plen = _checked_batch_proto_len(items, ws)?;
+    if bytes_cap(out) - bytes_len(out) < 18 + rhlen + thlen + _h2_data_wire_len(5 + plen) { return Err(GrpcStatus::Internal); }
+    discard h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, resp_hblk); _emit_batch_data(out, stream_id, 0, items, ws, plen);
+    discard h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trl_hblk); Ok(bytes_len(out)) }
+
+// --- 3. Zero-Alloc HTTP/2 Wire Completeness, Single-Frame Zero-Copy & Multi-Frame Body Decoders ---
+fn _h2_preface_at(wire: borrow Bytes, pos: Int): Bool {
+    bytes_get_be(wire, pos, 8) == _PREF_0 && bytes_get_be(wire, pos + 8, 8) == _PREF_1 && bytes_get_be(wire, pos + 16, 8) == _PREF_2 }
+fn _h2_hdr_at(wire: borrow Bytes, p: Int): Result[GrpcStatus, _H2Hdr] {
+    let flen = bytes_get_be(wire, p, 3); let ftype = widen(bytes_get(wire, p + 3));
+    let flags = widen(bytes_get(wire, p + 4)); let sid = bytes_get_be(wire, p + 5, 4) & H2_MAX_WINDOW;
+    if flen < 0 || flen > H2_DEFAULT_MAX_FRAME_SIZE { return Err(GrpcStatus::Internal); }
+    let ok = if ftype == H2_SETTINGS { sid == 0 && flen % 6 == 0 && ((flags & H2_FLAG_ACK) == 0 || flen == 0) }
+        else if ftype == H2_PING { sid == 0 && flen == 8 } else if ftype == H2_GOAWAY { sid == 0 && flen >= 8 }
+        else if ftype == H2_WINDOW_UPDATE { flen == 4 } else if ftype <= H2_CONTINUATION { sid > 0 } else { true };
+    if !ok { return Err(GrpcStatus::Internal); }
+    Ok(_H2Hdr { flen: flen, ftype: ftype, flags: flags, sid: sid }) }
+pub fn grpc_h2_wire_ready(wire: borrow Bytes, pos: Int, end_pos: Int, allow_preface: Bool): Result[GrpcStatus, Bool] {
+    if pos < 0 || end_pos < pos || end_pos > bytes_len(wire) { return Err(GrpcStatus::Internal); }
+    var p = pos; if p == end_pos { return Ok(false); }
+    if allow_preface && widen(bytes_get(wire, p)) == 0x50 {
+        if end_pos - p < 24 { return Ok(false); }
+        if !_h2_preface_at(wire, p) { return Err(GrpcStatus::Internal); }
+        p = p + 24; }
+    while p + 9 <= end_pos {
+        let h = _h2_hdr_at(wire, p)?; if p + 9 + h.flen > end_pos { return Ok(false); }
+        p = p + 9 + h.flen;
+        if (h.ftype == H2_DATA || h.ftype == H2_HEADERS) && (h.flags & H2_FLAG_END_STREAM) != 0 { return Ok(true); } }
+    Ok(false) }
+fn _hpack_int_sub(sub: borrow Bytes, pos: Int, pbits: Int): Result[GrpcStatus, ProtoIntRes] {
+    match hpack_decode_int(sub, pos, pbits) { Ok(r) => Ok(ProtoIntRes { val: r.val, next_pos: r.next_pos }), Err(_) => Err(GrpcStatus::Internal) } }
+fn _hpack_str_sub(sub: borrow Bytes, pos: Int): Result[GrpcStatus, _HStr] {
+    if pos < 0 || pos >= bytes_len(sub) { return Err(GrpcStatus::Internal); }
+    let huff = (widen(bytes_get(sub, pos)) & 128) != 0; let lr = _hpack_int_sub(sub, pos, 7)?;
+    if lr.next_pos + lr.val > bytes_len(sub) { return Err(GrpcStatus::Internal); }
+    Ok(_HStr { huff: huff, off: lr.next_pos, len: lr.val, next_pos: lr.next_pos + lr.val }) }
+fn _hpack_next_field(sub: borrow Bytes, pos: Int): Result[GrpcStatus, _HField] {
+    var p = pos; let end = bytes_len(sub);
+    while p < end && (widen(bytes_get(sub, p)) & 224) == 32 { p = _hpack_int_sub(sub, p, 5)?.next_pos; }
+    let zero = _HStr { huff: false, off: 0, len: 0, next_pos: p };
+    if p >= end { return Ok(_HField { idx: -1, nidx: 0, ns: zero, vs: zero, next_p: end }); }
+    let b = widen(bytes_get(sub, p));
+    if (b & 128) != 0 {
+        let ir = _hpack_int_sub(sub, p, 7)?; if ir.val <= 0 || ir.val > 61 { return Err(GrpcStatus::Internal); }
+        return Ok(_HField { idx: ir.val, nidx: 0, ns: zero, vs: zero, next_p: ir.next_pos }); }
+    let ir = _hpack_int_sub(sub, p, if (b & 192) == 64 { 6 } else { 4 })?;
+    if ir.val > 61 { return Err(GrpcStatus::Internal); }
+    let ns = if ir.val == 0 { _hpack_str_sub(sub, ir.next_pos)? } else { _HStr { huff: false, off: 0, len: 0, next_pos: ir.next_pos } };
+    let vs = _hpack_str_sub(sub, ns.next_pos)?;
+    Ok(_HField { idx: 0, nidx: ir.val, ns: ns, vs: vs, next_p: vs.next_pos }) }
+fn _headers_bounds(wire: borrow Bytes, pay_off: Int, flen: Int, flags: Int): Result[GrpcStatus, ProtoSpan] {
+    if (flags & H2_FLAG_END_HEADERS) == 0 { return Err(GrpcStatus::Internal); }
+    let has_pad = (flags & H2_FLAG_PADDED) != 0;
+    let skip = (if has_pad { 1 } else { 0 }) + (if (flags & H2_FLAG_PRIORITY) != 0 { 5 } else { 0 });
+    if flen < skip { return Err(GrpcStatus::Internal); }
+    let pad = if has_pad { widen(bytes_get(wire, pay_off)) } else { 0 };
+    if skip + pad > flen { return Err(GrpcStatus::Internal); }
+    let boff = pay_off + skip; let blen = flen - skip - pad;
+    Ok(ProtoSpan { off: boff, len: blen, next_pos: boff + blen }) }
+fn _data_bounds(wire: borrow Bytes, pay_off: Int, flen: Int, flags: Int): Result[GrpcStatus, ProtoSpan] {
+    if (flags & H2_FLAG_PADDED) == 0 { return Ok(ProtoSpan { off: pay_off, len: flen, next_pos: pay_off + flen }); }
+    if flen < 1 { return Err(GrpcStatus::Internal); }
+    let pad = widen(bytes_get(wire, pay_off)); if 1 + pad > flen { return Err(GrpcStatus::Internal); }
+    let boff = pay_off + 1; let blen = flen - 1 - pad;
+    Ok(ProtoSpan { off: boff, len: blen, next_pos: boff + blen }) }
+fn _is_grpc_ct(wire: borrow Bytes, vs: _HStr): Bool {
+    if !vs.huff { return vs.len >= 16 && bytes_get_be(wire, vs.off, 8) == 0x6170706c69636174 && bytes_get_be(wire, vs.off + 8, 8) == 0x696f6e2f67727063; }
+    vs.len >= 11 && bytes_get_be(wire, vs.off, 4) == 0x1d75d062 && bytes_get_be(wire, vs.off + 4, 4) == 0x0d263d4c && bytes_get_be(wire, vs.off + 8, 3) == 0x4d6564 }
+fn _is_nm_grpc_status(wire: borrow Bytes, ns: _HStr): Bool {
+    if !ns.huff { return ns.len == 11 && bytes_get_be(wire, ns.off, 8) == 0x677270632d737461 && bytes_get_be(wire, ns.off + 8, 3) == 0x747573; }
+    ns.len == 8 && bytes_get_be(wire, ns.off, 4) == 0x9acac8b2 && bytes_get_be(wire, ns.off + 4, 4) == 0x1234da8f }
+fn _parse_huff_u(wire: borrow Bytes, off: Int, len: Int): Int {
+    if len <= 0 || len > 7 { return -1; }
+    var bits = 0; var i = 0; while i < len { bits = (bits << 8) | widen(bytes_get(wire, off + i)); i = i + 1; }
+    var rem = len * 8; var acc = 0; var nd = 0;
+    while rem >= 5 {
+        let p5 = (bits >> (rem - 5)) & 31;
+        if p5 <= 2 { acc = acc * 10 + p5; nd = nd + 1; rem = rem - 5; }
+        else if rem >= 6 && ((bits >> (rem - 6)) & 63) >= 25 && ((bits >> (rem - 6)) & 63) <= 31 {
+            acc = acc * 10 + (((bits >> (rem - 6)) & 63) - 22); nd = nd + 1; rem = rem - 6;
+        } else {
+            if rem > 7 || (bits & ((1 << rem) - 1)) != ((1 << rem) - 1) { return -1; }
+            rem = 0; } }
+    if nd <= 0 || nd > 9 || (rem > 0 && (bits & ((1 << rem) - 1)) != ((1 << rem) - 1)) { -1 } else { acc } }
+fn _parse_u_ascii(wire: borrow Bytes, vs: _HStr): Int {
+    if vs.huff { return _parse_huff_u(wire, vs.off, vs.len); }
+    if vs.len <= 0 || vs.len > 9 { return -1; }
+    var acc = 0; var i = 0;
+    while i < vs.len { let c = widen(bytes_get(wire, vs.off + i)); if c < 48 || c > 57 { return -1; } acc = acc * 10 + (c - 48); i = i + 1; }
+    acc }
+fn _is_post_val(wire: borrow Bytes, vs: _HStr): Bool {
+    if !vs.huff { return vs.len == 4 && bytes_get_be(wire, vs.off, 4) == 0x504f5354; }
+    vs.len == 3 && bytes_get_be(wire, vs.off, 3) == 0xd93ba9 }
+fn _req_field_flag(wire: borrow Bytes, f: _HField): Int {
+    if f.idx > 0 {
+        return if f.idx == 3 { 1 } else if f.idx == 2 { 16 } else if f.idx == 6 || f.idx == 7 { 4 } else if f.idx == 4 || f.idx == 5 { 8 } else { 0 };
+    }
+    let is_m = f.nidx == 2 || f.nidx == 3 || (f.nidx == 0 && ((!f.ns.huff && f.ns.len == 7 && bytes_get_be(wire, f.ns.off, 7) == 0x3a6d6574686f64) || (f.ns.huff && f.ns.len == 5 && bytes_get_be(wire, f.ns.off, 5) == 0xb9495339e4)));
+    if is_m { return if _is_post_val(wire, f.vs) { 1 } else { 16 }; }
+    let is_sc = f.nidx == 6 || f.nidx == 7 || (f.nidx == 0 && ((!f.ns.huff && f.ns.len == 7 && bytes_get_be(wire, f.ns.off, 7) == 0x3a736368656d65) || (f.ns.huff && f.ns.len == 5 && bytes_get_be(wire, f.ns.off, 5) == 0xb8824e5a4b)));
+    if is_sc { return if f.vs.len > 0 { 4 } else { 16 }; }
+    let is_pa = f.nidx == 4 || f.nidx == 5 || (f.nidx == 0 && ((!f.ns.huff && f.ns.len == 5 && bytes_get_be(wire, f.ns.off, 5) == 0x3a70617468) || (f.ns.huff && f.ns.len == 4 && bytes_get_be(wire, f.ns.off, 4) == 0xb958d33f)));
+    if is_pa { return if f.vs.len > 0 { 8 } else { 16 }; }
+    let is_ct = f.nidx == 31 || (f.nidx == 0 && !f.ns.huff && f.ns.len == 12 && bytes_get_be(wire, f.ns.off, 8) == 0x636f6e74656e742d && bytes_get_be(wire, f.ns.off + 8, 4) == 0x74797065);
+    if is_ct { return if _is_grpc_ct(wire, f.vs) { 2 } else { 16 }; }
+    0
+}
+fn _scan_req_hblk(wire: borrow Bytes, off: Int, end: Int): Result[GrpcStatus, Int] {
+    let sub = slice(wire, 0, end); var p = off; var flags = 0;
+    while p < end {
+        let f = _hpack_next_field(sub, p)?;
+        if f.idx >= 0 {
+            let bit = _req_field_flag(wire, f);
+            if (bit & 13) != 0 && (flags & (bit & 13)) != 0 { flags = flags | 16; } else { flags = flags | bit; }
+        }
+        p = f.next_p;
+    }
+    if flags != 15 { return Err(GrpcStatus::InvalidArgument); }
+    Ok(1)
+}
+fn _apply_resp_field(wire: borrow Bytes, f: _HField, trl: Bool, st: var _RespScan): Result[GrpcStatus, Int] {
+    if f.idx >= 8 && f.idx <= 14 {
+        if trl || st.http_status != 0 { return Err(GrpcStatus::Internal); }
+        st.http_status = if f.idx == 8 { 200 } else { 400 }; return Ok(1);
+    }
+    if f.idx > 0 { return Ok(1); }
+    let is_st = (f.nidx >= 8 && f.nidx <= 14) || (f.nidx == 0 && !f.ns.huff && f.ns.len == 7 && bytes_get_be(wire, f.ns.off, 7) == 0x3a737461747573);
+    if is_st {
+        if trl || st.http_status != 0 { return Err(GrpcStatus::Internal); }
+        let code = _parse_u_ascii(wire, f.vs);
+        if code <= 0 { return Err(GrpcStatus::Internal); }
+        st.http_status = code;
+    } else if f.nidx == 0 && _is_nm_grpc_status(wire, f.ns) {
+        let gs = _parse_u_ascii(wire, f.vs);
+        if gs < 0 { return Err(GrpcStatus::Internal); }
+        st.grpc_code = gs;
+    }
+    Ok(1)
+}
+fn _scan_resp_hblk(wire: borrow Bytes, off: Int, end: Int, trl: Bool, st: var _RespScan): Result[GrpcStatus, Int] {
+    let sub = slice(wire, 0, end); var p = off;
+    while p < end { let f = _hpack_next_field(sub, p)?; if f.idx >= 0 { discard _apply_resp_field(wire, f, trl, st)?; } p = f.next_p; }
+    Ok(1)
+}
+fn _is_h2_ctrl(wire: borrow Bytes, ftype: Int, poff: Int): Result[GrpcStatus, Bool] {
+    if ftype == H2_WINDOW_UPDATE {
+        if (bytes_get_be(wire, poff, 4) & H2_MAX_WINDOW) == 0 { return Err(GrpcStatus::Internal); }
+        return Ok(true);
+    }
+    Ok(ftype == H2_SETTINGS || ftype == H2_PING)
+}
+fn _dec_data_span(wire: borrow Bytes, db: ProtoSpan, max_msg_len: Int): Result[GrpcStatus, ProtoSpan] {
+    let gf = grpc_frame_decode_bounded(wire, db.off, db.next_pos, max_msg_len)?;
+    if gf.compressed { return Err(GrpcStatus::Unimplemented); }
+    if gf.next_pos != db.next_pos { return Err(GrpcStatus::Internal); }
+    Ok(ProtoSpan { off: gf.msg_off, len: gf.msg_len, next_pos: db.next_pos })
+}
+fn _feed_body_chunk(wire: borrow Bytes, db: ProtoSpan, max_msg_len: Int, acc: var _BodyAcc, out: var Bytes): Result[GrpcStatus, Int] {
+    var cur = db.off; let end = db.next_pos;
+    if cur < end && acc.hdr_got == 5 && bytes_len(out) == acc.want_len { return Err(GrpcStatus::Internal); }
+    while cur < end && acc.hdr_got < 5 {
+        let b = widen(bytes_get(wire, cur)); cur = cur + 1;
+        if acc.hdr_got == 0 {
+            if b == 1 { return Err(GrpcStatus::Unimplemented); }
+            if b != 0 { return Err(GrpcStatus::Internal); }
+        } else { acc.want_len = (acc.want_len << 8) | b; }
+        acc.hdr_got = acc.hdr_got + 1;
+        if acc.hdr_got == 5 {
+            if acc.want_len > max_msg_len { return Err(GrpcStatus::ResourceExhausted); }
+            if bytes_cap(out) < acc.want_len { return Err(GrpcStatus::Internal); }
+        }
+    }
+    let rem = end - cur;
+    if rem > 0 {
+        if bytes_len(out) + rem > acc.want_len { return Err(GrpcStatus::Internal); }
+        bytes_push_copy(out, wire, cur, rem);
+    }
+    Ok(1)
+}
+fn _req_frame_hdr(wire: borrow Bytes, h: _H2Hdr, poff: Int, sid: Int): Result[GrpcStatus, Int] {
+    if _is_h2_ctrl(wire, h.ftype, poff)? { return Ok(sid); }
+    if h.ftype == H2_HEADERS && sid == 0 && h.sid % 2 == 1 {
+        let hb = _headers_bounds(wire, poff, h.flen, h.flags)?;
+        discard _scan_req_hblk(wire, hb.off, hb.next_pos)?;
+        return Ok(h.sid);
+    }
+    Err(GrpcStatus::Internal)
+}
+fn _resp_frame_hdr(wire: borrow Bytes, h: _H2Hdr, poff: Int, sid: Int, st: var _RespScan): Result[GrpcStatus, Int] {
+    if _is_h2_ctrl(wire, h.ftype, poff)? { return Ok(sid); }
+    if h.ftype == H2_HEADERS && h.sid % 2 == 1 && (sid == 0 || h.sid == sid) {
+        let hb = _headers_bounds(wire, poff, h.flen, h.flags)?;
+        discard _scan_resp_hblk(wire, hb.off, hb.next_pos, sid != 0, st)?;
+        return Ok(h.sid);
+    }
+    Err(GrpcStatus::Internal)
+}
+fn _next_h2(wire: borrow Bytes, p: Int, end_pos: Int): Result[GrpcStatus, _H2Hdr] {
+    if p + 9 > end_pos { return Err(GrpcStatus::Internal); }
+    let h = _h2_hdr_at(wire, p)?;
+    if p + 9 + h.flen > end_pos { return Err(GrpcStatus::Internal); }
+    Ok(h)
+}
+pub fn grpc_h2_decode_request_into(wire: borrow Bytes, pos: Int, end_pos: Int, max_msg_len: Int): Result[GrpcStatus, GrpcFastView] {
+    if max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if pos < 0 || end_pos < pos || end_pos > bytes_len(wire) { return Err(GrpcStatus::Internal); }
+    var p = if pos + 24 <= end_pos && _h2_preface_at(wire, pos) { pos + 24 } else { pos };
+    var sid = 0; var moff = 0; var mlen = 0; var saw_d = false; var done = false;
+    while !done && p < end_pos {
+        let h = _next_h2(wire, p, end_pos)?; let poff = p + 9; p = poff + h.flen;
+        if h.ftype == H2_DATA && sid != 0 && h.sid == sid {
+            let db = _data_bounds(wire, poff, h.flen, h.flags)?;
+            if db.len > 0 {
+                if saw_d { return Err(GrpcStatus::Internal); }
+                let sp = _dec_data_span(wire, db, max_msg_len)?; moff = sp.off; mlen = sp.len; saw_d = true;
+            }
+            done = (h.flags & H2_FLAG_END_STREAM) != 0;
+        } else {
+            sid = _req_frame_hdr(wire, h, poff, sid)?;
+            if h.ftype == H2_HEADERS { done = (h.flags & H2_FLAG_END_STREAM) != 0; }
+        }
+    }
+    if !done || sid == 0 { return Err(GrpcStatus::Internal); }
+    Ok(GrpcFastView { stream_id: sid, http_status: 0, grpc_status: GrpcStatus::Ok, msg_off: moff, msg_len: mlen, next_pos: p })
+}
+pub fn grpc_h2_decode_response_into(wire: borrow Bytes, pos: Int, end_pos: Int, max_msg_len: Int): Result[GrpcStatus, GrpcFastView] {
+    if max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if pos < 0 || end_pos < pos || end_pos > bytes_len(wire) { return Err(GrpcStatus::Internal); }
+    var p = pos; var sid = 0; var moff = 0; var mlen = 0; var saw_d = false; var done = false;
+    var st = _RespScan { http_status: 0, grpc_code: -1 };
+    while !done && p < end_pos {
+        let h = _next_h2(wire, p, end_pos)?; let poff = p + 9; p = poff + h.flen;
+        if h.ftype == H2_DATA && sid != 0 && h.sid == sid {
+            let db = _data_bounds(wire, poff, h.flen, h.flags)?;
+            if db.len > 0 {
+                if saw_d { return Err(GrpcStatus::Internal); }
+                let sp = _dec_data_span(wire, db, max_msg_len)?; moff = sp.off; mlen = sp.len; saw_d = true;
+            }
+            done = (h.flags & H2_FLAG_END_STREAM) != 0;
+        } else {
+            sid = _resp_frame_hdr(wire, h, poff, sid, st)?;
+            if h.ftype == H2_HEADERS { done = (h.flags & H2_FLAG_END_STREAM) != 0; }
+        }
+    }
+    if !done || st.http_status != 200 || st.grpc_code < 0 { return Err(GrpcStatus::Internal); }
+    Ok(GrpcFastView { stream_id: sid, http_status: st.http_status, grpc_status: grpc_status_from_code(st.grpc_code), msg_off: moff, msg_len: mlen, next_pos: p })
+}
+pub fn grpc_h2_decode_request_body_into(wire: borrow Bytes, pos: Int, end_pos: Int, max_msg_len: Int, body_out: var Bytes): Result[GrpcStatus, GrpcFastView] {
+    bytes_clear(body_out);
+    if max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if pos < 0 || end_pos < pos || end_pos > bytes_len(wire) { return Err(GrpcStatus::Internal); }
+    var p = if pos + 24 <= end_pos && _h2_preface_at(wire, pos) { pos + 24 } else { pos };
+    var sid = 0; var done = false; var acc = _BodyAcc { hdr_got: 0, want_len: 0 };
+    while !done && p < end_pos {
+        let h = _next_h2(wire, p, end_pos)?; let poff = p + 9; p = poff + h.flen;
+        if h.ftype == H2_DATA && sid != 0 && h.sid == sid {
+            discard _feed_body_chunk(wire, _data_bounds(wire, poff, h.flen, h.flags)?, max_msg_len, acc, body_out)?;
+            done = (h.flags & H2_FLAG_END_STREAM) != 0;
+        } else {
+            sid = _req_frame_hdr(wire, h, poff, sid)?;
+            if h.ftype == H2_HEADERS { done = (h.flags & H2_FLAG_END_STREAM) != 0; }
+        }
+    }
+    if !done || sid == 0 || (acc.hdr_got > 0 && (acc.hdr_got != 5 || bytes_len(body_out) != acc.want_len)) { return Err(GrpcStatus::Internal); }
+    Ok(GrpcFastView { stream_id: sid, http_status: 0, grpc_status: GrpcStatus::Ok, msg_off: 0, msg_len: bytes_len(body_out), next_pos: p })
+}
+pub fn grpc_h2_decode_response_body_into(wire: borrow Bytes, pos: Int, end_pos: Int, max_msg_len: Int, body_out: var Bytes): Result[GrpcStatus, GrpcFastView] {
+    bytes_clear(body_out);
+    if max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if pos < 0 || end_pos < pos || end_pos > bytes_len(wire) { return Err(GrpcStatus::Internal); }
+    var p = pos; var sid = 0; var done = false; var acc = _BodyAcc { hdr_got: 0, want_len: 0 };
+    var st = _RespScan { http_status: 0, grpc_code: -1 };
+    while !done && p < end_pos {
+        let h = _next_h2(wire, p, end_pos)?; let poff = p + 9; p = poff + h.flen;
+        if h.ftype == H2_DATA && sid != 0 && h.sid == sid {
+            discard _feed_body_chunk(wire, _data_bounds(wire, poff, h.flen, h.flags)?, max_msg_len, acc, body_out)?;
+            done = (h.flags & H2_FLAG_END_STREAM) != 0;
+        } else {
+            sid = _resp_frame_hdr(wire, h, poff, sid, st)?;
+            if h.ftype == H2_HEADERS { done = (h.flags & H2_FLAG_END_STREAM) != 0; }
+        }
+    }
+    if !done || st.http_status != 200 || st.grpc_code < 0 || (acc.hdr_got > 0 && (acc.hdr_got != 5 || bytes_len(body_out) != acc.want_len)) { return Err(GrpcStatus::Internal); }
+    Ok(GrpcFastView { stream_id: sid, http_status: st.http_status, grpc_status: grpc_status_from_code(st.grpc_code), msg_off: 0, msg_len: bytes_len(body_out), next_pos: p })
+}
+
+examples grpc_batch_ws_count { (grpc_batch_workspace_new(4, 1024)) => 0; }
+examples grpc_batch_count {
+    (bytes_new(0), 0, 0) => Ok(0);
+    (bytes_from_str("\x0a\x02hi"), 0, 4) => Ok(1);
+    (bytes_from_str("\x0a\x05hi"), 0, 4) => Err(ProtoError::Truncated);
+    (bytes_from_str("\x0a\x02hi"), 9223372036854775800, 100) => Err(ProtoError::Truncated);
+}
+examples grpc_h2_wire_ready {
+    (bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 24, true) => Ok(false);
+    (bytes_from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), 0, 24, false) => Err(GrpcStatus::Internal);
+}
+test "0-item 1-item and 20-item batch pack count span and unpack roundtrip" {
+    var items = bytes_with_cap(512); var ws = grpc_batch_workspace_new(20, 4096); var out = bytes_with_cap(512);
+    check grpc_batch_pack_into(items, ws, out) == Ok(5) && grpc_batch_count(out, 5, 0) == Ok(0);
+    var uws = grpc_batch_workspace_new(20, 4096); check grpc_batch_unpack_into(out, 5, 0, uws) == Ok(0);
+    bytes_clear(out); let one = bytes_from_str("item-0"); bytes_push_copy(items, one, 0, bytes_len(one));
+    check grpc_batch_ws_add(ws, 0, 6) == Ok(1) && grpc_batch_pack_into(items, ws, out) == Ok(13);
+    check grpc_batch_count(out, 5, 8) == Ok(1) && grpc_batch_item_span(out, 5, 8, 0) == Ok(ProtoSpan { off: 7, len: 6, next_pos: 13 });
+    grpc_batch_ws_clear(ws); bytes_clear(items); bytes_clear(out);
+    var i = 0;
+    while i < 20 {
+        let off = bytes_len(items); discard proto_encode_varint64(items, 0, 1000 + i);
+        check grpc_batch_ws_add(ws, off, bytes_len(items) - off) == Ok(i + 1); i = i + 1;
+    }
+    check grpc_batch_ws_add(ws, 0, 1) is Err(BufferTooSmall) && grpc_batch_proto_size(items, ws) == Ok(80) && grpc_batch_pack_into(items, ws, out) == Ok(85);
+    check grpc_batch_count(out, 5, 80) == Ok(20) && grpc_batch_unpack_into(out, 5, 80, uws) == Ok(20) && grpc_batch_ws_count(uws) == 20;
+    let sp19 = grpc_batch_ws_span(uws, 19);
+    check sp19 is Ok(_) && proto_decode_varint_i64(out, match sp19 { Ok(s) => s.off, Err(_) => 0 }) == Ok(ProtoIntRes { val: 1019, next_pos: 85 });
+}
+test "overflow bounds stream_id limit multi-frame 20k body_into and malformed varint guards" {
+    var bad = bytes_new(12); bytes_put_be(bad, 0, 1, 0x0a); bytes_put_be(bad, 1, 1, 0x80);
+    check grpc_batch_count(bad, 0, 2) is Err(Truncated) && grpc_batch_count(bad, 9223372036854775800, 100) is Err(Truncated);
+    check grpc_batch_item_span(bad, 9223372036854775800, 100, 0) is Err(Truncated);
+    var ows = grpc_batch_workspace_new(4, 64);
+    check grpc_batch_unpack_into(bad, 9223372036854775800, 100, ows) is Err(Truncated);
+    check grpc_batch_ws_add(ows, 9223372036854775800, 100) is Err(LengthMismatch);
+    check grpc_batch_ws_add(ows, 9223372036854775700, 50) == Ok(1) && grpc_batch_proto_size(bad, ows) is Err(Truncated);
+    var k = 0; while k < 10 { bytes_put_be(bad, 1 + k, 1, 0x80); k = k + 1; }
+    bytes_put_be(bad, 11, 1, 1); check grpc_batch_count(bad, 0, 12) is Err(OverlongVarint);
+    var j = 0; while j < 9 { bytes_put_be(bad, 1 + j, 1, 0xff); j = j + 1; }
+    bytes_put_be(bad, 10, 1, 2); check grpc_batch_count(bad, 0, 11) is Err(Overflow);
+    var rh = bytes_with_cap(128); var sh = bytes_with_cap(64); var th = bytes_with_cap(32);
+    check grpc_h2_prepare_req_headers_into(rh, bytes_from_str("localhost"), bytes_from_str("/p.S/M"), bytes_new(0));
+    check grpc_h2_prepare_resp_headers_into(sh) && grpc_h2_prepare_trailers_into(th, GrpcStatus::Ok);
+    var w20k = bytes_with_cap(24576); let pay20k = bytes_new(20000); var body20k = bytes_with_cap(20000);
+    check grpc_unary_encode_into(w20k, 2147483649, rh, bytes_new(3), 64) is Err(InvalidArgument);
+    check grpc_h2_decode_request_into(bad, -10, 9223372036854775807, 64) is Err(Internal) && grpc_h2_decode_response_into(bad, -10, 9223372036854775807, 64) is Err(Internal);
+    check grpc_h2_decode_request_body_into(bad, -10, 9223372036854775807, 64, body20k) is Err(Internal) && grpc_h2_decode_response_body_into(bad, -10, 9223372036854775807, 64, body20k) is Err(Internal);
+    check grpc_unary_encode_into(w20k, 1, rh, pay20k, 65536) is Ok(_);
+    check match grpc_h2_decode_request_body_into(w20k, 0, bytes_len(w20k), 65536, body20k) { Ok(v) => v.msg_len == 20000, Err(_) => false };
+    bytes_clear(w20k); check grpc_unary_response_into(w20k, 1, sh, th, pay20k, 65536) is Ok(_);
+    check match grpc_h2_decode_response_body_into(w20k, 0, bytes_len(w20k), 65536, body20k) { Ok(v) => v.msg_len == 20000, Err(_) => false };
+}
+test "cross-codec interoperability between batch_wire *_into and grpc_wire" {
+    var rh = bytes_with_cap(128); var sh = bytes_with_cap(64); var th = bytes_with_cap(32);
+    check grpc_h2_prepare_req_headers_into(rh, bytes_from_str("localhost"), bytes_from_str("/apm.Svc/Batch"), bytes_from_str("500m"));
+    check grpc_h2_prepare_resp_headers_into(sh) && grpc_h2_prepare_trailers_into(th, GrpcStatus::Ok);
+    var req_w = bytes_with_cap(512); check grpc_h2_client_preface_into(req_w);
+    var pay = bytes_with_cap(32); check proto_encode_str(pay, 1, "unary-fast") && grpc_unary_encode_into(req_w, 1, rh, pay, 1024) is Ok(_);
+    check grpc_h2_wire_ready(req_w, 0, 30, true) == Ok(false) && grpc_h2_wire_ready(req_w, 0, bytes_len(req_w), true) == Ok(true);
+    check grpc_ipc_decode_request(req_w, 0, 1024, 1000) is Ok(_);
+    let fv = grpc_h2_decode_request_into(req_w, 0, bytes_len(req_w), 1024);
+    check fv is Ok(_) && match fv { Ok(v) => v.stream_id == 1 && v.msg_len == bytes_len(pay), Err(_) => false };
+    var resp_w = bytes_with_cap(512); check grpc_h2_server_preface_into(resp_w) && grpc_unary_response_into(resp_w, 1, sh, th, pay, 1024) is Ok(_);
+    check grpc_ipc_decode_unary(resp_w, 0, 1024, 0) is Ok(_) && grpc_h2_decode_response_into(resp_w, 0, bytes_len(resp_w), 1024) is Ok(_);
+}

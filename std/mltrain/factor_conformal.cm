@@ -1,0 +1,565 @@
+// std/mltrain/factor_conformal.cm: Order-2 FM, Wide & Deep ReLU, InfoNCE int8 quantizer, and Split Conformal calibrator.
+import std.num;
+import std.io;
+import splits;
+import online_linear;
+import train_io;
+
+struct FmCfg { k_factors: Int, lr: Float, l2_w: Float, l2_v: Float, epochs: Int, seed: Int }
+unique type FmModel { w0: Float, w: Vec[Float], v: Vec[Float], n_features: Int, k_factors: Int, link: Int }
+
+struct WideDeepCfg { hidden_dim: Int, lr: Float, l2: Float, epochs: Int, link: Int, seed: Int }
+unique type WideDeepModel { w_wide: Vec[Float], b_wide: Float, w1: Vec[Float], b1: Vec[Float], w2: Vec[Float], b2: Float, n_features: Int, hidden_dim: Int, link: Int }
+
+struct InfoNceCfg { proj_dim: Int, lr: Float, temp: Float, epochs: Int, seed: Int }
+unique type InfoNceQuantizer { scales: Vec[Float], qweights: Vec[Int], in_dim: Int, proj_dim: Int }
+
+struct ConformalThreshold { alpha: Float, qhat: Float, margin: Float, n_cal: Int, n_bad: Int }
+
+// helpers moved to train_io
+
+fn _fc_is_binary_y(y: borrow Vec[Float], rows: borrow Vec[Int]): Bool {
+    var i = 0;
+    while i < vec_len(rows) {
+        let v = y[rows[i]];
+        if v < 0.0 || v > 1.0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _fc_init_rand(n: Int, scale: Float, seed: Int): Vec[Float] {
+    var out: Vec[Float] = [];
+    var st = mlt_rng_seed(seed);
+    var i = 0;
+    while i < n {
+        st = mlt_rng_next(st);
+        vec_push(out, scale * (mlt_rng_float01(st) - 0.5));
+        i = i + 1;
+    }
+    out
+}
+
+fn _fc_fm_raw(w0: Float, w: borrow Vec[Float], v: borrow Vec[Float], x: borrow Vec[Float], meta: borrow Vec[Int], sum_f: var Vec[Float]): Float {
+    let off = meta[0];
+    let nf = meta[1];
+    let kf = meta[2];
+    var raw = w0;
+    var i = 0;
+    while i < nf { raw = raw + w[i] * x[off + i]; i = i + 1; }
+    var f = 0;
+    while f < kf {
+        var s = 0.0;
+        var sq = 0.0;
+        i = 0;
+        while i < nf {
+            let vx = v[i * kf + f] * x[off + i];
+            s = s + vx;
+            sq = sq + vx * vx;
+            i = i + 1;
+        }
+        sum_f[f] = s;
+        raw = raw + 0.5 * (s * s - sq);
+        f = f + 1;
+    }
+    raw
+}
+
+fn _fc_fm_step(data: borrow DenseData, r: Int, cfg: FmCfg, meta: borrow Vec[Int], w: var Vec[Float], v: var Vec[Float]) {
+    let nf = data.n_features;
+    let kf = cfg.k_factors;
+    let link = meta[0];
+    let off = r * nf;
+    var sum_f = _tio_zeros(kf);
+    let m2: Vec[Int] = [off, nf, kf];
+    let raw = _fc_fm_raw(w[nf], w, v, data.x, m2, sum_f);
+    let pred = if link == 1 { num_sigmoid(raw) } else { raw };
+    let err = pred - data.y[r];
+    w[nf] = w[nf] - cfg.lr * err;
+    var i = 0;
+    while i < nf {
+        let xi = data.x[off + i];
+        w[i] = w[i] - cfg.lr * (err * xi + cfg.l2_w * w[i]);
+        var f = 0;
+        while f < kf {
+            let idx = i * kf + f;
+            let vij = v[idx];
+            let gv = err * xi * (sum_f[f] - vij * xi) + cfg.l2_v * vij;
+            v[idx] = vij - cfg.lr * gv;
+            f = f + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// core: id=std.factor_conformal.fm_train cost=On alloc=yes syscalls=0 hot=none tune=Order-2 Factorization Machine over TrainSplit
+pub fn fm_train(data: borrow DenseData, split: borrow TrainSplit, cfg: FmCfg): Result[TrainError, FmModel] {
+    if !_tio_fin(cfg.lr) || !_tio_fin(cfg.l2_w) || !_tio_fin(cfg.l2_v) { return Err(TrainError::NonFinite); }
+    if cfg.k_factors < 1 || cfg.lr <= 0.0 || cfg.l2_w < 0.0 || cfg.l2_v < 0.0 || cfg.epochs < 1 { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let st = _tio_dense_ok(data.x, data.y, data.n_rows, data.n_features, rows);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let nf = data.n_features;
+    let link = if _fc_is_binary_y(data.y, rows) { 1 } else { 0 };
+    var wb = _tio_zeros(nf + 1);
+    var v = _fc_init_rand(nf * cfg.k_factors, 0.2, cfg.seed);
+    let meta: Vec[Int] = [link];
+    var ep = 0;
+    while ep < cfg.epochs {
+        var i = 0;
+        while i < vec_len(rows) { _fc_fm_step(data, rows[i], cfg, meta, wb, v); i = i + 1; }
+        ep = ep + 1;
+    }
+    var w: Vec[Float] = [];
+    var f = 0;
+    while f < nf { vec_push(w, wb[f]); f = f + 1; }
+    Ok(FmModel { w0: wb[nf], w: w, v: v, n_features: nf, k_factors: cfg.k_factors, link: link })
+}
+
+// core: id=std.factor_conformal.fm_predict_row cost=On alloc=bounded syscalls=0 hot=hot tune=Order-2 FM scoring
+pub fn fm_predict_row(m: borrow FmModel, x: borrow Vec[Float], off: Int): Float {
+    let nf = m.n_features;
+    let kf = m.k_factors;
+    if nf < 1 || kf < 1 || off < 0 || off + nf > vec_len(x) || vec_len(m.w) != nf || vec_len(m.v) != nf * kf { return 0.0 / 0.0; }
+    var sum_f = _tio_zeros(kf);
+    let meta: Vec[Int] = [off, nf, kf];
+    let raw = _fc_fm_raw(m.w0, m.w, m.v, x, meta, sum_f);
+    if m.link == 1 { return num_sigmoid(raw); }
+    raw
+}
+
+// core: id=std.factor_conformal.fm_to_json cost=On alloc=yes syscalls=0 hot=none tune=compact JSON via std.io
+pub fn fm_to_json(m: borrow FmModel): Result[TrainError, Bytes] {
+    var out = bytes_with_cap(128 + (m.n_features * (1 + m.k_factors)) * 24);
+    _tio_j_open_obj(out);
+    _tio_j_str(out, "kind", "fm");
+    _tio_j_int(out, "n_features", m.n_features);
+    _tio_j_int(out, "k_factors", m.k_factors);
+    _tio_j_int(out, "link", m.link);
+    _tio_j_key(out, "w0");
+    if !mlt_write_float(out, m.w0) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "w", m.w) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "v", m.v) { return Err(TrainError::NonFinite); }
+    _tio_j_close_obj(out);
+    Ok(out)
+}
+
+fn _fc_wd_fwd(x: borrow Vec[Float], meta: borrow Vec[Int], p: borrow Vec[Float], z1: var Vec[Float], a1: var Vec[Float]): Float {
+    let off = meta[0];
+    let nf = meta[1];
+    let hdim = meta[2];
+    let bw_off = nf;
+    let w1_off = nf + 1;
+    let b1_off = w1_off + hdim * nf;
+    let w2_off = b1_off + hdim;
+    let b2_off = w2_off + hdim;
+    var wide = p[bw_off];
+    var f = 0;
+    while f < nf { wide = wide + p[f] * x[off + f]; f = f + 1; }
+    var deep = p[b2_off];
+    var h = 0;
+    while h < hdim {
+        var z = p[b1_off + h];
+        f = 0;
+        while f < nf { z = z + p[w1_off + h * nf + f] * x[off + f]; f = f + 1; }
+        z1[h] = z;
+        let a = if z > 0.0 { z } else { 0.0 };
+        a1[h] = a;
+        deep = deep + p[w2_off + h] * a;
+        h = h + 1;
+    }
+    wide + deep
+}
+
+fn _fc_wd_bwd(x: borrow Vec[Float], meta: borrow Vec[Int], err: Float, cfg: WideDeepCfg, p: var Vec[Float], acts: borrow Vec[Float]) {
+    let off = meta[0];
+    let nf = meta[1];
+    let hdim = meta[2];
+    let w1_off = nf + 1;
+    let b1_off = w1_off + hdim * nf;
+    let w2_off = b1_off + hdim;
+    let b2_off = w2_off + hdim;
+    p[nf] = p[nf] - cfg.lr * err;
+    p[b2_off] = p[b2_off] - cfg.lr * err;
+    var f = 0;
+    while f < nf { p[f] = p[f] - cfg.lr * (err * x[off + f] + cfg.l2 * p[f]); f = f + 1; }
+    var h = 0;
+    while h < hdim {
+        let z = acts[h];
+        let a = acts[hdim + h];
+        let old_w2 = p[w2_off + h];
+        p[w2_off + h] = old_w2 - cfg.lr * (err * a + cfg.l2 * old_w2);
+        if z > 0.0 {
+            let dh = err * old_w2;
+            p[b1_off + h] = p[b1_off + h] - cfg.lr * dh;
+            f = 0;
+            while f < nf {
+                let idx = w1_off + h * nf + f;
+                p[idx] = p[idx] - cfg.lr * (dh * x[off + f] + cfg.l2 * p[idx]);
+                f = f + 1;
+            }
+        }
+        h = h + 1;
+    }
+}
+
+fn _fc_wd_assemble(p: borrow Vec[Float], nf: Int, hdim: Int, link: Int): unique WideDeepModel {
+    let w1_off = nf + 1;
+    let b1_off = w1_off + hdim * nf;
+    let w2_off = b1_off + hdim;
+    let b2_off = w2_off + hdim;
+    var w_wide: Vec[Float] = [];
+    var w1: Vec[Float] = [];
+    var b1: Vec[Float] = [];
+    var w2: Vec[Float] = [];
+    var i = 0;
+    while i < nf { vec_push(w_wide, p[i]); i = i + 1; }
+    i = 0;
+    while i < hdim * nf { vec_push(w1, p[w1_off + i]); i = i + 1; }
+    i = 0;
+    while i < hdim { vec_push(b1, p[b1_off + i]); vec_push(w2, p[w2_off + i]); i = i + 1; }
+    WideDeepModel { w_wide: w_wide, b_wide: p[nf], w1: w1, b1: b1, w2: w2, b2: p[b2_off], n_features: nf, hidden_dim: hdim, link: link }
+}
+
+// core: id=std.factor_conformal.widedeep_train cost=On alloc=yes syscalls=0 hot=none tune=Wide & Deep ReLU SGD over TrainSplit
+pub fn widedeep_train(data: borrow DenseData, split: borrow TrainSplit, cfg: WideDeepCfg): Result[TrainError, WideDeepModel] {
+    if !_tio_fin(cfg.lr) || !_tio_fin(cfg.l2) { return Err(TrainError::NonFinite); }
+    if cfg.hidden_dim < 1 || cfg.lr <= 0.0 || cfg.l2 < 0.0 || cfg.epochs < 1 || (cfg.link != 0 && cfg.link != 1) { return Err(TrainError::InvalidParam); }
+    let rows = match _tio_split_rows(split, data.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let st = _tio_dense_ok(data.x, data.y, data.n_rows, data.n_features, rows);
+    if st != 0 { return Err(_tio_status_err(st)); }
+    let nf = data.n_features;
+    let hd = cfg.hidden_dim;
+    let total = nf + 1 + hd * nf + hd + hd + 1;
+    var p = _tio_zeros(total);
+    let r1 = _fc_init_rand(hd * nf, 1.0 / sqrt(float(nf)), cfg.seed);
+    let r2 = _fc_init_rand(hd, 1.0 / sqrt(float(hd)), cfg.seed + 17);
+    var i = 0;
+    while i < hd * nf { p[nf + 1 + i] = r1[i]; i = i + 1; }
+    i = 0;
+    while i < hd { p[nf + 1 + hd * nf + hd + i] = r2[i]; i = i + 1; }
+    var z1 = _tio_zeros(hd);
+    var a1 = _tio_zeros(hd);
+    var acts = _tio_zeros(2 * hd);
+    var ep = 0;
+    while ep < cfg.epochs {
+        var k = 0;
+        while k < vec_len(rows) {
+            let r = rows[k];
+            let meta: Vec[Int] = [r * nf, nf, hd];
+            let raw = _fc_wd_fwd(data.x, meta, p, z1, a1);
+            let pred = if cfg.link == 1 { num_sigmoid(raw) } else { raw };
+            i = 0;
+            while i < hd { acts[i] = z1[i]; acts[hd + i] = a1[i]; i = i + 1; }
+            _fc_wd_bwd(data.x, meta, pred - data.y[r], cfg, p, acts);
+            k = k + 1;
+        }
+        ep = ep + 1;
+    }
+    Ok(_fc_wd_assemble(p, nf, hd, cfg.link))
+}
+
+// core: id=std.factor_conformal.widedeep_predict_row cost=On alloc=no syscalls=0 hot=hot tune=Wide & Deep ReLU scoring
+pub fn widedeep_predict_row(m: borrow WideDeepModel, x: borrow Vec[Float], off: Int): Float {
+    let nf = m.n_features;
+    let hd = m.hidden_dim;
+    if nf < 1 || hd < 1 || off < 0 || off + nf > vec_len(x) { return 0.0 / 0.0; }
+    var wide = m.b_wide;
+    var f = 0;
+    while f < nf { wide = wide + m.w_wide[f] * x[off + f]; f = f + 1; }
+    var deep = m.b2;
+    var h = 0;
+    while h < hd {
+        var z = m.b1[h];
+        f = 0;
+        while f < nf { z = z + m.w1[h * nf + f] * x[off + f]; f = f + 1; }
+        if z > 0.0 { deep = deep + m.w2[h] * z; }
+        h = h + 1;
+    }
+    let raw = wide + deep;
+    if m.link == 1 { return num_sigmoid(raw); }
+    raw
+}
+
+// core: id=std.factor_conformal.widedeep_to_json cost=On alloc=yes syscalls=0 hot=none tune=compact JSON via std.io
+pub fn widedeep_to_json(m: borrow WideDeepModel): Result[TrainError, Bytes] {
+    var out = bytes_with_cap(256 + (m.n_features * (1 + m.hidden_dim)) * 24);
+    _tio_j_open_obj(out);
+    _tio_j_str(out, "kind", "widedeep");
+    _tio_j_int(out, "n_features", m.n_features);
+    _tio_j_int(out, "hidden_dim", m.hidden_dim);
+    _tio_j_int(out, "link", m.link);
+    _tio_j_key(out, "b_wide");
+    if !mlt_write_float(out, m.b_wide) { return Err(TrainError::NonFinite); }
+    _tio_j_key(out, "b2");
+    if !mlt_write_float(out, m.b2) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "w_wide", m.w_wide) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "w1", m.w1) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "b1", m.b1) { return Err(TrainError::NonFinite); }
+    if !_tio_w_farr(out, "w2", m.w2) { return Err(TrainError::NonFinite); }
+    _tio_j_close_obj(out);
+    Ok(out)
+}
+
+fn _fc_q127(v: Float): Int {
+    if !_tio_fin(v) { return 0; }
+    if v <= -127.0 { return -127; }
+    if v >= 127.0 { return 127; }
+    to_int(round(v))
+}
+
+fn _fc_quantize_rows(w: borrow Vec[Float], in_dim: Int, proj_dim: Int): Result[TrainError, InfoNceQuantizer] {
+    var scales: Vec[Float] = [];
+    var qweights: Vec[Int] = [];
+    var r = 0;
+    while r < proj_dim {
+        var mx = 0.0;
+        var c = 0;
+        while c < in_dim {
+            let wv = w[r * in_dim + c];
+            if !_tio_fin(wv) { return Err(TrainError::NonFinite); }
+            let av = abs(wv);
+            if av > mx { mx = av; }
+            c = c + 1;
+        }
+        let sc = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+        vec_push(scales, sc);
+        c = 0;
+        while c < in_dim {
+            vec_push(qweights, _fc_q127(w[r * in_dim + c] / sc));
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    Ok(InfoNceQuantizer { scales: scales, qweights: qweights, in_dim: in_dim, proj_dim: proj_dim })
+}
+
+// core: id=std.factor_conformal.infonce_train_quantize cost=On alloc=yes syscalls=0 hot=none tune=in-batch InfoNCE with symmetric int8 quantization
+pub fn infonce_train_quantize(anchors: borrow DenseData, positives: borrow DenseData, split: borrow TrainSplit, cfg: InfoNceCfg): Result[TrainError, InfoNceQuantizer] {
+    if !_tio_fin(cfg.lr) || !_tio_fin(cfg.temp) { return Err(TrainError::NonFinite); }
+    if cfg.proj_dim < 1 || cfg.lr <= 0.0 || cfg.temp <= 0.0 || cfg.epochs < 1 { return Err(TrainError::InvalidParam); }
+    if anchors.n_rows != positives.n_rows || anchors.n_features != positives.n_features { return Err(TrainError::InvalidShape); }
+    var rows = match _tio_split_rows(split, anchors.n_rows) { Some(v) => v, None => { return Err(TrainError::EmptySplit); } };
+    let s1 = _tio_dense_ok(anchors.x, anchors.y, anchors.n_rows, anchors.n_features, rows);
+    if s1 != 0 { return Err(_tio_status_err(s1)); }
+    let s2 = _tio_dense_ok(positives.x, positives.y, positives.n_rows, positives.n_features, rows);
+    if s2 != 0 { return Err(_tio_status_err(s2)); }
+    let in_dim = anchors.n_features;
+    let d = cfg.proj_dim;
+    var w = _fc_init_rand(d * in_dim, 0.4 / sqrt(float(in_dim)), cfg.seed);
+    let parms: Vec[Float] = [cfg.lr, cfg.temp];
+    var meta: Vec[Int] = [0, 0, in_dim, d];
+    let n_tr = vec_len(rows);
+    var ep = 0;
+    while ep < cfg.epochs {
+        var b0 = 0;
+        while b0 < n_tr {
+            let b = if n_tr - b0 < 32 { n_tr - b0 } else { 32 };
+            meta[0] = b0;
+            meta[1] = b;
+            _tio_nce_batch(anchors.x, positives.x, rows, meta, parms, w);
+            b0 = b0 + b;
+        }
+        ep = ep + 1;
+    }
+    _fc_quantize_rows(w, in_dim, d)
+}
+
+// core: id=std.factor_conformal.infonce_embed_int8 cost=On alloc=bounded syscalls=0 hot=hot tune=dequantized projection + symmetric int8 activation quantization
+pub fn infonce_embed_int8(m: borrow InfoNceQuantizer, x: borrow Vec[Float], off: Int, out_q: var Vec[Int]): Float {
+    let in_dim = m.in_dim;
+    let d = m.proj_dim;
+    if in_dim < 1 || d < 1 || off < 0 || off + in_dim > vec_len(x) { return 0.0 / 0.0; }
+    var c = 0;
+    while c < in_dim { if !_tio_fin(x[off + c]) { return 0.0 / 0.0; } c = c + 1; }
+    var z = _tio_zeros(d);
+    var max_abs = 0.0;
+    var r = 0;
+    while r < d {
+        var acc = 0.0;
+        c = 0;
+        while c < in_dim { acc = acc + float(m.qweights[r * in_dim + c]) * x[off + c]; c = c + 1; }
+        let zr = m.scales[r] * acc;
+        if !_tio_fin(zr) { return 0.0 / 0.0; }
+        z[r] = zr;
+        if abs(zr) > max_abs { max_abs = abs(zr); }
+        r = r + 1;
+    }
+    let act_scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    vec_clear(out_q);
+    r = 0;
+    while r < d {
+        vec_push(out_q, _fc_q127(z[r] / act_scale));
+        r = r + 1;
+    }
+    act_scale
+}
+
+// core: id=std.factor_conformal.infonce_to_json cost=On alloc=yes syscalls=0 hot=none tune=compact JSON via std.io
+pub fn infonce_to_json(m: borrow InfoNceQuantizer): Result[TrainError, Bytes] {
+    var out = bytes_with_cap(128 + m.proj_dim * m.in_dim * 6);
+    _tio_j_open_obj(out);
+    _tio_j_str(out, "kind", "infonce_int8");
+    _tio_j_int(out, "in_dim", m.in_dim);
+    _tio_j_int(out, "proj_dim", m.proj_dim);
+    if !_tio_w_farr(out, "scales", m.scales) { return Err(TrainError::NonFinite); }
+    _tio_w_iarr(out, "qweights", m.qweights);
+    _tio_j_close_obj(out);
+    Ok(out)
+}
+
+fn _fc_sift_down(v: var Vec[Float], root_in: Int, n: Int) {
+    var root = root_in;
+    while 2 * root + 1 < n {
+        var child = 2 * root + 1;
+        if child + 1 < n && v[child + 1] > v[child] { child = child + 1; }
+        if v[root] >= v[child] { break; }
+        let tmp = v[root];
+        v[root] = v[child];
+        v[child] = tmp;
+        root = child;
+    }
+}
+
+fn _fc_sort_floats(v: var Vec[Float]) {
+    let n = vec_len(v);
+    if n > 1 {
+        var i = n / 2 - 1;
+        while i >= 0 { _fc_sift_down(v, i, n); i = i - 1; }
+        var end = n - 1;
+        while end > 0 {
+            let tmp = v[0];
+            v[0] = v[end];
+            v[end] = tmp;
+            _fc_sift_down(v, 0, end);
+            end = end - 1;
+        }
+    }
+}
+
+// core: id=std.factor_conformal.conformal_calibrate cost=On alloc=yes syscalls=0 hot=none tune=Split Conformal quantile + safety margin over CalSplit
+pub fn conformal_calibrate(scores: borrow Vec[Float], labels: borrow Vec[Float], cal: borrow CalSplit, alpha: Float): Result[TrainError, ConformalThreshold] {
+    if !_tio_fin(alpha) { return Err(TrainError::NonFinite); }
+    if alpha <= 0.0 || alpha >= 1.0 { return Err(TrainError::InvalidParam); }
+    let n_all = vec_len(scores);
+    if n_all != vec_len(labels) { return Err(TrainError::InvalidShape); }
+    let n_cal = split_cal_len(cal);
+    if n_cal < 1 { return Err(TrainError::EmptySplit); }
+    var res = vec_fill(n_cal, 0.0);
+    var n_bad = 0;
+    var i = 0;
+    while i < n_cal {
+        let r = split_cal_row(cal, i);
+        if r < 0 || r >= n_all { return Err(TrainError::InvalidShape); }
+        let sc = scores[r];
+        let lb = labels[r];
+        if !_tio_fin(sc) || !_tio_fin(lb) { return Err(TrainError::NonFinite); }
+        res[i] = abs(lb - sc);
+        if lb <= 0.0 { n_bad = n_bad + 1; }
+        i = i + 1;
+    }
+    _fc_sort_floats(res);
+    var q_idx = to_int(ceil(float(n_cal + 1) * (1.0 - alpha))) - 1;
+    if q_idx < 0 { q_idx = 0; }
+    if q_idx >= n_cal { q_idx = n_cal - 1; }
+    let raw_m = 2.5 / float(n_bad + 1);
+    let margin = if raw_m > 0.08 { raw_m } else { 0.08 };
+    Ok(ConformalThreshold { alpha: alpha, qhat: res[q_idx], margin: margin, n_cal: n_cal, n_bad: n_bad })
+}
+
+// core: id=std.factor_conformal.conformal_accept cost=O1 alloc=no syscalls=0 hot=hot tune=conformal quantile + safety margin gate
+pub fn conformal_accept(th: ConformalThreshold, score: Float): Bool {
+    if !_tio_fin(score) { return false; }
+    (1.0 - score) <= th.qhat && score >= th.margin
+}
+
+// core: id=std.factor_conformal.conformal_to_json cost=O1 alloc=yes syscalls=0 hot=none tune=compact JSON via std.io
+pub fn conformal_to_json(th: ConformalThreshold): Result[TrainError, Bytes] {
+    var out = bytes_with_cap(128);
+    _tio_j_open_obj(out);
+    _tio_j_str(out, "kind", "conformal");
+    _tio_j_key(out, "alpha");
+    if !mlt_write_float(out, th.alpha) { return Err(TrainError::NonFinite); }
+    _tio_j_key(out, "qhat");
+    if !mlt_write_float(out, th.qhat) { return Err(TrainError::NonFinite); }
+    _tio_j_key(out, "margin");
+    if !mlt_write_float(out, th.margin) { return Err(TrainError::NonFinite); }
+    _tio_j_int(out, "n_cal", th.n_cal);
+    _tio_j_int(out, "n_bad", th.n_bad);
+    _tio_j_close_obj(out);
+    Ok(out)
+}
+
+fn _fc_bench_conformal(n: Int): Int {
+    match split_partition(n, 60, 20, 9) {
+        Ok(b) => {
+            let SplitBundle { train, cal, holdout } = b;
+            var sc: Vec[Float] = [];
+            var lb: Vec[Float] = [];
+            var i = 0;
+            while i < n { vec_push(sc, 0.85); vec_push(lb, if i % 4 == 0 { 0.0 } else { 1.0 }); i = i + 1; }
+            match conformal_calibrate(sc, lb, cal, 0.1) { Ok(th) => th.n_cal, Err(_) => -1 }
+        }
+        Err(_) => -1,
+    }
+}
+
+bench _fc_bench_conformal { (20) => 4; (100) => 20; }
+
+test "fm widedeep infonce and conformal" {
+    match split_partition(12, 75, 16, 19) {
+        Err(_) => { check false; }
+        Ok(sb) => {
+            let SplitBundle { train, cal, holdout } = sb;
+            let xor_d = DenseData {
+                x: [
+                    1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0,
+                    1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0
+                ],
+                y: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                n_rows: 12, n_features: 2,
+            };
+            match fm_train(xor_d, train, FmCfg { k_factors: 2, lr: 0.2, l2_w: 0.001, l2_v: 0.001, epochs: 80, seed: 7 }) {
+                Ok(fm) => {
+                    check fm_predict_row(fm, [1.0, 1.0], 0) > fm_predict_row(fm, [1.0, -1.0], 0);
+                    check fm_to_json(fm) is Ok(_);
+                }
+                Err(_) => { check false; }
+            }
+            match widedeep_train(xor_d, train, WideDeepCfg { hidden_dim: 6, lr: 0.15, l2: 0.001, epochs: 120, link: 1, seed: 13 }) {
+                Ok(wd) => {
+                    check widedeep_predict_row(wd, [1.0, 1.0], 0) > widedeep_predict_row(wd, [1.0, -1.0], 0);
+                    check widedeep_to_json(wd) is Ok(_);
+                }
+                Err(_) => { check false; }
+            }
+            let anc = DenseData {
+                x: [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1.0, 0.0, 0.0, -1.0, -1.0, -1.0, 0.5, 0.5, -0.5, 0.5, 0.8, 0.2, 0.2, 0.8, -0.8, -0.2, -0.2, -0.8],
+                y: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], n_rows: 12, n_features: 2,
+            };
+            let pos = DenseData {
+                x: [0.9, 0.1, 0.1, 0.9, 0.9, 0.9, -0.9, -0.1, -0.1, -0.9, -0.9, -0.9, 0.5, 0.4, -0.4, 0.5, 0.8, 0.1, 0.1, 0.8, -0.8, -0.1, -0.1, -0.8],
+                y: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], n_rows: 12, n_features: 2,
+            };
+            match infonce_train_quantize(anc, pos, train, InfoNceCfg { proj_dim: 3, lr: 0.1, temp: 0.2, epochs: 20, seed: 5 }) {
+                Ok(qm) => {
+                    var oq: Vec[Int] = [];
+                    let sc = infonce_embed_int8(qm, [1.0, 0.0], 0, oq);
+                    check sc > 0.0 && vec_len(oq) == 3;
+                    check infonce_to_json(qm) is Ok(_);
+                }
+                Err(_) => { check false; }
+            }
+            let scores: Vec[Float] = [0.92, 0.88, 0.95, 0.91, 0.2, 0.1, 0.85, 0.9, 0.89, 0.93, 0.15, 0.87];
+            let labels: Vec[Float] = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0];
+            match conformal_calibrate(scores, labels, cal, 0.1) {
+                Ok(th) => {
+                    let req_m = if 2.5 / float(th.n_bad + 1) > 0.08 { 2.5 / float(th.n_bad + 1) } else { 0.08 };
+                    check th.margin >= req_m;
+                    check conformal_to_json(th) is Ok(_);
+                }
+                Err(_) => { check false; }
+            }
+        }
+    }
+}

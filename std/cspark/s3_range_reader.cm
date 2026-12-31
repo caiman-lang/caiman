@@ -1,0 +1,134 @@
+// std/cspark/s3_range_reader.cm: Fixture-first HTTP 206 Partial Content Range reader over std.http + std.httpnet.
+import std.data;
+import std.io;
+import std.http;
+import std.httpnet;
+import plan_proto;
+
+struct ByteRange { start: Int, end_excl: Int }
+struct ContentRange { start: Int, end_incl: Int, total: Int }
+
+/// Formats an HTTP Range header line (`Range: bytes=s-e\r\n`) into w.
+pub fn s3_format_range_header(start: Int, end_incl: Int, w: var Bytes) {
+    io_w_text(w, "Range: bytes=");
+    io_w_int(w, start);
+    io_w_text(w, "-");
+    io_w_int(w, end_incl);
+    io_w_text(w, "\r\n");
+}
+
+fn _parse_dec_at(b: borrow Bytes, pos: Int, stop: Int): Option[ByteRange] {
+    let n = bytes_len(b);
+    if pos < 0 || pos >= n { return None; }
+    var i = pos;
+    var val = 0;
+    var digits = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == stop { break; }
+        if c < 48 || c > 57 { return None; }
+        val = val * 10 + (c - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 { return None; }
+    Some(ByteRange { start: val, end_excl: i })
+}
+
+/// Parses a `Content-Range: bytes s-e/total` (or `/*`) header value.
+pub fn s3_parse_content_range(val: borrow Bytes): Option[ContentRange] {
+    let n = bytes_len(val);
+    if n < 10 || !bytes_eq(val, 0, bytes_from_str("bytes "), 0, 6) { return None; }
+    let r1 = match _parse_dec_at(val, 6, 45) { Some(v) => v, None => { return None; } };
+    if r1.end_excl >= n || widen(bytes_get(val, r1.end_excl)) != 45 { return None; }
+    let r2 = match _parse_dec_at(val, r1.end_excl + 1, 47) { Some(v) => v, None => { return None; } };
+    if r2.end_excl >= n || widen(bytes_get(val, r2.end_excl)) != 47 { return None; }
+    let tp = r2.end_excl + 1;
+    var tot = -1;
+    if tp < n && widen(bytes_get(val, tp)) == 42 && tp + 1 == n {
+        tot = -1;
+    } else {
+        let r3 = match _parse_dec_at(val, tp, 10) { Some(v) => v, None => { return None; } };
+        if r3.end_excl != n { return None; }
+        tot = r3.start;
+    }
+    if r1.start > r2.start { return None; }
+    Some(ContentRange { start: r1.start, end_incl: r2.start, total: tot })
+}
+
+/// Splits an object of object_bytes into [start, end_excl) chunks of chunk_bytes.
+pub fn s3_split_chunks(object_bytes: Int, chunk_bytes: Int): Vec[ByteRange] {
+    var out: Vec[ByteRange] = [];
+    if object_bytes <= 0 || chunk_bytes <= 0 { return out; }
+    var pos = 0;
+    while pos < object_bytes {
+        var end = pos + chunk_bytes;
+        if end > object_bytes { end = object_bytes; }
+        vec_push(out, ByteRange { start: pos, end_excl: end });
+        pos = end;
+    }
+    out
+}
+
+/// Aligns a fetched chunk buffer to record boundaries (first byte in [s, e), extending past e to newline).
+pub fn s3_align_record_bounds(buf: borrow Bytes, rel_end: Int, is_first_chunk: Bool): ByteRange {
+    let n = bytes_len(buf);
+    var lo = 0;
+    if !is_first_chunk {
+        let nl = bd_find_byte(buf, 0, 10);
+        if nl < 0 { return ByteRange { start: 0, end_excl: 0 }; }
+        lo = nl + 1;
+    }
+    var hi = if rel_end > n { n } else { rel_end };
+    if hi > lo && widen(bytes_get(buf, hi - 1)) != 10 {
+        let nl2 = bd_find_byte(buf, hi, 10);
+        hi = if nl2 < 0 { n } else { nl2 + 1 };
+    }
+    if hi < lo { hi = lo; }
+    ByteRange { start: lo, end_excl: hi }
+}
+
+fn _s3_try_once(host: Str, port: Int, target: Str, start: Int, end_incl: Int, out: var Bytes): Int with Net, Suspend, Clock {
+    var lim = hn_lim_new(5000, 10000, 5000, 30000, 10000, 1);
+    net_deadline(10000);
+    let cr = tcp_connect_to(host, port);
+    net_deadline(0);
+    match cr {
+        Err(IoError::TimedOut) => -2,
+        Err(_) => -1,
+        Ok(c) => {
+            var st = http_new(1, 65536, 16384, 64, 16777216, 0);
+            var hdr = bytes_with_cap(64);
+            s3_format_range_header(start, end_incl, hdr);
+            io_w_text(hdr, "Connection: close\r\n");
+            bytes_clear(out);
+            let status = hn_request(c, st, bytes_from_str("GET"), bytes_from_str(host), bytes_from_str(target), hdr, bytes_with_cap(1), out, lim);
+            discard c.close();
+            if status != 206 { return if status < 0 { status } else { -1000 - status }; }
+            var crv = bytes_with_cap(64);
+            if !http_header_get(st, bytes_from_str("Content-Range"), crv) { return -3; }
+            match s3_parse_content_range(crv) {
+                Some(rng) => if rng.start == start && rng.end_incl == end_incl { 206 } else { -3 },
+                None => -3,
+            }
+        },
+    }
+}
+
+/// Fetches [start, end_incl] via HTTP 206 Partial Content with bounded retries.
+pub fn s3_fetch_range(spec: HttpRangeSpec, host: Str, target: Str, start: Int, end_incl: Int, out: var Bytes): Result[PlanError, Int] with Net, Suspend, Clock {
+    if start < 0 || end_incl < start || (spec.object_bytes > 0 && end_incl >= spec.object_bytes) {
+        return Err(PlanError::Budget);
+    }
+    var attempt = 0;
+    while attempt < 3 {
+        let rc = _s3_try_once(host, spec.port, target, start, end_incl, out);
+        if rc == 206 { return Ok(bytes_len(out)); }
+        if rc == -3 || rc < -1000 {
+            let st_code = if rc < -1000 { 0 - (rc + 1000) } else { 0 };
+            if st_code > 0 && st_code < 500 { return Err(PlanError::Malformed(st_code)); }
+        }
+        attempt = attempt + 1;
+    }
+    Err(PlanError::Malformed(start))
+}

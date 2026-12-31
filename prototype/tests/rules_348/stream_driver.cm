@@ -1,0 +1,167 @@
+// Lane 348 checks C2 and C4 driver: a seeded event stream through std/stream.cm (the engine of lane 346, in memory) with
+// the fixed rules of lane 301 (`v1`) or with a rule table of std/rules.cm as the active set, optionally with a shadow
+// table that has its own cooldown slot. It prints the alert lines, the shadow diff lines and a counters line; the same
+// lines come out of model.py (the generator is mirrored there). Arguments: MODE SEED N [ACTIVE [SHADOW]] where MODE is
+// `v1` or `rules`, and ACTIVE and SHADOW are the names baseline, stricter or looser. With no argument it runs 300
+// events of seed 1 with the baseline set and the stricter set as shadow, which takes well under a second.
+import std.stream;
+import std.rules;
+import std.io;
+
+fn lcg(s: Int): Int {
+    (s * 1103515245 + 12345) % 2147483648
+}
+
+fn cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 4096, sweep_every: 4096, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5,
+            cooldown_ms: 60000 }
+}
+
+fn set_text(name: Str): Str {
+    if name == "stricter" {
+        "ruleset version=2 name=stricter threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 7\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n"
+    } else if name == "looser" {
+        "ruleset version=3 name=looser threshold=50 cooldown_ms=30000\nrule velocity weight=60 when wcount >= 4\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 3 * psum\nend\n"
+    } else {
+        "ruleset version=1 name=baseline threshold=50 cooldown_ms=60000\nrule velocity weight=60 when wcount >= 5\nrule outlier weight=50 when pcount >= 5 and amount >= 20000 and amount * pcount > 5 * psum\nend\n"
+    }
+}
+
+fn table_of(name: Str): Bytes {
+    let b = bytes_from_str(set_text(name));
+    var t = bytes_new(0);
+    let r = rl_parse(b, 0, bytes_len(b), t);
+    if r != 0 {
+        print("set", name, "does not parse", r);
+        exit(2);
+    }
+    t
+}
+
+fn get(c: borrow Bytes, slot: Int): Int {
+    bytes_get_be(c, slot * 8, 8)
+}
+
+fn bump(c: var Bytes, slot: Int) {
+    bytes_put_be(c, slot * 8, 8, bytes_get_be(c, slot * 8, 8) + 1);
+}
+
+// counter slots: 0 event index, 1 alerts of the active set, 2 alerts of the shadow set, 3 differing decisions
+// mode 0: rules of lane 301; 1: table as active set; 2: table as active set and a shadow table
+fn step(c: borrow SeCfg, st: var Bytes, cnt: var Bytes, mode: Int, ta: borrow Bytes, tb: borrow Bytes, key: Int, ts: Int, amt: Int) {
+    bump(cnt, 0);
+    let idx = get(cnt, 0);
+    let o = se_apply(c, st, Ev { key: key, ts: ts, amount: amt }, idx);
+    if o.cls == 1 {        let f = o.feat;
+        var score = 0;
+        var fire = false;
+        if mode == 0 {
+            score = se_decide_v1(c, f);
+            fire = se_alert_ok_v1(c, f, score);
+        } else {
+            let a = rl_eval(ta, f, f.since_a);
+            score = a.score;
+            fire = a.alert;
+        }
+        if fire {
+            se_mark_alert(st, key, 0, ts);
+            bump(cnt, 1);
+            var w = bytes_new(0);
+            io_w_text(w, "alert key=");
+            io_w_int(w, key);
+            io_w_text(w, " ts=");
+            io_w_int(w, ts);
+            io_w_text(w, " score=");
+            io_w_int(w, score);
+            raw_line(w);
+        }
+        if mode == 2 {
+            let d = rl_shadow_step(ta, tb, f, f.since_a, f.since_s);
+            if d.s.alert {
+                se_mark_alert(st, key, 1, ts);
+                bump(cnt, 2);
+            }
+            if d.differ {
+                bump(cnt, 3);
+                var w = bytes_new(0);
+                rl_w_diff(w, idx, key, d);
+                bytes_truncate(w, bytes_len(w) - 1);
+                raw_line(w);
+            }
+        }
+    }
+}
+
+fn run(mode: Int, seed: Int, n: Int, ta: borrow Bytes, tb: borrow Bytes) {
+    let c = cfg();
+    var st = se_new(c);
+    var cnt = bytes_new(32);
+    var s = seed;
+    var base = 1000000;
+    var i = 0;
+    while i < n {
+        s = lcg(s);
+        let r1 = s / 8;
+        s = lcg(s);
+        let r2 = s / 8;
+        s = lcg(s);
+        let r3 = s / 8;
+        base = base + r1 % 3000;
+        let key = 1 + r3 % 40;
+        var ts = base;
+        if r2 % 100 < 20 {
+            ts = base - r1 % 50000;
+        }
+        var amt = 1000 + r3 % 9000;
+        if r1 % 50 == 0 {
+            amt = 20000 + r3 % 70000;
+        }
+        step(c, st, cnt, mode, ta, tb, key, ts, amt);
+        if i % 61 == 60 {
+            var j = 1;
+            while j <= 5 {
+                step(c, st, cnt, mode, ta, tb, key, ts + 500 * j, amt);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var w = bytes_new(0);
+    io_w_text(w, "counters applied=");
+    io_w_int(w, se_stat(st, 1));
+    io_w_text(w, " alerts_a=");
+    io_w_int(w, get(cnt, 1));
+    io_w_text(w, " alerts_s=");
+    io_w_int(w, get(cnt, 2));
+    io_w_text(w, " diffs=");
+    io_w_int(w, get(cnt, 3));
+    raw_line(w);
+}
+
+fn arg_int(i: Int, d: Int): Int {
+    if arg(i) == "" {
+        return d;
+    }
+    match parse_int(arg(i)) {
+        Ok(k) => k,
+        Err(e) => d,
+    }
+}
+
+pub fn main() {
+    let seed = arg_int(1, 1);
+    let n = arg_int(2, 300);
+    if arg(0) == "v1" {
+        run(0, seed, n, bytes_new(0), bytes_new(0));
+    } else if arg(0) == "rules" && arg(3) != "" {
+        let ta = table_of(arg(3));
+        if arg(4) == "" {
+            run(1, seed, n, ta, bytes_new(0));
+        } else {
+            run(2, seed, n, ta, table_of(arg(4)));
+        }
+    } else {
+        run(2, seed, n, table_of("baseline"), table_of("stricter"));
+    }
+}

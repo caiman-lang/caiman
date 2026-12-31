@@ -1,0 +1,586 @@
+// broker/s1/repl.cm: 2-of-3 replication protocol (32 groups, "REPL"-prefixed wire frames
+// kinds 32=Append, 33=Ack, 34=Truncate, 35=TruncateReply, 2nd-highest HW, KIP-101 logic).
+import std.data;
+import std.io;
+import wal;
+
+static REPL_WIRE_MAGIC: Int = 1380274252; // "REPL" (0x5245504C)
+static REPL_HDR_BYTES: Int = 16;
+static REPL_CSPK_VERSION: Int = 1;
+static REPL_MAX_FRAME: Int = 16777216;
+static REPL_KIND_APPEND: Int = 32;
+static REPL_KIND_ACK: Int = 33;
+static REPL_KIND_TRUNCATE: Int = 34;
+static REPL_KIND_TRUNCATE_REPLY: Int = 35;
+static REPL_NUM_GROUPS: Int = 32;
+static REPL_EPOCH_CAP: Int = 16;
+static REPL_QUORUM_TIMEOUT_MS: Int = 800;
+
+static _RS_HDR: Int = 32;
+static _RS_GRP_STRIDE: Int = 448;
+static _RS_EC_OFF: Int = 64;
+static _RS_EC_STRIDE: Int = 24;
+static _RS_MAGIC: Int = 1380274252; // "REPL"
+
+unique type ReplAppendMsg {
+    group_id: Int,
+    leader_epoch: Int,
+    prev_group_seq: Int,
+    prev_leader_epoch: Int,
+    leader_hw: Int,
+    rec_count: Int,
+    records: Bytes,
+}
+
+struct ReplAckMsg {
+    group_id: Int,
+    leader_epoch: Int,
+    follower_id: Int,
+    durable_seq: Int,
+    ts_ms: Int,
+}
+
+struct ReplTruncMsg {
+    is_reply: Int,
+    group_id: Int,
+    leader_epoch: Int,
+    epoch_val: Int,
+    seq_val: Int,
+}
+
+struct ReplTruncReplyMsg {
+    group_id: Int,
+    leader_epoch: Int,
+    matched_epoch: Int,
+    end_seq: Int,
+    leader_hw: Int,
+}
+
+struct ReplPeerCfg {
+    node_id: Int,
+    repl_port: Int,
+    p0_id: Int,
+    p0_port: Int,
+    p1_id: Int,
+    p1_port: Int,
+    init_leader: Int,
+}
+
+fn _ri32(b: borrow Bytes, off: Int): Int { widen(bytes_get_i32(b, off)) }
+fn _ri64(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _rgrp_off(gid: Int): Int { _RS_HDR + gid * _RS_GRP_STRIDE }
+
+// ---------- "REPL" wire frame codec (len == byte_len(crc_input); body starts with "REPL") ----------
+
+fn _repl_finish_frame(out: var Bytes, hdr_at: Int): Bool {
+    let total = bytes_len(out) - hdr_at - 8;
+    if total < 8 || total > REPL_MAX_FRAME {
+        bytes_truncate(out, hdr_at);
+        return false;
+    }
+    bytes_put_be(out, hdr_at, 4, total);
+    let c = widen(crc32c(out, hdr_at + 8, total));
+    bytes_put_be(out, hdr_at + 4, 4, c);
+    true
+}
+
+fn _repl_push_hdr(out: var Bytes, kind: Int): Int {
+    let hdr_at = bytes_len(out);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 4, REPL_WIRE_MAGIC);
+    bytes_push_be(out, 2, kind);
+    bytes_push_be(out, 2, REPL_CSPK_VERSION);
+    hdr_at
+}
+
+pub fn repl_frame_peek(wire: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(wire);
+    if pos < 0 || pos + REPL_HDR_BYTES > n { return -1; }
+    let len = bytes_get_be(wire, pos, 4);
+    if len < 8 || len > REPL_MAX_FRAME { return -2; }
+    if pos + 8 + len > n { return -1; }
+    if bytes_get_be(wire, pos + 8, 4) != REPL_WIRE_MAGIC { return -2; }
+    if widen(crc32c(wire, pos + 8, len)) != bytes_get_be(wire, pos + 4, 4) { return -2; }
+    8 + len
+}
+
+pub fn repl_frame_kind(wire: borrow Bytes, pos: Int): Int {
+    if pos + REPL_HDR_BYTES > bytes_len(wire) { return -1; }
+    if bytes_get_be(wire, pos + 8, 4) != REPL_WIRE_MAGIC { return -1; }
+    if bytes_get_be(wire, pos + 14, 2) != REPL_CSPK_VERSION { return -1; }
+    bytes_get_be(wire, pos + 12, 2)
+}
+
+pub fn repl_append_gid(frame: borrow Bytes): Int { bytes_get_be(frame, REPL_HDR_BYTES, 4) }
+pub fn repl_append_epoch(frame: borrow Bytes): Int { _ri32(frame, REPL_HDR_BYTES + 4) }
+pub fn repl_append_target_seq(frame: borrow Bytes): Int { _ri64(frame, REPL_HDR_BYTES + 8) + bytes_get_be(frame, REPL_HDR_BYTES + 28, 4) }
+
+pub fn repl_encode_append(msg: borrow ReplAppendMsg, out: var Bytes): Bool {
+    let hdr_at = _repl_push_hdr(out, REPL_KIND_APPEND);
+    bytes_push_be(out, 4, msg.group_id);
+    bytes_push_be(out, 4, msg.leader_epoch);
+    bytes_push_be(out, 8, msg.prev_group_seq);
+    bytes_push_be(out, 4, msg.prev_leader_epoch);
+    bytes_push_be(out, 8, msg.leader_hw);
+    bytes_push_be(out, 4, msg.rec_count);
+    bytes_push_copy(out, msg.records, 0, bytes_len(msg.records));
+    _repl_finish_frame(out, hdr_at)
+}
+
+pub fn repl_decode_append(wire: borrow Bytes, pos: Int): Option[ReplAppendMsg] {
+    let flen = repl_frame_peek(wire, pos);
+    if flen < REPL_HDR_BYTES + 32 || repl_frame_kind(wire, pos) != REPL_KIND_APPEND { return None; }
+    let end = pos + flen;
+    let bp = pos + REPL_HDR_BYTES;
+    let gid = bytes_get_be(wire, bp, 4);
+    let lep = _ri32(wire, bp + 4);
+    let pseq = _ri64(wire, bp + 8);
+    let plep = _ri32(wire, bp + 16);
+    let lhw = _ri64(wire, bp + 20);
+    let rcnt = bytes_get_be(wire, bp + 28, 4);
+    if gid < 0 || gid >= REPL_NUM_GROUPS || rcnt < 0 { return None; }
+    var p = bp + 32;
+    var i = 0;
+    while i < rcnt {
+        if p + 4 > end { return None; }
+        let rl = bytes_get_be(wire, p, 4);
+        p = p + 4;
+        if rl < WAL_REC_HDR || p + rl > end { return None; }
+        if wal_rec_check(wire, p, p + rl) != rl { return None; }
+        p = p + rl;
+        i = i + 1;
+    }
+    if p != end { return None; }
+    let recs = bd_sub(wire, bp + 32, end - (bp + 32));
+    Some(ReplAppendMsg {
+        group_id: gid, leader_epoch: lep, prev_group_seq: pseq,
+        prev_leader_epoch: plep, leader_hw: lhw, rec_count: rcnt, records: recs,
+    })
+}
+
+pub fn repl_encode_ack(m: ReplAckMsg, out: var Bytes): Bool {
+    let hdr_at = _repl_push_hdr(out, REPL_KIND_ACK);
+    bytes_push_be(out, 4, m.group_id);
+    bytes_push_be(out, 4, m.leader_epoch);
+    bytes_push_be(out, 4, m.follower_id);
+    bytes_push_be(out, 8, m.durable_seq);
+    bytes_push_be(out, 8, m.ts_ms);
+    _repl_finish_frame(out, hdr_at)
+}
+
+pub fn repl_decode_ack(wire: borrow Bytes, pos: Int): Option[ReplAckMsg] {
+    let flen = repl_frame_peek(wire, pos);
+    if flen != REPL_HDR_BYTES + 28 || repl_frame_kind(wire, pos) != REPL_KIND_ACK { return None; }
+    let bp = pos + REPL_HDR_BYTES;
+    let gid = bytes_get_be(wire, bp, 4);
+    if gid < 0 || gid >= REPL_NUM_GROUPS { return None; }
+    Some(ReplAckMsg {
+        group_id: gid, leader_epoch: _ri32(wire, bp + 4),
+        follower_id: _ri32(wire, bp + 8), durable_seq: _ri64(wire, bp + 12),
+        ts_ms: _ri64(wire, bp + 20),
+    })
+}
+
+pub fn repl_encode_trunc(m: ReplTruncMsg, out: var Bytes): Bool {
+    let hdr_at = _repl_push_hdr(out, REPL_KIND_TRUNCATE);
+    bytes_push_be(out, 1, m.is_reply);
+    bytes_push_be(out, 4, m.group_id);
+    bytes_push_be(out, 4, m.leader_epoch);
+    bytes_push_be(out, 4, m.epoch_val);
+    bytes_push_be(out, 8, m.seq_val);
+    _repl_finish_frame(out, hdr_at)
+}
+
+pub fn repl_decode_trunc(wire: borrow Bytes, pos: Int): Option[ReplTruncMsg] {
+    let flen = repl_frame_peek(wire, pos);
+    if flen != REPL_HDR_BYTES + 21 || repl_frame_kind(wire, pos) != REPL_KIND_TRUNCATE { return None; }
+    let bp = pos + REPL_HDR_BYTES;
+    let is_rep = widen(bytes_get(wire, bp));
+    let gid = bytes_get_be(wire, bp + 1, 4);
+    if (is_rep != 0 && is_rep != 1) || gid < 0 || gid >= REPL_NUM_GROUPS { return None; }
+    Some(ReplTruncMsg {
+        is_reply: is_rep, group_id: gid, leader_epoch: _ri32(wire, bp + 5),
+        epoch_val: _ri32(wire, bp + 9), seq_val: _ri64(wire, bp + 13),
+    })
+}
+
+pub fn repl_encode_trunc_reply(m: ReplTruncReplyMsg, out: var Bytes): Bool {
+    let hdr_at = _repl_push_hdr(out, REPL_KIND_TRUNCATE_REPLY);
+    bytes_push_be(out, 4, m.group_id);
+    bytes_push_be(out, 4, m.leader_epoch);
+    bytes_push_be(out, 4, m.matched_epoch);
+    bytes_push_be(out, 8, m.end_seq);
+    bytes_push_be(out, 8, m.leader_hw);
+    _repl_finish_frame(out, hdr_at)
+}
+
+pub fn repl_decode_trunc_reply(wire: borrow Bytes, pos: Int): Option[ReplTruncReplyMsg] {
+    let flen = repl_frame_peek(wire, pos);
+    if flen != REPL_HDR_BYTES + 28 || repl_frame_kind(wire, pos) != REPL_KIND_TRUNCATE_REPLY { return None; }
+    let bp = pos + REPL_HDR_BYTES;
+    let gid = bytes_get_be(wire, bp, 4);
+    if gid < 0 || gid >= REPL_NUM_GROUPS { return None; }
+    Some(ReplTruncReplyMsg {
+        group_id: gid, leader_epoch: _ri32(wire, bp + 4),
+        matched_epoch: _ri32(wire, bp + 8), end_seq: _ri64(wire, bp + 12),
+        leader_hw: _ri64(wire, bp + 20),
+    })
+}
+
+// ---------- Per-group replication state, 2-of-3 HW & KIP-101 epoch cache ----------
+
+pub fn repl_state_new(node_id: Int, init_leader: Int): Bytes {
+    var rs = bytes_new(_RS_HDR + REPL_NUM_GROUPS * _RS_GRP_STRIDE);
+    bytes_put_be(rs, 0, 4, node_id);
+    bytes_put_be(rs, 4, 4, init_leader);
+    var g = 0;
+    while g < REPL_NUM_GROUPS {
+        let off = _rgrp_off(g);
+        let ldr = if init_leader == -2 { g % 3 } else { init_leader };
+        bytes_put_be(rs, off, 4, ldr);
+        bytes_put_be(rs, off + 4, 4, 0);
+        bytes_put_be(rs, off + 8, 8, -1);
+        bytes_put_be(rs, off + 16, 8, -1);
+        bytes_put_be(rs, off + 24, 8, -1);
+        bytes_put_be(rs, off + 60, 4, -1);
+        g = g + 1;
+    }
+    rs
+}
+
+pub fn repl_reset_one_group_log(rs: var Bytes, gid: Int) {
+    if gid >= 0 && gid < REPL_NUM_GROUPS {
+        let off = _rgrp_off(gid);
+        bytes_put_be(rs, off + 8, 8, -1);
+        bytes_put_be(rs, off + 16, 8, -1);
+        bytes_put_be(rs, off + 24, 8, -1);
+        bytes_put_be(rs, off + 56, 4, 0);
+        bytes_put_be(rs, off + 60, 4, -1);
+    }
+}
+
+pub fn repl_set_group_hw_floor(rs: var Bytes, gid: Int, hw: Int) {
+    if gid >= 0 && gid < REPL_NUM_GROUPS && hw >= 0 {
+        let off = _rgrp_off(gid);
+        if _ri64(rs, off + 8) < hw { bytes_put_be(rs, off + 8, 8, hw); }
+        if _ri64(rs, off + 16) < hw { bytes_put_be(rs, off + 16, 8, hw); }
+    }
+}
+
+pub fn repl_reset_groups_logs(rs: var Bytes) {
+    var g = 0;
+    while g < REPL_NUM_GROUPS {
+        repl_reset_one_group_log(rs, g);
+        g = g + 1;
+    }
+}
+
+pub fn repl_node_id(rs: borrow Bytes): Int { _ri32(rs, 0) }
+pub fn repl_group_leader(rs: borrow Bytes, gid: Int): Int { _ri32(rs, _rgrp_off(gid)) }
+pub fn repl_group_promised(rs: borrow Bytes, gid: Int): Int { _ri32(rs, _rgrp_off(gid) + 4) }
+pub fn repl_group_last_epoch(rs: borrow Bytes, gid: Int): Int { _ri32(rs, _rgrp_off(gid) + 60) }
+pub fn repl_group_durable(rs: borrow Bytes, gid: Int, node: Int): Int { _ri64(rs, _rgrp_off(gid) + 8 + node * 8) }
+pub fn repl_group_ack_ms(rs: borrow Bytes, gid: Int, node: Int): Int { _ri64(rs, _rgrp_off(gid) + 32 + node * 8) }
+
+pub fn repl_group_set_leader(rs: var Bytes, gid: Int, leader: Int, epoch: Int) {
+    let off = _rgrp_off(gid);
+    bytes_put_be(rs, off, 4, leader);
+    if epoch > _ri32(rs, off + 4) { bytes_put_be(rs, off + 4, 4, epoch); }
+}
+
+pub fn repl_group_set_promised(rs: var Bytes, gid: Int, epoch: Int) {
+    let off = _rgrp_off(gid);
+    if epoch > _ri32(rs, off + 4) { bytes_put_be(rs, off + 4, 4, epoch); }
+}
+
+pub fn repl_hw_2of3(d0: Int, d1: Int, d2: Int): Int {
+    var a = d0;
+    var b = d1;
+    var c = d2;
+    if a > b { let t = a; a = b; b = t; }
+    if b > c { let t = b; b = c; c = t; }
+    if a > b { b = a; }
+    b
+}
+
+pub fn repl_group_hw(rs: borrow Bytes, gid: Int): Int {
+    let off = _rgrp_off(gid);
+    repl_hw_2of3(_ri64(rs, off + 8), _ri64(rs, off + 16), _ri64(rs, off + 24))
+}
+
+pub fn repl_record_durable(rs: var Bytes, gid: Int, node: Int, seq: Int, ts_ms: Int): Int {
+    if node < 0 || node >= 3 { return repl_group_hw(rs, gid); }
+    let off = _rgrp_off(gid);
+    let cur = _ri64(rs, off + 8 + node * 8);
+    if seq > cur { bytes_put_be(rs, off + 8 + node * 8, 8, seq); }
+    if ts_ms > 0 { bytes_put_be(rs, off + 32 + node * 8, 8, ts_ms); }
+    repl_group_hw(rs, gid)
+}
+
+pub fn repl_epoch_record(rs: var Bytes, gid: Int, ep: Int, gseq: Int) {
+    let off = _rgrp_off(gid);
+    bytes_put_be(rs, off + 60, 4, ep);
+    let cnt = _ri32(rs, off + 56);
+    let ebase = off + _RS_EC_OFF;
+    var skip = false;
+    if cnt > 0 {
+        let top = ebase + (cnt - 1) * _RS_EC_STRIDE;
+        let top_ep = _ri32(rs, top);
+        if top_ep == ep {
+            if gseq > _ri64(rs, top + 16) { bytes_put_be(rs, top + 16, 8, gseq); }
+            skip = true;
+        } else if top_ep > ep {
+            skip = true;
+        }
+    }
+    if !skip {
+        if cnt < REPL_EPOCH_CAP {
+            let dst = ebase + cnt * _RS_EC_STRIDE;
+            bytes_put_be(rs, dst, 4, ep);
+            bytes_put_be(rs, dst + 8, 8, gseq);
+            bytes_put_be(rs, dst + 16, 8, gseq);
+            bytes_put_be(rs, off + 56, 4, cnt + 1);
+        } else {
+            var i = 0;
+            while i < REPL_EPOCH_CAP - 1 {
+                let s = ebase + (i + 1) * _RS_EC_STRIDE;
+                let d = ebase + i * _RS_EC_STRIDE;
+                let se = _ri32(rs, s);
+                let ss = _ri64(rs, s + 8);
+                let ee = _ri64(rs, s + 16);
+                bytes_put_be(rs, d, 4, se);
+                bytes_put_be(rs, d + 8, 8, ss);
+                bytes_put_be(rs, d + 16, 8, ee);
+                i = i + 1;
+            }
+            let dst = ebase + 15 * _RS_EC_STRIDE;
+            bytes_put_be(rs, dst, 4, ep);
+            bytes_put_be(rs, dst + 8, 8, gseq);
+            bytes_put_be(rs, dst + 16, 8, gseq);
+        }
+    }
+}
+
+pub fn repl_kip101_boundary(rs: borrow Bytes, gid: Int, leader_ep: Int, last_epoch: Int, end_seq: Int): ReplTruncMsg {
+    let off = _rgrp_off(gid);
+    let cnt = _ri32(rs, off + 56);
+    let ebase = off + _RS_EC_OFF;
+    var i = cnt - 1;
+    while i >= 0 {
+        let p = ebase + i * _RS_EC_STRIDE;
+        let e = _ri32(rs, p);
+        if e <= last_epoch {
+            let e_end = _ri64(rs, p + 16);
+            let tend = if e == last_epoch && end_seq < e_end { end_seq } else { e_end };
+            return ReplTruncMsg { is_reply: 1, group_id: gid, leader_epoch: leader_ep, epoch_val: e, seq_val: tend };
+        }
+        i = i - 1;
+    }
+    ReplTruncMsg { is_reply: 1, group_id: gid, leader_epoch: leader_ep, epoch_val: -1, seq_val: -1 }
+}
+
+pub fn repl_kip101_reply(rs: borrow Bytes, gid: Int, leader_ep: Int, last_epoch: Int, end_seq: Int): ReplTruncReplyMsg {
+    let b = repl_kip101_boundary(rs, gid, leader_ep, last_epoch, end_seq);
+    ReplTruncReplyMsg {
+        group_id: gid,
+        leader_epoch: leader_ep,
+        matched_epoch: b.epoch_val,
+        end_seq: b.seq_val,
+        leader_hw: repl_group_hw(rs, gid),
+    }
+}
+
+pub fn repl_export_state(rs: borrow Bytes, out: var Bytes) {
+    bytes_push_be(out, 4, _RS_MAGIC);
+    bytes_push_be(out, 4, REPL_NUM_GROUPS);
+    var g = 0;
+    while g < REPL_NUM_GROUPS {
+        let off = _rgrp_off(g);
+        let cnt = _ri32(rs, off + 56);
+        bytes_push_be(out, 4, _ri32(rs, off));
+        bytes_push_be(out, 4, _ri32(rs, off + 4));
+        bytes_push_be(out, 4, _ri32(rs, off + 60));
+        bytes_push_be(out, 8, _ri64(rs, off + 8));
+        bytes_push_be(out, 8, _ri64(rs, off + 16));
+        bytes_push_be(out, 8, _ri64(rs, off + 24));
+        bytes_push_be(out, 2, cnt);
+        var j = 0;
+        while j < cnt {
+            let p = off + _RS_EC_OFF + j * _RS_EC_STRIDE;
+            bytes_push_be(out, 4, _ri32(rs, p));
+            bytes_push_be(out, 8, _ri64(rs, p + 8));
+            bytes_push_be(out, 8, _ri64(rs, p + 16));
+            j = j + 1;
+        }
+        g = g + 1;
+    }
+}
+
+pub fn repl_import_state(rs: var Bytes, b: borrow Bytes, pos: Int, end: Int): Int {
+    if pos + 8 > end || bytes_get_be(b, pos, 4) != _RS_MAGIC { return -1; }
+    let ng = bytes_get_be(b, pos + 4, 4);
+    if ng != REPL_NUM_GROUPS { return -1; }
+    var p = pos + 8;
+    var g = 0;
+    while g < ng {
+        if p + 38 > end { return -1; }
+        let off = _rgrp_off(g);
+        bytes_put_be(rs, off, 4, _ri32(b, p));
+        bytes_put_be(rs, off + 4, 4, _ri32(b, p + 4));
+        bytes_put_be(rs, off + 60, 4, _ri32(b, p + 8));
+        bytes_put_be(rs, off + 8, 8, _ri64(b, p + 12));
+        bytes_put_be(rs, off + 16, 8, _ri64(b, p + 20));
+        bytes_put_be(rs, off + 24, 8, _ri64(b, p + 28));
+        let cnt = bytes_get_be(b, p + 36, 2);
+        p = p + 38;
+        if cnt > REPL_EPOCH_CAP || p + cnt * 20 > end { return -1; }
+        bytes_put_be(rs, off + 56, 4, cnt);
+        var j = 0;
+        while j < cnt {
+            let dst = off + _RS_EC_OFF + j * _RS_EC_STRIDE;
+            bytes_put_be(rs, dst, 4, _ri32(b, p));
+            bytes_put_be(rs, dst + 8, 8, _ri64(b, p + 4));
+            bytes_put_be(rs, dst + 16, 8, _ri64(b, p + 12));
+            p = p + 20;
+            j = j + 1;
+        }
+        g = g + 1;
+    }
+    p
+}
+
+// ---------- Peer spec parser ----------
+
+fn _parse_u16_slice(b: borrow Bytes, start: Int, end: Int): Int {
+    if start >= end { return -1; }
+    var v = 0;
+    var i = start;
+    while i < end {
+        let ch = widen(bytes_get(b, i));
+        if ch < 48 || ch > 57 { return -1; }
+        v = v * 10 + (ch - 48);
+        i = i + 1;
+    }
+    if v > 65535 { return -1; }
+    v
+}
+
+pub fn repl_parse_peers(node_id: Int, repl_port: Int, spec: Str, init_leader: Int): ReplPeerCfg {
+    if node_id < 0 || node_id >= 3 || spec == "" {
+        return ReplPeerCfg { node_id: -1, repl_port: -1, p0_id: -1, p0_port: -1, p1_id: -1, p1_port: -1, init_leader: 0 };
+    }
+    let b = bytes_from_str(spec);
+    let n = bytes_len(b);
+    var ports = bytes_new(24);
+    var s = 0;
+    var idx = 0;
+    var i = 0;
+    while i <= n && idx < 3 {
+        if i == n || widen(bytes_get(b, i)) == 44 {
+            let pv = _parse_u16_slice(b, s, i);
+            bytes_put_be(ports, idx * 8, 8, pv);
+            idx = idx + 1;
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    let a = if node_id == 0 { 1 } else { 0 };
+    let c = if node_id == 2 { 1 } else { 2 };
+    ReplPeerCfg {
+        node_id: node_id, repl_port: repl_port,
+        p0_id: a, p0_port: _ri64(ports, a * 8),
+        p1_id: c, p1_port: _ri64(ports, c * 8),
+        init_leader: init_leader,
+    }
+}
+
+// ---------- Module unit tests (dual-engine: interp + c) ----------
+
+fn _repl_test_batch(base: Int, ep: Int): Bytes {
+    var recs = bytes_with_cap(16);
+    var r = bytes_with_cap(16);
+    bytes_push_be(r, 1, 0); bytes_push_be(r, 1, 0); bytes_push_be(r, 1, 0);
+    bytes_push_be(r, 1, 1); bytes_push_be(r, 1, 2); bytes_push_be(r, 1, 65); bytes_push_be(r, 1, 0);
+    discard vr_put(recs, bytes_len(r));
+    bytes_push_copy(recs, r, 0, bytes_len(r));
+    let tail_len = 40 + bytes_len(recs);
+    var out = bytes_with_cap(21 + tail_len);
+    bytes_push_be(out, 8, base); bytes_push_be(out, 4, 9 + tail_len); bytes_push_be(out, 4, ep);
+    bytes_push_be(out, 1, 2); bytes_push_be(out, 4, 0); bytes_push_be(out, 2, 0);
+    bytes_push_be(out, 4, 0); bytes_push_be(out, 8, 1000); bytes_push_be(out, 8, 1000);
+    bytes_push_be(out, 8, -1); bytes_push_be(out, 2, -1); bytes_push_be(out, 4, -1);
+    bytes_push_be(out, 4, 1); bytes_push_copy(out, recs, 0, bytes_len(recs));
+    bytes_put_be(out, 17, 4, widen(crc32c(out, 21, tail_len)));
+    out
+}
+
+test "REPL CSPK codec, 2-of-3 HW, KIP-101 boundary, and state roundtrip" {
+    let b = _repl_test_batch(0, 2);
+    var wrec = bytes_with_cap(128);
+    wal_rec_write(wrec, WalRecHdr { part_id: 3, epoch: 2, seq: 5, base: 0 }, b, 0, bytes_len(b));
+    var rpay = bytes_with_cap(132);
+    bytes_push_be(rpay, 4, bytes_len(wrec));
+    bytes_push_copy(rpay, wrec, 0, bytes_len(wrec));
+    let app = ReplAppendMsg {
+        group_id: 3, leader_epoch: 2, prev_group_seq: 4,
+        prev_leader_epoch: 1, leader_hw: 4, rec_count: 1, records: rpay,
+    };
+    var wire = bytes_new(0);
+    check repl_encode_append(app, wire);
+    check repl_frame_peek(wire, 0) == bytes_len(wire);
+    check match repl_decode_append(wire, 0) {
+        Some(d) => d.group_id == 3 && d.leader_epoch == 2 && d.prev_group_seq == 4 && d.rec_count == 1,
+        None => false,
+    };
+    bytes_put_be(wire, bytes_len(wire) - 1, 1, widen(bytes_get(wire, bytes_len(wire) - 1)) ^ 1);
+    check repl_frame_peek(wire, 0) == -2;
+
+    var ack_w = bytes_new(0);
+    check repl_encode_ack(ReplAckMsg { group_id: 3, leader_epoch: 2, follower_id: 1, durable_seq: 5, ts_ms: 1234 }, ack_w);
+    check match repl_decode_ack(ack_w, 0) {
+        Some(a) => a.follower_id == 1 && a.durable_seq == 5 && a.ts_ms == 1234,
+        None => false,
+    };
+    var tr_w = bytes_new(0);
+    check repl_encode_trunc(ReplTruncMsg { is_reply: 0, group_id: 3, leader_epoch: 2, epoch_val: 1, seq_val: 7 }, tr_w);
+    check bytes_get_be(tr_w, 8, 4) == REPL_WIRE_MAGIC;
+    check match repl_decode_trunc(tr_w, 0) {
+        Some(t) => t.is_reply == 0 && t.epoch_val == 1 && t.seq_val == 7,
+        None => false,
+    };
+    var trr_w = bytes_new(0);
+    check repl_encode_trunc_reply(ReplTruncReplyMsg { group_id: 3, leader_epoch: 2, matched_epoch: 1, end_seq: 4, leader_hw: 3 }, trr_w);
+    check repl_frame_kind(trr_w, 0) == REPL_KIND_TRUNCATE_REPLY;
+    check match repl_decode_trunc_reply(trr_w, 0) {
+        Some(r) => r.group_id == 3 && r.leader_epoch == 2 && r.matched_epoch == 1 && r.end_seq == 4 && r.leader_hw == 3,
+        None => false,
+    };
+    // Wrong magic rejected
+    var bad_m = bd_sub(trr_w, 0, bytes_len(trr_w));
+    bytes_put_be(bad_m, 8, 4, 1128353094);
+    bytes_put_be(bad_m, 4, 4, widen(crc32c(bad_m, 8, bytes_len(bad_m) - 8)));
+    check repl_frame_peek(bad_m, 0) == -2;
+
+    check repl_hw_2of3(-1, -1, -1) == -1;
+    check repl_hw_2of3(10, -1, -1) == -1;
+    check repl_hw_2of3(10, 4, -1) == 4;
+    check repl_hw_2of3(7, 10, 9) == 9;
+
+    var rs = repl_state_new(0, 0);
+    repl_epoch_record(rs, 3, 1, 0);
+    repl_epoch_record(rs, 3, 1, 4);
+    repl_epoch_record(rs, 3, 2, 5);
+    let k1 = repl_kip101_boundary(rs, 3, 2, 1, 6);
+    check k1.is_reply == 1 && k1.epoch_val == 1 && k1.seq_val == 4;
+    let k2 = repl_kip101_boundary(rs, 3, 2, 1, 2);
+    check k2.epoch_val == 1 && k2.seq_val == 2;
+    let k3 = repl_kip101_boundary(rs, 3, 2, 0, 10);
+    check k3.epoch_val == -1 && k3.seq_val == -1;
+
+    var saved = bytes_new(0);
+    repl_export_state(rs, saved);
+    var rs2 = repl_state_new(0, 0);
+    check repl_import_state(rs2, saved, 0, bytes_len(saved)) == bytes_len(saved);
+    check repl_kip101_boundary(rs2, 3, 2, 1, 6).seq_val == 4;
+}

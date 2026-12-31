@@ -1,0 +1,904 @@
+// std/io.cm: buffered line and frame readers and writers over Bytes, typed wrappers for file and tcp, a clock helper
+// (lane 006; STDLIB_LAYERS Layer 1). Writers append to a growable `var` Bytes (bytes_with_cap; growth is doubling up
+// to 2^28, R-BYT-10). Readers are pure functions of a `borrow` buffer and a position: no reader state is stored,
+// since a value holding a Bytes cannot be a `var` (R-VAR-1). The host wrappers return Result[IoErr, ...] instead of
+// the field-less host IoError, with the three outcomes a caller acts on.
+// allow: file_too_long reason="one flat file in package std (tools/core_map.py scans std/*.cm only, B-979); buffered readers/writers, host wrappers and multi-part/span writers share IoErr and bounds helpers"
+
+import std.data;
+
+enum IoErr { Closed, Short, Failed, Full }
+impl Error for IoErr { code: "E_IO", retryable: false, personal: false }
+impl Convert[IoError, IoErr] for IoError {
+    fn convert(self): IoErr {
+        IoErr::Failed
+    }
+}
+
+// Why a host call failed (R-IO-4): the five causes of the host IoError. Failed is any other cause; TimedOut is a socket wait that
+// ended by its net_deadline. A program reads it with `?` in a function that returns Result[IoCause, ..], or with `let c: IoCause = convert(e)`.
+// The IoErr above keeps one answer for all of them.
+enum IoCause { NotFound, Denied, Closed, Failed, TimedOut }
+impl Error for IoCause { code: "E_IO_CAUSE", retryable: false, personal: false }
+impl Convert[IoError, IoCause] for IoError {
+    fn convert(self): IoCause {
+        match self {
+            IoError::NotFound => IoCause::NotFound,
+            IoError::Denied => IoCause::Denied,
+            IoError::Closed => IoCause::Closed,
+            IoError::Failed => IoCause::Failed,
+            IoError::TimedOut => IoCause::TimedOut,
+        }
+    }
+}
+
+// ---------- writers ----------
+
+// core: id=std.io.io_w_new cost=alloc alloc=yes syscalls=0 hot=none tune=none
+fn io_w_new(capacity: Int): Bytes {
+    bytes_with_cap(capacity)
+}
+
+// core: id=std.io.io_w_byte cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn io_w_byte(w: var Bytes, b: Int) {
+    bytes_push_be(w, 1, b);
+}
+
+// core: id=std.io.io_w_u16 cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn io_w_u16(w: var Bytes, v: Int) {
+    bytes_push_be(w, 2, v);
+}
+
+// core: id=std.io.io_w_u32 cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn io_w_u32(w: var Bytes, v: Int) {
+    bytes_push_be(w, 4, v);
+}
+
+// core: id=std.io.io_w_u64 cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn io_w_u64(w: var Bytes, v: Int) {
+    bytes_push_be(w, 8, v);
+}
+
+// core: id=std.io.io_w_bytes cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn io_w_bytes(w: var Bytes, src: borrow Bytes) {
+    bytes_push_copy(w, src, 0, bytes_len(src));
+}
+
+// core: id=std.io.io_w_text cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn io_w_text(w: var Bytes, s: Str) {
+    let b = bytes_from_str(s);
+    bytes_push_copy(w, b, 0, bytes_len(b));
+}
+
+// The decimal text of n (sign included, 20 digits at most).
+// core: id=std.io.io_w_int cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn io_w_int(w: var Bytes, n: Int) {
+    var tmp = bytes_new(20);
+    let used = bytes_put_text_int(tmp, 0, n);
+    bytes_push_copy(w, tmp, 0, used);
+}
+
+// The low `width` decimal digits of n (n not negative, width 1 to 20), zero-padded on the left.
+// core: id=std.io.io_w_int_zpad cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn io_w_int_zpad(w: var Bytes, n: Int, width: Int) {
+    var tmp = bytes_new(width);
+    var x = n;
+    var pos = width - 1;
+    while pos > 0 - 1 {
+        let q = x / 10;
+        bytes_put_be(tmp, pos, 1, 48 + (x - q * 10));
+        x = q;
+        pos = pos - 1;
+    }
+    bytes_push_copy(w, tmp, 0, width);
+}
+
+// The bytes of src followed by a newline.
+// core: id=std.io.io_w_line cost=On alloc=bounded syscalls=0 hot=none tune=O(bytes written); growth doubling
+fn io_w_line(w: var Bytes, src: borrow Bytes) {
+    bytes_push_copy(w, src, 0, bytes_len(src));
+    bytes_push_be(w, 1, 10);
+}
+
+// A length-prefixed frame: begin returns the position of a 4-byte size, end fills it with the bytes written since.
+// core: id=std.io.io_w_frame_begin cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn io_w_frame_begin(w: var Bytes): Int {
+    let at = bytes_len(w);
+    bytes_push_be(w, 4, 0);
+    at
+}
+
+// core: id=std.io.io_w_frame_end cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn io_w_frame_end(w: var Bytes, at: Int) {
+    let n = bytes_len(w) - at - 4;
+    bytes_put_be(w, at, 4, n);
+}
+
+// ---------- readers (pure; position in, position out) ----------
+
+// Index of the first newline at or after pos, or -1 when the buffer holds no complete line from pos.
+// core: id=std.io.io_line_end cost=On alloc=no syscalls=0 hot=none tune=byte scan for newline; memchr-style scan is a lever (not started)
+fn io_line_end(b: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(b);
+    if pos < 0 {
+        return -1;
+    }
+    var i = pos;
+    while i < n {
+        if bytes_get(b, i) == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// The start of the line after the one beginning at pos, or -1 when that line is incomplete.
+// core: id=std.io.io_line_next cost=On alloc=no syscalls=0 hot=none tune=byte scan for newline; memchr-style scan is a lever (not started)
+fn io_line_next(b: borrow Bytes, pos: Int): Int {
+    let e = io_line_end(b, pos);
+    if e < 0 {
+        return -1;
+    }
+    e + 1
+}
+
+// A copy of the line at pos without its newline; empty when the line is incomplete.
+// core: id=std.io.io_line_copy cost=alloc alloc=yes syscalls=0 hot=none tune=copies the line
+fn io_line_copy(b: borrow Bytes, pos: Int): Bytes {
+    let e = io_line_end(b, pos);
+    if e < 0 {
+        return bytes_new(0);
+    }
+    var out = bytes_new(e - pos);
+    bytes_copy(out, 0, b, pos, e - pos);
+    out
+}
+
+// Zero-copy slice of the line at pos without its newline; empty when the line is incomplete.
+// core: id=std.io.io_line_slice cost=On alloc=no syscalls=0 hot=none tune=zero-copy slice of the line
+fn io_line_slice(b: borrow Bytes, pos: Int): borrow[b] Slice {
+    let e = io_line_end(b, pos);
+    if e < 0 {
+        return slice(b, 0, 0);
+    }
+    slice(b, pos, e - pos)
+}
+
+// Body size of the length-prefixed frame at pos, or -1 when the prefix or the body is not fully in the buffer.
+// core: id=std.io.io_frame_size cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn io_frame_size(b: borrow Bytes, pos: Int): Int {
+    if pos < 0 || pos > bytes_len(b) - 4 {
+        return -1;
+    }
+    let n = bytes_get_be(b, pos, 4);
+    if pos + 4 + n > bytes_len(b) {
+        return -1;
+    }
+    n
+}
+
+// The start of the frame after the one at pos, or -1 when that frame is incomplete.
+// core: id=std.io.io_frame_next cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn io_frame_next(b: borrow Bytes, pos: Int): Int {
+    let n = io_frame_size(b, pos);
+    if n < 0 {
+        return -1;
+    }
+    pos + 4 + n
+}
+
+// Number of complete lines (newline-ended) in the buffer.
+// core: id=std.io.io_count_lines cost=On alloc=no syscalls=0 hot=none tune=byte scan for newline; memchr-style scan is a lever (not started)
+fn io_count_lines(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    var i = 0;
+    var c = 0;
+    while i < n {
+        if bytes_get(b, i) == 10 {
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    c
+}
+
+// ---------- host wrappers ----------
+
+// Writes the whole buffer; Err(Closed) when the peer is gone (EPIPE, ECONNRESET, ENOTCONN) or takes no bytes; Err(Failed) for any
+// other failure, a write that ended by its net_deadline included.
+// core: id=std.io.io_tcp_write_all cost=syscall alloc=no syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn io_tcp_write_all(c: borrow Conn, b: borrow Bytes): Result[IoErr, Int] with Net, Suspend {
+    let n = bytes_len(b);
+    var sent = 0;
+    while sent < n {
+        match tcp_write(c, b, sent, n - sent) {
+            Ok(w) => {
+                if w == 0 {
+                    return Err(IoErr::Closed);
+                }
+                sent = sent + w;
+            },
+            Err(IoError::Closed) => {
+                return Err(IoErr::Closed);
+            },
+            Err(_) => {
+                return Err(IoErr::Failed);
+            },
+        }
+    }
+    Ok(sent)
+}
+
+// Appends exactly want bytes read from the connection to buf. Err(Short) when the peer closes or resets mid-read (the bytes read
+// so far stay in buf), Err(Closed) when it closes or resets (IoError::Closed) before the first byte, Err(Failed) for any
+// other failure (IoError::TimedOut included, matching io_tcp_write_all). Err(Full) when want is above the free
+// capacity of buf (bytes_cap(buf) - bytes_len(buf), B-1301): nothing is read and buf is unchanged, so the stream is
+// still on the byte where the caller left it. A want of 0 or less is Ok(0).
+// core: id=std.io.io_tcp_read_exact cost=syscall alloc=no syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn io_tcp_read_exact(c: borrow Conn, buf: var Bytes, want: Int): Result[IoErr, Int] with Net, Suspend {
+    if want > bytes_cap(buf) - bytes_len(buf) {
+        return Err(IoErr::Full);
+    }
+    var got = 0;
+    while got < want {
+        let at = bytes_len(buf);
+        match tcp_read(c, buf, at, want - got) {
+            Ok(r) => {
+                if r == 0 { return Err(if got == 0 { IoErr::Closed } else { IoErr::Short }); }
+                got = got + r;
+            },
+            Err(IoError::Closed) => { return Err(if got == 0 { IoErr::Closed } else { IoErr::Short }); },
+            Err(IoError::TimedOut) => { return Err(IoErr::Failed); },
+            Err(_) => { return Err(IoErr::Failed); },
+        }
+    }
+    Ok(got)
+}
+
+// Reads one length-prefixed frame into buf (cleared first: 4-byte size, then the body); returns the body size. Err(Closed) before its first byte, Err(Short) inside it.
+// Err(Full) in two cases. When 4 + the size does not fit the capacity of buf (B-919): the 4 header bytes stay in buf and
+// the body is not read, so the stream is no longer on a frame boundary and the caller closes the connection. When the
+// capacity of buf is under 4 (B-1301): nothing is read and buf is empty, so the stream is still on a frame boundary.
+// core: id=std.io.io_tcp_read_frame cost=syscall alloc=no syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn io_tcp_read_frame(c: borrow Conn, buf: var Bytes): Result[IoErr, Int] with Net, Suspend {
+    bytes_clear(buf);
+    if bytes_cap(buf) < 4 {
+        return Err(IoErr::Full);
+    }
+    discard io_tcp_read_exact(c, buf, 4)?;
+    let n = bytes_get_be(buf, 0, 4);
+    if 4 + n > bytes_cap(buf) {
+        return Err(IoErr::Full);
+    }
+    if n > 0 {
+        match io_tcp_read_exact(c, buf, n) { Ok(_) => {} Err(e) => { return Err(match e { IoErr::Closed => IoErr::Short, _ => e }); } }
+    }
+    Ok(n)
+}
+
+// Appends the whole file to buf; returns the file size, or Err(Full) (nothing read) when buf lacks the capacity.
+// core: id=std.io.io_file_read_all cost=syscall alloc=no syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn io_file_read_all(f: borrow File, buf: var Bytes): Result[IoErr, Int] with Disk {
+    let size = file_size(f)?;
+    if bytes_len(buf) + size > bytes_cap(buf) {
+        return Err(IoErr::Full);
+    }
+    var got = 0;
+    while got < size {
+        let at = bytes_len(buf);
+        let r = file_read_at(f, got, buf, at, size - got)?;
+        if r == 0 {
+            return Err(IoErr::Short);
+        }
+        got = got + r;
+    }
+    Ok(size)
+}
+
+// Appends the whole of b to the file; returns the byte count.
+// core: id=std.io.io_file_append_all cost=syscall alloc=no syscalls=1 hot=none tune=one syscall per call; more on partial reads or writes
+fn io_file_append_all(f: borrow File, b: borrow Bytes): Result[IoErr, Int] with Disk {
+    let n = bytes_len(b);
+    let w = file_append(f, b, 0, n)?;
+    if w < n {
+        return Err(IoErr::Short);
+    }
+    Ok(w)
+}
+
+// ---------- results over IoErr (B-086): the twins of unwrap_or and ok_or in std/data.cm ----------
+
+// core: id=std.io.io_unwrap_or cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn io_unwrap_or[T](r: Result[IoErr, T], d: T): T {
+    match r {
+        Ok(v) => v,
+        Err(_) => d,
+    }
+}
+
+// Some(v) gives Ok(v), None gives Err(e) (B-086).
+// core: id=std.io.io_ok_or cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn io_ok_or[T](o: Option[T], e: IoErr): Result[IoErr, T] {
+    match o {
+        Some(v) => Ok(v),
+        None => Err(e),
+    }
+}
+
+// ---------- clock ----------
+// No sleep or timer builtin exists in the prototype (lanes/done/006-FINDINGS.md); `now()` is the only clock call.
+
+// core: id=std.io.io_elapsed cost=syscall alloc=no syscalls=1 hot=none tune=clock read; vDSO may avoid the syscall
+fn io_elapsed(t0: Int): Int with Clock {
+    now() - t0
+}
+
+// ======================= lane 016 additions =======================
+// Buffered writer (a growable `var Bytes` flushed to a file), cursor readers that answer None instead of a range
+// error, line tools, and path-based file helpers. A reader cursor is an Int passed in and out (no stored state).
+
+// ---------- more writers ----------
+
+// core: id=std.io.io_w_repeat cost=On alloc=bounded syscalls=0 hot=none
+fn io_w_repeat(w: var Bytes, byte: Int, n: Int) {
+    var i = 0;
+    while i < n {
+        bytes_push_be(w, 1, byte);
+        i = i + 1;
+    }
+}
+
+// Appends src left-padded with `fill` to at least `width` bytes (src longer than width is appended whole).
+// core: id=std.io.io_w_pad_left cost=On alloc=bounded syscalls=0 hot=none
+fn io_w_pad_left(w: var Bytes, src: borrow Bytes, width: Int, fill: Int) {
+    io_w_repeat(w, fill, width - bytes_len(src));
+    bytes_push_copy(w, src, 0, bytes_len(src));
+}
+
+// Appends src right-padded with `fill` to at least `width` bytes.
+// core: id=std.io.io_w_pad_right cost=On alloc=bounded syscalls=0 hot=none
+fn io_w_pad_right(w: var Bytes, src: borrow Bytes, width: Int, fill: Int) {
+    bytes_push_copy(w, src, 0, bytes_len(src));
+    io_w_repeat(w, fill, width - bytes_len(src));
+}
+
+// The low w bytes of v little-endian (w 1 to 8).
+// core: id=std.io.io_w_le cost=O1 alloc=bounded syscalls=0 hot=none
+fn io_w_le(w: var Bytes, width: Int, v: Int) {
+    var x = v;
+    var i = 0;
+    while i < width {
+        bytes_push_be(w, 1, x & 255);
+        x = x >> 8;
+        i = i + 1;
+    }
+}
+
+// "key=value" and a newline.
+// core: id=std.io.io_w_kv_line cost=On alloc=bounded syscalls=0 hot=none
+fn io_w_kv_line(w: var Bytes, key: borrow Bytes, val: borrow Bytes) {
+    bytes_push_copy(w, key, 0, bytes_len(key));
+    bytes_push_be(w, 1, 61);
+    bytes_push_copy(w, val, 0, bytes_len(val));
+    bytes_push_be(w, 1, 10);
+}
+
+// "true" or "false".
+// core: id=std.io.io_w_bool cost=O1 alloc=bounded syscalls=0 hot=none
+fn io_w_bool(w: var Bytes, v: Bool) {
+    if v {
+        io_w_text(w, "true");
+    } else {
+        io_w_text(w, "false");
+    }
+}
+
+// Free room before the writer would have to grow.
+// core: id=std.io.io_w_room cost=O1 alloc=no syscalls=0 hot=none
+fn io_w_room(w: var Bytes): Int {
+    bytes_cap(w) - bytes_len(w)
+}
+
+// ---------- cursor readers (None when the bytes are not all there) ----------
+
+// core: id=std.io.io_rd_have cost=O1 alloc=no syscalls=0 hot=none
+fn io_rd_have(b: borrow Bytes, pos: Int, n: Int): Bool {
+    pos >= 0 && n >= 0 && n <= bytes_len(b) - pos
+}
+
+// core: id=std.io.io_rd_u8 cost=O1 alloc=no syscalls=0 hot=none
+fn io_rd_u8(b: borrow Bytes, pos: Int): Option[Int] {
+    if io_rd_have(b, pos, 1) { Some(widen(bytes_get(b, pos))) } else { None }
+}
+
+// core: id=std.io.io_rd_u16 cost=O1 alloc=no syscalls=0 hot=none
+fn io_rd_u16(b: borrow Bytes, pos: Int): Option[Int] {
+    if io_rd_have(b, pos, 2) { Some(bytes_get_be(b, pos, 2)) } else { None }
+}
+
+// core: id=std.io.io_rd_u32 cost=O1 alloc=no syscalls=0 hot=none
+fn io_rd_u32(b: borrow Bytes, pos: Int): Option[Int] {
+    if io_rd_have(b, pos, 4) { Some(bytes_get_be(b, pos, 4)) } else { None }
+}
+
+// Eight bytes read as a signed number.
+// core: id=std.io.io_rd_i64 cost=O1 alloc=no syscalls=0 hot=none
+fn io_rd_i64(b: borrow Bytes, pos: Int): Option[Int] {
+    if io_rd_have(b, pos, 8) { Some(widen(bytes_get_i64(b, pos))) } else { None }
+}
+
+// Little-endian unsigned read of 1 to 7 bytes.
+// core: id=std.io.io_rd_le cost=O1 alloc=no syscalls=0 hot=none
+fn io_rd_le(b: borrow Bytes, pos: Int, width: Int): Option[Int] {
+    if width >= 1 && width <= 7 && io_rd_have(b, pos, width) { Some(bd_le(b, pos, width)) } else { None }
+}
+
+// ---------- line tools ----------
+
+// Length of the line at pos without its newline and without one trailing carriage return; -1 when incomplete.
+// core: id=std.io.io_line_len cost=On alloc=no syscalls=0 hot=none
+fn io_line_len(b: borrow Bytes, pos: Int): Int {
+    let e = io_line_end(b, pos);
+    if e < 0 {
+        return -1;
+    }
+    if e > pos && widen(bytes_get(b, e - 1)) == 13 {
+        return e - pos - 1;
+    }
+    e - pos
+}
+
+// Start of the n-th complete line (0 first); -1 when there are fewer lines.
+// core: id=std.io.io_line_nth cost=On alloc=no syscalls=0 hot=none
+fn io_line_nth(b: borrow Bytes, n: Int): Int {
+    if n < 0 {
+        return -1;
+    }
+    var p = 0;
+    var k = 0;
+    while k < n {
+        p = io_line_next(b, p);
+        if p < 0 {
+            return -1;
+        }
+        k = k + 1;
+    }
+    if io_line_end(b, p) < 0 {
+        return -1;
+    }
+    p
+}
+
+// Number of bytes after the last newline (a partial last line; the whole buffer when it has no newline).
+// core: id=std.io.io_tail_len cost=On alloc=no syscalls=0 hot=none
+fn io_tail_len(b: borrow Bytes): Int {
+    var i = bytes_len(b) - 1;
+    while i >= 0 && widen(bytes_get(b, i)) != 10 {
+        i = i - 1;
+    }
+    bytes_len(b) - 1 - i
+}
+
+// Length of the longest complete line (carriage returns excluded as io_line_len).
+// core: id=std.io.io_longest_line cost=On alloc=no syscalls=0 hot=none
+fn io_longest_line(b: borrow Bytes): Int {
+    var p = 0;
+    var best = 0;
+    while io_line_next(b, p) >= 0 {
+        let l = io_line_len(b, p);
+        if l > best {
+            best = l;
+        }
+        p = io_line_next(b, p);
+    }
+    best
+}
+
+// Number of complete lines with at least one byte.
+// core: id=std.io.io_count_nonempty_lines cost=On alloc=no syscalls=0 hot=none
+fn io_count_nonempty_lines(b: borrow Bytes): Int {
+    var p = 0;
+    var c = 0;
+    while io_line_next(b, p) >= 0 {
+        if io_line_len(b, p) > 0 {
+            c = c + 1;
+        }
+        p = io_line_next(b, p);
+    }
+    c
+}
+
+// ---------- line tools for a buffer that holds the whole input (lane 371, B-504) ----------
+// The readers above give -1 for an unterminated last line, which a streaming reader carries to its next read. When the
+// buffer is the whole input (a whole file, all of stdin), these four take that last line as a line. A line start is a
+// position with 0 <= pos < bytes_len(b); an empty tail is not a line.
+
+// Index of the first newline at or after pos; bytes_len(b) when the last line has none; -1 when no line starts at pos.
+// core: id=std.io.io_line_end_eof cost=On alloc=no syscalls=0 hot=none
+fn io_line_end_eof(b: borrow Bytes, pos: Int): Int {
+    let n = bytes_len(b);
+    if pos < 0 || pos >= n {
+        return -1;
+    }
+    let e = io_line_end(b, pos);
+    if e < 0 {
+        return n;
+    }
+    e
+}
+
+// The start of the line after the one beginning at pos (bytes_len(b) after the last line); -1 when no line starts at pos.
+// core: id=std.io.io_line_next_eof cost=On alloc=no syscalls=0 hot=none
+fn io_line_next_eof(b: borrow Bytes, pos: Int): Int {
+    let e = io_line_end_eof(b, pos);
+    if e < 0 {
+        return -1;
+    }
+    if e >= bytes_len(b) {
+        return e;
+    }
+    e + 1
+}
+
+// Length of the line at pos without its newline and without one carriage return right before that newline; -1 when no line starts at pos.
+// core: id=std.io.io_line_len_eof cost=On alloc=no syscalls=0 hot=none
+fn io_line_len_eof(b: borrow Bytes, pos: Int): Int {
+    let e = io_line_end_eof(b, pos);
+    if e < 0 {
+        return -1;
+    }
+    if e > pos && e < bytes_len(b) && widen(bytes_get(b, e - 1)) == 13 {
+        return e - pos - 1;
+    }
+    e - pos
+}
+
+// A copy of the line at pos without its newline; empty when no line starts at pos.
+// core: id=std.io.io_line_copy_eof cost=alloc alloc=yes syscalls=0 hot=none tune=copies the line
+fn io_line_copy_eof(b: borrow Bytes, pos: Int): Bytes {
+    let e = io_line_end_eof(b, pos);
+    if e < 0 {
+        return bytes_new(0);
+    }
+    var out = bytes_new(e - pos);
+    bytes_copy(out, 0, b, pos, e - pos);
+    out
+}
+
+// Zero-copy slice of the line at pos without its newline; empty when no line starts at pos.
+// core: id=std.io.io_line_slice_eof cost=On alloc=no syscalls=0 hot=none tune=zero-copy slice of the line
+fn io_line_slice_eof(b: borrow Bytes, pos: Int): borrow[b] Slice {
+    let e = io_line_end_eof(b, pos);
+    if e < 0 {
+        return slice(b, 0, 0);
+    }
+    slice(b, pos, e - pos)
+}
+
+// Number of words (runs of non-whitespace bytes) in the whole buffer.
+// core: id=std.io.io_count_words cost=On alloc=no syscalls=0 hot=none
+fn io_count_words(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    var i = 0;
+    var c = 0;
+    var inside = false;
+    while i < n {
+        if tx_is_space(widen(bytes_get(b, i))) {
+            inside = false;
+        } else {
+            if !inside {
+                c = c + 1;
+            }
+            inside = true;
+        }
+        i = i + 1;
+    }
+    c
+}
+
+// Offset inside the line at pos where needle first occurs; -1 when the line has none or is incomplete.
+// core: id=std.io.io_line_find cost=On alloc=no syscalls=0 hot=none
+fn io_line_find(b: borrow Bytes, pos: Int, needle: borrow Bytes): Int {
+    let e = io_line_end(b, pos);
+    if e < 0 {
+        return -1;
+    }
+    let k = bd_find(b, needle, pos);
+    if k < 0 || k + bytes_len(needle) > e {
+        return -1;
+    }
+    k - pos
+}
+
+// Drops the first n bytes of the buffer (the part a reader has consumed), keeping the rest at the front.
+// core: id=std.io.io_compact cost=On alloc=yes syscalls=0 hot=none
+fn io_compact(buf: var Bytes, n: Int) {
+    let len = bytes_len(buf);
+    if n >= len {
+        bytes_clear(buf);
+    } else if n > 0 {
+        var rest = bytes_new(len - n);
+        bytes_copy(rest, 0, buf, n, len - n);
+        bytes_clear(buf);
+        bytes_push_copy(buf, rest, 0, len - n);
+    }
+}
+
+// ---------- files by path (Disk) ----------
+
+// Creates (or empties) the file at path and writes b; returns the byte count.
+// core: id=std.io.io_file_write_new cost=syscall alloc=no syscalls=4 hot=none
+fn io_file_write_new(path: Str, b: borrow Bytes): Result[IoErr, Int] with Disk {
+    let f = file_create(path)?;
+    let r = io_file_append_all(f, b);
+    discard f.close();
+    r
+}
+
+// Appends b to the file at path, creating it when missing; returns the byte count.
+// core: id=std.io.io_file_append_path cost=syscall alloc=no syscalls=4 hot=none
+fn io_file_append_path(path: Str, b: borrow Bytes): Result[IoErr, Int] with Disk {
+    let f = file_open_append(path)?;
+    let r = io_file_append_all(f, b);
+    discard f.close();
+    r
+}
+
+// The whole file at path in a new Bytes; Err(Failed) when it does not exist, Err(Full) when it is larger than cap.
+// core: id=std.io.io_file_read_path cost=syscall alloc=yes syscalls=5 hot=none
+fn io_file_read_path(path: Str, cap: Int): Result[IoErr, Bytes] with Disk {
+    match file_open_read(path) {
+        Ok(f) => {
+            var buf = bytes_with_cap(cap);
+            let r = io_file_read_all(f, buf);
+            discard f.close();
+            match r {
+                Ok(_) => Ok(buf),
+                Err(e) => Err(e),
+            }
+        },
+        // The open error is an IoError; every one of them is an `IoErr::Failed` (the Convert impl above).
+        Err(_) => Err(IoErr::Failed),
+    }
+}
+
+// Size of the file at path in bytes.
+// core: id=std.io.io_file_size_path cost=syscall alloc=no syscalls=3 hot=none
+fn io_file_size_path(path: Str): Result[IoErr, Int] with Disk {
+    let f = file_open_read(path)?;
+    let r = file_size(f);
+    discard f.close();
+    Ok(r?)
+}
+
+// Number of newline-ended lines in the file at path (up to cap bytes).
+// core: id=std.io.io_file_count_lines cost=syscall alloc=yes syscalls=5 hot=none
+fn io_file_count_lines(path: Str, cap: Int): Result[IoErr, Int] with Disk {
+    match io_file_read_path(path, cap) {
+        Ok(b) => Ok(io_count_lines(b)),
+        Err(e) => Err(e),
+    }
+}
+
+// Appends the writer's bytes to the file and empties the writer (the flush of a buffered writer).
+// core: id=std.io.io_flush_to_file cost=syscall alloc=no syscalls=1 hot=none
+fn io_flush_to_file(w: var Bytes, f: borrow File): Result[IoErr, Int] with Disk {
+    let n = io_file_append_all(f, w)?;
+    bytes_clear(w);
+    Ok(n)
+}
+
+// The documented writer (lane 282, DECISIONS 107.3): appends the `Encode` form of `v` to `w`. For Int it writes the bytes of
+// io_w_u64, for UInt16 those of io_w_u16, for UInt32 those of io_w_u32; io_w_u16, io_w_u32 and io_w_u64 stay as thin wrappers.
+// core: id=std.io.put cost=O1 alloc=bounded syscalls=0 hot=none tune=growth doubling to 2^28 (R-BYT-10)
+fn put[T: Encode](w: var Bytes, v: borrow T) {
+    v.encode(w);
+}
+
+// Lane 372 (B-1046): the text of an IPv4 address as `tcp_peer_ip4` returns it (a.b.c.d is a*16777216 + b*65536 + c*256 + d):
+// the four decimal parts joined by dots. A value outside 0 to 4294967295 gives "". Pure; the Str is not freed in the C build (B-700).
+// core: id=std.io.io_ip4_str cost=O1 alloc=yes syscalls=0 hot=none tune=none
+fn io_ip4_str(a: Int): Str {
+    if a < 0 || a > 4294967295 {
+        ""
+    } else {
+        int_str(a / 16777216) + "." + int_str((a / 65536) % 256) + "." + int_str((a / 256) % 256) + "." + int_str(a % 256)
+    }
+}
+
+// ---------- multi-part and span writers (B-2426) ----------
+
+struct IoPart { off: Int, len: Int }
+
+// Validates vb_-packed framing (std.data): 8-byte BE count followed by count items of (4-byte BE len + payload),
+// with exact total length (no truncation, no trailing bytes). Returns item count or -1 when malformed.
+fn _io_vb_count(parts: borrow Bytes): Int {
+    let total = bytes_len(parts);
+    if total < 8 {
+        return -1;
+    }
+    let cnt = widen(bytes_get_i64(parts, 0));
+    if cnt < 0 {
+        return -1;
+    }
+    var pos = 8;
+    var i = 0;
+    while i < cnt {
+        if pos > total - 4 {
+            return -1;
+        }
+        let n = bytes_get_be(parts, pos, 4);
+        if n < 0 || n > total - pos - 4 {
+            return -1;
+        }
+        pos = pos + 4 + n;
+        i = i + 1;
+    }
+    if pos != total {
+        return -1;
+    }
+    cnt
+}
+
+fn _io_tcp_write_slice(c: borrow Conn, b: borrow Bytes, off: Int, len: Int, deadline_ms: Int, t0: Int): Result[IoErr, Int] with Net, Suspend, Clock {
+    var sent = 0;
+    while sent < len {
+        if deadline_ms > 0 {
+            let rem = deadline_ms - (monotonic_ms() - t0);
+            if rem <= 0 {
+                net_deadline(0);
+                return Err(IoErr::Failed);
+            }
+            net_deadline(rem);
+        } else {
+            net_deadline(0);
+        }
+        let r = tcp_write(c, b, off + sent, len - sent);
+        net_deadline(0);
+        match r {
+            Ok(w) => {
+                if w <= 0 {
+                    return Err(IoErr::Closed);
+                }
+                sent = sent + w;
+            },
+            Err(IoError::Closed) => {
+                return Err(IoErr::Closed);
+            },
+            Err(_) => {
+                return Err(IoErr::Failed);
+            },
+        }
+    }
+    Ok(sent)
+}
+
+// Writes vb_-packed parts in order to `c`, respecting a total `deadline_ms` budget (0 = no deadline).
+// Validates the vb_ header and every item bound before writing; resets net_deadline(0) before returning.
+// core: id=std.io.io_tcp_write_parts cost=syscall alloc=no syscalls=1 hot=none tune=writes vb_-packed parts in order with deadline budget; zero allocations
+fn io_tcp_write_parts(c: borrow Conn, parts: borrow Bytes, deadline_ms: Int): Result[IoErr, Int] with Net, Suspend, Clock {
+    if deadline_ms < 0 {
+        net_deadline(0);
+        return Err(IoErr::Failed);
+    }
+    let cnt = _io_vb_count(parts);
+    if cnt < 0 {
+        net_deadline(0);
+        return Err(IoErr::Failed);
+    }
+    let t0 = if deadline_ms > 0 { monotonic_ms() } else { 0 };
+    var pos = 8;
+    var i = 0;
+    var total_sent = 0;
+    while i < cnt {
+        let n = bytes_get_be(parts, pos, 4);
+        if n > 0 {
+            let w = _io_tcp_write_slice(c, parts, pos + 4, n, deadline_ms, t0)?;
+            total_sent = total_sent + w;
+        }
+        pos = pos + 4 + n;
+        i = i + 1;
+    }
+    net_deadline(0);
+    Ok(total_sent)
+}
+
+// Appends vb_-packed parts in order to `f`. Validates framing before writing and checks read-only on empty writes.
+// core: id=std.io.io_file_write_parts cost=syscall alloc=no syscalls=1 hot=none tune=appends vb_-packed parts in order; zero allocations
+fn io_file_write_parts(f: borrow File, parts: borrow Bytes): Result[IoErr, Int] with Disk {
+    let cnt = _io_vb_count(parts);
+    if cnt < 0 {
+        return Err(IoErr::Failed);
+    }
+    var pos = 8;
+    var i = 0;
+    var total_written = 0;
+    while i < cnt {
+        let n = bytes_get_be(parts, pos, 4);
+        if n > 0 {
+            let w = file_append(f, parts, pos + 4, n)?;
+            if w < n {
+                return Err(IoErr::Short);
+            }
+            total_written = total_written + w;
+        }
+        pos = pos + 4 + n;
+        i = i + 1;
+    }
+    if total_written == 0 {
+        discard file_append(f, parts, 0, 0)?;
+    }
+    Ok(total_written)
+}
+
+// Writes the byte spans `spans` within `slab` in order to `c`, respecting a total `deadline_ms` budget (0 = no deadline).
+// Validates every span bound before writing; resets net_deadline(0) before returning.
+// core: id=std.io.io_tcp_write_spans cost=syscall alloc=no syscalls=1 hot=none tune=writes slab spans in order with deadline budget; zero allocations
+fn io_tcp_write_spans(c: borrow Conn, slab: borrow Bytes, spans: borrow Vec[IoPart], deadline_ms: Int): Result[IoErr, Int] with Net, Suspend, Clock {
+    if deadline_ms < 0 {
+        net_deadline(0);
+        return Err(IoErr::Failed);
+    }
+    let slen = bytes_len(slab);
+    let nspans = vec_len(spans);
+    var v = 0;
+    while v < nspans {
+        let off = spans[v].off;
+        let len = spans[v].len;
+        if off < 0 || len < 0 || off > slen || len > slen - off {
+            net_deadline(0);
+            return Err(IoErr::Failed);
+        }
+        v = v + 1;
+    }
+    let t0 = if deadline_ms > 0 { monotonic_ms() } else { 0 };
+    var i = 0;
+    var total_sent = 0;
+    while i < nspans {
+        let off = spans[i].off;
+        let len = spans[i].len;
+        if len > 0 {
+            let w = _io_tcp_write_slice(c, slab, off, len, deadline_ms, t0)?;
+            total_sent = total_sent + w;
+        }
+        i = i + 1;
+    }
+    net_deadline(0);
+    Ok(total_sent)
+}
+
+// Appends the byte spans `spans` within `slab` in order to `f`. Validates every span bound before writing and checks
+// the read-only guard even on empty writes.
+// core: id=std.io.io_file_write_spans cost=syscall alloc=no syscalls=1 hot=none tune=appends slab spans in order; zero allocations
+fn io_file_write_spans(f: borrow File, slab: borrow Bytes, spans: borrow Vec[IoPart]): Result[IoErr, Int] with Disk {
+    let slen = bytes_len(slab);
+    let nspans = vec_len(spans);
+    var v = 0;
+    while v < nspans {
+        let off = spans[v].off;
+        let len = spans[v].len;
+        if off < 0 || len < 0 || off > slen || len > slen - off {
+            return Err(IoErr::Failed);
+        }
+        v = v + 1;
+    }
+    var i = 0;
+    var total_written = 0;
+    while i < nspans {
+        let off = spans[i].off;
+        let len = spans[i].len;
+        if len > 0 {
+            let w = file_append(f, slab, off, len)?;
+            if w < len {
+                return Err(IoErr::Short);
+            }
+            total_written = total_written + w;
+        }
+        i = i + 1;
+    }
+    if total_written == 0 {
+        discard file_append(f, slab, 0, 0)?;
+    }
+    Ok(total_written)
+}

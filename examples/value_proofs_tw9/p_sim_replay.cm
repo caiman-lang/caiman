@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: Apache-2.0
+// P-sim CLI replay and native `--seed` / `CAIMAN_SEED` trace harness (DECISIONS 66.2, 94.5).
+// Usage:
+//   caiman-proto examples/value_proofs_tw9/p_sim_replay.cm [bug_id] [seed]
+//   caiman-proto --run-c examples/value_proofs_tw9/p_sim_replay.cm [bug_id] [seed]
+//   caiman-proto --seed <S> --loss 150 --max-delay 3 examples/value_proofs_tw9/p_sim_replay.cm [bug_id] [seed]
+//   CAIMAN_SEED=<S> caiman-proto --run-c examples/value_proofs_tw9/p_sim_replay.cm [bug_id] [seed]
+
+static MODE_CLEAN: Int = 0;
+static MODE_BUG_REORDER: Int = 1;
+static MODE_BUG_MID_WRITE_CANCEL: Int = 2;
+static MODE_BUG_NON_IDEMPOTENT_RETRY: Int = 3;
+static MODE_BUG_BACKPRESSURE_DROP: Int = 4;
+static MODE_BUG_FRAME_CORRUPTION: Int = 5;
+
+static VIOL_NONE: Int = 0;
+static VIOL_CAUSAL_ORDER: Int = 1;
+static VIOL_CONSERVATION: Int = 2;
+static VIOL_IDEMPOTENCY: Int = 3;
+static VIOL_BACKPRESSURE_LOSS: Int = 4;
+static VIOL_FRAME_INTEGRITY: Int = 5;
+
+static KIND_DATA: Int = 1;
+static KIND_FIN: Int = 2;
+
+static ACK_OK: Int = 1;
+static ACK_NACK_ORDER: Int = 2;
+static ACK_NACK_CRC: Int = 3;
+static ACK_ABORTED: Int = 4;
+
+static CMD_STAGE_DEBIT: Int = 1;
+static CMD_ROLLBACK_DEBIT: Int = 2;
+static CMD_COMMIT_CREDIT: Int = 3;
+static CMD_VERIFY_QUIESCENT: Int = 4;
+static CMD_NOTE_CRC_REJECT: Int = 5;
+static CMD_RECONCILE_SHUTDOWN: Int = 6;
+
+static NUM_TX: Int = 8;
+static ALL_TX_MASK: Int = 510;
+static INITIAL_TOTAL_SUPPLY: Int = 4000;
+static MASK62: Int = 4611686018427387903;
+
+enum SimError { UnwindClose }
+impl Error for SimError { code: "E_SIM", retryable: false, personal: false }
+
+struct TxSpec {
+    seq: Int,
+    tx_id: Int,
+    from_acct: Int,
+    to_acct: Int,
+    amount: Int,
+}
+
+struct Frame {
+    kind: Int,
+    epoch: Int,
+    seq: Int,
+    tx_id: Int,
+    from_acct: Int,
+    to_acct: Int,
+    amount: Int,
+    crc: Int,
+}
+
+struct AckFrame {
+    epoch: Int,
+    seq: Int,
+    tx_id: Int,
+    status: Int,
+}
+
+struct StorageCmd {
+    nonce: Int,
+    kind: Int,
+    seq: Int,
+    tx_id: Int,
+    from_acct: Int,
+    to_acct: Int,
+    amount: Int,
+}
+
+struct SimOutcome {
+    mode: Int,
+    seed: Int,
+    violation: Int,
+    fail_step: Int,
+    unique_commits: Int,
+    dup_commits: Int,
+    crc_rejects: Int,
+    rollbacks: Int,
+    total_balance: Int,
+    balance_digest: Int,
+    trace_digest: Int,
+}
+
+resource type WalStageGuard closes SimError {
+    cmd_ch: Channel[StorageCmd],
+    unwound_ch: Channel[Int],
+    nonce: Int,
+    seq: Int,
+    tx_id: Int,
+    from_acct: Int,
+    amount: Int,
+    armed: Bool,
+    on_unwind(self) deadline 200 {
+        let WalStageGuard { cmd_ch, unwound_ch, nonce, seq, tx_id, from_acct, amount, armed } = self;
+        if armed {
+            let rb = StorageCmd {
+                nonce: nonce,
+                kind: CMD_ROLLBACK_DEBIT,
+                seq: seq,
+                tx_id: tx_id,
+                from_acct: from_acct,
+                to_acct: 0,
+                amount: amount,
+            };
+            discard send(cmd_ch, rb);
+            discard send(cmd_ch, rb);
+            discard send(cmd_ch, rb);
+            discard send(cmd_ch, rb);
+        }
+        discard send(unwound_ch, 1);
+        discard send(unwound_ch, 1);
+        discard send(unwound_ch, 1);
+    }
+}
+
+fn send_cmd_4x(cmd_ch: Channel[StorageCmd], cmd: StorageCmd) with Suspend {
+    discard send(cmd_ch, cmd);
+    discard send(cmd_ch, cmd);
+    discard send(cmd_ch, cmd);
+    discard send(cmd_ch, cmd);
+}
+
+fn rng_next(s: Int): Int {
+    var x = s & MASK62;
+    if x == 0 {
+        x = 2685821657736338717;
+    }
+    x = (x ^ (x << 13)) & MASK62;
+    x = (x ^ (x >> 7)) & MASK62;
+    x = (x ^ (x << 17)) & MASK62;
+    if x == 0 { 1 } else { x }
+}
+
+fn rng_init(seed: Int, domain: Int): Int {
+    let s_clean = seed & MASK62;
+    let d_clean = (domain & 1073741823) << 19;
+    let raw = (s_clean ^ d_clean ^ 2685821657736338717) & MASK62;
+    let base = if raw == 0 { 1 } else { raw };
+    rng_next(rng_next(rng_next(base)))
+}
+
+fn digest_mix(d: Int, v: Int): Int {
+    let vp = (v + 1073741824) & MASK62;
+    let mixed = ((d & MASK62) ^ (vp << 9) ^ (vp >> 5) ^ 1140071481932319848) & MASK62;
+    rng_next(mixed)
+}
+
+fn workload_tx(seed: Int, seq: Int): TxSpec {
+    let j = rng_init(seed, 101) % 40;
+    match seq {
+        1 => TxSpec { seq: 1, tx_id: 1, from_acct: 0, to_acct: 1, amount: 350 + j },
+        2 => TxSpec { seq: 2, tx_id: 2, from_acct: 1, to_acct: 2, amount: 300 },
+        3 => TxSpec { seq: 3, tx_id: 3, from_acct: 2, to_acct: 3, amount: 250 + j },
+        4 => TxSpec { seq: 4, tx_id: 4, from_acct: 3, to_acct: 0, amount: 200 },
+        5 => TxSpec { seq: 5, tx_id: 5, from_acct: 0, to_acct: 2, amount: 180 + j },
+        6 => TxSpec { seq: 6, tx_id: 6, from_acct: 2, to_acct: 1, amount: 220 },
+        7 => TxSpec { seq: 7, tx_id: 7, from_acct: 3, to_acct: 1, amount: 140 + j },
+        _ => TxSpec { seq: 8, tx_id: 8, from_acct: 1, to_acct: 0, amount: 310 },
+    }
+}
+
+fn expected_end_balance(seed: Int, acct: Int): Int {
+    let j = rng_init(seed, 101) % 40;
+    match acct {
+        0 => 1180 - 2 * j,
+        1 => 200 + 2 * j,
+        2 => 1310,
+        _ => 1310,
+    }
+}
+
+fn encode_wire_payload(w: var Bytes, epoch: Int, seq: Int, tx_id: Int, from_acct: Int, to_acct: Int, amount: Int) {
+    bytes_clear(w);
+    bytes_push_be(w, 4, epoch);
+    bytes_push_be(w, 4, seq);
+    bytes_push_be(w, 4, tx_id);
+    bytes_push_be(w, 4, from_acct);
+    bytes_push_be(w, 4, to_acct);
+    bytes_push_be(w, 4, amount);
+}
+
+fn compute_frame_crc(epoch: Int, seq: Int, tx_id: Int, from_acct: Int, to_acct: Int, amount: Int): Int {
+    var buf = bytes_with_cap(24);
+    encode_wire_payload(buf, epoch, seq, tx_id, from_acct, to_acct, amount);
+    widen(crc32c(buf, 0, 24))
+}
+
+fn make_data_frame(epoch: Int, spec: TxSpec): Frame {
+    let crc = compute_frame_crc(epoch, spec.seq, spec.tx_id, spec.from_acct, spec.to_acct, spec.amount);
+    Frame {
+        kind: KIND_DATA,
+        epoch: epoch,
+        seq: spec.seq,
+        tx_id: spec.tx_id,
+        from_acct: spec.from_acct,
+        to_acct: spec.to_acct,
+        amount: spec.amount,
+        crc: crc,
+    }
+}
+
+fn make_fin_frame(epoch: Int): Frame {
+    Frame { kind: KIND_FIN, epoch: epoch, seq: 0, tx_id: 0, from_acct: 0, to_acct: 0, amount: 0, crc: 0 }
+}
+
+fn corrupt_frame_wire_bytes(f: Frame, fault_draw: Int): Frame {
+    var buf = bytes_with_cap(24);
+    encode_wire_payload(buf, f.epoch, f.seq, f.tx_id, f.from_acct, f.to_acct, f.amount);
+    let mask = 1 + (fault_draw % 63);
+    let orig_lo = widen(bytes_get(buf, 23));
+    let flipped_lo = orig_lo ^ mask;
+    bytes_put_be(buf, 23, 1, flipped_lo);
+    Frame {
+        kind: f.kind,
+        epoch: bytes_get_be(buf, 0, 4),
+        seq: bytes_get_be(buf, 4, 4),
+        tx_id: bytes_get_be(buf, 8, 4),
+        from_acct: bytes_get_be(buf, 12, 4),
+        to_acct: bytes_get_be(buf, 16, 4),
+        amount: bytes_get_be(buf, 20, 4),
+        crc: f.crc,
+    }
+}
+
+fn acct_get(b0: Int, b1: Int, b2: Int, b3: Int, idx: Int): Int {
+    match idx {
+        0 => b0,
+        1 => b1,
+        2 => b2,
+        _ => b3,
+    }
+}
+
+fn storage_flow(cmd_ch: Channel[StorageCmd], rep_ch: Channel[SimOutcome], mode: Int, seed: Int) with Suspend {
+    var b0 = 1200;
+    var b1 = 100;
+    var b2 = 1300;
+    var b3 = 1400;
+    var step = 0;
+    var first_viol = VIOL_NONE;
+    var fail_step = 0;
+    var last_seq = 0;
+    var applied_mask = 0;
+    var unique_commits = 0;
+    var dup_commits = 0;
+    var crc_rejects = 0;
+    var rollbacks = 0;
+    var digest = rng_init(seed, 909);
+    var seen0 = -1;
+    var seen1 = -1;
+    var seen2 = -1;
+    var seen3 = -1;
+    var seen4 = -1;
+    var seen5 = -1;
+    var seen6 = -1;
+    var seen7 = -1;
+    var running = true;
+    var idle = 0;
+
+    while running && idle < 240 {
+        match try_recv(cmd_ch) {
+            Some(cmd) => {
+                idle = 0;
+                let dup_a = cmd.nonce == seen0 || cmd.nonce == seen1 || cmd.nonce == seen2 || cmd.nonce == seen3;
+                let dup_b = cmd.nonce == seen4 || cmd.nonce == seen5 || cmd.nonce == seen6 || cmd.nonce == seen7;
+                if !(dup_a || dup_b) {
+                    seen7 = seen6;
+                    seen6 = seen5;
+                    seen5 = seen4;
+                    seen4 = seen3;
+                    seen3 = seen2;
+                    seen2 = seen1;
+                    seen1 = seen0;
+                    seen0 = cmd.nonce;
+                    step = step + 1;
+                    digest = digest_mix(digest, cmd.kind * 1000 + cmd.seq * 100 + cmd.tx_id);
+                    digest = digest_mix(digest, cmd.amount);
+
+                    if cmd.kind == CMD_STAGE_DEBIT {
+                        if cmd.from_acct == 0 { b0 = b0 - cmd.amount; }
+                        if cmd.from_acct == 1 { b1 = b1 - cmd.amount; }
+                        if cmd.from_acct == 2 { b2 = b2 - cmd.amount; }
+                        if cmd.from_acct == 3 { b3 = b3 - cmd.amount; }
+                        let after_debit = acct_get(b0, b1, b2, b3, cmd.from_acct);
+                        digest = digest_mix(digest, after_debit);
+                    } else if cmd.kind == CMD_ROLLBACK_DEBIT {
+                        if cmd.from_acct == 0 { b0 = b0 + cmd.amount; }
+                        if cmd.from_acct == 1 { b1 = b1 + cmd.amount; }
+                        if cmd.from_acct == 2 { b2 = b2 + cmd.amount; }
+                        if cmd.from_acct == 3 { b3 = b3 + cmd.amount; }
+                        rollbacks = rollbacks + 1;
+                        digest = digest_mix(digest, rollbacks);
+                    } else if cmd.kind == CMD_COMMIT_CREDIT {
+                        let from_bal = acct_get(b0, b1, b2, b3, cmd.from_acct);
+                        if cmd.to_acct == 0 { b0 = b0 + cmd.amount; }
+                        if cmd.to_acct == 1 { b1 = b1 + cmd.amount; }
+                        if cmd.to_acct == 2 { b2 = b2 + cmd.amount; }
+                        if cmd.to_acct == 3 { b3 = b3 + cmd.amount; }
+
+                        let bit = 1 << cmd.tx_id;
+                        let is_dup = (applied_mask & bit) != 0;
+                        if is_dup {
+                            dup_commits = dup_commits + 1;
+                            if first_viol == VIOL_NONE {
+                                first_viol = VIOL_IDEMPOTENCY;
+                                fail_step = step;
+                            }
+                        } else {
+                            applied_mask = applied_mask | bit;
+                            unique_commits = unique_commits + 1;
+                            if cmd.seq != last_seq + 1 || from_bal < 0 {
+                                if first_viol == VIOL_NONE {
+                                    first_viol = VIOL_CAUSAL_ORDER;
+                                    fail_step = step;
+                                }
+                            }
+                            if cmd.seq > last_seq {
+                                last_seq = cmd.seq;
+                            }
+                        }
+
+                        let auth = workload_tx(seed, cmd.tx_id);
+                        if cmd.amount != auth.amount || cmd.from_acct != auth.from_acct || cmd.to_acct != auth.to_acct {
+                            if first_viol == VIOL_NONE {
+                                first_viol = VIOL_FRAME_INTEGRITY;
+                                fail_step = step;
+                            }
+                        }
+                        digest = digest_mix(digest, b0 + b1 * 3 + b2 * 7 + b3 * 11);
+                    } else if cmd.kind == CMD_VERIFY_QUIESCENT {
+                        let total = b0 + b1 + b2 + b3;
+                        if total != INITIAL_TOTAL_SUPPLY && first_viol == VIOL_NONE {
+                            first_viol = VIOL_CONSERVATION;
+                            fail_step = step;
+                        }
+                        digest = digest_mix(digest, total);
+                    } else if cmd.kind == CMD_NOTE_CRC_REJECT {
+                        crc_rejects = crc_rejects + 1;
+                        digest = digest_mix(digest, crc_rejects);
+                    } else if cmd.kind == CMD_RECONCILE_SHUTDOWN {
+                        let claimed = cmd.tx_id;
+                        let total = b0 + b1 + b2 + b3;
+                        if total != INITIAL_TOTAL_SUPPLY && first_viol == VIOL_NONE {
+                            first_viol = VIOL_CONSERVATION;
+                            fail_step = step;
+                        }
+                        if unique_commits != claimed && first_viol == VIOL_NONE {
+                            first_viol = VIOL_BACKPRESSURE_LOSS;
+                            fail_step = step;
+                        }
+                        let eb0 = expected_end_balance(seed, 0);
+                        let eb1 = expected_end_balance(seed, 1);
+                        let eb2 = expected_end_balance(seed, 2);
+                        let eb3 = expected_end_balance(seed, 3);
+                        if (b0 != eb0 || b1 != eb1 || b2 != eb2 || b3 != eb3) && first_viol == VIOL_NONE {
+                            first_viol = VIOL_FRAME_INTEGRITY;
+                            fail_step = step;
+                        }
+                        running = false;
+                    }
+                }
+            },
+            None => {
+                idle = idle + 1;
+                yield();
+            },
+        }
+    }
+
+    let bal_dig = digest_mix(digest_mix(digest_mix(digest_mix(17, b0), b1), b2), b3);
+    let final_dig = digest_mix(digest_mix(digest, first_viol * 1000 + fail_step), bal_dig);
+    let out = SimOutcome {
+        mode: mode,
+        seed: seed,
+        violation: first_viol,
+        fail_step: fail_step,
+        unique_commits: unique_commits,
+        dup_commits: dup_commits,
+        crc_rejects: crc_rejects,
+        rollbacks: rollbacks,
+        total_balance: b0 + b1 + b2 + b3,
+        balance_digest: bal_dig,
+        trace_digest: final_dig,
+    };
+    discard send(rep_ch, out);
+    discard send(rep_ch, out);
+    discard send(rep_ch, out);
+    discard send(rep_ch, out);
+}
+
+fn wait_signal(ch: Channel[Int], max_tries: Int) with Suspend {
+    var tries = 0;
+    var seen = false;
+    while !seen && tries < max_tries {
+        match try_recv(ch) {
+            Some(_) => { seen = true; },
+            None => {
+                tries = tries + 1;
+                yield();
+            },
+        }
+    }
+}
+
+fn tx_worker_flow(cmd_ch: Channel[StorageCmd], staged_ch: Channel[Int], proceed_ch: Channel[Int], unwound_ch: Channel[Int], wf: Frame) with Suspend {
+    let armed = wf.kind == 1;
+    let base_nonce = wf.crc;
+    let guard = WalStageGuard {
+        cmd_ch: cmd_ch.clone(),
+        unwound_ch: unwound_ch,
+        nonce: base_nonce + 2,
+        seq: wf.seq,
+        tx_id: wf.tx_id,
+        from_acct: wf.from_acct,
+        amount: wf.amount,
+        armed: armed,
+    };
+    send_cmd_4x(cmd_ch, StorageCmd {
+        nonce: base_nonce + 1,
+        kind: CMD_STAGE_DEBIT,
+        seq: wf.seq,
+        tx_id: wf.tx_id,
+        from_acct: wf.from_acct,
+        to_acct: wf.to_acct,
+        amount: wf.amount,
+    });
+    discard send(staged_ch, wf.tx_id);
+    discard send(staged_ch, wf.tx_id);
+    discard send(staged_ch, wf.tx_id);
+    wait_signal(proceed_ch, 32);
+    discard guard.close();
+    send_cmd_4x(cmd_ch, StorageCmd {
+        nonce: base_nonce + 3,
+        kind: CMD_COMMIT_CREDIT,
+        seq: wf.seq,
+        tx_id: wf.tx_id,
+        from_acct: wf.from_acct,
+        to_acct: wf.to_acct,
+        amount: wf.amount,
+    });
+}
+
+fn server_flow(p2s: Channel[Frame], s2p: Channel[AckFrame], cmd_ch: Channel[StorageCmd], mode: Int, seed: Int) with Spawn, Suspend {
+    var rng = rng_init(seed, 303);
+    var cancel_budget = 2;
+    var expected_seq = 1;
+    var idem_mask = 0;
+    var op_seq = 1;
+    var running = true;
+    var idle = 0;
+
+    while running && idle < 220 {
+        match try_recv(p2s) {
+            Some(f) => {
+                idle = 0;
+                op_seq = op_seq + 10;
+                if f.kind == KIND_FIN {
+                    running = false;
+                } else {
+                    let want_crc = compute_frame_crc(f.epoch, f.seq, f.tx_id, f.from_acct, f.to_acct, f.amount);
+                    let crc_bad = mode != MODE_BUG_FRAME_CORRUPTION && want_crc != f.crc;
+                    if crc_bad {
+                        send_cmd_4x(cmd_ch, StorageCmd { nonce: op_seq + 4, kind: CMD_NOTE_CRC_REJECT, seq: f.seq, tx_id: f.tx_id, from_acct: 0, to_acct: 0, amount: 0 });
+                        discard send(s2p, AckFrame { epoch: f.epoch, seq: expected_seq, tx_id: f.tx_id, status: ACK_NACK_CRC });
+                    } else {
+                        let tx_bit = 1 << f.tx_id;
+                        let already_done = mode != MODE_BUG_NON_IDEMPOTENT_RETRY && (idem_mask & tx_bit) != 0;
+                        if already_done {
+                            discard send(s2p, AckFrame { epoch: f.epoch, seq: f.seq, tx_id: f.tx_id, status: ACK_OK });
+                        } else {
+                            let out_of_order = mode != MODE_BUG_REORDER && f.seq > expected_seq;
+                            if out_of_order {
+                                discard send(s2p, AckFrame { epoch: f.epoch, seq: expected_seq, tx_id: f.tx_id, status: ACK_NACK_ORDER });
+                            } else {
+                                let armed_tag = if mode != MODE_BUG_MID_WRITE_CANCEL { 1 } else { 0 };
+                                let wf = Frame { kind: armed_tag, epoch: f.epoch, seq: f.seq, tx_id: f.tx_id, from_acct: f.from_acct, to_acct: f.to_acct, amount: f.amount, crc: op_seq };
+                                let staged_ch = channel(4, Fail);
+                                let proceed_ch = channel(4, Fail);
+                                let unwound_ch = channel(4, Fail);
+                                let wh = spawn tx_worker_flow(cmd_ch.clone(), staged_ch.clone(), proceed_ch.clone(), unwound_ch.clone(), wf);
+                                wait_signal(staged_ch, 24);
+                                rng = rng_next(rng);
+                                let inject_cancel = cancel_budget > 0 && (rng % 16 == 0);
+                                if inject_cancel {
+                                    cancel_budget = cancel_budget - 1;
+                                    cancel(wh);
+                                    wait_signal(unwound_ch, 24);
+                                    send_cmd_4x(cmd_ch, StorageCmd { nonce: op_seq + 5, kind: CMD_VERIFY_QUIESCENT, seq: f.seq, tx_id: f.tx_id, from_acct: 0, to_acct: 0, amount: 0 });
+                                    discard send(s2p, AckFrame { epoch: f.epoch, seq: expected_seq, tx_id: f.tx_id, status: ACK_ABORTED });
+                                } else {
+                                    discard send(proceed_ch, 1);
+                                    discard send(proceed_ch, 1);
+                                    discard send(proceed_ch, 1);
+                                    wh.join();
+                                    idem_mask = idem_mask | tx_bit;
+                                    if f.seq == expected_seq {
+                                        expected_seq = expected_seq + 1;
+                                    }
+                                    send_cmd_4x(cmd_ch, StorageCmd { nonce: op_seq + 6, kind: CMD_VERIFY_QUIESCENT, seq: f.seq, tx_id: f.tx_id, from_acct: 0, to_acct: 0, amount: 0 });
+                                    discard send(s2p, AckFrame { epoch: f.epoch, seq: f.seq, tx_id: f.tx_id, status: ACK_OK });
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            None => {
+                idle = idle + 1;
+                yield();
+            },
+        }
+    }
+}
+
+fn proxy_forward_data(p2s: Channel[Frame], f: Frame, rng_in: Int, corrupt_budget: Int, dup_budget: Int): Int with Suspend {
+    var code = 0;
+    let r1 = rng_next(rng_in);
+    if corrupt_budget > 0 && (r1 % 17 == 0) {
+        let bad = corrupt_frame_wire_bytes(f, r1 >> 4);
+        discard send(p2s, bad);
+        code = 1;
+    } else {
+        discard send(p2s, f);
+        let r2 = rng_next(r1);
+        if dup_budget > 0 && (r2 % 29 == 0) {
+            discard send(p2s, f);
+            code = 2;
+        }
+    }
+    code
+}
+
+fn send_fin_reliable(ch: Channel[Frame], fin: Frame) with Suspend {
+    var sent = false;
+    var tries = 0;
+    while !sent && tries < 24 {
+        match send(ch, fin) {
+            Ok(_) => { sent = true; },
+            Err(_) => {
+                tries = tries + 1;
+                yield();
+            },
+        }
+    }
+}
+
+fn proxy_flow(c2p: Channel[Frame], p2s: Channel[Frame], s2p: Channel[AckFrame], p2c: Channel[AckFrame], seed: Int) with Suspend {
+    var rng = rng_init(seed, 202);
+    var reorder_budget = 3;
+    var drop_budget = 2;
+    var ack_drop_budget = 2;
+    var stall_budget = 3;
+    var corrupt_budget = 2;
+    var dup_budget = 2;
+
+    var has_held = false;
+    var held = make_fin_frame(0);
+    var held_ticks = 0;
+    var running = true;
+    var idle = 0;
+
+    while running && idle < 200 {
+        var did_work = false;
+
+        if has_held && held_ticks >= 2 {
+            discard send(p2s, held);
+            has_held = false;
+            held_ticks = 0;
+            did_work = true;
+        }
+
+        rng = rng_next(rng);
+        let stall_now = stall_budget > 0 && (rng % 37 == 0);
+        if stall_now {
+            stall_budget = stall_budget - 1;
+        } else {
+            match try_recv(c2p) {
+                Some(f) => {
+                    did_work = true;
+                    if f.kind == KIND_FIN {
+                        if has_held {
+                            discard send(p2s, held);
+                            has_held = false;
+                        }
+                        send_fin_reliable(p2s, f);
+                        running = false;
+                    } else {
+                        rng = rng_next(rng);
+                        let act = rng % 23;
+                        if drop_budget > 0 && act == 0 {
+                            drop_budget = drop_budget - 1;
+                        } else if !has_held && reorder_budget > 0 && act == 1 {
+                            reorder_budget = reorder_budget - 1;
+                            has_held = true;
+                            held = f;
+                            held_ticks = 0;
+                        } else {
+                            rng = rng_next(rng);
+                            let used = proxy_forward_data(p2s, f, rng, corrupt_budget, dup_budget);
+                            if used == 1 { corrupt_budget = corrupt_budget - 1; }
+                            if used == 2 { dup_budget = dup_budget - 1; }
+                            if has_held {
+                                discard send(p2s, held);
+                                has_held = false;
+                                held_ticks = 0;
+                            }
+                        }
+                    }
+                },
+                None => {},
+            }
+        }
+
+        match try_recv(s2p) {
+            Some(ack) => {
+                did_work = true;
+                rng = rng_next(rng);
+                if ack.status == ACK_OK && ack_drop_budget > 0 && (rng % 29 == 0) {
+                    ack_drop_budget = ack_drop_budget - 1;
+                } else {
+                    discard send(p2c, ack);
+                }
+            },
+            None => {},
+        }
+
+        if has_held {
+            held_ticks = held_ticks + 1;
+        }
+        if did_work {
+            idle = 0;
+        } else {
+            idle = idle + 1;
+        }
+        yield();
+    }
+}
+
+fn client_flow(c2p: Channel[Frame], p2c: Channel[AckFrame], client_done: Channel[Int], mode: Int, seed: Int) with Suspend {
+    var rng = rng_init(seed, 404);
+    var epoch = 1;
+    var acked_mask = 0;
+    var sent_epoch_mask = 0;
+    var wait_ticks = 0;
+    var ticks = 0;
+
+    while acked_mask != ALL_TX_MASK && ticks < 180 {
+        ticks = ticks + 1;
+        var got_progress = false;
+
+        var draining = true;
+        while draining {
+            match try_recv(p2c) {
+                Some(ack) => {
+                    if ack.status == ACK_OK {
+                        let bit = 1 << ack.tx_id;
+                        if (acked_mask & bit) == 0 {
+                            acked_mask = acked_mask | bit;
+                            got_progress = true;
+                        }
+                    } else {
+                        wait_ticks = 14;
+                    }
+                },
+                None => { draining = false; },
+            }
+        }
+
+        if got_progress {
+            wait_ticks = 0;
+        } else {
+            wait_ticks = wait_ticks + 1;
+        }
+
+        if acked_mask != ALL_TX_MASK && wait_ticks >= 14 {
+            epoch = epoch + 1;
+            sent_epoch_mask = 0;
+            wait_ticks = 0;
+        }
+
+        var in_flight = 0;
+        var q = 1;
+        while q <= NUM_TX {
+            let qb = 1 << q;
+            if (sent_epoch_mask & qb) != 0 && (acked_mask & qb) == 0 {
+                in_flight = in_flight + 1;
+            }
+            q = q + 1;
+        }
+
+        rng = rng_next(rng);
+        let win_limit = if (rng % 41 == 0) { 4 } else { 2 };
+        var scan_seq = 1;
+        var queue_full = false;
+        while scan_seq <= NUM_TX && in_flight < win_limit && !queue_full {
+            let bit = 1 << scan_seq;
+            if (acked_mask & bit) == 0 && (sent_epoch_mask & bit) == 0 {
+                let spec = workload_tx(seed, scan_seq);
+                let f = make_data_frame(epoch, spec);
+                match send(c2p, f) {
+                    Ok(_) => {
+                        sent_epoch_mask = sent_epoch_mask | bit;
+                        in_flight = in_flight + 1;
+                    },
+                    Err(_) => {
+                        if mode == MODE_BUG_BACKPRESSURE_DROP {
+                            acked_mask = acked_mask | bit;
+                            sent_epoch_mask = sent_epoch_mask | bit;
+                            in_flight = in_flight + 1;
+                        } else {
+                            queue_full = true;
+                        }
+                    },
+                }
+            }
+            scan_seq = scan_seq + 1;
+        }
+
+        yield();
+    }
+
+    var ack_count = 0;
+    var s = 1;
+    while s <= NUM_TX {
+        if (acked_mask & (1 << s)) != 0 {
+            ack_count = ack_count + 1;
+        }
+        s = s + 1;
+    }
+    send_fin_reliable(c2p, make_fin_frame(epoch));
+    discard send(client_done, ack_count);
+    discard send(client_done, ack_count);
+    discard send(client_done, ack_count);
+}
+
+fn poll_int(ch: Channel[Int], fallback: Int, max_waits: Int): Int with Suspend {
+    var tries = 0;
+    while tries < max_waits {
+        match try_recv(ch) {
+            Some(v) => { return v; },
+            None => {
+                tries = tries + 1;
+                yield();
+            },
+        }
+    }
+    fallback
+}
+
+fn poll_outcome(ch: Channel[SimOutcome], mode: Int, seed: Int, max_waits: Int): SimOutcome with Suspend {
+    var tries = 0;
+    while tries < max_waits {
+        match try_recv(ch) {
+            Some(out) => { return out; },
+            None => {
+                tries = tries + 1;
+                yield();
+            },
+        }
+    }
+    SimOutcome {
+        mode: mode,
+        seed: seed,
+        violation: VIOL_BACKPRESSURE_LOSS,
+        fail_step: 0,
+        unique_commits: 0,
+        dup_commits: 0,
+        crc_rejects: 0,
+        rollbacks: 0,
+        total_balance: 0,
+        balance_digest: 0,
+        trace_digest: 0,
+    }
+}
+
+pub fn replay_sim(mode: Int, seed: Int): SimOutcome with Spawn, Suspend {
+    let c2p = channel(2, Fail);
+    let p2s = channel(16, Fail);
+    let s2p = channel(16, Fail);
+    let p2c = channel(16, Fail);
+    let cmd_ch = channel(128, Fail);
+    let rep_ch = channel(6, Fail);
+    let client_done = channel(6, Fail);
+
+    let h_storage = spawn storage_flow(cmd_ch.clone(), rep_ch.clone(), mode, seed);
+    let h_proxy = spawn proxy_flow(c2p.clone(), p2s.clone(), s2p.clone(), p2c.clone(), seed);
+    let h_server = spawn server_flow(p2s, s2p, cmd_ch.clone(), mode, seed);
+    let h_client = spawn client_flow(c2p, p2c, client_done.clone(), mode, seed);
+
+    h_client.join();
+    let claimed = poll_int(client_done, NUM_TX, 8);
+    h_proxy.join();
+    h_server.join();
+
+    let shut = StorageCmd {
+        nonce: 999999,
+        kind: CMD_RECONCILE_SHUTDOWN,
+        seq: 0,
+        tx_id: claimed,
+        from_acct: 0,
+        to_acct: 0,
+        amount: 0,
+    };
+    send_cmd_4x(cmd_ch, shut);
+    h_storage.join();
+    poll_outcome(rep_ch, mode, seed, 8)
+}
+
+fn default_winning_seed(mode: Int): Int {
+    match mode {
+        5 => 2,
+        _ => 1,
+    }
+}
+
+fn bug_name(mode: Int): Str {
+    match mode {
+        0 => "Clean",
+        1 => "ReorderBug",
+        2 => "MidWriteCancelBug",
+        3 => "NonIdempotentRetryBug",
+        4 => "BackpressureDropBug",
+        _ => "FrameCorruptionBug",
+    }
+}
+
+fn violation_name(v: Int): Str {
+    match v {
+        0 => "VIOL_NONE",
+        1 => "VIOL_CAUSAL_ORDER",
+        2 => "VIOL_CONSERVATION",
+        3 => "VIOL_IDEMPOTENCY",
+        4 => "VIOL_BACKPRESSURE_LOSS",
+        _ => "VIOL_FRAME_INTEGRITY",
+    }
+}
+
+fn parse_arg_or(idx: Int, fallback: Int): Int {
+    let raw = arg(idx);
+    if len(raw) == 0 {
+        fallback
+    } else {
+        match parse_int(raw) {
+            Ok(v) => v,
+            Err(_) => fallback,
+        }
+    }
+}
+
+pub fn main() with Spawn, Suspend {
+    let raw_mode = parse_arg_or(0, 0);
+    let mode = if raw_mode < 0 || raw_mode > 5 { 0 } else { raw_mode };
+    let seed = parse_arg_or(1, default_winning_seed(mode));
+    let out = replay_sim(mode, seed);
+    print(
+        "p_sim_replay",
+        "mode",
+        mode,
+        bug_name(mode),
+        "seed",
+        seed,
+        "violation",
+        out.violation,
+        violation_name(out.violation),
+        "fail_step",
+        out.fail_step,
+        "commits",
+        out.unique_commits,
+        "dups",
+        out.dup_commits,
+        "rollbacks",
+        out.rollbacks,
+        "crc_rejects",
+        out.crc_rejects,
+        "total_balance",
+        out.total_balance,
+        "trace_digest",
+        out.trace_digest
+    );
+}
+
+examples default_winning_seed {
+    0 => 1;
+    1 => 1;
+    2 => 1;
+    3 => 1;
+    4 => 1;
+    5 => 2;
+}
+
+test "replay_sim reproduces exact p_sim_suite winning seed digests" {
+    let r0 = replay_sim(MODE_CLEAN, 1);
+    check r0.violation == VIOL_NONE && r0.total_balance == INITIAL_TOTAL_SUPPLY;
+    let r1 = replay_sim(MODE_BUG_REORDER, 1);
+    check r1.violation == VIOL_CAUSAL_ORDER && r1.fail_step == 14 && r1.trace_digest == 989842957395079558;
+    let r2 = replay_sim(MODE_BUG_MID_WRITE_CANCEL, 1);
+    check r2.violation == VIOL_CONSERVATION && r2.fail_step == 11 && r2.trace_digest == 2091105361990272779;
+    let r3 = replay_sim(MODE_BUG_NON_IDEMPOTENT_RETRY, 1);
+    check r3.violation == VIOL_IDEMPOTENCY && r3.fail_step == 20 && r3.trace_digest == 2907034659504272875;
+    let r4 = replay_sim(MODE_BUG_BACKPRESSURE_DROP, 1);
+    check r4.violation == VIOL_BACKPRESSURE_LOSS && r4.fail_step == 18 && r4.trace_digest == 96974378460615934;
+    let r5 = replay_sim(MODE_BUG_FRAME_CORRUPTION, 2);
+    check r5.violation == VIOL_FRAME_INTEGRITY && r5.fail_step == 17 && r5.trace_digest == 449299269645351727;
+}

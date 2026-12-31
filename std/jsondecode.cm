@@ -1,0 +1,2010 @@
+// std/jsondecode.cm: a typed JSON decode into slots from a schema, written in Caiman (lane 332; B-977, docs/design/JSON_DECODE_DESIGN.md).
+// The builtin decode[T] reads a stand-in text, not JSON. This library is the table-driven way the design note picks: the
+// caller builds a schema (one Bytes) once with jd_schema and the jd_add_* adders, ONE function (jd_decode) applies every
+// rule over the events of std/jsonstream.cm and fills a slots buffer (one Bytes), and the caller builds its struct from
+// the typed getters. No builtin, keyword, effect or error code is added; an error is a status in the slots, never a stop.
+// jd_rows_open / jd_rows_new, jd_rows_feed, jd_rows_end and jd_rows_next decode an array of objects (or several top-level
+// objects) one row at a time into one reused slots buffer, so the memory is the input window plus one slots buffer.
+// Field kinds: 1 Int, 2 Float (the slot keeps the number's text: no builtin stores Float bits, B-1013), 3 Bool, 4 Str,
+// 5 Obj, 6 Int array, 7 Float array, 8 Str array, 9 Int with a range (fixed widths), 10 array of objects (lane 418: the element
+// fields are scalar fields added with the kind 10 field as their parent). Flags: bit 0 optional, bit 1 nullable.
+// Errors (jd_err): 1 Syntax, 2 Type, 3 Missing, 4 Duplicate, 5 Range, 6 Unknown key, 7 Limit, 8 bad argument.
+// Schema layout: 8-byte big-endian words; 0 max_fields, 1 field count, 2 magic, 3 unused; field f at 32 + f * 64: 0 kind,
+// 1 parent, 2 flags, 3 key offset, 4 key length, 5 max_count / max_len / lo, 6 max_len / hi, 7 object ancestors; the keys
+// follow the table. Slots layout: words 0 error, 1 field, 2 offset, 3 field count + (name length << 16) + (name offset << 32)
+// for an unknown key; field f at 32 + f * 24: word 0 presence (1 present, 2 null) + 16 * kind, then two words (Int value;
+// Float, Str: offset and length of the text in the same Bytes; array: offset and count). The data follows the table.
+// An element of a kind 10 array is stored as a header word (its byte length + 2^32 * m, m the number of fields of the array),
+// m slots of 24 bytes (word 0 as above + 4096 * the schema id of the child; Float and Str offsets relative to the element)
+// and the element's texts: at most 8 + 24 * m bytes plus its text bytes; an element that would take the slots buffer past 16 MiB is Limit (lane 481). jd_arr_obj_into rebuilds a slots buffer from it.
+// allow: file_too_long reason="one decoder over one slots buffer; the schema, the rules, the getters and the rows mode share the layout accessors and the split into files waits for the import lane"
+import std.data;
+import std.json;
+import std.jsonstream;
+
+// Lane 481 (B-1596): JD_MAX_SLOTS, the bytes the slots buffer may reach (16 MiB): an element of a kind 10 array is not reserved
+// when the buffer would pass it, and the decode answers Limit (7) at that element. An element reserves 8 + 24 * m bytes whatever
+// its text is. (A std module holds only functions, so the named constant is a function.)
+fn _jd_max_slots(): Int {
+    16777216
+}
+
+// ---------- schema ----------
+
+fn _jd_gw(b: borrow Bytes, k: Int): Int {
+    bytes_get_be(b, k * 8, 8)
+}
+
+fn _jd_ge(sc: borrow Bytes, f: Int, k: Int): Int {
+    bytes_get_be(sc, 32 + f * 64 + k * 8, 8)
+}
+
+// A usable schema: made by jd_schema with 1 to 1024 fields.
+fn _jd_sc_ok(sc: borrow Bytes): Bool {
+    if bytes_len(sc) < 32 {
+        return false;
+    }
+    let m = _jd_gw(sc, 0);
+    let n = _jd_gw(sc, 1);
+    _jd_gw(sc, 2) == 332001 && m >= 1 && m <= 1024 && n >= 0 && n <= m && bytes_len(sc) >= 32 + m * 64
+}
+
+// A new schema for at most max_fields fields (1 to 1024). A bad argument gives a schema that refuses every adder (-1) and
+// makes jd_decode answer status 8.
+// core: id=std.jsondecode.jd_schema cost=O1 alloc=yes syscalls=0 hot=none
+fn jd_schema(max_fields: Int): Bytes {
+    let ok = max_fields >= 1 && max_fields <= 1024;
+    var s = bytes_new(32 + (if ok { max_fields } else { 0 }) * 64);
+    if ok {
+        bytes_put_be(s, 0, 8, max_fields);
+        bytes_put_be(s, 16, 8, 332001);
+    }
+    s
+}
+
+// allow: too_many_params reason="the adders share one table writer: kind, parent, key, flags and the two kind-specific limits"
+fn _jd_add(sc: var Bytes, kind: Int, parent: Int, key: Str, flags: Int, p1: Int, p2: Int): Int {
+    if !_jd_sc_ok(sc) {
+        return -1;
+    }
+    let n = _jd_gw(sc, 1);
+    let kl = len(key);
+    if n >= _jd_gw(sc, 0) || flags < 0 || flags > 3 || kl < 1 || kl > 64 {
+        return -1;
+    }
+    var depth = 0;
+    if parent != -1 {
+        if parent < 0 || parent >= n {
+            return -1;
+        }
+        let pk = _jd_ge(sc, parent, 0);
+        // a kind 10 parent holds scalar fields only (an Obj, an array or a kind 10 is refused)
+        if pk != 5 && !(pk == 10 && (kind == 1 || kind == 2 || kind == 3 || kind == 4 || kind == 9)) {
+            return -1;
+        }
+        depth = _jd_ge(sc, parent, 7) + 1;
+    }
+    // objects nest to 8 levels: the object made here is level depth + 1 (the element object of a kind 10 field too)
+    if (kind == 5 || kind == 10) && depth + 1 > 8 {
+        return -1;
+    }
+    let kb = bytes_from_str(key);
+    var i = 0;
+    while i < n {
+        if _jd_ge(sc, i, 1) == parent && _jd_ge(sc, i, 4) == kl && bytes_eq(sc, _jd_ge(sc, i, 3), kb, 0, kl) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    let at = 32 + n * 64;
+    let koff = bytes_len(sc);
+    bytes_put_be(sc, at, 8, kind);
+    bytes_put_be(sc, at + 8, 8, parent);
+    bytes_put_be(sc, at + 16, 8, flags);
+    bytes_put_be(sc, at + 24, 8, koff);
+    bytes_put_be(sc, at + 32, 8, kl);
+    bytes_put_be(sc, at + 40, 8, p1);
+    bytes_put_be(sc, at + 48, 8, p2);
+    bytes_put_be(sc, at + 56, 8, depth);
+    bytes_push_copy(sc, kb, 0, kl);
+    bytes_put_be(sc, 8, 8, n + 1);
+    n
+}
+
+// Adds an Int field under parent (-1 for the root) with the JSON key and flags (bit 0 optional, bit 1 nullable); answers
+// its id (0, 1, 2 in declaration order) or -1 for a full schema, a bad parent, a key used twice under one parent, a key
+// of 0 or more than 64 bytes, bad flags, or (jd_add_obj) an object deeper than 8 levels. The other adders are the same.
+// core: id=std.jsondecode.jd_add_int cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_int(sc: var Bytes, parent: Int, key: Str, flags: Int): Int {
+    _jd_add(sc, 1, parent, key, flags, 0, 0)
+}
+
+// An Int field that must lie in lo..hi (the fixed widths: -128 and 127 for Int8, 0 and 4294967295 for UInt32).
+// core: id=std.jsondecode.jd_add_int_range cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_int_range(sc: var Bytes, parent: Int, key: Str, flags: Int, lo: Int, hi: Int): Int {
+    if lo > hi {
+        return -1;
+    }
+    _jd_add(sc, 9, parent, key, flags, lo, hi)
+}
+
+// core: id=std.jsondecode.jd_add_float cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_float(sc: var Bytes, parent: Int, key: Str, flags: Int): Int {
+    _jd_add(sc, 2, parent, key, flags, 0, 0)
+}
+
+// core: id=std.jsondecode.jd_add_bool cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_bool(sc: var Bytes, parent: Int, key: Str, flags: Int): Int {
+    _jd_add(sc, 3, parent, key, flags, 0, 0)
+}
+
+// A Str field of at most max_len bytes after unescaping (0 to 1,048,576).
+// core: id=std.jsondecode.jd_add_str cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_str(sc: var Bytes, parent: Int, key: Str, flags: Int, max_len: Int): Int {
+    if max_len < 0 || max_len > 1048576 {
+        return -1;
+    }
+    _jd_add(sc, 4, parent, key, flags, max_len, 0)
+}
+
+// An object field: the fields added with its id as parent belong to it.
+// core: id=std.jsondecode.jd_add_obj cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_obj(sc: var Bytes, parent: Int, key: Str, flags: Int): Int {
+    _jd_add(sc, 5, parent, key, flags, 0, 0)
+}
+
+// An array of Int with at most max_count elements (0 to 1,048,576).
+// core: id=std.jsondecode.jd_add_ints cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_ints(sc: var Bytes, parent: Int, key: Str, flags: Int, max_count: Int): Int {
+    if max_count < 0 || max_count > 1048576 {
+        return -1;
+    }
+    _jd_add(sc, 6, parent, key, flags, max_count, 0)
+}
+
+// core: id=std.jsondecode.jd_add_floats cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_floats(sc: var Bytes, parent: Int, key: Str, flags: Int, max_count: Int): Int {
+    if max_count < 0 || max_count > 1048576 {
+        return -1;
+    }
+    _jd_add(sc, 7, parent, key, flags, max_count, 0)
+}
+
+// An array of Str with at most max_count elements of at most max_len bytes each.
+// core: id=std.jsondecode.jd_add_strs cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_strs(sc: var Bytes, parent: Int, key: Str, flags: Int, max_count: Int, max_len: Int): Int {
+    if max_count < 0 || max_count > 1048576 || max_len < 0 || max_len > 1048576 {
+        return -1;
+    }
+    _jd_add(sc, 8, parent, key, flags, max_count, max_len)
+}
+
+// An array of objects with at most max_count elements (0 to 1,048,576). Its element fields are added with its id as parent
+// and are scalar fields only (Int, ranged Int, Float, Bool, Str); the element object counts as one of the 8 levels.
+// core: id=std.jsondecode.jd_add_objs cost=On alloc=bounded syscalls=0 hot=none
+fn jd_add_objs(sc: var Bytes, parent: Int, key: Str, flags: Int, max_count: Int): Int {
+    if max_count < 0 || max_count > 1048576 {
+        return -1;
+    }
+    _jd_add(sc, 10, parent, key, flags, max_count, 0)
+}
+
+// ---------- slots and status ----------
+
+// Empties o and makes the status and the slots of n fields, all absent.
+fn _jd_reset(o: var Bytes, n: Int) {
+    bytes_clear(o);
+    var i = 0;
+    let words = 4 + n * 3;
+    while i < words {
+        bytes_push_be(o, 8, 0);
+        i = i + 1;
+    }
+    bytes_put_be(o, 24, 8, n + 32768);
+}
+
+// Records an error in the status; answers the code.
+fn _jd_fail(o: var Bytes, code: Int, field: Int, off: Int): Int {
+    // the unknown-key name (word 3 above the mark) belongs to code 6 only: _jd_key sets it after this call
+    let mark = _jd_gw(o, 3) % 65536;
+    bytes_put_be(o, 24, 8, mark);
+    bytes_put_be(o, 0, 8, code);
+    bytes_put_be(o, 8, 8, field);
+    bytes_put_be(o, 16, 8, off);
+    code
+}
+
+fn _jd_pres(o: borrow Bytes, f: Int): Int {
+    bytes_get_be(o, 32 + f * 24, 8) % 16
+}
+
+fn _jd_mark(o: var Bytes, f: Int, kind: Int, pres: Int) {
+    bytes_put_be(o, 32 + f * 24, 8, pres + kind * 16);
+}
+
+fn _jd_set(o: var Bytes, f: Int, kind: Int, v1: Int, v2: Int) {
+    bytes_put_be(o, 32 + f * 24, 8, 1 + kind * 16);
+    bytes_put_be(o, 32 + f * 24 + 8, 8, v1);
+    bytes_put_be(o, 32 + f * 24 + 16, 8, v2);
+}
+
+// The reader's error as a status: 6 and 7 are Limit, 9 is a bad argument, the rest Syntax. Answers 100 + the code (the
+// reader failed: the stream is over).
+fn _jd_rerr(r: borrow Bytes, o: var Bytes): Int {
+    let e = jsr_err(r);
+    var code = 1;
+    if e == 6 || e == 7 {
+        code = 7;
+    } else if e == 9 {
+        code = 8;
+    }
+    100 + _jd_fail(o, code, -1, jsr_offset(r))
+}
+
+// The absolute offset where the token of the last event of the reader starts.
+fn _jd_vstart(r: borrow Bytes, ev: Int): Int {
+    let off = jsr_offset(r);
+    if ev == 5 || ev == 6 || ev == 7 {
+        var t = bytes_with_cap(16);
+        discard jsr_raw_into(r, t);
+        return off - bytes_len(t);
+    }
+    if ev == 8 || ev == 10 {
+        return off - 4;
+    }
+    if ev == 9 {
+        return off - 5;
+    }
+    off - 1
+}
+
+fn _jd_type(r: borrow Bytes, o: var Bytes, f: Int, ev: Int): Int {
+    _jd_fail(o, 2, f, _jd_vstart(r, ev))
+}
+
+// Why jsr_int refused the number: a fraction or an exponent is Type, an overflow is Range.
+fn _jd_int_code(r: borrow Bytes): Int {
+    var t = bytes_with_cap(24);
+    discard jsr_raw_into(r, t);
+    var i = 0;
+    while i < bytes_len(t) {
+        let c = widen(bytes_get(t, i));
+        if c == 46 || c == 101 || c == 69 {
+            return 2;
+        }
+        i = i + 1;
+    }
+    5
+}
+
+// The id of the field with this key under cur, or -1.
+fn _jd_find(sc: borrow Bytes, n: Int, cur: Int, key: borrow Bytes): Int {
+    let kl = bytes_len(key);
+    var i = 0;
+    while i < n {
+        if _jd_ge(sc, i, 1) == cur && _jd_ge(sc, i, 4) == kl && bytes_eq(sc, _jd_ge(sc, i, 3), key, 0, kl) {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// The first field of object cur that is not optional and was not seen, or -1.
+fn _jd_first_missing(sc: borrow Bytes, o: borrow Bytes, n: Int, cur: Int): Int {
+    var i = 0;
+    while i < n {
+        if _jd_ge(sc, i, 1) == cur && _jd_ge(sc, i, 2) % 2 == 0 && _jd_pres(o, i) == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _jd_elem_str(r: borrow Bytes, sc: borrow Bytes, o: var Bytes, f: Int, x: Int): Int {
+    if x != 6 {
+        return _jd_type(r, o, f, x);
+    }
+    let at = bytes_len(o);
+    if at + 8 > _jd_max_slots() {
+        return _jd_fail(o, 7, f, _jd_vstart(r, x));
+    }
+    bytes_push_be(o, 8, 0);
+    if !jsr_str_into(r, o) {
+        return _jd_fail(o, 1, f, _jd_vstart(r, x));
+    }
+    let l = bytes_len(o) - at - 8;
+    if l > _jd_ge(sc, f, 6) || bytes_len(o) > _jd_max_slots() {
+        bytes_truncate(o, at);
+        return _jd_fail(o, 7, f, _jd_vstart(r, x));
+    }
+    bytes_put_be(o, at, 8, l);
+    0
+}
+
+// One element x (the event just read) of an array field of the given kind: stores it after the data so far. Answers 0 or the
+// error code (a rule error, with the offset of the element).
+fn _jd_elem_put(r: borrow Bytes, sc: borrow Bytes, o: var Bytes, f: Int, kind: Int, x: Int): Int {
+    if kind == 6 {
+        if x != 7 {
+            return _jd_type(r, o, f, x);
+        }
+        match jsr_int(r) {
+            Some(y) => {
+                if bytes_len(o) + 8 > _jd_max_slots() {
+                    return _jd_fail(o, 7, f, _jd_vstart(r, x));
+                }
+                bytes_push_be(o, 8, y);
+            }
+            None => {
+                return _jd_fail(o, _jd_int_code(r), f, _jd_vstart(r, x));
+            }
+        }
+    } else if kind == 7 {
+        if x != 7 {
+            return _jd_type(r, o, f, x);
+        }
+        match jsr_float(r) {
+            Some(y) => {
+                if y - y != 0.0 {
+                    return _jd_fail(o, 5, f, _jd_vstart(r, x));
+                }
+            }
+            None => {
+                return _jd_fail(o, 5, f, _jd_vstart(r, x));
+            }
+        }
+        let at = bytes_len(o);
+        if at + 8 > _jd_max_slots() {
+            return _jd_fail(o, 7, f, _jd_vstart(r, x));
+        }
+        bytes_push_be(o, 8, 0);
+        discard jsr_raw_into(r, o);
+        if bytes_len(o) > _jd_max_slots() {
+            bytes_truncate(o, at);
+            return _jd_fail(o, 7, f, _jd_vstart(r, x));
+        }
+        bytes_put_be(o, at, 8, bytes_len(o) - at - 8);
+    } else {
+        return _jd_elem_str(r, sc, o, f, x);
+    }
+    0
+}
+
+// An array field; the BEGIN_ARRAY event was read. Answers 0 or the error code (100 + code when the reader failed).
+fn _jd_arr(r: var Bytes, sc: borrow Bytes, o: var Bytes, f: Int, kind: Int): Int {
+    let maxc = _jd_ge(sc, f, 5);
+    let off = bytes_len(o);
+    var cnt = 0;
+    while true {
+        let x = jsr_next(r);
+        if x < 0 {
+            return _jd_rerr(r, o);
+        }
+        if x == 4 {
+            break;
+        }
+        if cnt >= maxc {
+            return _jd_fail(o, 7, f, _jd_vstart(r, x));
+        }
+        let rc = _jd_elem_put(r, sc, o, f, kind, x);
+        if rc != 0 {
+            return rc;
+        }
+        cnt = cnt + 1;
+    }
+    _jd_set(o, f, kind, off, cnt);
+    0
+}
+
+// A scalar or array field whose value event v was read. Answers 0 or the error code (100 + code when the reader failed).
+fn _jd_value(r: var Bytes, sc: borrow Bytes, o: var Bytes, f: Int, kind: Int, v: Int): Int {
+    if kind == 1 || kind == 9 {
+        if v != 7 {
+            return _jd_type(r, o, f, v);
+        }
+        match jsr_int(r) {
+            Some(x) => {
+                if kind == 9 && (x < _jd_ge(sc, f, 5) || x > _jd_ge(sc, f, 6)) {
+                    return _jd_fail(o, 5, f, _jd_vstart(r, v));
+                }
+                _jd_set(o, f, kind, x, 0);
+            }
+            None => {
+                return _jd_fail(o, _jd_int_code(r), f, _jd_vstart(r, v));
+            }
+        }
+    } else if kind == 2 {
+        if v != 7 {
+            return _jd_type(r, o, f, v);
+        }
+        match jsr_float(r) {
+            Some(x) => {
+                if x - x != 0.0 {
+                    return _jd_fail(o, 5, f, _jd_vstart(r, v));
+                }
+            }
+            None => {
+                return _jd_fail(o, 5, f, _jd_vstart(r, v));
+            }
+        }
+        let off = bytes_len(o);
+        discard jsr_raw_into(r, o);
+        _jd_set(o, f, kind, off, bytes_len(o) - off);
+    } else if kind == 3 {
+        if v != 8 && v != 9 {
+            return _jd_type(r, o, f, v);
+        }
+        _jd_set(o, f, kind, if v == 8 { 1 } else { 0 }, 0);
+    } else if kind == 4 {
+        if v != 6 {
+            return _jd_type(r, o, f, v);
+        }
+        let off = bytes_len(o);
+        if !jsr_str_into(r, o) {
+            return _jd_fail(o, 1, f, _jd_vstart(r, v));
+        }
+        let l = bytes_len(o) - off;
+        if l > _jd_ge(sc, f, 5) {
+            return _jd_fail(o, 7, f, _jd_vstart(r, v));
+        }
+        _jd_set(o, f, kind, off, l);
+    } else {
+        if v != 3 {
+            return _jd_type(r, o, f, v);
+        }
+        return _jd_arr(r, sc, o, f, kind);
+    }
+    0
+}
+
+// The value event v of field f was read: checks null, opens an object or stores the value. Answers 0, a rule error code, 100
+// + a code when the reader failed, -1 - f when object f was opened (the caller goes inside it), or -2000 - f when the
+// BEGIN_ARRAY of the array of objects f was read (the caller reads its elements: _jd_objs and _jd_eobj call _jd_key, so
+// _jd_key must not call them).
+fn _jd_field(r: var Bytes, sc: borrow Bytes, o: var Bytes, f: Int, v: Int): Int {
+    let kind = _jd_ge(sc, f, 0);
+    if v == 10 {
+        if _jd_ge(sc, f, 2) == 0 {
+            return _jd_type(r, o, f, v);
+        }
+        _jd_mark(o, f, kind, 2);
+        return 0;
+    }
+    if kind == 5 {
+        if v != 1 {
+            return _jd_type(r, o, f, v);
+        }
+        _jd_mark(o, f, kind, 1);
+        return -1 - f;
+    }
+    if kind == 10 {
+        if v != 3 {
+            return _jd_type(r, o, f, v);
+        }
+        return -2000 - f;
+    }
+    _jd_value(r, sc, o, f, kind, v)
+}
+
+// Moves only the fields present in the current element (listed in seen) from their scratch slots (the slots of their own
+// ids) into the slots reserved at es: the schema id goes into word 0 above bit 12, a Float or Str offset becomes relative to
+// es. The scratch slots are cleared; absent fields stay zero in the reserved block.
+fn _jd_pack(sc: borrow Bytes, o: var Bytes, es: Int, seen: borrow Bytes) {
+    let k = bytes_len(seen) / 2;
+    var j = 0;
+    while j < k {
+        let c = bytes_get_be(seen, j * 2, 2);
+        let at = 32 + c * 24;
+        let w0 = bytes_get_be(o, at, 8);
+        let kind = _jd_ge(sc, c, 0);
+        let pres = w0 % 16;
+        var v1 = bytes_get_be(o, at + 8, 8);
+        let v2 = bytes_get_be(o, at + 16, 8);
+        if pres == 1 && (kind == 2 || kind == 4) {
+            v1 = v1 - es;
+        }
+        let to = es + 8 + j * 24;
+        bytes_put_be(o, to, 8, pres + kind * 16 + c * 4096);
+        bytes_put_be(o, to + 8, 8, v1);
+        bytes_put_be(o, to + 16, 8, v2);
+        bytes_put_be(o, at, 8, 0);
+        bytes_put_be(o, at + 8, 8, 0);
+        bytes_put_be(o, at + 16, 8, 0);
+        j = j + 1;
+    }
+}
+
+// The first required field in req (declaration order) that was not seen, or -1.
+fn _jd_first_missing_req(o: borrow Bytes, req: borrow Bytes, nreq: Int): Int {
+    var i = 0;
+    while i < nreq {
+        let f = bytes_get_be(req, i * 2, 2);
+        if _jd_pres(o, f) == 0 {
+            return f;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// Skips the value whose first event v was just read (a container is read to its end).
+fn _jd_skip(r: var Bytes, o: var Bytes, v: Int): Int {
+    if v == 1 || v == 3 {
+        let d0 = jsr_depth(r) - 1;
+        while jsr_depth(r) > d0 {
+            if jsr_next(r) < 0 {
+                return _jd_rerr(r, o);
+            }
+        }
+    }
+    0
+}
+
+// The KEY event was read inside object cur: reads the key, refuses a duplicate or (flag 1) an unknown key, and skips an
+// unknown value when flag 0. Answers the field id (>= 0) when matched (the value event has not been read yet), -1 when an
+// unknown key was skipped, or -2 - err when an error status was recorded.
+fn _jd_read_key(r: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int, cur: Int, key: var Bytes): Int {
+    bytes_clear(key);
+    if !jsr_str_into(r, key) {
+        return -2 - _jd_fail(o, 1, -1, _jd_vstart(r, 5));
+    }
+    let n = _jd_gw(sc, 1);
+    var f = -1;
+    if bytes_len(key) <= 64 {
+        f = _jd_find(sc, n, cur, key);
+    }
+    if f >= 0 && _jd_pres(o, f) != 0 {
+        return -2 - _jd_fail(o, 4, f, _jd_vstart(r, 5));
+    }
+    if f < 0 && flags == 1 {
+        let koff = bytes_len(o);
+        let kl = bytes_len(key);
+        let keep_kl = if kl > 65535 { 65535 } else { kl };
+        bytes_push_copy(o, key, 0, keep_kl);
+        let rc = _jd_fail(o, 6, -1, _jd_vstart(r, 5));
+        bytes_put_be(o, 24, 8, n + 32768 + keep_kl * 65536 + koff * 4294967296);
+        return -2 - rc;
+    }
+    if f < 0 {
+        let v = jsr_next(r);
+        if v < 0 {
+            return -2 - _jd_rerr(r, o);
+        }
+        let sk = _jd_skip(r, o, v);
+        if sk != 0 {
+            return -2 - sk;
+        }
+        return -1;
+    }
+    f
+}
+
+// Reads one element object of array field f (ff = f * 2 + flags; its BEGIN_OBJECT was read) into the scratch slots of its
+// fields, recording each seen field id in seen, up to its END_OBJECT. Answers -seen_req (<= 0) on END_OBJECT, or a positive
+// error code (rule error, or 100 + code when the reader failed).
+fn _jd_eobj(r: var Bytes, sc: borrow Bytes, o: var Bytes, ff: Int, key: var Bytes, seen: var Bytes): Int {
+    let f = ff / 2;
+    let flags = ff % 2;
+    var seen_req = 0;
+    while true {
+        let ev = jsr_next(r);
+        if ev < 0 {
+            return _jd_rerr(r, o);
+        }
+        if ev == 2 {
+            return 0 - seen_req;
+        } else if ev == 5 {
+            let kf = _jd_read_key(r, sc, o, flags, f, key);
+            if kf < -1 {
+                return -2 - kf;
+            }
+            if kf >= 0 {
+                let v = jsr_next(r);
+                if v < 0 {
+                    return _jd_rerr(r, o);
+                }
+                let rc = _jd_field(r, sc, o, kf, v);
+                if rc != 0 {
+                    return rc;
+                }
+                bytes_push_be(seen, 2, kf);
+                if _jd_ge(sc, kf, 2) % 2 == 0 {
+                    seen_req = seen_req + 1;
+                }
+            }
+        } else {
+            return _jd_fail(o, 1, -1, jsr_offset(r));
+        }
+    }
+    0
+}
+
+// An array of objects, field f; the BEGIN_ARRAY event was read. Each element is stored after the data so far (see the
+// header comment). Answers 0 or the error code (100 + code when the reader failed).
+fn _jd_objs(r: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int, f: Int): Int {
+    let maxc = _jd_ge(sc, f, 5);
+    let n = _jd_gw(sc, 1);
+    var m = 0;
+    var req = bytes_with_cap(16);
+    var i = 0;
+    while i < n {
+        if _jd_ge(sc, i, 1) == f {
+            m = m + 1;
+            if _jd_ge(sc, i, 2) % 2 == 0 {
+                bytes_push_be(req, 2, i);
+            }
+        }
+        i = i + 1;
+    }
+    let nreq = bytes_len(req) / 2;
+    let blank = bytes_new(8 + m * 24);
+    var key = bytes_with_cap(64);
+    var seen = bytes_with_cap(m * 2 + 4);
+    let off = bytes_len(o);
+    var cnt = 0;
+    while true {
+        let x = jsr_next(r);
+        if x < 0 {
+            return _jd_rerr(r, o);
+        }
+        if x == 4 {
+            break;
+        }
+        if cnt >= maxc {
+            return _jd_fail(o, 7, f, _jd_vstart(r, x));
+        }
+        if x != 1 {
+            return _jd_type(r, o, f, x);
+        }
+        let es = bytes_len(o);
+        // the ceiling (lane 481): an element reserves 8 + 24 * m bytes whatever its text is, so the buffer is refused before
+        // the reserve when it would pass JD_MAX_SLOTS (_jd_max_slots); nothing of the element is written
+        if es + 8 + m * 24 > _jd_max_slots() {
+            return _jd_fail(o, 7, f, _jd_vstart(r, x));
+        }
+        bytes_push_copy(o, blank, 0, 8 + m * 24);
+        bytes_clear(seen);
+        let rc = _jd_eobj(r, sc, o, f * 2 + flags, key, seen);
+        if rc > 0 {
+            return rc;
+        }
+        if 0 - rc < nreq {
+            let miss = _jd_first_missing_req(o, req, nreq);
+            if miss >= 0 {
+                return _jd_fail(o, 3, miss, jsr_offset(r) - 1);
+            }
+        }
+        _jd_pack(sc, o, es, seen);
+        bytes_put_be(o, es, 8, bytes_len(o) - es + m * 4294967296);
+        cnt = cnt + 1;
+    }
+    _jd_set(o, f, 10, off, cnt);
+    0
+}
+
+// The KEY event was read inside object cur: finds the field, refuses a duplicate or (flag 1) an unknown key, reads the
+// value and stores it or skips it. Answers like _jd_field.
+fn _jd_key(r: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int, cur: Int, key: var Bytes): Int {
+    let f = _jd_read_key(r, sc, o, flags, cur, key);
+    if f == -1 {
+        return 0;
+    }
+    if f < -1 {
+        return -2 - f;
+    }
+    let v = jsr_next(r);
+    if v < 0 {
+        return _jd_rerr(r, o);
+    }
+    _jd_field(r, sc, o, f, v)
+}
+
+// Reads one object whose BEGIN_OBJECT the reader has just answered, up to its END_OBJECT, into the slots o (reset by the
+// caller). Answers 0, a rule error code 1 to 8 (the reader is intact and positioned inside the object), or 100 + a code
+// when the reader failed.
+fn _jd_obj(r: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int): Int {
+    let n = _jd_gw(sc, 1);
+    var key = bytes_with_cap(64);
+    var cur = -1;
+    while true {
+        let ev = jsr_next(r);
+        if ev < 0 {
+            return _jd_rerr(r, o);
+        }
+        if ev == 2 {
+            let m = _jd_first_missing(sc, o, n, cur);
+            if m >= 0 {
+                return _jd_fail(o, 3, m, jsr_offset(r) - 1);
+            }
+            if cur < 0 {
+                return 0;
+            }
+            cur = _jd_ge(sc, cur, 1);
+        } else if ev == 5 {
+            let rc = _jd_key(r, sc, o, flags, cur, key);
+            if rc <= -2000 {
+                let ar = _jd_objs(r, sc, o, flags, -2000 - rc);
+                if ar != 0 {
+                    return ar;
+                }
+            } else if rc < 0 {
+                cur = -1 - rc;
+            } else if rc != 0 {
+                return rc;
+            }
+        } else {
+            return _jd_fail(o, 1, -1, jsr_offset(r));
+        }
+    }
+    0
+}
+
+// ---------- decode ----------
+
+// Decodes the JSON document body (exactly one object, nothing but white space after it) with the schema sc. Flags: bit 0
+// refuses an unknown key (else it is skipped by depth). Always answers the slots buffer; read jd_ok, then the getters.
+// Status 8 for a bad schema or flags; a body over 1,048,576 bytes is Limit with no read (offset 1,048,576); a token over
+// 4,096 bytes and a nesting over 64 are Limit; a document that is not an object is Type at its first token.
+// core: id=std.jsondecode.jd_decode cost=On alloc=bounded syscalls=0 hot=none
+fn jd_decode(sc: borrow Bytes, body: borrow Bytes, flags: Int): Bytes {
+    let good = _jd_sc_ok(sc);
+    var o = bytes_with_cap(256);
+    _jd_reset(o, if good { _jd_gw(sc, 1) } else { 0 });
+    if !good || flags < 0 || flags > 1 {
+        discard _jd_fail(o, 8, -1, 0);
+        return o;
+    }
+    let len = bytes_len(body);
+    if len > 1048576 {
+        discard _jd_fail(o, 7, -1, 1048576);
+        return o;
+    }
+    let w = if len < 64 { 64 } else { len };
+    var r = jsr_new(w, if w < 4096 { w } else { 4096 }, false);
+    discard jsr_feed(r, body, 0, len);
+    jsr_end(r);
+    let ev = jsr_next(r);
+    if ev < 0 {
+        discard _jd_rerr(r, o);
+        return o;
+    }
+    if ev == 11 {
+        discard _jd_fail(o, 1, -1, jsr_offset(r));
+        return o;
+    }
+    if ev != 1 {
+        discard _jd_type(r, o, -1, ev);
+        return o;
+    }
+    if _jd_obj(r, sc, o, flags) != 0 {
+        return o;
+    }
+    let e2 = jsr_next(r);
+    if e2 < 0 {
+        discard _jd_rerr(r, o);
+    } else if e2 != 11 {
+        discard _jd_fail(o, 1, -1, jsr_offset(r));
+    }
+    o
+}
+
+// ---------- status and getters ----------
+
+// The number of fields of a slots buffer, or -1 for a Bytes that is not one (word 3 holds the count plus 32768 as a mark).
+fn _jd_nf(o: borrow Bytes): Int {
+    if bytes_len(o) < 32 {
+        return -1;
+    }
+    let m = _jd_gw(o, 3) % 65536;
+    if m < 32768 || bytes_len(o) < 32 + (m - 32768) * 24 {
+        return -1;
+    }
+    m - 32768
+}
+
+// True after a decode that found no error.
+// core: id=std.jsondecode.jd_ok cost=O1 alloc=no syscalls=0 hot=none
+fn jd_ok(o: borrow Bytes): Bool {
+    _jd_nf(o) >= 0 && _jd_gw(o, 0) == 0
+}
+
+// The error code: 0 none, 1 Syntax, 2 Type, 3 Missing, 4 Duplicate, 5 Range, 6 Unknown key, 7 Limit, 8 bad argument.
+// core: id=std.jsondecode.jd_err cost=O1 alloc=no syscalls=0 hot=none
+fn jd_err(o: borrow Bytes): Int {
+    if _jd_nf(o) < 0 {
+        return 8;
+    }
+    _jd_gw(o, 0)
+}
+
+// The id of the field the error is about, -1 when there is none (and for a Bytes that is not a status).
+// core: id=std.jsondecode.jd_err_field cost=O1 alloc=no syscalls=0 hot=none
+fn jd_err_field(o: borrow Bytes): Int {
+    if _jd_nf(o) < 0 || jd_err(o) == 0 {
+        return -1;
+    }
+    _jd_gw(o, 1)
+}
+
+// The absolute byte offset of the offending token (of the end for an unexpected end), -1 when there is no error (and for a Bytes
+// that is not a status).
+// core: id=std.jsondecode.jd_err_offset cost=O1 alloc=no syscalls=0 hot=none
+fn jd_err_offset(o: borrow Bytes): Int {
+    if _jd_nf(o) < 0 || jd_err(o) == 0 {
+        return -1;
+    }
+    _jd_gw(o, 2)
+}
+
+// Appends the key of the field the error is about (the unknown key for code 6) to out; false when there is none.
+// core: id=std.jsondecode.jd_err_name_into cost=On alloc=bounded syscalls=0 hot=none
+fn jd_err_name_into(sc: borrow Bytes, o: borrow Bytes, out: var Bytes): Bool {
+    if _jd_nf(o) < 0 || jd_err(o) == 0 {
+        return false;
+    }
+    let f = _jd_gw(o, 1);
+    if f >= 0 && _jd_sc_ok(sc) && f < _jd_gw(sc, 1) {
+        bytes_push_copy(out, sc, _jd_ge(sc, f, 3), _jd_ge(sc, f, 4));
+        return true;
+    }
+    let kl = (_jd_gw(o, 3) / 65536) % 65536;
+    if kl > 0 {
+        bytes_push_copy(out, o, _jd_gw(o, 3) / 4294967296, kl);
+        return true;
+    }
+    false
+}
+
+// The slot word 0 of field f (presence + 16 * kind), 0 after an error or for a field that does not exist.
+fn _jd_w0(o: borrow Bytes, f: Int): Int {
+    if !jd_ok(o) || f < 0 || f >= _jd_nf(o) {
+        return 0;
+    }
+    bytes_get_be(o, 32 + f * 24, 8)
+}
+
+fn _jd_v(o: borrow Bytes, f: Int, k: Int): Int {
+    bytes_get_be(o, 32 + f * 24 + 8 + k * 8, 8)
+}
+
+// The Int in field f (an Int or ranged Int field), 0 when absent, null, of another kind, or after an error.
+// core: id=std.jsondecode.jd_get_int cost=O1 alloc=no syscalls=0 hot=none
+fn jd_get_int(o: borrow Bytes, f: Int): Int {
+    let w = _jd_w0(o, f);
+    if w % 16 == 1 && (w / 16 == 1 || w / 16 == 9) {
+        return _jd_v(o, f, 0);
+    }
+    0
+}
+
+// The Float in field f (parsed again from its text), 0.0 when absent, null, of another kind, or after an error.
+// core: id=std.jsondecode.jd_get_float cost=On alloc=no syscalls=0 hot=none
+fn jd_get_float(o: borrow Bytes, f: Int): Float {
+    let w = _jd_w0(o, f);
+    if w % 16 == 1 && w / 16 == 2 {
+        match bytes_parse_float(o, _jd_v(o, f, 0), _jd_v(o, f, 1)) {
+            Some(x) => {
+                return x;
+            }
+            None => {
+                return 0.0;
+            }
+        }
+    }
+    0.0
+}
+
+// core: id=std.jsondecode.jd_get_bool cost=O1 alloc=no syscalls=0 hot=none
+fn jd_get_bool(o: borrow Bytes, f: Int): Bool {
+    let w = _jd_w0(o, f);
+    w % 16 == 1 && w / 16 == 3 && _jd_v(o, f, 0) == 1
+}
+
+// Appends the bytes of the Str in field f to out; false (out unchanged) when it is not a present Str.
+// core: id=std.jsondecode.jd_get_str_into cost=On alloc=bounded syscalls=0 hot=none
+fn jd_get_str_into(o: borrow Bytes, f: Int, out: var Bytes): Bool {
+    let w = _jd_w0(o, f);
+    if w % 16 == 1 && w / 16 == 4 {
+        bytes_push_copy(out, o, _jd_v(o, f, 0), _jd_v(o, f, 1));
+        return true;
+    }
+    false
+}
+
+fn _jd_str_of(o: borrow Bytes, off: Int, n: Int): Str {
+    match str_from_bytes(bd_sub(o, off, n)) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}
+
+// The Str in field f as text, "" when it is not a present Str (the reader already refused bad UTF-8).
+// core: id=std.jsondecode.jd_get_str cost=On alloc=yes syscalls=0 hot=none
+fn jd_get_str(o: borrow Bytes, f: Int): Str {
+    let w = _jd_w0(o, f);
+    if w % 16 == 1 && w / 16 == 4 {
+        return _jd_str_of(o, _jd_v(o, f, 0), _jd_v(o, f, 1));
+    }
+    ""
+}
+
+// True when field f was present and not null.
+// core: id=std.jsondecode.jd_has cost=O1 alloc=no syscalls=0 hot=none
+fn jd_has(o: borrow Bytes, f: Int): Bool {
+    _jd_w0(o, f) % 16 == 1
+}
+
+// True when field f was present and null.
+// core: id=std.jsondecode.jd_is_null cost=O1 alloc=no syscalls=0 hot=none
+fn jd_is_null(o: borrow Bytes, f: Int): Bool {
+    _jd_w0(o, f) % 16 == 2
+}
+
+// The number of elements of the array field f (kinds 6 to 8 and 10), 0 when it is not a present array.
+// core: id=std.jsondecode.jd_arr_len cost=O1 alloc=no syscalls=0 hot=none
+fn jd_arr_len(o: borrow Bytes, f: Int): Int {
+    let w = _jd_w0(o, f);
+    if w % 16 == 1 && ((w / 16 >= 6 && w / 16 <= 8) || w / 16 == 10) {
+        return _jd_v(o, f, 1);
+    }
+    0
+}
+
+// Element i of an Int array, 0 when there is none.
+// core: id=std.jsondecode.jd_arr_int cost=O1 alloc=no syscalls=0 hot=none
+fn jd_arr_int(o: borrow Bytes, f: Int, i: Int): Int {
+    let w = _jd_w0(o, f);
+    if w % 16 == 1 && w / 16 == 6 && i >= 0 && i < _jd_v(o, f, 1) {
+        return bytes_get_be(o, _jd_v(o, f, 0) + i * 8, 8);
+    }
+    0
+}
+
+// The offset of the length word of element i of a Float or Str array (each element is a length word and its bytes), or -1.
+fn _jd_elem(o: borrow Bytes, f: Int, i: Int, kind: Int): Int {
+    let w = _jd_w0(o, f);
+    if !(w % 16 == 1 && w / 16 == kind) || i < 0 || i >= _jd_v(o, f, 1) {
+        return -1;
+    }
+    var pos = _jd_v(o, f, 0);
+    var k = 0;
+    while k < i {
+        pos = pos + 8 + bytes_get_be(o, pos, 8);
+        k = k + 1;
+    }
+    pos
+}
+
+// Element i of a Float array, 0.0 when there is none.
+// core: id=std.jsondecode.jd_arr_float cost=On alloc=no syscalls=0 hot=none
+fn jd_arr_float(o: borrow Bytes, f: Int, i: Int): Float {
+    let pos = _jd_elem(o, f, i, 7);
+    if pos < 0 {
+        return 0.0;
+    }
+    match bytes_parse_float(o, pos + 8, bytes_get_be(o, pos, 8)) {
+        Some(x) => {
+            return x;
+        }
+        None => {
+            return 0.0;
+        }
+    }
+    0.0
+}
+
+// Appends element i of a Str array to out; false (out unchanged) when there is none.
+// core: id=std.jsondecode.jd_arr_str_into cost=On alloc=bounded syscalls=0 hot=none
+fn jd_arr_str_into(o: borrow Bytes, f: Int, i: Int, out: var Bytes): Bool {
+    let pos = _jd_elem(o, f, i, 8);
+    if pos < 0 {
+        return false;
+    }
+    bytes_push_copy(out, o, pos + 8, bytes_get_be(o, pos, 8));
+    true
+}
+
+fn _jd_reuse_clear(e: var Bytes, n: Int): Bool {
+    if _jd_nf(e) != n || _jd_gw(e, 0) != 0 {
+        return false;
+    }
+    let base = 32 + n * 24;
+    let dcnt = _jd_gw(e, 1);
+    let doff = _jd_gw(e, 2);
+    if doff < base || dcnt < 0 || dcnt > n || doff + dcnt * 2 != bytes_len(e) {
+        return false;
+    }
+    var k = 0;
+    while k < dcnt {
+        let c = bytes_get_be(e, doff + k * 2, 2);
+        if c >= 0 && c < n {
+            let at = 32 + c * 24;
+            bytes_put_be(e, at, 8, 0);
+            bytes_put_be(e, at + 8, 8, 0);
+            bytes_put_be(e, at + 16, 8, 0);
+        }
+        k = k + 1;
+    }
+    bytes_truncate(e, base);
+    true
+}
+
+fn _jd_unpack_obj(o: borrow Bytes, pos: Int, e: var Bytes): Bool {
+    if pos < 32 || pos + 8 > bytes_len(o) {
+        bytes_clear(e);
+        return false;
+    }
+    let hdr = bytes_get_be(o, pos, 8);
+    let elen = hdr % 4294967296;
+    let m = hdr / 4294967296;
+    let tx = 8 + m * 24;
+    if elen < tx || pos + elen > bytes_len(o) {
+        bytes_clear(e);
+        return false;
+    }
+    let n = _jd_nf(o);
+    if !_jd_reuse_clear(e, n) {
+        _jd_reset(e, n);
+    }
+    let tb = bytes_len(e);
+    bytes_push_copy(e, o, pos + tx, elen - tx);
+    let doff = bytes_len(e);
+    var dcnt = 0;
+    var j = 0;
+    while j < m {
+        let sw = pos + 8 + j * 24;
+        let w0 = bytes_get_be(o, sw, 8);
+        if w0 == 0 {
+            break;
+        }
+        let c = w0 / 4096;
+        let kind = (w0 % 4096) / 16;
+        let pres = w0 % 16;
+        var v1 = bytes_get_be(o, sw + 8, 8);
+        let v2 = bytes_get_be(o, sw + 16, 8);
+        if pres == 1 && (kind == 2 || kind == 4) {
+            v1 = tb + v1 - tx;
+        }
+        if c >= 0 && c < n {
+            let at = 32 + c * 24;
+            bytes_put_be(e, at, 8, pres + kind * 16);
+            bytes_put_be(e, at + 8, 8, v1);
+            bytes_put_be(e, at + 16, 8, v2);
+            bytes_push_be(e, 2, c);
+            dcnt = dcnt + 1;
+        }
+        j = j + 1;
+    }
+    bytes_put_be(e, 8, 8, dcnt);
+    bytes_put_be(e, 16, 8, doff);
+    true
+}
+
+// Clears e and fills it with element i of the array of objects f as a slots buffer in which every field of the element has its
+// own schema id, so the getters read it with the ids the adders returned; false (e left empty) when f is not a present array
+// of objects or i is out of range. Finding element i reads i header words (O(i)), like a Float or Str array.
+// core: id=std.jsondecode.jd_arr_obj_into cost=On alloc=bounded syscalls=0 hot=none
+fn jd_arr_obj_into(o: borrow Bytes, f: Int, i: Int, e: var Bytes): Bool {
+    let w = _jd_w0(o, f);
+    if !(w % 16 == 1 && w / 16 == 10) || i < 0 || i >= _jd_v(o, f, 1) {
+        bytes_clear(e);
+        return false;
+    }
+    var pos = _jd_v(o, f, 0);
+    var k = 0;
+    while k < i {
+        pos = pos + bytes_get_be(o, pos, 8) % 4294967296;
+        k = k + 1;
+    }
+    _jd_unpack_obj(o, pos, e)
+}
+
+// ---------- array cursor (O(1) sequential access over kinds 6, 7, 8 and 10) ----------
+// A cursor packs the remaining element count (>= 1) above bit 32 and the element's byte offset in o below bit 32,
+// or -1 when empty, exhausted, or invalid.
+
+fn _jd_cur_check(o: borrow Bytes, f: Int, cur: Int, kind: Int): Int {
+    if cur <= 0 {
+        return -1;
+    }
+    let w = _jd_w0(o, f);
+    if w % 16 != 1 || w / 16 != kind {
+        return -1;
+    }
+    let rem = cur / 4294967296;
+    let pos = cur % 4294967296;
+    let arr_off = _jd_v(o, f, 0);
+    let cnt = _jd_v(o, f, 1);
+    if rem < 1 || rem > cnt || pos < arr_off || pos >= bytes_len(o) {
+        return -1;
+    }
+    pos
+}
+
+// Cursor at the first element of array field f (kinds 6, 7, 8, 10), or -1 when absent, null, empty, or invalid.
+// core: id=std.jsondecode.jd_arr_first cost=O1 alloc=no syscalls=0 hot=none
+fn jd_arr_first(o: borrow Bytes, f: Int): Int {
+    let w = _jd_w0(o, f);
+    let kind = w / 16;
+    if w % 16 != 1 || !(kind == 6 || kind == 7 || kind == 8 || kind == 10) {
+        return -1;
+    }
+    let cnt = _jd_v(o, f, 1);
+    let off = _jd_v(o, f, 0);
+    if cnt <= 0 || off < 32 || off >= 4294967296 || off + 8 > bytes_len(o) {
+        return -1;
+    }
+    cnt * 4294967296 + off
+}
+
+// Cursor at the element after cur in array field f, or -1 at the end or when invalid.
+// core: id=std.jsondecode.jd_arr_next cost=O1 alloc=no syscalls=0 hot=none
+fn jd_arr_next(o: borrow Bytes, f: Int, cur: Int): Int {
+    if cur <= 0 {
+        return -1;
+    }
+    let w = _jd_w0(o, f);
+    let kind = w / 16;
+    if w % 16 != 1 || !(kind == 6 || kind == 7 || kind == 8 || kind == 10) {
+        return -1;
+    }
+    let rem = cur / 4294967296;
+    let pos = cur % 4294967296;
+    let arr_off = _jd_v(o, f, 0);
+    let cnt = _jd_v(o, f, 1);
+    let blen = bytes_len(o);
+    if rem <= 1 || rem > cnt || pos < arr_off || pos + 8 > blen {
+        return -1;
+    }
+    var nxt = 0;
+    if kind == 6 {
+        nxt = pos + 8;
+    } else if kind == 7 || kind == 8 {
+        let elen = bytes_get_be(o, pos, 8);
+        if elen < 0 || pos + 8 + elen > blen {
+            return -1;
+        }
+        nxt = pos + 8 + elen;
+    } else {
+        let elen = bytes_get_be(o, pos, 8) % 4294967296;
+        if elen < 8 || pos + elen > blen {
+            return -1;
+        }
+        nxt = pos + elen;
+    }
+    if nxt >= 4294967296 || nxt + 8 > blen {
+        return -1;
+    }
+    (rem - 1) * 4294967296 + nxt
+}
+
+// Element at cursor cur of an Int array, 0 when cur or f is invalid.
+// core: id=std.jsondecode.jd_arr_cursor_int cost=O1 alloc=no syscalls=0 hot=none
+fn jd_arr_cursor_int(o: borrow Bytes, f: Int, cur: Int): Int {
+    let pos = _jd_cur_check(o, f, cur, 6);
+    if pos < 0 || pos + 8 > bytes_len(o) {
+        return 0;
+    }
+    bytes_get_be(o, pos, 8)
+}
+
+// Element at cursor cur of a Float array, 0.0 when cur or f is invalid.
+// core: id=std.jsondecode.jd_arr_cursor_float cost=On alloc=no syscalls=0 hot=none
+fn jd_arr_cursor_float(o: borrow Bytes, f: Int, cur: Int): Float {
+    let pos = _jd_cur_check(o, f, cur, 7);
+    if pos < 0 || pos + 8 > bytes_len(o) {
+        return 0.0;
+    }
+    let elen = bytes_get_be(o, pos, 8);
+    if elen < 0 || pos + 8 + elen > bytes_len(o) {
+        return 0.0;
+    }
+    match bytes_parse_float(o, pos + 8, elen) {
+        Some(x) => x,
+        None => 0.0,
+    }
+}
+
+// Appends the Str element at cursor cur to out; false (out unchanged) when cur or f is invalid.
+// core: id=std.jsondecode.jd_arr_cursor_str_into cost=On alloc=bounded syscalls=0 hot=none
+fn jd_arr_cursor_str_into(o: borrow Bytes, f: Int, cur: Int, out: var Bytes): Bool {
+    let pos = _jd_cur_check(o, f, cur, 8);
+    if pos < 0 || pos + 8 > bytes_len(o) {
+        return false;
+    }
+    let elen = bytes_get_be(o, pos, 8);
+    if elen < 0 || pos + 8 + elen > bytes_len(o) {
+        return false;
+    }
+    bytes_push_copy(out, o, pos + 8, elen);
+    true
+}
+
+// Clears e and fills it with the element object at cursor cur as a slots buffer; false (e left empty) when cur or f is invalid.
+// core: id=std.jsondecode.jd_arr_cursor_obj_into cost=On alloc=bounded syscalls=0 hot=none
+fn jd_arr_cursor_obj_into(o: borrow Bytes, f: Int, cur: Int, e: var Bytes): Bool {
+    let pos = _jd_cur_check(o, f, cur, 10);
+    if pos < 0 {
+        bytes_clear(e);
+        return false;
+    }
+    _jd_unpack_obj(o, pos, e)
+}
+
+// ---------- rows ----------
+
+// A rows reader whose window is the input: an array of objects, or with multi true several top-level objects (concatenated
+// or one per line). The body is copied into the reader, so the window is its length (64 to 1,048,576); a longer body gives
+// a reader that is already in error (jd_rows_next answers -1, status 8).
+// core: id=std.jsondecode.jd_rows_open cost=On alloc=yes syscalls=0 hot=none
+fn jd_rows_open(body: borrow Bytes, multi: Bool): Bytes {
+    let len = bytes_len(body);
+    let w = if len < 64 { 64 } else { len };
+    var r = jsr_new(w, if w < 4096 { w } else { 4096 }, multi);
+    discard jsr_feed(r, body, 0, len);
+    jsr_end(r);
+    r
+}
+
+// An empty rows reader of the given window (64 to 1,048,576) for a body that is fed in pieces with jd_rows_feed and closed
+// with jd_rows_end before the first jd_rows_next: the whole body must fit the window, a row is never split across calls.
+// core: id=std.jsondecode.jd_rows_new cost=O1 alloc=yes syscalls=0 hot=none
+fn jd_rows_new(window: Int, multi: Bool): Bytes {
+    jsr_new(window, if window < 4096 { window } else { 4096 }, multi)
+}
+
+// Copies up to n bytes of chunk from off into the window; answers how many it took (0 when the window is full).
+// core: id=std.jsondecode.jd_rows_feed cost=On alloc=no syscalls=0 hot=none
+fn jd_rows_feed(r: var Bytes, chunk: borrow Bytes, off: Int, n: Int): Int {
+    jsr_feed(r, chunk, off, n)
+}
+
+// Says that no more input will come.
+// core: id=std.jsondecode.jd_rows_end cost=O1 alloc=no syscalls=0 hot=none
+fn jd_rows_end(r: var Bytes) {
+    jsr_end(r);
+}
+
+// Makes the reader's error sticky and records the status (the reader did not fail by itself); answers -1.
+fn _jd_fatal(r: var Bytes, o: var Bytes, code: Int, off: Int): Int {
+    discard _jd_fail(o, code, -1, off);
+    discard jsr_feed(r, o, -1, 0);
+    // Append (code, off, magic) so later calls repeat this exact status; the trailing zero byte of a jsonstream
+    // reader guarantees the magic's non-zero last byte (0x31) cannot appear there before _jd_fatal runs.
+    bytes_push_be(r, 8, code);
+    bytes_push_be(r, 8, off);
+    bytes_push_be(r, 8, 5351477270600813617);
+    -1
+}
+
+// The reader failed: records its error (repeating a fatal rows error recorded by _jd_fatal); answers -1.
+fn _jd_rows_dead(r: borrow Bytes, o: var Bytes): Int {
+    let n = bytes_len(r);
+    if n >= 24 && bytes_get_be(r, n - 8, 8) == 5351477270600813617 {
+        discard _jd_fail(o, bytes_get_be(r, n - 24, 8), -1, bytes_get_be(r, n - 16, 8));
+        return -1;
+    }
+    discard _jd_rerr(r, o);
+    -1
+}
+
+// The event that starts the next element: the top-level array is entered on the first call, the end of the array and of
+// the input answer 99. Answers -1 when the stream failed (the status is set).
+fn _jd_rows_event(r: var Bytes, o: var Bytes): Int {
+    let multi = jsr_multi(r);
+    let first = jsr_kind(r) == 0 && jsr_depth(r) == 0 && jsr_offset(r) == 0;
+    var ev = jsr_next(r);
+    if ev == 0 {
+        jsr_end(r);
+        ev = jsr_next(r);
+    }
+    while multi && ev == 12 {
+        ev = jsr_next(r);
+    }
+    if ev < 0 {
+        return _jd_rows_dead(r, o);
+    }
+    if ev == 11 && first && !multi {
+        let at = jsr_offset(r);
+        return _jd_fatal(r, o, 1, at);
+    }
+    if ev == 11 {
+        return 99;
+    }
+    if multi {
+        return ev;
+    }
+    if first {
+        if ev != 3 {
+            let at = _jd_vstart(r, ev);
+            return _jd_fatal(r, o, 2, at);
+        }
+        ev = jsr_next(r);
+        if ev < 0 {
+            return _jd_rows_dead(r, o);
+        }
+    }
+    if ev != 4 {
+        return ev;
+    }
+    let e2 = jsr_next(r);
+    if e2 < 0 {
+        return _jd_rows_dead(r, o);
+    }
+    if e2 != 11 {
+        let at = jsr_offset(r);
+        return _jd_fatal(r, o, 1, at);
+    }
+    99
+}
+
+// Reads on until the container the reader is in has depth less than d. Answers 0, or -1 when the reader failed.
+fn _jd_rows_skip(r: var Bytes, o: var Bytes, d: Int): Int {
+    while jsr_depth(r) >= d {
+        if jsr_next(r) < 0 {
+            return _jd_rows_dead(r, o);
+        }
+    }
+    0
+}
+
+// Decodes the next row into the slots o (reused; its memory is kept). Answers 1 a row, 2 a row rejected by a rule of
+// jd_decode (o carries the code, field and offset; the rest of that object is skipped by depth and the next call goes on),
+// 0 the end, -1 the reader failed (bad JSON syntax or a body that is not an array of objects; the error is sticky and o
+// carries it). In array mode a top-level array is expected; an element that is not an object is a rejected row (Type).
+// core: id=std.jsondecode.jd_rows_next cost=On alloc=bounded syscalls=0 hot=none
+fn jd_rows_next(r: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int): Int {
+    let good = _jd_sc_ok(sc);
+    _jd_reset(o, if good { _jd_gw(sc, 1) } else { 0 });
+    if !good || flags < 0 || flags > 1 {
+        discard _jd_fail(o, 8, -1, 0);
+        return -1;
+    }
+    if jsr_err(r) != 0 {
+        return _jd_rows_dead(r, o);
+    }
+    let ev = _jd_rows_event(r, o);
+    if ev < 0 {
+        return -1;
+    }
+    if ev == 99 {
+        return 0;
+    }
+    let d = jsr_depth(r);
+    if ev == 1 {
+        let rc = _jd_obj(r, sc, o, flags);
+        if rc == 0 {
+            return 1;
+        }
+        if rc >= 100 {
+            return -1;
+        }
+        if _jd_rows_skip(r, o, d) < 0 {
+            return -1;
+        }
+        return 2;
+    }
+    // an element that is not an object: rejected as Type, an array is skipped by depth
+    discard _jd_type(r, o, -1, ev);
+    if ev == 3 && _jd_rows_skip(r, o, d) < 0 {
+        return -1;
+    }
+    2
+}
+
+// ---------- resumable multi-window decoder over std/jsonstream.cm events (B-1142) ----------
+// State layout in st (8-byte BE words):
+// 0 magic (332002), 1 mode (0 single doc, 1 rows), 2 phase (0..14), 3 cur (-1 root, >=0 Obj),
+// 4 cur_field, 5 arr_f, 6 arr_off, 7 arr_cnt, 8 skip_d0, 9 ret_phase (4 or 8),
+// 10 eobj_es, 11 eobj_seen_req, 12 eobj_m, 13 eobj_nreq, 14 eobj_seen_cnt,
+// 15 fatal_code, 16 fatal_off, 17 row_d, 18 needs_reset (1 before next doc/row), 19 unused.
+// Bytes 160..(160 + n * 4) hold kind-10 element scratch (req ids then seen ids), grown at most once.
+
+fn _jd_sg(st: borrow Bytes, k: Int): Int {
+    bytes_get_be(st, k * 8, 8)
+}
+
+fn _jd_sp(st: var Bytes, k: Int, v: Int) {
+    bytes_put_be(st, k * 8, 8, v);
+}
+
+fn _jd_st_ok(st: borrow Bytes): Bool {
+    if bytes_len(st) < 160 || _jd_sg(st, 0) != 332002 {
+        return false;
+    }
+    let m = _jd_sg(st, 1);
+    let ph = _jd_sg(st, 2);
+    (m == 0 || m == 1) && ph >= 0 && ph <= 14
+}
+
+// Creates a resumable decoder state for decoding over a std/jsonstream.cm reader (rows false for one object across
+// multiple windows, rows true for an array of objects or multi-object stream across multiple windows).
+// core: id=std.jsondecode.jd_stream_new cost=O1 alloc=yes syscalls=0 hot=none
+fn jd_stream_new(rows: Bool): Bytes {
+    var st = bytes_new(160);
+    _jd_sp(st, 0, 332002);
+    _jd_sp(st, 1, if rows { 1 } else { 0 });
+    _jd_sp(st, 3, -1);
+    _jd_sp(st, 18, 1);
+    st
+}
+
+fn _jd_st_fatal(st: var Bytes, code: Int, off: Int): Int {
+    _jd_sp(st, 2, 14);
+    _jd_sp(st, 15, code);
+    _jd_sp(st, 16, off);
+    -1
+}
+
+fn _jd_st_rerr(r: borrow Bytes, st: var Bytes, o: var Bytes): Int {
+    discard _jd_rerr(r, o);
+    _jd_st_fatal(st, jd_err(o), jd_err_offset(o))
+}
+
+fn _jd_st_rule_err(st: var Bytes): Int {
+    if _jd_sg(st, 1) == 1 {
+        _jd_sp(st, 2, 12);
+        return 99;
+    }
+    _jd_sp(st, 2, 13);
+    _jd_sp(st, 18, 1);
+    2
+}
+
+// Reads a KEY event into o[kpos..], matches under cur, truncates scratch bytes unless flag 1 unknown key is kept.
+fn _jd_st_read_key(r: borrow Bytes, sc: borrow Bytes, o: var Bytes, flags: Int, cur: Int): Int {
+    let kpos = bytes_len(o);
+    if !jsr_str_into(r, o) {
+        bytes_truncate(o, kpos);
+        return -2 - _jd_fail(o, 1, -1, _jd_vstart(r, 5));
+    }
+    let kl = bytes_len(o) - kpos;
+    let n = _jd_gw(sc, 1);
+    var f = -1;
+    if kl <= 64 {
+        var i = 0;
+        while i < n {
+            if _jd_ge(sc, i, 1) == cur && _jd_ge(sc, i, 4) == kl && bytes_eq(sc, _jd_ge(sc, i, 3), o, kpos, kl) {
+                f = i;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    if f >= 0 {
+        bytes_truncate(o, kpos);
+        if _jd_pres(o, f) != 0 {
+            return -2 - _jd_fail(o, 4, f, _jd_vstart(r, 5));
+        }
+        return f;
+    }
+    if flags == 1 {
+        let keep_kl = if kl > 65535 { 65535 } else { kl };
+        if kl > keep_kl {
+            bytes_truncate(o, kpos + keep_kl);
+        }
+        let rc = _jd_fail(o, 6, -1, _jd_vstart(r, 5));
+        bytes_put_be(o, 24, 8, n + 32768 + keep_kl * 65536 + kpos * 4294967296);
+        return -2 - rc;
+    }
+    bytes_truncate(o, kpos);
+    -1
+}
+
+fn _jd_st_init_objs(st: var Bytes, sc: borrow Bytes, o: borrow Bytes, f: Int) {
+    let n = _jd_gw(sc, 1);
+    let need = 160 + n * 4;
+    while bytes_len(st) < need {
+        bytes_push_be(st, 8, 0);
+    }
+    var m = 0;
+    var nreq = 0;
+    var i = 0;
+    while i < n {
+        if _jd_ge(sc, i, 1) == f {
+            m = m + 1;
+            if _jd_ge(sc, i, 2) % 2 == 0 {
+                bytes_put_be(st, 160 + nreq * 2, 2, i);
+                nreq = nreq + 1;
+            }
+        }
+        i = i + 1;
+    }
+    _jd_sp(st, 5, f);
+    _jd_sp(st, 6, bytes_len(o));
+    _jd_sp(st, 7, 0);
+    _jd_sp(st, 12, m);
+    _jd_sp(st, 13, nreq);
+    _jd_sp(st, 2, 7);
+}
+
+fn _jd_st_pack(sc: borrow Bytes, st: borrow Bytes, o: var Bytes) {
+    let n = _jd_gw(sc, 1);
+    let es = _jd_sg(st, 10);
+    let m = _jd_sg(st, 12);
+    let seen_cnt = _jd_sg(st, 14);
+    let seen_base = 160 + n * 2;
+    var j = 0;
+    while j < seen_cnt {
+        let c = bytes_get_be(st, seen_base + j * 2, 2);
+        let at = 32 + c * 24;
+        let w0 = bytes_get_be(o, at, 8);
+        let kind = _jd_ge(sc, c, 0);
+        let pres = w0 % 16;
+        var v1 = bytes_get_be(o, at + 8, 8);
+        let v2 = bytes_get_be(o, at + 16, 8);
+        if pres == 1 && (kind == 2 || kind == 4) {
+            v1 = v1 - es;
+        }
+        let to = es + 8 + j * 24;
+        bytes_put_be(o, to, 8, pres + kind * 16 + c * 4096);
+        bytes_put_be(o, to + 8, 8, v1);
+        bytes_put_be(o, to + 16, 8, v2);
+        bytes_put_be(o, at, 8, 0);
+        bytes_put_be(o, at + 8, 8, 0);
+        bytes_put_be(o, at + 16, 8, 0);
+        j = j + 1;
+    }
+    bytes_put_be(o, es, 8, bytes_len(o) - es + m * 4294967296);
+}
+
+fn _jd_st_row_begin(r: borrow Bytes, st: var Bytes, o: var Bytes, ev: Int): Int {
+    let d = jsr_depth(r);
+    _jd_sp(st, 17, d);
+    if ev == 1 {
+        _jd_sp(st, 3, -1);
+        _jd_sp(st, 2, 4);
+        return 99;
+    }
+    discard _jd_type(r, o, -1, ev);
+    if ev == 3 {
+        _jd_sp(st, 2, 12);
+        return 99;
+    }
+    _jd_sp(st, 2, 1);
+    _jd_sp(st, 18, 1);
+    2
+}
+
+fn _jd_st_step_start_multi(r: var Bytes, st: var Bytes, o: var Bytes, ev0: Int): Int {
+    var ev = ev0;
+    while ev == 12 {
+        ev = jsr_next(r);
+        if ev == 0 {
+            return 3;
+        }
+        if ev < 0 {
+            return _jd_st_rerr(r, st, o);
+        }
+    }
+    if ev == 11 {
+        _jd_sp(st, 2, 13);
+        _jd_sp(st, 18, 1);
+        return 0;
+    }
+    _jd_st_row_begin(r, st, o, ev)
+}
+
+fn _jd_st_step_start(r: var Bytes, st: var Bytes, o: var Bytes): Int {
+    let ev = jsr_next(r);
+    if ev == 0 {
+        return 3;
+    }
+    if ev < 0 {
+        return _jd_st_rerr(r, st, o);
+    }
+    let ph = _jd_sg(st, 2);
+    if _jd_sg(st, 1) == 0 {
+        if ev == 11 {
+            let at = jsr_offset(r);
+            discard _jd_fail(o, 1, -1, at);
+            return _jd_st_fatal(st, 1, at);
+        }
+        if ev != 1 {
+            discard _jd_type(r, o, -1, ev);
+            _jd_sp(st, 2, 13);
+            _jd_sp(st, 18, 1);
+            return 2;
+        }
+        _jd_sp(st, 3, -1);
+        _jd_sp(st, 2, 4);
+        return 99;
+    }
+    if jsr_multi(r) {
+        return _jd_st_step_start_multi(r, st, o, ev);
+    }
+    if ph == 0 {
+        if ev == 11 {
+            let at = jsr_offset(r);
+            discard _jd_fail(o, 1, -1, at);
+            return _jd_st_fatal(st, 1, at);
+        }
+        if ev != 3 {
+            let at = _jd_vstart(r, ev);
+            discard _jd_fail(o, 2, -1, at);
+            return _jd_st_fatal(st, 2, at);
+        }
+        _jd_sp(st, 2, 1);
+        return 99;
+    }
+    if ev == 4 {
+        _jd_sp(st, 2, 2);
+        return 99;
+    }
+    _jd_st_row_begin(r, st, o, ev)
+}
+
+fn _jd_st_step_obj_val(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes): Int {
+    let v = jsr_next(r);
+    if v == 0 {
+        return 3;
+    }
+    if v < 0 {
+        return _jd_st_rerr(r, st, o);
+    }
+    let f = _jd_sg(st, 4);
+    let kind = _jd_ge(sc, f, 0);
+    if v != 10 && (kind == 6 || kind == 7 || kind == 8) {
+        if v != 3 {
+            discard _jd_type(r, o, f, v);
+            return _jd_st_rule_err(st);
+        }
+        _jd_sp(st, 5, f);
+        _jd_sp(st, 6, bytes_len(o));
+        _jd_sp(st, 7, 0);
+        _jd_sp(st, 2, 6);
+        return 99;
+    }
+    let pre = bytes_len(o);
+    let rc = _jd_field(r, sc, o, f, v);
+    if rc <= -2000 {
+        _jd_st_init_objs(st, sc, o, -2000 - rc);
+        return 99;
+    }
+    if rc < 0 {
+        _jd_sp(st, 3, -1 - rc);
+        _jd_sp(st, 2, 4);
+        return 99;
+    }
+    if rc != 0 {
+        return _jd_st_rule_err(st);
+    }
+    if bytes_len(o) > _jd_max_slots() {
+        bytes_truncate(o, pre);
+        discard _jd_fail(o, 7, f, _jd_vstart(r, v));
+        return _jd_st_rule_err(st);
+    }
+    _jd_sp(st, 2, 4);
+    99
+}
+
+fn _jd_st_step_obj(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int): Int {
+    if _jd_sg(st, 2) == 5 {
+        return _jd_st_step_obj_val(r, st, sc, o);
+    }
+    let n = _jd_gw(sc, 1);
+    while true {
+        let ev = jsr_next(r);
+        if ev == 0 {
+            return 3;
+        }
+        if ev < 0 {
+            return _jd_st_rerr(r, st, o);
+        }
+        let cur = _jd_sg(st, 3);
+        if ev == 2 {
+            let m = _jd_first_missing(sc, o, n, cur);
+            if m >= 0 {
+                discard _jd_fail(o, 3, m, jsr_offset(r) - 1);
+                return _jd_st_rule_err(st);
+            }
+            if cur < 0 {
+                if _jd_sg(st, 1) == 1 {
+                    _jd_sp(st, 2, 1);
+                    _jd_sp(st, 18, 1);
+                    return 1;
+                }
+                _jd_sp(st, 2, 3);
+                return 99;
+            }
+            _jd_sp(st, 3, _jd_ge(sc, cur, 1));
+        } else if ev == 5 {
+            let f = _jd_st_read_key(r, sc, o, flags, cur);
+            if f == -1 {
+                _jd_sp(st, 9, 4);
+                _jd_sp(st, 2, 10);
+                return 99;
+            }
+            if f < -1 {
+                return _jd_st_rule_err(st);
+            }
+            _jd_sp(st, 4, f);
+            _jd_sp(st, 2, 5);
+            return 99;
+        } else {
+            discard _jd_fail(o, 1, -1, jsr_offset(r));
+            return _jd_st_rule_err(st);
+        }
+    }
+    99
+}
+
+fn _jd_st_step_sarr(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes): Int {
+    let f = _jd_sg(st, 5);
+    let kind = _jd_ge(sc, f, 0);
+    let maxc = _jd_ge(sc, f, 5);
+    while true {
+        let x = jsr_next(r);
+        if x == 0 {
+            return 3;
+        }
+        if x < 0 {
+            return _jd_st_rerr(r, st, o);
+        }
+        let cnt = _jd_sg(st, 7);
+        if x == 4 {
+            _jd_set(o, f, kind, _jd_sg(st, 6), cnt);
+            _jd_sp(st, 2, 4);
+            return 99;
+        }
+        if cnt >= maxc {
+            discard _jd_fail(o, 7, f, _jd_vstart(r, x));
+            return _jd_st_rule_err(st);
+        }
+        if _jd_elem_put(r, sc, o, f, kind, x) != 0 {
+            return _jd_st_rule_err(st);
+        }
+        _jd_sp(st, 7, cnt + 1);
+    }
+    99
+}
+
+fn _jd_st_step_oarr(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes): Int {
+    let f = _jd_sg(st, 5);
+    let maxc = _jd_ge(sc, f, 5);
+    let m = _jd_sg(st, 12);
+    let x = jsr_next(r);
+    if x == 0 {
+        return 3;
+    }
+    if x < 0 {
+        return _jd_st_rerr(r, st, o);
+    }
+    let cnt = _jd_sg(st, 7);
+    if x == 4 {
+        _jd_set(o, f, 10, _jd_sg(st, 6), cnt);
+        _jd_sp(st, 2, 4);
+        return 99;
+    }
+    if cnt >= maxc {
+        discard _jd_fail(o, 7, f, _jd_vstart(r, x));
+        return _jd_st_rule_err(st);
+    }
+    if x != 1 {
+        discard _jd_type(r, o, f, x);
+        return _jd_st_rule_err(st);
+    }
+    let es = bytes_len(o);
+    if es + 8 + m * 24 > _jd_max_slots() {
+        discard _jd_fail(o, 7, f, _jd_vstart(r, x));
+        return _jd_st_rule_err(st);
+    }
+    var z = 0;
+    let words = 1 + m * 3;
+    while z < words {
+        bytes_push_be(o, 8, 0);
+        z = z + 1;
+    }
+    _jd_sp(st, 10, es);
+    _jd_sp(st, 11, 0);
+    _jd_sp(st, 14, 0);
+    _jd_sp(st, 2, 8);
+    99
+}
+
+fn _jd_st_step_eobj_val(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes): Int {
+    let v = jsr_next(r);
+    if v == 0 {
+        return 3;
+    }
+    if v < 0 {
+        return _jd_st_rerr(r, st, o);
+    }
+    let kf = _jd_sg(st, 4);
+    let pre = bytes_len(o);
+    if _jd_field(r, sc, o, kf, v) != 0 {
+        return _jd_st_rule_err(st);
+    }
+    if bytes_len(o) > _jd_max_slots() {
+        bytes_truncate(o, pre);
+        discard _jd_fail(o, 7, kf, _jd_vstart(r, v));
+        return _jd_st_rule_err(st);
+    }
+    let n = _jd_gw(sc, 1);
+    let scnt = _jd_sg(st, 14);
+    bytes_put_be(st, 160 + n * 2 + scnt * 2, 2, kf);
+    _jd_sp(st, 14, scnt + 1);
+    if _jd_ge(sc, kf, 2) % 2 == 0 {
+        let sreq = _jd_sg(st, 11);
+        _jd_sp(st, 11, sreq + 1);
+    }
+    _jd_sp(st, 2, 8);
+    99
+}
+
+fn _jd_st_step_eobj(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int): Int {
+    if _jd_sg(st, 2) == 9 {
+        return _jd_st_step_eobj_val(r, st, sc, o);
+    }
+    let f = _jd_sg(st, 5);
+    let ev = jsr_next(r);
+    if ev == 0 {
+        return 3;
+    }
+    if ev < 0 {
+        return _jd_st_rerr(r, st, o);
+    }
+    if ev == 2 {
+        let nreq = _jd_sg(st, 13);
+        if _jd_sg(st, 11) < nreq {
+            var i = 0;
+            while i < nreq {
+                let rf = bytes_get_be(st, 160 + i * 2, 2);
+                if _jd_pres(o, rf) == 0 {
+                    discard _jd_fail(o, 3, rf, jsr_offset(r) - 1);
+                    return _jd_st_rule_err(st);
+                }
+                i = i + 1;
+            }
+        }
+        _jd_st_pack(sc, st, o);
+        let cnt = _jd_sg(st, 7);
+        _jd_sp(st, 7, cnt + 1);
+        _jd_sp(st, 2, 7);
+        return 99;
+    }
+    if ev == 5 {
+        let kf = _jd_st_read_key(r, sc, o, flags, f);
+        if kf == -1 {
+            _jd_sp(st, 9, 8);
+            _jd_sp(st, 2, 10);
+            return 99;
+        }
+        if kf < -1 {
+            return _jd_st_rule_err(st);
+        }
+        _jd_sp(st, 4, kf);
+        _jd_sp(st, 2, 9);
+        return 99;
+    }
+    discard _jd_fail(o, 1, -1, jsr_offset(r));
+    _jd_st_rule_err(st)
+}
+
+fn _jd_st_step_after(r: var Bytes, st: var Bytes, o: var Bytes): Int {
+    let ph = _jd_sg(st, 2);
+    let e2 = jsr_next(r);
+    if e2 == 0 {
+        return 3;
+    }
+    if e2 < 0 {
+        return _jd_st_rerr(r, st, o);
+    }
+    if e2 != 11 {
+        let at = jsr_offset(r);
+        discard _jd_fail(o, 1, -1, at);
+        return _jd_st_fatal(st, 1, at);
+    }
+    _jd_sp(st, 2, 13);
+    _jd_sp(st, 18, 1);
+    if ph == 2 { 0 } else { 1 }
+}
+
+fn _jd_st_step_skip(r: var Bytes, st: var Bytes, o: var Bytes): Int {
+    let ph = _jd_sg(st, 2);
+    if ph == 2 || ph == 3 {
+        return _jd_st_step_after(r, st, o);
+    }
+    if ph == 10 {
+        let v = jsr_next(r);
+        if v == 0 {
+            return 3;
+        }
+        if v < 0 {
+            return _jd_st_rerr(r, st, o);
+        }
+        if v == 1 || v == 3 {
+            _jd_sp(st, 8, jsr_depth(r) - 1);
+            _jd_sp(st, 2, 11);
+            return 99;
+        }
+        let ret = _jd_sg(st, 9);
+        _jd_sp(st, 2, ret);
+        return 99;
+    }
+    if ph == 11 {
+        let d0 = _jd_sg(st, 8);
+        while jsr_depth(r) > d0 {
+            let ev = jsr_next(r);
+            if ev == 0 {
+                return 3;
+            }
+            if ev < 0 {
+                return _jd_st_rerr(r, st, o);
+            }
+        }
+        let ret = _jd_sg(st, 9);
+        _jd_sp(st, 2, ret);
+        return 99;
+    }
+    let row_d = _jd_sg(st, 17);
+    while jsr_depth(r) >= row_d {
+        let ev = jsr_next(r);
+        if ev == 0 {
+            return 3;
+        }
+        if ev < 0 {
+            return _jd_st_rerr(r, st, o);
+        }
+    }
+    _jd_sp(st, 2, 1);
+    _jd_sp(st, 18, 1);
+    2
+}
+
+// Resumable decoder over a std/jsonstream.cm reader r across multiple window refills, reusing st and slots o.
+// Answers 3 when r needs more input (call jsr_feed / jd_rows_feed, or jsr_end / jd_rows_end at EOF, then call again),
+// 1 when a valid object or row is decoded into o, 2 when an object or row was rejected by a schema rule (o holds the
+// error status and in rows mode the rest of the row is skipped), 0 at the end of stream (sticky), or -1 on a fatal
+// stream, syntax, or bad-argument error (sticky; o holds the error status).
+// core: id=std.jsondecode.jd_stream_next cost=On alloc=bounded syscalls=0 hot=none
+fn jd_stream_next(r: var Bytes, st: var Bytes, sc: borrow Bytes, o: var Bytes, flags: Int): Int {
+    let good = _jd_sc_ok(sc);
+    let n = if good { _jd_gw(sc, 1) } else { 0 };
+    if !_jd_st_ok(st) || !good || flags < 0 || flags > 1 {
+        _jd_reset(o, n);
+        discard _jd_fail(o, 8, -1, 0);
+        return -1;
+    }
+    let ph = _jd_sg(st, 2);
+    if ph == 14 {
+        _jd_reset(o, n);
+        discard _jd_fail(o, _jd_sg(st, 15), -1, _jd_sg(st, 16));
+        return -1;
+    }
+    if ph == 13 {
+        _jd_reset(o, n);
+        return 0;
+    }
+    if jsr_err(r) != 0 {
+        _jd_reset(o, n);
+        return _jd_st_rerr(r, st, o);
+    }
+    if _jd_sg(st, 18) != 0 {
+        _jd_reset(o, n);
+        _jd_sp(st, 18, 0);
+    }
+    while true {
+        let cur_ph = _jd_sg(st, 2);
+        var res = -1;
+        if cur_ph == 0 || cur_ph == 1 {
+            res = _jd_st_step_start(r, st, o);
+        } else if cur_ph == 4 || cur_ph == 5 {
+            res = _jd_st_step_obj(r, st, sc, o, flags);
+        } else if cur_ph == 6 {
+            res = _jd_st_step_sarr(r, st, sc, o);
+        } else if cur_ph == 7 {
+            res = _jd_st_step_oarr(r, st, sc, o);
+        } else if cur_ph == 8 || cur_ph == 9 {
+            res = _jd_st_step_eobj(r, st, sc, o, flags);
+        } else {
+            res = _jd_st_step_skip(r, st, o);
+        }
+        if res != 99 {
+            return res;
+        }
+    }
+    -1
+}

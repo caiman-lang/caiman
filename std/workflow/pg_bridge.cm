@@ -1,0 +1,56 @@
+// std/workflow/pg_bridge.cm: Fenced idempotent PostgreSQL bridge translating PgError::Fenced to ActivityErr::Fenced (B-2483).
+import std.data;
+import std.postgres.wire_v3;
+import std.postgres.postgres;
+import std.postgres.fenced;
+import core;
+
+struct WfPgReq {
+    fence_key: Str,
+    lease_epoch: Int,
+    sql: Str,
+    deadline_ms: Int,
+}
+
+/// core: id=std.workflow.wf_pg_err_to_activity cost=O1 alloc=no syscalls=0 hot=none tune=maps PgError to ActivityErr
+pub fn wf_pg_err_to_activity(err: PgError): ActivityErr {
+    match err {
+        PgError::Fenced => ActivityErr::Fenced,
+        PgError::Timeout => ActivityErr::Timeout,
+        PgError::Serialization => ActivityErr::Transient(40001),
+        PgError::Connect => ActivityErr::Transient(503),
+        PgError::Closed => ActivityErr::Transient(503),
+        PgError::Constraint(c) => ActivityErr::Permanent(c),
+        PgError::Other(c) => ActivityErr::Permanent(c),
+        _ => ActivityErr::Permanent(500),
+    }
+}
+
+/// core: id=std.workflow.wf_pg_fenced_exec cost=syscall alloc=bounded syscalls=1 hot=none tune=delegates to pg_fenced_tx
+pub fn wf_pg_fenced_exec(
+    pg: borrow PgConn,
+    req: borrow WfPgReq,
+    idem_key: borrow IdempotencyKey,
+    witness: borrow IdempotentWitness,
+    params: borrow Bytes
+): Result[ActivityErr, Bytes] with Net, Suspend, Clock {
+    if req.lease_epoch <= 0 || witness.step_seq < 0 || req.deadline_ms < 0 {
+        return Err(ActivityErr::Permanent(400));
+    }
+    let idem_hex = wf_idem_hex(idem_key);
+    match pg_fenced_tx(pg, req.fence_key, req.lease_epoch, idem_hex, req.sql, params, req.deadline_ms) {
+        Ok(res) => Ok(res),
+        Err(e) => Err(wf_pg_err_to_activity(e)),
+    }
+}
+
+test "pg_bridge maps PgError variants cleanly" {
+    check wf_pg_err_to_activity(PgError::Fenced) == ActivityErr::Fenced;
+    check wf_pg_err_to_activity(PgError::Timeout) == ActivityErr::Timeout;
+    check wf_pg_err_to_activity(PgError::Serialization) == ActivityErr::Transient(40001);
+    check wf_pg_err_to_activity(PgError::Connect) == ActivityErr::Transient(503);
+    check wf_pg_err_to_activity(PgError::Closed) == ActivityErr::Transient(503);
+    check wf_pg_err_to_activity(PgError::Constraint(23505)) == ActivityErr::Permanent(23505);
+    check wf_pg_err_to_activity(PgError::Other(42)) == ActivityErr::Permanent(42);
+    check wf_pg_err_to_activity(PgError::Auth) == ActivityErr::Permanent(500);
+}

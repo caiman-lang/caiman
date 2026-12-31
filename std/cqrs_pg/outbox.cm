@@ -1,0 +1,141 @@
+// std/cqrs_pg/outbox.cm: B-2453 Transactional Outbox relay to broker/s1 with deterministic
+// Kafka v2 RecordBatch idempotent-producer headers (producerId, producerEpoch, baseSequence).
+import std.data;
+import std.io;
+import std.kafka;
+import std.kafkanet;
+import std.postgres.wire_v3;
+import std.postgres.postgres;
+import pg_store;
+
+unique type OutboxRow {
+    seq: Int,
+    topic: Str,
+    partition_id: Int,
+    event_type: Int,
+    schema_ver: Int,
+    payload: Bytes,
+    producer_id: Int,
+    producer_epoch: Int,
+}
+
+pub fn cqrs_outbox_build_s1_batch(row: borrow OutboxRow, ts_ms: Int): Bytes {
+    var b = kf_batch_new(ts_ms);
+    var key = bytes_with_cap(8);
+    bytes_push_be(key, 4, row.event_type);
+    bytes_push_be(key, 4, row.schema_ver);
+    if !kf_batch_add(b, key, true, row.payload, 0) {
+        return bytes_new(0);
+    }
+    bytes_put_be(b, 43, 8, row.producer_id);
+    bytes_put_be(b, 51, 2, row.producer_epoch & 32767);
+    bytes_put_be(b, 53, 4, row.seq & 2147483647);
+    if kf_batch_finish(b) <= 0 {
+        return bytes_new(0);
+    }
+    b
+}
+
+fn _cqrs_outbox_map_kn_err(rc: Int): PgError {
+    if rc == -1047 { return PgError::Fenced; }
+    if rc == -2 { return PgError::Timeout; }
+    if rc == -1 || rc == -5 || rc == -7 { return PgError::Connect; }
+    PgError::Protocol
+}
+
+pub fn cqrs_outbox_publish_s1(broker_conn: borrow Conn, kn_st: var Bytes, row: borrow OutboxRow, timeout_ms: Int): Result[PgError, FencedCommitProof] with Net, Suspend, Clock {
+    if timeout_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    if row.partition_id < 0 || row.seq < 0 || row.producer_id < 0 || row.producer_epoch < 0 {
+        return Err(PgError::Protocol);
+    }
+    let ts_ms = wall_clock_ms();
+    let batch = cqrs_outbox_build_s1_batch(row, ts_ms);
+    if bytes_len(batch) < 61 {
+        return Err(PgError::Limit);
+    }
+    let topic_b = bytes_from_str(row.topic);
+    let rc = kn_produce(broker_conn, kn_st, topic_b, row.partition_id, batch, -1, timeout_ms);
+    if rc < 0 {
+        return Err(_cqrs_outbox_map_kn_err(rc));
+    }
+    let topic_hash = widen(crc32c(topic_b, 0, bytes_len(topic_b)));
+    Ok(FencedCommitProof {
+        topic_hash: topic_hash,
+        partition_id: row.partition_id,
+        committed_offset: rc,
+        epoch: row.producer_epoch,
+    })
+}
+
+pub fn cqrs_outbox_fetch_unpublished(pg: borrow PgConn, limit: Int, deadline_ms: Int): Result[PgError, PgRows] with Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    if limit <= 0 {
+        return Err(PgError::Protocol);
+    }
+    var p = pg_params_new();
+    discard pg_params_push_int(p, limit)?;
+    let sql = "SELECT seq, topic, partition_key, event_type, schema_ver, payload, producer_id, producer_epoch FROM caiman_outbox WHERE NOT published ORDER BY seq ASC LIMIT $1";
+    pg_query_params(pg, sql, p, limit, deadline_ms)
+}
+
+pub fn cqrs_outbox_mark_published(pg: borrow PgConn, acked_seq: Int, deadline_ms: Int): Result[PgError, Int] with Net, Suspend, Clock {
+    if deadline_ms <= 0 {
+        return Err(PgError::Timeout);
+    }
+    if acked_seq < 0 {
+        return Err(PgError::Protocol);
+    }
+    var p = pg_params_new();
+    discard pg_params_push_int(p, acked_seq)?;
+    let sql = "UPDATE caiman_outbox SET published = TRUE WHERE seq <= $1 AND NOT published";
+    pg_exec_params(pg, sql, p, deadline_ms)
+}
+
+fn _cqrs_outbox_part_id(rows: borrow PgRows, idx: Int): Int {
+    match pg_rows_int(rows, idx, 2) {
+        Ok(pid) => if pid >= 0 { pid } else { 0 },
+        Err(_) => 0,
+    }
+}
+
+fn _cqrs_outbox_row_at(rows: borrow PgRows, idx: Int): Result[PgError, OutboxRow] {
+    let seq = pg_rows_int(rows, idx, 0)?;
+    let topic = pg_rows_str(rows, idx, 1)?;
+    let part_id = _cqrs_outbox_part_id(rows, idx);
+    let ev_type = pg_rows_int(rows, idx, 3)?;
+    let sch_ver = pg_rows_int(rows, idx, 4)?;
+    let raw_pay = pg_rows_bytes(rows, idx, 5)?;
+    let payload = pg_bytea_decode(raw_pay)?;
+    let prod_id = pg_rows_int(rows, idx, 6)?;
+    let prod_ep = pg_rows_int(rows, idx, 7)?;
+    Ok(OutboxRow {
+        seq: seq,
+        topic: topic,
+        partition_id: part_id,
+        event_type: ev_type,
+        schema_ver: sch_ver,
+        payload: payload,
+        producer_id: prod_id,
+        producer_epoch: prod_ep,
+    })
+}
+
+pub fn cqrs_outbox_relay_once(pg: borrow PgConn, broker_conn: borrow Conn, kn_st: var Bytes, limit: Int, deadline_ms: Int): Result[PgError, Int] with Net, Suspend, Clock {
+    let rows = cqrs_outbox_fetch_unpublished(pg, limit, deadline_ms)?;
+    let n = pg_rows_count(rows);
+    var relayed = 0;
+    var i = 0;
+    while i < n {
+        let row = _cqrs_outbox_row_at(rows, i)?;
+        let acked_seq = row.seq;
+        discard cqrs_outbox_publish_s1(broker_conn, kn_st, row, deadline_ms)?;
+        discard cqrs_outbox_mark_published(pg, acked_seq, deadline_ms)?;
+        relayed = relayed + 1;
+        i = i + 1;
+    }
+    Ok(relayed)
+}

@@ -1,0 +1,164 @@
+// Lane 347 (B-987 second part), check C1, part 1: the snapshot frame of std/streamstore.cm (docs/design/STREAM_CORE_DESIGN.md
+// section 8). Frame = u32 size, u32 CRC-32C, body; body = ten 8-byte big-endian slots (magic, format, generation, partition,
+// resume point, input check, configuration digest, rule-set digest, sink record count, state length) then the state bytes.
+// Offsets inside the frame are worked out on paper: size 0..3, CRC 4..7, magic 8, format 16, generation 24, partition 32,
+// resume 40, input check 48, configuration digest 56, rule digest 64, record count 72, state length 80, state from 88.
+import std.streamstore;
+import std.data;
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// n bytes from a seeded generator.
+fn blob(n: Int, seed: Int): Bytes {
+    var w = bytes_with_cap(n + 8);
+    var s = seed;
+    var i = 0;
+    while i < n {
+        s = lcg(s);
+        bytes_push_be(w, 1, (s / 65536) % 256);
+        i = i + 1;
+    }
+    w
+}
+
+fn frame(st: borrow Bytes): Bytes {
+    var w = bytes_with_cap(bytes_len(st) + 96);
+    ss_snap_encode(w, st, 7, 12, 4096, 987654, 11111, 22222, 33);
+    w
+}
+
+// A copy of b with the byte at pos xor 1.
+fn flip(b: borrow Bytes, pos: Int): Bytes {
+    var c = bytes_with_cap(bytes_len(b) + 1);
+    bytes_push_copy(c, b, 0, bytes_len(b));
+    bytes_put_be(c, pos, 1, widen(bytes_get(b, pos)) ^ 1);
+    c
+}
+
+// True when every field and the state bytes come back unchanged.
+fn roundtrip(n: Int, seed: Int): Bool {
+    let st = blob(n, seed);
+    let f = frame(st);
+    if bytes_len(f) != 88 + n {
+        return false;
+    }
+    match ss_snap_decode(f, 11111) {
+        Some(s) => {
+            s.gen == 12 && s.partition == 7 && s.resume == 4096 && s.input_chk == 987654 && s.cfg_digest == 11111
+                && s.rule_digest == 22222 && s.nrec == 33 && s.state_len == n && s.state_off == 88
+                && ss_snap_state(f, s) == st
+        },
+        None => false,
+    }
+}
+
+test "ss_snap_state returns a copy of the state bytes of a decoded frame" {
+    let st = blob(200, 12);
+    let f = frame(st);
+    match ss_snap_decode(f, 11111) {
+        Some(s) => { check ss_snap_state(f, s) == st; check bytes_len(ss_snap_state(f, s)) == 200; },
+        None => { check false; },
+    }
+}
+
+test "encode then decode returns every field and a 64-byte state unchanged" { check roundtrip(64, 1); }
+test "encode then decode returns every field and a 1000-byte state unchanged" { check roundtrip(1000, 2); }
+test "encode then decode returns every field and a 100000-byte state unchanged" { check roundtrip(100000, 3); }
+test "an empty state round-trips" { check roundtrip(0, 4); }
+
+test "the frame is a frc_ frame: size is 80 plus the state, magic and format are the first two slots" {
+    let st = blob(64, 5);
+    let f = frame(st);
+    check bytes_get_be(f, 0, 4) == 144;
+    check bytes_get_be(f, 8, 8) == ss_snap_magic();
+    check bytes_get_be(f, 16, 8) == 1;
+    check bytes_get_be(f, 24, 8) == 12;
+    check bytes_get_be(f, 32, 8) == 7;
+    check bytes_get_be(f, 40, 8) == 4096;
+    check bytes_get_be(f, 48, 8) == 987654;
+    check bytes_get_be(f, 56, 8) == 11111;
+    check bytes_get_be(f, 64, 8) == 22222;
+    check bytes_get_be(f, 72, 8) == 33;
+    check bytes_get_be(f, 80, 8) == 64;
+}
+
+test "a flip of one byte in each region of the frame makes decode answer nothing" {
+    let st = blob(1000, 6);
+    let f = frame(st);
+    let last = bytes_len(f) - 1;
+    // size (4 bytes), CRC (4), magic, format, generation, partition, resume, input check, digests, count, length
+    var pos = 0;
+    while pos < 88 {
+        check !has_snap(ss_snap_decode(flip(f, pos), 11111));
+        pos = pos + 1;
+    }
+    check !has_snap(ss_snap_decode(flip(f, 88), 11111));
+    check !has_snap(ss_snap_decode(flip(f, 500), 11111));
+    check !has_snap(ss_snap_decode(flip(f, last), 11111));
+    check has_snap(ss_snap_decode(f, 11111));
+}
+
+test "a wrong configuration digest makes decode answer nothing" {
+    let f = frame(blob(64, 7));
+    check !has_snap(ss_snap_decode(f, 11112));
+    check !has_snap(ss_snap_decode(f, 0));
+    check has_snap(ss_snap_decode(f, 11111));
+}
+
+test "a short, empty or cut frame answers nothing, trailing bytes after the frame are ignored" {
+    let f = frame(blob(64, 8));
+    check !has_snap(ss_snap_decode(bytes_new(0), 11111));
+    var n = 0;
+    while n < bytes_len(f) {
+        check !has_snap(ss_snap_decode(bd_sub(f, 0, n), 11111));
+        n = n + 7;
+    }
+    check !has_snap(ss_snap_decode(bd_sub(f, 0, bytes_len(f) - 1), 11111));
+    var g = bytes_with_cap(bytes_len(f) + 10);
+    bytes_push_copy(g, f, 0, bytes_len(f));
+    bytes_push_be(g, 8, 0);
+    check has_snap(ss_snap_decode(g, 11111));
+}
+
+test "a state-length slot that disagrees with the size is refused even when the CRC is repaired" {
+    // body slot 9 says 65 for a 64-byte state; the CRC is recomputed so only the length rule can refuse it
+    let f = frame(blob(64, 9));
+    var g = bytes_with_cap(bytes_len(f) + 1);
+    bytes_push_copy(g, f, 0, bytes_len(f));
+    bytes_put_be(g, 80, 8, 65);
+    bytes_put_be(g, 4, 4, widen(crc32c(g, 8, bytes_len(g) - 8)));
+    check !has_snap(ss_snap_decode(g, 11111));
+}
+
+test "a wrong format slot with a repaired CRC is refused, and so is a wrong magic" {
+    let f = frame(blob(64, 10));
+    var g = bytes_with_cap(bytes_len(f) + 1);
+    bytes_push_copy(g, f, 0, bytes_len(f));
+    bytes_put_be(g, 16, 8, 2);
+    bytes_put_be(g, 4, 4, widen(crc32c(g, 8, bytes_len(g) - 8)));
+    check !has_snap(ss_snap_decode(g, 11111));
+    var h = bytes_with_cap(bytes_len(f) + 1);
+    bytes_push_copy(h, f, 0, bytes_len(f));
+    bytes_put_be(h, 8, 8, 5);
+    bytes_put_be(h, 4, 4, widen(crc32c(h, 8, bytes_len(h) - 8)));
+    check !has_snap(ss_snap_decode(h, 11111));
+}
+
+test "ss_snap_load copies the state into a buffer of enough capacity and refuses one that is too small" {
+    let st = blob(300, 11);
+    let f = frame(st);
+    match ss_snap_decode(f, 11111) {
+        Some(s) => {
+            var dst = bytes_new(300);
+            check ss_snap_load(f, s, dst);
+            check dst == st;
+            var small = bytes_new(299);
+            check !ss_snap_load(f, s, small);
+        },
+        None => { check false; },
+    }
+}
+
+fn has_snap(o: Option[SsSnap]): Bool {
+    match o { Some(_) => true, None => false }
+}

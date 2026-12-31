@@ -1,0 +1,229 @@
+// Lane 336, check C2: a seeded list of operations (an LCG, seed 336) run through the binding. oracle.py replays the same list with
+// Python's `sqlite3` module (the same libsqlite3 here) and prints the same lines; the Rust test compares them line by line.
+//   caiman-proto --run-c main.cm [operations]        (default 5000)
+import std.sqlite.sqlite;
+
+fn lcg(seed: Int): Int {
+    (seed * 1103515245 + 12345) % 2147483648
+}
+
+// A draw from 0 to n-1 out of the high bits of the state.
+fn draw(seed: Int, n: Int): Int {
+    (seed / 65536) % n
+}
+
+fn hexd(d: Int): Str {
+    if d < 10 { int_str(d) } else if d == 10 { "a" } else if d == 11 { "b" } else if d == 12 { "c" } else if d == 13 { "d" } else if d == 14 { "e" } else { "f" }
+}
+
+fn hex(b: borrow Bytes): Str {
+    var s = "";
+    var i = 0;
+    while i < bytes_len(b) {
+        let v = widen(bytes_get(b, i));
+        s = s + hexd(v / 16) + hexd(v % 16);
+        i = i + 1;
+    }
+    s
+}
+
+fn piece(c: Int): Str {
+    if c == 0 { "a" } else if c == 1 { "b" } else if c == 2 { " " } else if c == 3 { "é" } else if c == 4 { "'" } else if c == 5 { "€" } else if c == 6 { "😀" } else { "z" }
+}
+
+// Fails the run (a line that starts with FAIL) when a call that must succeed does not.
+fn must(what: Str, r: Result[SqlError, Unit]) {
+    match r {
+        Ok(u) => { },
+        Err(e) => print("FAIL", what),
+    }
+}
+
+// Binds a value drawn from the state to parameter i and returns the new state.
+// Kinds: 0 integer, 1 float (a multiple of 1/64), 2 text, 3 blob, 4 NULL.
+fn bind_value(db: borrow Db, st: Int, i: Int, seed: Int): Int with Foreign[Sqlite] {
+    var s = lcg(seed);
+    let kind = draw(s, 5);
+    if kind == 0 {
+        s = lcg(s);
+        must("bind int", sqlite_bind_int(db, st, i, (s - 1073741824) * 1000003));
+    } else if kind == 1 {
+        s = lcg(s);
+        must("bind float", sqlite_bind_float(db, st, i, float(draw(s, 2000001) - 1000000) / 64.0));
+    } else if kind == 2 {
+        s = lcg(s);
+        let n = draw(s, 13);
+        var t = "";
+        var k = 0;
+        while k < n {
+            s = lcg(s);
+            t = t + piece(draw(s, 8));
+            k = k + 1;
+        }
+        must("bind text", sqlite_bind_text(db, st, i, t));
+    } else if kind == 3 {
+        s = lcg(s);
+        let n = draw(s, 9);
+        var b = bytes_new(n);
+        var k = 0;
+        while k < n {
+            s = lcg(s);
+            bytes_put_be(b, k, 1, draw(s, 256));
+            k = k + 1;
+        }
+        must("bind blob", sqlite_bind_blob(db, st, i, b));
+    } else {
+        must("bind null", sqlite_bind_null(db, st, i));
+    }
+    s
+}
+
+fn cell(db: borrow Db, st: Int, i: Int): Str with Foreign[Sqlite] {
+    let t = sqlite_col_type(db, st, i);
+    if t == 1 {
+        "i:" + int_str(sqlite_col_int(db, st, i))
+    } else if t == 2 {
+        "f:" + int_str(to_int(sqlite_col_float(db, st, i) * 64.0))
+    } else if t == 3 {
+        match sqlite_col_text(db, st, i) {
+            Ok(s) => "t:" + s,
+            Err(e) => "t:<not utf-8>",
+        }
+    } else if t == 4 {
+        match sqlite_col_blob(db, st, i) {
+            Ok(b) => "b:" + hex(b),
+            Err(e) => "b:<error>",
+        }
+    } else if t == 5 {
+        "n"
+    } else {
+        "FAIL type " + int_str(t)
+    }
+}
+
+// Steps a statement to its end, printing one `row` line per row; returns the number of rows (-1 on an error).
+fn rows(db: borrow Db, st: Int): Int with Foreign[Sqlite] {
+    let nc = sqlite_columns(db, st);
+    var n = 0;
+    var more = true;
+    while more {
+        match sqlite_step(db, st) {
+            Ok(row) => {
+                if row {
+                    var line = "row";
+                    var c = 0;
+                    while c < nc {
+                        line = line + " " + cell(db, st, c);
+                        c = c + 1;
+                    }
+                    print(line);
+                    n = n + 1;
+                } else {
+                    more = false;
+                }
+            },
+            Err(e) => { print("FAIL step"); n = -1; more = false; },
+        }
+    }
+    n
+}
+
+fn prep(db: borrow Db, sql: Str): Int with Foreign[Sqlite] {
+    match sqlite_prepare(db, sql) {
+        Ok(id) => id,
+        Err(e) => { print("FAIL prepare", sql); -1 },
+    }
+}
+
+// allow: too_long reason="the operation list reads top to bottom beside oracle.py, which has the same shape"
+pub fn main() with Foreign[Sqlite] {
+    var ops = 5000;
+    let given = arg(0);
+    if len(given) > 0 {
+        match parse_int(given) {
+            Ok(n) => { ops = n; },
+            Err(e) => { ops = 5000; },
+        }
+    }
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            discard sqlite_exec(db, "CREATE TABLE t1 (id INTEGER PRIMARY KEY, x, y)");
+            discard sqlite_exec(db, "CREATE TABLE t2 (k, v)");
+            let ins1 = prep(db, "INSERT INTO t1 (x, y) VALUES (?1, ?2)");
+            let ins2 = prep(db, "INSERT INTO t2 (k, v) VALUES (?1, ?2)");
+            let upd = prep(db, "UPDATE t1 SET x = ?1, y = ?2 WHERE id = ?3");
+            let del = prep(db, "DELETE FROM t1 WHERE id = ?1");
+            let sel1 = prep(db, "SELECT id, x, y FROM t1 WHERE id = ?1");
+            let sel2 = prep(db, "SELECT id, x, y FROM t1 WHERE id >= ?1 ORDER BY id LIMIT 5");
+            let sel3 = prep(db, "SELECT k, v FROM t2 ORDER BY rowid LIMIT 3");
+            let dump1 = prep(db, "SELECT id, x, y FROM t1 ORDER BY id");
+            let dump2 = prep(db, "SELECT k, v FROM t2 ORDER BY rowid");
+            var seed = 336;
+            var maxid = 0;
+            var total_rows = 0;
+            var op = 0;
+            while op < ops {
+                seed = lcg(seed);
+                let pick = draw(seed, 100);
+                if pick < 40 {
+                    discard sqlite_reset(db, ins1);
+                    seed = bind_value(db, ins1, 1, seed);
+                    seed = bind_value(db, ins1, 2, seed);
+                    discard sqlite_step(db, ins1);
+                    let rid = sqlite_last_rowid(db);
+                    if rid > maxid { maxid = rid; }
+                    print("op " + int_str(op) + " insert1 rowid " + int_str(rid) + " changes " + int_str(sqlite_changes(db)));
+                } else if pick < 50 {
+                    discard sqlite_reset(db, ins2);
+                    seed = bind_value(db, ins2, 1, seed);
+                    seed = bind_value(db, ins2, 2, seed);
+                    discard sqlite_step(db, ins2);
+                    print("op " + int_str(op) + " insert2 rowid " + int_str(sqlite_last_rowid(db)) + " changes " + int_str(sqlite_changes(db)));
+                } else if pick < 65 {
+                    discard sqlite_reset(db, upd);
+                    seed = bind_value(db, upd, 1, seed);
+                    seed = bind_value(db, upd, 2, seed);
+                    seed = lcg(seed);
+                    must("bind id", sqlite_bind_int(db, upd, 3, 1 + draw(seed, maxid + 1)));
+                    discard sqlite_step(db, upd);
+                    print("op " + int_str(op) + " update changes " + int_str(sqlite_changes(db)));
+                } else if pick < 75 {
+                    discard sqlite_reset(db, del);
+                    seed = lcg(seed);
+                    must("bind id", sqlite_bind_int(db, del, 1, 1 + draw(seed, maxid + 1)));
+                    discard sqlite_step(db, del);
+                    print("op " + int_str(op) + " delete changes " + int_str(sqlite_changes(db)));
+                } else if pick < 90 {
+                    discard sqlite_reset(db, sel1);
+                    seed = lcg(seed);
+                    must("bind id", sqlite_bind_int(db, sel1, 1, 1 + draw(seed, maxid + 1)));
+                    print("op " + int_str(op) + " select1");
+                    total_rows = total_rows + rows(db, sel1);
+                } else if pick < 95 {
+                    discard sqlite_reset(db, sel2);
+                    seed = lcg(seed);
+                    must("bind id", sqlite_bind_int(db, sel2, 1, 1 + draw(seed, maxid + 1)));
+                    print("op " + int_str(op) + " select2");
+                    total_rows = total_rows + rows(db, sel2);
+                } else {
+                    discard sqlite_reset(db, sel3);
+                    print("op " + int_str(op) + " select3");
+                    total_rows = total_rows + rows(db, sel3);
+                }
+                if op % 500 == 499 {
+                    discard sqlite_reset(db, dump1);
+                    print("dump t1 after op " + int_str(op));
+                    total_rows = total_rows + rows(db, dump1);
+                    discard sqlite_reset(db, dump2);
+                    print("dump t2 after op " + int_str(op));
+                    total_rows = total_rows + rows(db, dump2);
+                }
+                op = op + 1;
+            }
+            print("operations " + int_str(ops) + " rows " + int_str(total_rows));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+    print("live " + int_str(sqlite_live()));
+}

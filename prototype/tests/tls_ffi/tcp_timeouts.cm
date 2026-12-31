@@ -1,0 +1,451 @@
+// Lane 335 (DECISIONS 117.335), checks C3 and C4: four peers on loopback TCP, each in its own server session.
+//   A: a peer that connects and stays silent: tls_accept ends with Err(Timeout) within its deadline plus 150 ms.
+//   B: a peer that finishes the handshake and then sends the first 3 bytes of a record and goes silent: tls_recv is Err(Timeout) within
+//      its deadline plus 150 ms.
+//   C: a peer that closes the TCP connection without a close_notify: tls_recv is Err(Truncated).
+//   D: a riverflow cancelled in the middle of a handshake frees its session (live count back to 0).
+//   E: tls_connect on a session made on a server context, and tls_accept on a client one, are refused before anything is sent.
+//   F: a client handshake against a real server's first flight, cut after 0, 1, 4, 5, 6, 100, 1000 and all but one byte and followed by
+//      silence, ends with Err(Timeout) within its deadline plus 150 ms.
+//   G: a riverflow cancelled while it waits inside tls_recv frees its session.
+//   H: a send that times out (the peer does not read) leaves part of the stream unsent, so the session is aborted: the next send and the
+//      shutdown are Err(Protocol).
+// The ports below are replaced by the test with free ones.
+import std.tls.tls;
+
+fn ctx_id(r: Result[TlsError, Int]): Int {
+    match r {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+}
+
+fn err_name(e: TlsError): Str {
+    match e {
+        TlsError::Io => "Io",
+        TlsError::Timeout => "Timeout",
+        TlsError::Verify => "Verify",
+        TlsError::Handshake => "Handshake",
+        TlsError::Protocol => "Protocol",
+        TlsError::Closed => "Closed",
+        TlsError::Truncated => "Truncated",
+        _ => "other",
+    }
+}
+
+// The silent peer of A and E: connects, then waits (at most 2 s) for bytes. The count of bytes it received before the connection ended.
+fn silent_peer(port: Int): Int with Net, Suspend {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            var b = bytes_new(8);
+            var got = 0;
+            net_deadline(2000);
+            match tcp_read(c, b, 0, 8) {
+                Ok(n) => { got = n; },
+                Err(_) => {},
+            }
+            net_deadline(0);
+            discard c.close();
+            got
+        },
+        Err(_) => -1,
+    }
+}
+
+// The peers of B and C: a TLS client that finishes the handshake. mode 1: write 3 bytes of a record header and wait 2 s; mode 2: close at once.
+fn tls_peer(cli: Int, port: Int, mode: Int): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    match tls_connect(c, s, 10000) {
+                        Ok(_) => {
+                            if mode == 1 {
+                                var hdr = bytes_new(3);
+                                bytes_put_be(hdr, 0, 1, 23);
+                                bytes_put_be(hdr, 1, 1, 3);
+                                bytes_put_be(hdr, 2, 1, 3);
+                                discard tcp_write(c, hdr, 0, 3);
+                                var b = bytes_new(8);
+                                net_deadline(2000);
+                                discard tcp_read(c, b, 0, 8);
+                                net_deadline(0);
+                            }
+                        },
+                        Err(_) => {},
+                    }
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+// The server side of A, B, C once a session exists. what: 0 accept only, 1 accept then recv.
+fn serve_session(c: borrow Conn, s: borrow TlsSession, label: Str, what: Int) with Foreign[Tls], Net, Suspend, Clock {
+    let t0 = monotonic_ms();
+    match tls_accept(c, s, 300) {
+        Ok(_) => {
+            if what == 0 {
+                print(label, "accept", "Ok");
+            } else {
+                var buf = bytes_new(64);
+                let t1 = monotonic_ms();
+                match tls_recv(c, s, buf, 300) {
+                    Ok(n) => print(label, "recv", "Ok", n),
+                    Err(e) => print(label, "recv", err_name(e), "within deadline plus 150 ms", monotonic_ms() - t1 <= 450),
+                }
+            }
+        },
+        Err(e) => print(label, "accept", err_name(e), "within deadline plus 150 ms", monotonic_ms() - t0 <= 450),
+    }
+}
+
+fn server(srv: Int, l: borrow Listener, label: Str, what: Int) with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_accept(l) {
+        Ok(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    serve_session(c, s, label, what);
+                    discard s.close();
+                },
+                None => print(label, "no session"),
+            }
+            discard c.close();
+        },
+        Err(_) => print(label, "accept failed"),
+    }
+}
+
+// D: connects and starts a handshake against a server that never answers; the holder is cancelled while it waits.
+fn handshaker(cli: Int, port: Int): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    discard tls_connect(c, s, 60000);
+                    print("not reached");
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+// Accepts one connection, tells `ready` when the first bytes (the ClientHello) have arrived, then stays silent until the peer is gone.
+fn mute_server(l: Listener, ready: Channel[Int]): Int with Net, Suspend {
+    var r = 0;
+    match tcp_accept(l) {
+        Ok(c) => {
+            var b = bytes_new(4096);
+            net_deadline(5000);
+            discard tcp_read(c, b, 0, 4096);
+            discard send(ready, 1);
+            discard tcp_read(c, b, 0, 4096);
+            net_deadline(0);
+            discard c.close();
+            r = 1;
+        },
+        Err(_) => {},
+    }
+    discard l.close();
+    r
+}
+
+fn show(r: Result[TlsError, Int]): Str {
+    match r {
+        Ok(_) => "Ok",
+        Err(e) => err_name(e),
+    }
+}
+
+// E: a session made on the wrong kind of context is refused by the pump; nothing reaches the peer.
+fn role_check(srv: Int, cli: Int, l: borrow Listener, port: Int) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let p = spawn silent_peer(port);
+    match tcp_accept(l) {
+        Ok(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    print("E tls_connect on a server session", show(tls_connect(c, s, 300)));
+                    discard s.close();
+                },
+                None => {},
+            }
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    print("E tls_accept on a client session", show(tls_accept(c, s, 300)));
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+        },
+        Err(_) => {},
+    }
+    print("E bytes the peer received", p.join());
+}
+
+// F: the server half. It reads the ClientHello, lets a real server session answer it, writes the first `cut` bytes of the answer
+// (all but `0 - cut` bytes for a negative cut) and then says nothing.
+fn cut_serve(c: borrow Conn, s: borrow TlsSession, cut: Int) with Foreign[Tls], Net, Suspend, Clock {
+    var hello = bytes_new(16384);
+    net_deadline(2000);
+    let rd = tcp_read(c, hello, 0, 16384);
+    net_deadline(0);
+    match rd {
+        Ok(n) => {
+            discard tls_mem_feed(s, hello, 0, n);
+            discard tls_mem_handshake(s, false);
+            var flight = bytes_new(16384);
+            let m = tls_mem_out(s, flight, 16384);
+            let k = if cut < 0 { m + cut } else if cut > m { m } else { cut };
+            if k > 0 {
+                discard tcp_write(c, flight, 0, k);
+            }
+            var b = bytes_new(64);
+            net_deadline(2000);
+            discard tcp_read(c, b, 0, 64);
+            net_deadline(0);
+        },
+        Err(_) => {},
+    }
+}
+
+fn cut_server(srv: Int, l: borrow Listener, cut: Int) with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_accept(l) {
+        Ok(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    cut_serve(c, s, cut);
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+        },
+        Err(_) => {},
+    }
+}
+
+fn cut_client(cli: Int, port: Int, label: Int): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    let t0 = monotonic_ms();
+                    match tls_connect(c, s, 300) {
+                        Ok(_) => print("F cut", label, "Ok"),
+                        Err(e) => print("F cut", label, err_name(e), "within deadline plus 150 ms", monotonic_ms() - t0 <= 450),
+                    }
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+fn cut_case(srv: Int, cli: Int, l: borrow Listener, port: Int, cut: Int) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let h = spawn cut_client(cli, port, cut);
+    cut_server(srv, l, cut);
+    discard h.join();
+}
+
+fn cut_flights(srv: Int, cli: Int, port: Int) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    match tcp_listen_at("127.0.0.1", port) {
+        Ok(l) => {
+            cut_case(srv, cli, l, port, 0);
+            cut_case(srv, cli, l, port, 1);
+            cut_case(srv, cli, l, port, 4);
+            cut_case(srv, cli, l, port, 5);
+            cut_case(srv, cli, l, port, 6);
+            cut_case(srv, cli, l, port, 100);
+            cut_case(srv, cli, l, port, 1000);
+            cut_case(srv, cli, l, port, -1);
+            discard l.close();
+        },
+        Err(_) => print("F listen failed"),
+    }
+}
+
+// G: the client finishes its handshake, tells `ready`, and waits inside tls_recv for data that never comes.
+fn recv_holder(cli: Int, port: Int, ready: Channel[Int]): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    match tls_connect(c, s, 10000) {
+                        Ok(_) => {
+                            discard send(ready, 1);
+                            var b = bytes_new(64);
+                            discard tls_recv(c, s, b, 60000);
+                            print("not reached");
+                        },
+                        Err(_) => {},
+                    }
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+fn cancel_in_recv(srv: Int, cli: Int, l: borrow Listener, port: Int) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let ready = channel(1, Block);
+    let before = tls_sessions_live();
+    let h = spawn recv_holder(cli, port, ready.clone());
+    match tcp_accept(l) {
+        Ok(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    discard tls_accept(c, s, 10000);
+                    discard recv(ready);
+                    yield();
+                    print("G live while the client waits in tls_recv", tls_sessions_live() - before);
+                    cancel(h);
+                    yield();
+                    print("G live after the cancel", tls_sessions_live() - before);
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+        },
+        Err(_) => {},
+    }
+    print("G live at the end", tls_sessions_live() - before);
+}
+
+// H: sends 16,384-byte records to a peer that does not read, until a send times out; the session is then aborted.
+fn blocked_sender(cli: Int, port: Int): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            match tls_session_new(cli, "localhost") {
+                Some(s) => {
+                    match tls_connect(c, s, 10000) {
+                        Ok(_) => {
+                            let rec = bytes_new(16384);
+                            var i = 0;
+                            var stopped = false;
+                            while i < 5000 && !stopped {
+                                match tls_send(c, s, rec, 0, 16384, 300) {
+                                    Ok(_) => {},
+                                    Err(e) => {
+                                        print("H send stopped with", err_name(e));
+                                        stopped = true;
+                                    },
+                                }
+                                i = i + 1;
+                            }
+                            if !stopped {
+                                print("H the peer never blocked the sender");
+                            }
+                            print("H next send", show(tls_send(c, s, rec, 0, 10, 300)), "shutdown", show(tls_shutdown_send(c, s, 300)));
+                        },
+                        Err(_) => {},
+                    }
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+            1
+        },
+        Err(_) => 0,
+    }
+}
+
+fn poisoned_session(srv: Int, cli: Int, l: borrow Listener, port: Int) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let h = spawn blocked_sender(cli, port);
+    match tcp_accept(l) {
+        Ok(c) => {
+            match tls_session_new(srv, "") {
+                Some(s) => {
+                    discard tls_accept(c, s, 10000);
+                    discard h.join();
+                    discard s.close();
+                },
+                None => {},
+            }
+            discard c.close();
+        },
+        Err(_) => {},
+    }
+}
+
+pub fn main() with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let srv = ctx_id(tls_ctx_server("cert.pem", "key.pem"));
+    let cli = ctx_id(tls_ctx_client("ca.pem"));
+    match tcp_listen_at("127.0.0.1", 7831) {
+        Ok(l) => {
+            let p = spawn silent_peer(7831);
+            server(srv, l, "A silent peer", 0);
+            discard p.join();
+            discard l.close();
+        },
+        Err(_) => print("A listen failed"),
+    }
+    match tcp_listen_at("127.0.0.1", 7832) {
+        Ok(l) => {
+            let p = spawn tls_peer(cli, 7832, 1);
+            server(srv, l, "B silent mid-record", 1);
+            discard p.join();
+            discard l.close();
+        },
+        Err(_) => print("B listen failed"),
+    }
+    match tcp_listen_at("127.0.0.1", 7833) {
+        Ok(l) => {
+            let p = spawn tls_peer(cli, 7833, 2);
+            server(srv, l, "C closed without close_notify", 1);
+            discard p.join();
+            discard l.close();
+        },
+        Err(_) => print("C listen failed"),
+    }
+    match tcp_listen_at("127.0.0.1", 7834) {
+        Ok(l) => {
+            let ready = channel(1, Block);
+            let m = spawn mute_server(l, ready.clone());
+            let before = tls_sessions_live();
+            let h = spawn handshaker(cli, 7834);
+            discard recv(ready);
+            print("D live during the handshake", tls_sessions_live() - before);
+            cancel(h);
+            yield();
+            print("D live after the cancel", tls_sessions_live() - before);
+            discard m.join();
+        },
+        Err(_) => print("D listen failed"),
+    }
+ 
+    match tcp_listen_at("127.0.0.1", 7835) {
+        Ok(l) => { role_check(srv, cli, l, 7835); discard l.close(); },
+        Err(_) => print("E listen failed"),
+    }
+    cut_flights(srv, cli, 7836);
+    match tcp_listen_at("127.0.0.1", 7837) {
+        Ok(l) => { cancel_in_recv(srv, cli, l, 7837); discard l.close(); },
+        Err(_) => print("G listen failed"),
+    }
+    match tcp_listen_at("127.0.0.1", 7838) {
+        Ok(l) => { poisoned_session(srv, cli, l, 7838); discard l.close(); },
+        Err(_) => print("H listen failed"),
+    }
+    print("sessions live", tls_sessions_live());
+}

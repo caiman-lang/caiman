@@ -1,0 +1,391 @@
+// std/workflow/journal.cm: WFJ1 52-byte big-endian binary journal codec and CMSNAP01 durable workflow snapshots.
+import std.data;
+import std.io;
+import std.streamstore;
+import core;
+
+static WFJ1_MAGIC: Int = 1464224305;
+static WFJ1_HDR_LEN: Int = 52;
+static WFJ1_MAX_PAYLOAD: Int = 1048576;
+static WF_SNAP_MAX_BYTES: Int = 16777216;
+
+static WFJ_START: Int = 1;
+static WFJ_ACTIVITY_SCHEDULED: Int = 2;
+static WFJ_ACTIVITY_COMPLETED: Int = 3;
+static WFJ_ACTIVITY_FAILED: Int = 4;
+static WFJ_TIMER_ARMED: Int = 5;
+static WFJ_TIMER_FIRED: Int = 6;
+static WFJ_SIGNAL_RECEIVED: Int = 7;
+static WFJ_CHILD_SPAWNED: Int = 8;
+static WFJ_CHILD_COMPLETED: Int = 9;
+static WFJ_COMP_PUSHED: Int = 10;
+static WFJ_COMP_APPLIED: Int = 11;
+static WFJ_COMP_POISON_PILL: Int = 12;
+static WFJ_COMPLETED: Int = 13;
+
+unique type Wfj1Record {
+    record_kind: Int,
+    schema_ver: Int,
+    flags: Int,
+    workflow_id: Bytes,
+    seq_no: Int,
+    logical_ts_ms: Int,
+    payload: Bytes,
+}
+
+unique type Wfj1Decoded {
+    rec: Wfj1Record,
+    next_off: Int,
+}
+
+unique type WfJournalHandle {
+    slot_id: Int,
+    lease_epoch: Int,
+    base_seq: Int,
+    stream: Bytes,
+}
+
+struct WfSnapMeta {
+    gen: Int,
+    partition: Int,
+    resume_seq: Int,
+    input_chk: Int,
+    cfg_digest: Int,
+    rule_digest: Int,
+    nrec: Int,
+    schema_ver: Int,
+    flags: Int,
+    wal_resume_offset: Int,
+}
+
+unique type WfSnapParts {
+    meta: WfSnapMeta,
+    wf_state_bytes: Bytes,
+    comp_bytes: Bytes,
+    timer_bytes: Bytes,
+    dedup_bytes: Bytes,
+    child_bytes: Bytes,
+}
+
+fn _wfj_rec_valid(rec: borrow Wfj1Record): Bool {
+    if rec.record_kind < WFJ_START || rec.record_kind > WFJ_COMPLETED { return false; }
+    if rec.schema_ver < 1 || rec.schema_ver > 65535 || rec.flags != 0 { return false; }
+    if bytes_len(rec.workflow_id) != 16 || rec.seq_no <= 0 || rec.logical_ts_ms < 0 { return false; }
+    let plen = bytes_len(rec.payload);
+    plen >= 0 && plen <= WFJ1_MAX_PAYLOAD
+}
+
+/// core: id=std.workflow.wf_journal_new cost=O1 alloc=yes syscalls=0 hot=none tune=opaque journal handle init
+pub fn wf_journal_new(slot_id: Int, lease_epoch: Int): WfJournalHandle {
+    WfJournalHandle { slot_id: slot_id, lease_epoch: lease_epoch, base_seq: 0, stream: bytes_with_cap(256) }
+}
+
+/// core: id=std.workflow.wf_journal_append cost=On alloc=bounded syscalls=0 hot=none tune=appends framed WFJ1 record
+pub fn wf_journal_append(jh: var WfJournalHandle, rec: borrow Wfj1Record): Result[WfErr, Int] {
+    let old_n = bytes_len(jh.stream);
+    let plen = bytes_len(rec.payload);
+    let cap = old_n + WFJ1_HDR_LEN + (if plen >= 0 && plen <= WFJ1_MAX_PAYLOAD { plen } else { 0 });
+    var next = bytes_with_cap(cap);
+    if old_n > 0 { bytes_push_copy(next, jh.stream, 0, old_n); }
+    wfj1_encode_into(next, rec)?;
+    jh.stream = next;
+    jh.base_seq = jh.base_seq + 1;
+    Ok(jh.base_seq)
+}
+
+/// core: id=std.workflow.wf_journal_bytes cost=On alloc=yes syscalls=0 hot=none tune=copies journal stream
+pub fn wf_journal_bytes(jh: borrow WfJournalHandle): Bytes {
+    let n = bytes_len(jh.stream);
+    if n == 0 { return bytes_new(0); }
+    bd_sub(jh.stream, 0, n)
+}
+
+/// core: id=std.workflow.wfj1_encode_into cost=On alloc=bounded syscalls=0 hot=none tune=52B big-endian header + CRC-32C
+pub fn wfj1_encode_into(out: var Bytes, rec: borrow Wfj1Record): Result[WfErr, Unit] {
+    if !_wfj_rec_valid(rec) { return Err(WfErr::MalformedEvent); }
+    let plen = bytes_len(rec.payload);
+    let at = bytes_len(out);
+    bytes_push_be(out, 4, WFJ1_MAGIC);
+    bytes_push_be(out, 4, 0);
+    bytes_push_be(out, 2, rec.record_kind);
+    bytes_push_be(out, 2, rec.schema_ver);
+    bytes_push_be(out, 4, rec.flags);
+    bytes_push_copy(out, rec.workflow_id, 0, 16);
+    bytes_push_be(out, 8, rec.seq_no);
+    bytes_push_be(out, 8, rec.logical_ts_ms);
+    bytes_push_be(out, 4, plen);
+    if plen > 0 { bytes_push_copy(out, rec.payload, 0, plen); }
+    bytes_put_be(out, at + 4, 4, widen(crc32c(out, at + 8, 44 + plen)));
+    Ok({})
+}
+
+/// core: id=std.workflow.wfj1_encode cost=On alloc=yes syscalls=0 hot=none tune=single-record WFJ1 frame
+pub fn wfj1_encode(rec: borrow Wfj1Record): Result[WfErr, Bytes] {
+    let cap = WFJ1_HDR_LEN + bytes_len(rec.payload);
+    var buf = bytes_with_cap(if cap > 0 && cap <= WFJ1_HDR_LEN + WFJ1_MAX_PAYLOAD { cap } else { WFJ1_HDR_LEN });
+    wfj1_encode_into(buf, rec)?;
+    Ok(buf)
+}
+
+fn _wfj_hdr_ok(rkind: Int, sver: Int, flags: Int, seq_no: Int, ts_ms: Int): Bool {
+    rkind >= WFJ_START && rkind <= WFJ_COMPLETED && sver > 0 && flags == 0 && seq_no > 0 && ts_ms >= 0
+}
+
+/// core: id=std.workflow.wfj1_decode_at cost=On alloc=yes syscalls=0 hot=none tune=CRC-32C + strict header validation
+pub fn wfj1_decode_at(buf: borrow Bytes, off: Int): Result[WfErr, Wfj1Decoded] {
+    let total = bytes_len(buf);
+    if off < 0 || off > total || total - off < WFJ1_HDR_LEN { return Err(WfErr::Corrupt); }
+    if bytes_get_be(buf, off, 4) != WFJ1_MAGIC { return Err(WfErr::Corrupt); }
+    let plen = bytes_get_be(buf, off + 48, 4);
+    if plen < 0 || plen > WFJ1_MAX_PAYLOAD || plen > total - off - WFJ1_HDR_LEN { return Err(WfErr::Corrupt); }
+    let want_crc = bytes_get_be(buf, off + 4, 4);
+    if widen(crc32c(buf, off + 8, 44 + plen)) != want_crc { return Err(WfErr::Corrupt); }
+    let rkind = bytes_get_be(buf, off + 8, 2);
+    let sver = bytes_get_be(buf, off + 10, 2);
+    let flags = bytes_get_be(buf, off + 12, 4);
+    let seq_no = bytes_get_be(buf, off + 32, 8);
+    let ts_ms = bytes_get_be(buf, off + 40, 8);
+    if !_wfj_hdr_ok(rkind, sver, flags, seq_no, ts_ms) { return Err(WfErr::MalformedEvent); }
+    let wf_id = bd_sub(buf, off + 16, 16);
+    let payload = if plen > 0 { bd_sub(buf, off + WFJ1_HDR_LEN, plen) } else { bytes_new(0) };
+    let rec = Wfj1Record {
+        record_kind: rkind, schema_ver: sver, flags: flags,
+        workflow_id: wf_id, seq_no: seq_no, logical_ts_ms: ts_ms, payload: payload,
+    };
+    Ok(Wfj1Decoded { rec: rec, next_off: off + WFJ1_HDR_LEN + plen })
+}
+
+/// core: id=std.workflow.wfj1_verify_tail cost=On alloc=yes syscalls=0 hot=none tune=fail-stop tail verification
+pub fn wfj1_verify_tail(buf: borrow Bytes, expected_wf_id: borrow Bytes, after_seq: Int): Result[WfErr, Int] {
+    if bytes_len(expected_wf_id) != 16 || after_seq < 0 { return Err(WfErr::MalformedEvent); }
+    let total = bytes_len(buf);
+    var off = 0;
+    var cur_seq = after_seq;
+    while off < total {
+        let dec = wfj1_decode_at(buf, off)?;
+        if !bytes_eq(dec.rec.workflow_id, 0, expected_wf_id, 0, 16) { return Err(WfErr::MalformedEvent); }
+        if dec.rec.seq_no - 1 != cur_seq { return Err(WfErr::MalformedEvent); }
+        cur_seq = dec.rec.seq_no;
+        off = dec.next_off;
+    }
+    Ok(cur_seq)
+}
+
+/// core: id=std.workflow.wf_kafka_producer_id cost=O1 alloc=no syscalls=0 hot=none tune=epoch rollover high bits
+pub fn wf_kafka_producer_id(slot_id: Int, lease_epoch: Int): Int {
+    (slot_id << 20) + (lease_epoch >> 15)
+}
+
+/// core: id=std.workflow.wf_kafka_producer_epoch cost=O1 alloc=no syscalls=0 hot=none tune=15-bit signed-positive epoch
+pub fn wf_kafka_producer_epoch(lease_epoch: Int): Int {
+    lease_epoch & 32767
+}
+
+/// core: id=std.workflow.wf_kind_cfg_digest cost=O1 alloc=bounded syscalls=0 hot=none tune=schema-invariant kind hash
+pub fn wf_kind_cfg_digest(workflow_kind_id: Int): Int {
+    var b = bytes_with_cap(16);
+    bytes_push_be(b, 8, 6289813537630519601);
+    bytes_push_be(b, 8, workflow_kind_id);
+    bytes_hash64(b, 0, 16)
+}
+
+fn _wf_push_sec(out: var Bytes, sec: borrow Bytes) {
+    let n = bytes_len(sec);
+    bytes_push_be(out, 4, n);
+    if n > 0 { bytes_push_copy(out, sec, 0, n); }
+}
+
+fn _wf_snap_meta_ok(meta: borrow WfSnapMeta): Bool {
+    meta.gen >= 0 && meta.resume_seq >= 0 && meta.nrec >= 0
+        && meta.schema_ver >= 1 && meta.schema_ver <= 65535 && meta.wal_resume_offset >= 0
+}
+
+/// core: id=std.workflow.wf_snap_encode cost=On alloc=yes syscalls=0 hot=none tune=CMSNAP01 with invariant cfg_digest
+pub fn wf_snap_encode(
+    meta: borrow WfSnapMeta,
+    wf_state_bytes: borrow Bytes,
+    comp_bytes: borrow Bytes,
+    timer_bytes: borrow Bytes,
+    dedup_bytes: borrow Bytes,
+    child_bytes: borrow Bytes
+): Result[WfErr, Bytes] {
+    if !_wf_snap_meta_ok(meta) { return Err(WfErr::MalformedEvent); }
+    let body_sz = 36 + bytes_len(wf_state_bytes) + bytes_len(comp_bytes)
+        + bytes_len(timer_bytes) + bytes_len(dedup_bytes) + bytes_len(child_bytes);
+    if body_sz + 88 > WF_SNAP_MAX_BYTES { return Err(WfErr::MalformedEvent); }
+    var body = bytes_with_cap(body_sz);
+    bytes_push_be(body, 4, meta.schema_ver);
+    bytes_push_be(body, 4, meta.flags);
+    bytes_push_be(body, 8, meta.wal_resume_offset);
+    _wf_push_sec(body, wf_state_bytes);
+    _wf_push_sec(body, comp_bytes);
+    _wf_push_sec(body, timer_bytes);
+    _wf_push_sec(body, dedup_bytes);
+    _wf_push_sec(body, child_bytes);
+    var frame = bytes_with_cap(body_sz + 88);
+    ss_snap_encode(frame, body, meta.partition, meta.gen, meta.resume_seq, meta.input_chk, meta.cfg_digest, meta.rule_digest, meta.nrec);
+    Ok(frame)
+}
+
+fn _wf_read_sec_len(body: borrow Bytes, off: Int): Result[WfErr, Int] {
+    let blen = bytes_len(body);
+    if off < 0 || off > blen - 4 { return Err(WfErr::Corrupt); }
+    let slen = bytes_get_be(body, off, 4);
+    if slen < 0 || slen > blen - off - 4 { return Err(WfErr::Corrupt); }
+    Ok(slen)
+}
+
+fn _wf_slice_sec(body: borrow Bytes, off: Int, slen: Int): Bytes {
+    if slen == 0 { bytes_new(0) } else { bd_sub(body, off, slen) }
+}
+
+fn _wf_parse_snap_body(body: borrow Bytes, snap: borrow SsSnap): Result[WfErr, WfSnapParts] {
+    let blen = bytes_len(body);
+    if blen < 36 { return Err(WfErr::Corrupt); }
+    let sver = bytes_get_be(body, 0, 4);
+    let flags = bytes_get_be(body, 4, 4);
+    let wal_off = bytes_get_be(body, 8, 8);
+    if sver <= 0 || sver > 65535 || wal_off < 0 { return Err(WfErr::Corrupt); }
+    let l0 = _wf_read_sec_len(body, 16)?;
+    let o1 = 20 + l0;
+    let l1 = _wf_read_sec_len(body, o1)?;
+    let o2 = o1 + 4 + l1;
+    let l2 = _wf_read_sec_len(body, o2)?;
+    let o3 = o2 + 4 + l2;
+    let l3 = _wf_read_sec_len(body, o3)?;
+    let o4 = o3 + 4 + l3;
+    let l4 = _wf_read_sec_len(body, o4)?;
+    if o4 + 4 + l4 != blen { return Err(WfErr::Corrupt); }
+    let meta = WfSnapMeta {
+        gen: snap.gen, partition: snap.partition, resume_seq: snap.resume, input_chk: snap.input_chk,
+        cfg_digest: snap.cfg_digest, rule_digest: snap.rule_digest, nrec: snap.nrec,
+        schema_ver: sver, flags: flags, wal_resume_offset: wal_off,
+    };
+    Ok(WfSnapParts {
+        meta: meta,
+        wf_state_bytes: _wf_slice_sec(body, 20, l0),
+        comp_bytes: _wf_slice_sec(body, o1 + 4, l1),
+        timer_bytes: _wf_slice_sec(body, o2 + 4, l2),
+        dedup_bytes: _wf_slice_sec(body, o3 + 4, l3),
+        child_bytes: _wf_slice_sec(body, o4 + 4, l4),
+    })
+}
+
+/// core: id=std.workflow.wf_snap_decode cost=On alloc=yes syscalls=0 hot=none tune=ss_snap_decode + ss_snap_load bounds
+pub fn wf_snap_decode(frame: borrow Bytes, workflow_kind_id: Int): Result[WfErr, WfSnapParts] {
+    let want_cfg = wf_kind_cfg_digest(workflow_kind_id);
+    match ss_snap_decode(frame, want_cfg) {
+        None => Err(WfErr::Corrupt),
+        Some(snap) => {
+            var body = bytes_with_cap(snap.state_len);
+            if !ss_snap_load(frame, snap, body) { return Err(WfErr::Corrupt); }
+            _wf_parse_snap_body(body, snap)
+        },
+    }
+}
+
+/// core: id=std.workflow.wf_snap_write_0600 cost=syscall alloc=no syscalls=5 hot=none tune=atomic 0600 file_replace
+pub fn wf_snap_write_0600(path: Str, frame: borrow Bytes): Result[WfErr, Unit] with Disk {
+    let n = bytes_len(frame);
+    if n < 88 || n > WF_SNAP_MAX_BYTES { return Err(WfErr::MalformedEvent); }
+    match file_replace(path, frame, 0, n) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(WfErr::Corrupt),
+    }
+}
+
+fn _wf_snap_read_open(f: borrow File, workflow_kind_id: Int): Result[WfErr, WfSnapParts] with Disk {
+    match file_size(f) {
+        Err(_) => Err(WfErr::Corrupt),
+        Ok(sz) => {
+            if sz < 88 || sz > WF_SNAP_MAX_BYTES { return Err(WfErr::Corrupt); }
+            var buf = bytes_with_cap(sz);
+            match io_file_read_all(f, buf) {
+                Err(_) => Err(WfErr::Corrupt),
+                Ok(_) => wf_snap_decode(buf, workflow_kind_id),
+            }
+        },
+    }
+}
+
+/// core: id=std.workflow.wf_snap_read_0600 cost=syscall alloc=yes syscalls=3 hot=none tune=bounded <=16MiB read + decode
+pub fn wf_snap_read_0600(path: Str, workflow_kind_id: Int): Result[WfErr, WfSnapParts] with Disk {
+    match file_open_read(path) {
+        Err(_) => Err(WfErr::Corrupt),
+        Ok(f) => {
+            let r = _wf_snap_read_open(f, workflow_kind_id);
+            discard f.close();
+            r
+        },
+    }
+}
+
+test "WFJ1 encode decode roundtrip, handle append, tail verify, and epoch rollover" {
+    let wfid = wf_id_make(11, 22);
+    var jh = wf_journal_new(7, 32767);
+    let r1 = Wfj1Record { record_kind: WFJ_START, schema_ver: 1, flags: 0, workflow_id: wf_id_make(11, 22), seq_no: 1, logical_ts_ms: 0, payload: bytes_new(0) };
+    let r2 = Wfj1Record { record_kind: WFJ_COMPLETED, schema_ver: 2, flags: 0, workflow_id: wf_id_make(11, 22), seq_no: 2, logical_ts_ms: 500, payload: bytes_from_str("done") };
+    check wf_journal_append(jh, r1) == Ok(1);
+    check wf_journal_append(jh, r2) == Ok(2);
+    let stream = wf_journal_bytes(jh);
+    check wfj1_verify_tail(stream, wfid, 0) == Ok(2);
+
+    // 15-bit Kafka producerEpoch rollover: (slot 7, epoch 32767) < (slot 7, epoch 32768)
+    let pid_a = wf_kafka_producer_id(7, 32767);
+    let pep_a = wf_kafka_producer_epoch(32767);
+    let pid_b = wf_kafka_producer_id(7, 32768);
+    let pep_b = wf_kafka_producer_epoch(32768);
+    check pep_a == 32767 && pep_b == 0 && pid_b == pid_a + 1;
+}
+
+test "WFJ1 rejects empty, truncated, bad-CRC, bad-magic, oversized, and sequence gaps" {
+    let wfid = wf_id_make(3, 4);
+    check wfj1_decode_at(bytes_new(0), 0) is Err(Corrupt);
+    let r1 = Wfj1Record { record_kind: WFJ_START, schema_ver: 1, flags: 0, workflow_id: wf_id_make(3, 4), seq_no: 1, logical_ts_ms: 10, payload: bytes_from_str("x") };
+    match wfj1_encode(r1) {
+        Ok(enc) => {
+            check bytes_len(enc) == 53;
+            check bytes_eq_str(slice(enc, 0, 4), "WFJ1");
+            check wfj1_decode_at(slice(enc, 0, 52), 0) is Err(Corrupt);
+            var bad_crc = bd_sub(enc, 0, 53);
+            bytes_put_be(bad_crc, 52, 1, widen(bytes_get(bad_crc, 52)) ^ 1);
+            check wfj1_decode_at(bad_crc, 0) is Err(Corrupt);
+            var bad_magic = bd_sub(enc, 0, 53);
+            bytes_put_be(bad_magic, 0, 4, 1);
+            check wfj1_decode_at(bad_magic, 0) is Err(Corrupt);
+            // Sequence gap (expects 1, got 2) and INT64_MAX resume_seq fail closed without overflow
+            check wfj1_verify_tail(enc, wfid, 1) is Err(MalformedEvent);
+            check wfj1_verify_tail(enc, wfid, 9223372036854775807) is Err(MalformedEvent);
+        },
+        Err(_) => { check false; },
+    }
+    let too_big = Wfj1Record { record_kind: WFJ_START, schema_ver: 1, flags: 0, workflow_id: wf_id_make(3, 4), seq_no: 1, logical_ts_ms: 0, payload: bytes_new(WFJ1_MAX_PAYLOAD + 1) };
+    check wfj1_encode(too_big) is Err(MalformedEvent);
+}
+
+test "CMSNAP01 wf_snap_encode and wf_snap_decode preserve invariant cfg_digest and bounds" {
+    let kind_id = 99;
+    let meta = WfSnapMeta {
+        gen: 5, partition: 3, resume_seq: 42, input_chk: 12345,
+        cfg_digest: wf_kind_cfg_digest(kind_id), rule_digest: 77, nrec: 2,
+        schema_ver: 1, flags: 0, wal_resume_offset: 800,
+    };
+    match wf_snap_encode(meta, bytes_from_str("st"), bytes_from_str("cp"), bytes_new(0), bytes_from_str("dd"), bytes_from_str("ch")) {
+        Ok(frame) => {
+            check wf_snap_decode(frame, 100) is Err(Corrupt);
+            match wf_snap_decode(frame, kind_id) {
+                Ok(parts) => {
+                    check parts.meta.gen == 5 && parts.meta.resume_seq == 42 && parts.meta.schema_ver == 1;
+                    check parts.meta.wal_resume_offset == 800;
+                    check bytes_eq_str(parts.wf_state_bytes, "st");
+                    check bytes_eq_str(parts.comp_bytes, "cp");
+                    check bytes_len(parts.timer_bytes) == 0;
+                    check bytes_eq_str(parts.dedup_bytes, "dd");
+                    check bytes_eq_str(parts.child_bytes, "ch");
+                },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+}

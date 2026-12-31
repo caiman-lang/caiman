@@ -1,0 +1,358 @@
+// Pure-Caiman proto3 code generator: emits unboxed enums, oneofs, structs/unique types, and codecs.
+import std.data;
+import proto_ast;
+import proto_emit_codec;
+
+fn _emit_pb_helpers_dec(out: var Bytes) {
+    emit_ln(out, "fn _pb_tag(wire: borrow Bytes, cur: var Vec[Int]): Result[ProtoErr, Int] { let p = cur[0]; let vl = proto_varint_len(wire, p); if vl <= 0 || p + vl > cur[1] { return Err(ProtoErr::TruncatedVarint); } cur[0] = p + vl; match proto_decode_varint(wire, p) { Some(v) => Ok(v), None => Err(ProtoErr::TruncatedVarint) } }");
+    emit_ln(out, "fn _pb_dv(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Int] { if wt != 0 { return Err(ProtoErr::WireMismatch); } _pb_tag(wire, cur) }");
+    emit_ln(out, "fn _pb_dl(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Int] { if wt != 2 { return Err(ProtoErr::WireMismatch); } let flen = _pb_tag(wire, cur)?; let p = cur[0]; if flen < 0 || p + flen > cur[1] { return Err(ProtoErr::TruncatedPayload); } cur[2] = p; cur[0] = p + flen; Ok(flen) }");
+    emit_ln(out, "fn _pb_dbool(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Bool] { let v = _pb_dv(wire, cur, wt)?; if v != 0 && v != 1 { return Err(ProtoErr::InvalidValue); } Ok(v == 1) }");
+    emit_ln(out, "fn _pb_df32(wire: borrow Bytes, cur: var Vec[Int], wt: Int, sx: Bool): Result[ProtoErr, Int] { if wt != 5 { return Err(ProtoErr::WireMismatch); } let p = cur[0]; if p + 4 > cur[1] { return Err(ProtoErr::TruncatedPayload); } cur[0] = p + 4; let r = proto_get_fixed32(wire, p); Ok(if sx { cv_sext(r, 32) } else { r }) }");
+    emit_ln(out, "fn _pb_df64(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Int] { if wt != 1 { return Err(ProtoErr::WireMismatch); } let p = cur[0]; if p + 8 > cur[1] { return Err(ProtoErr::TruncatedPayload); } cur[0] = p + 8; Ok((proto_get_fixed64_hi(wire, p) << 32) | proto_get_fixed64_lo(wire, p)) }");
+    emit_ln(out, "fn _pb_dstr(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Str] { let flen = _pb_dl(wire, cur, wt)?; arena a budget 256 { match str_from_bytes(slice(wire, cur[2], flen)) { Ok(s) => Ok(s), Err(_) => Err(ProtoErr::BadUtf8) } } }");
+    emit_ln(out, "fn _pb_dbytes(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Bytes] { let flen = _pb_dl(wire, cur, wt)?; Ok(bd_sub(wire, cur[2], flen)) }");
+    emit_ln(out, "fn _pb_skip(wire: borrow Bytes, cur: var Vec[Int], wt: Int): Result[ProtoErr, Bool] { if wt == 0 { discard _pb_dv(wire, cur, 0)?; return Ok(true); } if wt == 1 { if cur[0] + 8 > cur[1] { return Err(ProtoErr::TruncatedPayload); } cur[0] = cur[0] + 8; return Ok(true); } if wt == 2 { discard _pb_dl(wire, cur, 2)?; return Ok(true); } if wt == 5 { if cur[0] + 4 > cur[1] { return Err(ProtoErr::TruncatedPayload); } cur[0] = cur[0] + 4; return Ok(true); } Err(ProtoErr::InvalidWireType) }");
+}
+
+fn _compute_msg_flags(ast: borrow ProtoAst, is_uniq: var Vec[Int], is_pod: var Vec[Int]) {
+    let nm = vec_len(ast.msgs);
+    var m = 0;
+    while m < nm { vec_push(is_uniq, 0); vec_push(is_pod, 1); m = m + 1; }
+    var pass = 0;
+    while pass < nm {
+        m = 0;
+        while m < nm {
+            let mr = ast.msgs[m];
+            var u = 0; var p = 1; var k = 0;
+            while k < mr.field_count {
+                let f = ast.fields[mr.field_start + k];
+                if (f.kind is FieldKind::KBytes) || (f.label is FieldLabel::LRepeated) { u = 1; p = 0; }
+                if (f.kind is FieldKind::KMsg) && is_uniq[f.resolved_idx] == 1 { u = 1; p = 0; }
+                if !(f.label is FieldLabel::LSingular) || (f.kind is FieldKind::KString) { p = 0; }
+                if (f.kind is FieldKind::KMsg) && is_pod[f.resolved_idx] == 0 { p = 0; }
+                k = k + 1;
+            }
+            is_uniq[m] = u; is_pod[m] = if u == 1 { 0 } else { p }; m = m + 1;
+        }
+        pass = pass + 1;
+    }
+}
+
+fn _emit_enums(ast: borrow ProtoAst, out: var Bytes) {
+    let ne = vec_len(ast.enums);
+    var i = 0;
+    while i < ne {
+        let e = ast.enums[i];
+        let ename = esc_type(ast_str(ast, e.full_name_id));
+        let esnake = to_snake(ename);
+        emit_s(out, "enum " + ename + " { ");
+        var k = 0;
+        while k < e.val_count {
+            if k > 0 { emit_s(out, ", "); }
+            emit_s(out, to_pascal(ast_str(ast, ast.enum_vals[e.val_start + k].name_id)));
+            k = k + 1;
+        }
+        emit_ln(out, " }");
+        emit_s(out, "pub fn " + esnake + "_to_int(v: " + ename + "): Int { match v { ");
+        k = 0;
+        while k < e.val_count {
+            let ev = ast.enum_vals[e.val_start + k];
+            if k > 0 { emit_s(out, ", "); }
+            emit_s(out, ename + "::" + to_pascal(ast_str(ast, ev.name_id)) + " => " + int_str(ev.number));
+            k = k + 1;
+        }
+        emit_ln(out, " } }");
+        emit_s(out, "pub fn " + esnake + "_from_int(n: Int): Option[" + ename + "] { ");
+        k = 0;
+        while k < e.val_count {
+            let ev = ast.enum_vals[e.val_start + k];
+            emit_s(out, "if n == " + int_str(ev.number) + " { return Some(" + ename + "::" + to_pascal(ast_str(ast, ev.name_id)) + "); } ");
+            k = k + 1;
+        }
+        emit_ln(out, "None }");
+        i = i + 1;
+    }
+}
+
+fn _emit_oneofs(ast: borrow ProtoAst, m_idx: Int, is_uniq: borrow Vec[Int], out: var Bytes) {
+    let m = ast.msgs[m_idx];
+    let mname = esc_type(ast_str(ast, m.full_name_id));
+    var o = 0;
+    while o < m.oneof_count {
+        let oo = ast.oneofs[m.oneof_start + o];
+        let otype = mname + "_" + to_pascal(ast_str(ast, oo.name_id));
+        let has_u = oneof_has_unique(ast, oo, is_uniq);
+        emit_s(out, "enum " + otype + " { Unset");
+        var j = 0;
+        while j < oo.field_count {
+            let f = ast.fields[oo.field_start + j];
+            let vname = to_pascal(ast_str(ast, f.name_id));
+            if has_u && ((f.kind is FieldKind::KBytes) || ((f.kind is FieldKind::KMsg) && is_uniq[f.resolved_idx] == 1)) {
+                emit_s(out, ", " + vname);
+            } else {
+                emit_s(out, ", " + vname + "(" + field_base_type(ast, f) + ")");
+            }
+            j = j + 1;
+        }
+        emit_ln(out, " }");
+        o = o + 1;
+    }
+}
+
+fn _emit_struct(ast: borrow ProtoAst, m_idx: Int, is_uniq: borrow Vec[Int], is_pod: borrow Vec[Int], out: var Bytes) {
+    let m = ast.msgs[m_idx];
+    let mname = esc_type(ast_str(ast, m.full_name_id));
+    let kw = if is_uniq[m_idx] == 1 { "unique type " } else { "struct " };
+    emit_ln(out, kw + mname + " {");
+    if m.field_count == 0 {
+        emit_ln(out, "    f_empty_pad: Int,");
+    } else {
+        var k = 0;
+        while k < m.field_count {
+            let f = ast.fields[m.field_start + k];
+            if f.oneof_idx < 0 {
+                let fname = esc_field(ast_str(ast, f.name_id));
+                if field_uses_has_flag(f, is_uniq) {
+                    emit_ln(out, "    " + fname + ": " + field_base_type(ast, f) + ", has_" + fname + ": Bool,");
+                } else {
+                    emit_ln(out, "    " + fname + ": " + field_caiman_type(ast, f, is_pod) + ",");
+                }
+            }
+            k = k + 1;
+        }
+        var o = 0;
+        while o < m.oneof_count {
+            let oo = ast.oneofs[m.oneof_start + o];
+            let oname = esc_field(ast_str(ast, oo.name_id));
+            let otype = mname + "_" + to_pascal(ast_str(ast, oo.name_id));
+            emit_ln(out, "    " + oname + ": " + otype + ",");
+            if oneof_has_unique(ast, oo, is_uniq) { emit_ln(out, "    " + oname + "_raw: Bytes,"); }
+            o = o + 1;
+        }
+    }
+    emit_ln(out, "}");
+}
+
+fn _dec_scalar_expr(ast: borrow ProtoAst, f: FieldRow): Str {
+    match f.kind {
+        FieldKind::KSint32 | FieldKind::KSint64 => "vr_unzigzag(_pb_dv(wire, cur, wt)?)",
+        FieldKind::KFixed32 | FieldKind::KFloat => "_pb_df32(wire, cur, wt, false)?",
+        FieldKind::KSfixed32 => "_pb_df32(wire, cur, wt, true)?",
+        FieldKind::KFixed64 | FieldKind::KSfixed64 | FieldKind::KDouble => "_pb_df64(wire, cur, wt)?",
+        FieldKind::KBool => "_pb_dbool(wire, cur, wt)?",
+        FieldKind::KString => "_pb_dstr(wire, cur, wt)?",
+        FieldKind::KBytes => "_pb_dbytes(wire, cur, wt)?",
+        FieldKind::KEnum => {
+            let en = esc_type(ast_str(ast, ast.enums[f.resolved_idx].full_name_id));
+            "match " + to_snake(en) + "_from_int(_pb_dv(wire, cur, wt)?) { Some(ev) => ev, None => { return Err(ProtoErr::InvalidValue); } }"
+        },
+        _ => "_pb_dv(wire, cur, wt)?",
+    }
+}
+
+fn _emit_dec_init(ast: borrow ProtoAst, m: MsgRow, mname: Str, is_uniq: borrow Vec[Int], is_pod: borrow Vec[Int], out: var Bytes) {
+    var k = 0;
+    while k < m.field_count {
+        let f = ast.fields[m.field_start + k];
+        if f.oneof_idx < 0 {
+            let fnm = esc_field(ast_str(ast, f.name_id));
+            if f.label is FieldLabel::LRepeated {
+                if (f.kind is FieldKind::KBytes) || ((f.kind is FieldKind::KMsg) && is_pod[f.resolved_idx] == 0) {
+                    emit_ln(out, "    var f_" + fnm + " = vb_new((end - start) * 2 + 16);");
+                } else {
+                    emit_ln(out, "    var f_" + fnm + ": Vec[" + field_base_type(ast, f) + "] = vec_new();");
+                }
+            } else if field_uses_has_flag(f, is_uniq) {
+                let sfx = if f.kind is FieldKind::KMsg { "_wire" } else { "" };
+                emit_ln(out, "    var f_" + fnm + sfx + " = bytes_new(0); var f_" + fnm + "_has = false;");
+            } else if f.label is FieldLabel::LOptional {
+                emit_ln(out, "    var f_" + fnm + ": Option[" + field_base_type(ast, f) + "] = None;");
+            } else {
+                match f.kind {
+                    FieldKind::KBool => emit_ln(out, "    var f_" + fnm + " = false;"),
+                    FieldKind::KString => emit_ln(out, "    var f_" + fnm + " = \"\";"),
+                    FieldKind::KBytes => emit_ln(out, "    var f_" + fnm + " = bytes_new(0);"),
+                    FieldKind::KEnum => {
+                        let er = ast.enums[f.resolved_idx];
+                        let v0 = to_pascal(ast_str(ast, ast.enum_vals[er.val_start].name_id));
+                        emit_ln(out, "    var f_" + fnm + " = " + esc_type(ast_str(ast, er.full_name_id)) + "::" + v0 + ";");
+                    },
+                    FieldKind::KMsg => {
+                        let ms = to_snake(esc_type(ast_str(ast, ast.msgs[f.resolved_idx].full_name_id)));
+                        if is_uniq[f.resolved_idx] == 1 {
+                            emit_ln(out, "    var f_" + fnm + "_wire = bytes_new(0);");
+                        } else {
+                            emit_ln(out, "    var f_" + fnm + " = _dec_" + ms + "_range(wire, 0, 0)?;");
+                        }
+                    },
+                    _ => emit_ln(out, "    var f_" + fnm + " = 0;"),
+                }
+            }
+        }
+        k = k + 1;
+    }
+    var o = 0;
+    while o < m.oneof_count {
+        let oo = ast.oneofs[m.oneof_start + o];
+        let onm = esc_field(ast_str(ast, oo.name_id));
+        emit_ln(out, "    var f_" + onm + " = " + mname + "_" + to_pascal(ast_str(ast, oo.name_id)) + "::Unset;");
+        if oneof_has_unique(ast, oo, is_uniq) { emit_ln(out, "    var f_" + onm + "_raw = bytes_new(0);"); }
+        o = o + 1;
+    }
+}
+
+fn _emit_dec_arm_rep(ast: borrow ProtoAst, f: FieldRow, acc: Str, is_pod: borrow Vec[Int], out: var Bytes) {
+    match f.kind {
+        FieldKind::KSint32 | FieldKind::KSint64 => emit_s(out, "discard _pb_d_vi(wire, cur, wt, " + acc + ", true)?;"),
+        FieldKind::KFixed32 | FieldKind::KFloat => emit_s(out, "discard _pb_d_vfix(wire, cur, wt, " + acc + ", 4, false)?;"),
+        FieldKind::KSfixed32 => emit_s(out, "discard _pb_d_vfix(wire, cur, wt, " + acc + ", 4, true)?;"),
+        FieldKind::KFixed64 | FieldKind::KSfixed64 | FieldKind::KDouble => emit_s(out, "discard _pb_d_vfix(wire, cur, wt, " + acc + ", 8, false)?;"),
+        FieldKind::KBool => emit_s(out, "discard _pb_d_vb(wire, cur, wt, " + acc + ")?;"),
+        FieldKind::KString => emit_s(out, "vec_push(" + acc + ", _pb_dstr(wire, cur, wt)?);"),
+        FieldKind::KBytes => emit_s(out, "discard vb_push(" + acc + ", _pb_dbytes(wire, cur, wt)?);"),
+        FieldKind::KEnum => {
+            let en = esc_type(ast_str(ast, ast.enums[f.resolved_idx].full_name_id));
+            emit_s(out, "var tv: Vec[Int] = vec_new(); discard _pb_d_vi(wire, cur, wt, tv, false)?; var ti = 0; while ti < vec_len(tv) { match " + to_snake(en) + "_from_int(tv[ti]) { Some(ev) => vec_push(" + acc + ", ev), None => { return Err(ProtoErr::InvalidValue); } } ti = ti + 1; }");
+        },
+        FieldKind::KMsg => {
+            let ms = to_snake(esc_type(ast_str(ast, ast.msgs[f.resolved_idx].full_name_id)));
+            if is_pod[f.resolved_idx] == 1 {
+                emit_s(out, "let flen = _pb_dl(wire, cur, wt)?; vec_push(" + acc + ", _dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?);");
+            } else {
+                emit_s(out, "let flen = _pb_dl(wire, cur, wt)?; let chk_sub = _dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?; discard vb_push(" + acc + ", bd_sub(wire, cur[2], flen));");
+            }
+        },
+        _ => emit_s(out, "discard _pb_d_vi(wire, cur, wt, " + acc + ", false)?;"),
+    }
+}
+
+fn _emit_dec_arm(ast: borrow ProtoAst, mname: Str, f: FieldRow, is_uniq: borrow Vec[Int], is_pod: borrow Vec[Int], out: var Bytes) {
+    let fnm = esc_field(ast_str(ast, f.name_id));
+    if f.oneof_idx >= 0 {
+        let oo = ast.oneofs[f.oneof_idx];
+        let onm = esc_field(ast_str(ast, oo.name_id));
+        let arm = mname + "_" + to_pascal(ast_str(ast, oo.name_id)) + "::" + to_pascal(ast_str(ast, f.name_id));
+        let has_u = oneof_has_unique(ast, oo, is_uniq);
+        if has_u && (f.kind is FieldKind::KBytes) {
+            emit_s(out, "f_" + onm + "_raw = _pb_dbytes(wire, cur, wt)?; f_" + onm + " = " + arm + ";");
+        } else if has_u && (f.kind is FieldKind::KMsg) && is_uniq[f.resolved_idx] == 1 {
+            let ms = to_snake(esc_type(ast_str(ast, ast.msgs[f.resolved_idx].full_name_id)));
+            emit_s(out, "let flen = _pb_dl(wire, cur, wt)?; let chk_sub = _dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?; f_" + onm + "_raw = bd_sub(wire, cur[2], flen); f_" + onm + " = " + arm + ";");
+        } else if f.kind is FieldKind::KMsg {
+            let ms = to_snake(esc_type(ast_str(ast, ast.msgs[f.resolved_idx].full_name_id)));
+            emit_s(out, "let flen = _pb_dl(wire, cur, wt)?; f_" + onm + " = " + arm + "(_dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?);");
+        } else {
+            emit_s(out, "f_" + onm + " = " + arm + "(" + _dec_scalar_expr(ast, f) + ");");
+        }
+    } else if f.label is FieldLabel::LRepeated {
+        _emit_dec_arm_rep(ast, f, "f_" + fnm, is_pod, out);
+    } else if f.kind is FieldKind::KMsg {
+        let ms = to_snake(esc_type(ast_str(ast, ast.msgs[f.resolved_idx].full_name_id)));
+        emit_s(out, "let flen = _pb_dl(wire, cur, wt)?; ");
+        if is_uniq[f.resolved_idx] == 1 {
+            emit_s(out, "let chk_sub = _dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?; bytes_push_copy(f_" + fnm + "_wire, wire, cur[2], flen);");
+            if f.label is FieldLabel::LOptional { emit_s(out, " f_" + fnm + "_has = true;"); }
+        } else if f.label is FieldLabel::LOptional {
+            emit_s(out, "f_" + fnm + " = Some(_dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?);");
+        } else {
+            emit_s(out, "f_" + fnm + " = _dec_" + ms + "_range(wire, cur[2], cur[2] + flen)?;");
+        }
+    } else if field_uses_has_flag(f, is_uniq) {
+        emit_s(out, "f_" + fnm + " = _pb_dbytes(wire, cur, wt)?; f_" + fnm + "_has = true;");
+    } else if f.label is FieldLabel::LOptional {
+        emit_s(out, "f_" + fnm + " = Some(" + _dec_scalar_expr(ast, f) + ");");
+    } else {
+        emit_s(out, "f_" + fnm + " = " + _dec_scalar_expr(ast, f) + ";");
+    }
+}
+
+fn _emit_dec_ret(ast: borrow ProtoAst, m: MsgRow, mname: Str, is_uniq: borrow Vec[Int], out: var Bytes) {
+    if m.field_count == 0 {
+        emit_ln(out, "    Ok(" + mname + " { f_empty_pad: 0 })");
+    } else {
+        emit_s(out, "    Ok(" + mname + " { ");
+        var first = true;
+        var k = 0;
+        while k < m.field_count {
+            let f = ast.fields[m.field_start + k];
+            if f.oneof_idx < 0 {
+                if !first { emit_s(out, ", "); }
+                first = false;
+                let fnm = esc_field(ast_str(ast, f.name_id));
+                if (f.kind is FieldKind::KMsg) && !(f.label is FieldLabel::LRepeated) && is_uniq[f.resolved_idx] == 1 {
+                    let ms = to_snake(esc_type(ast_str(ast, ast.msgs[f.resolved_idx].full_name_id)));
+                    emit_s(out, fnm + ": _dec_" + ms + "_range(f_" + fnm + "_wire, 0, bytes_len(f_" + fnm + "_wire))?");
+                    if f.label is FieldLabel::LOptional { emit_s(out, ", has_" + fnm + ": f_" + fnm + "_has"); }
+                } else if field_uses_has_flag(f, is_uniq) {
+                    emit_s(out, fnm + ": f_" + fnm + ", has_" + fnm + ": f_" + fnm + "_has");
+                } else {
+                    emit_s(out, fnm + ": f_" + fnm);
+                }
+            }
+            k = k + 1;
+        }
+        var o = 0;
+        while o < m.oneof_count {
+            if !first { emit_s(out, ", "); }
+            first = false;
+            let oo = ast.oneofs[m.oneof_start + o];
+            let onm = esc_field(ast_str(ast, oo.name_id));
+            emit_s(out, onm + ": f_" + onm);
+            if oneof_has_unique(ast, oo, is_uniq) { emit_s(out, ", " + onm + "_raw: f_" + onm + "_raw"); }
+            o = o + 1;
+        }
+        emit_ln(out, " })");
+    }
+}
+
+fn _emit_msg_decode(ast: borrow ProtoAst, m_idx: Int, is_uniq: borrow Vec[Int], is_pod: borrow Vec[Int], out: var Bytes) {
+    let m = ast.msgs[m_idx];
+    let mname = esc_type(ast_str(ast, m.full_name_id));
+    let msnake = to_snake(mname);
+    emit_ln(out, "fn _dec_" + msnake + "_range(wire: borrow Bytes, start: Int, end: Int): Result[ProtoErr, " + mname + "] {");
+    emit_ln(out, "    var cur: Vec[Int] = [start, end, 0];");
+    _emit_dec_init(ast, m, mname, is_uniq, is_pod, out);
+    emit_ln(out, "    while cur[0] < end {");
+    emit_ln(out, "        let tag = _pb_tag(wire, cur)?; let fnum = tag >> 3; let wt = tag & 7;");
+    emit_ln(out, "        if fnum <= 0 || (wt != 0 && wt != 1 && wt != 2 && wt != 5) { return Err(ProtoErr::InvalidWireType); }");
+    if m.field_count == 0 {
+        emit_ln(out, "        discard _pb_skip(wire, cur, wt)?;");
+    } else {
+        var k = 0;
+        while k < m.field_count {
+            let f = ast.fields[m.field_start + k];
+            let pfx = if k == 0 { "        if fnum == " } else { "        } else if fnum == " };
+            emit_s(out, pfx + int_str(f.number) + " { ");
+            _emit_dec_arm(ast, mname, f, is_uniq, is_pod, out);
+            emit_ln(out, "");
+            k = k + 1;
+        }
+        emit_ln(out, "        } else { discard _pb_skip(wire, cur, wt)?; }");
+    }
+    emit_ln(out, "    }");
+    _emit_dec_ret(ast, m, mname, is_uniq, out);
+    emit_ln(out, "}");
+    emit_ln(out, "pub fn decode_" + msnake + "(wire: borrow Bytes): Result[ProtoErr, " + mname + "] { _dec_" + msnake + "_range(wire, 0, bytes_len(wire)) }");
+}
+
+pub fn proto_emit_cm(ast: borrow ProtoAst, out: var Bytes): Bool {
+    emit_ln(out, "// @generated by pure-Caiman proto_codegen. Do not edit.");
+    emit_ln(out, "import std.data;");
+    emit_ln(out, "import proto3;");
+    var is_uniq: Vec[Int] = vec_new();
+    var is_pod: Vec[Int] = vec_new();
+    _compute_msg_flags(ast, is_uniq, is_pod);
+    if vec_len(ast.msgs) > 0 {
+        emit_pb_helpers_core(out);
+        _emit_pb_helpers_dec(out);
+        if has_repeated_fields(ast) { emit_pb_helpers_rep(out); }
+    }
+    _emit_enums(ast, out);
+    let nm = vec_len(ast.msgs);
+    var m = 0;
+    while m < nm { _emit_oneofs(ast, m, is_uniq, out); _emit_struct(ast, m, is_uniq, is_pod, out); m = m + 1; }
+    m = 0;
+    while m < nm { emit_msg_encode(ast, m, is_uniq, is_pod, out); _emit_msg_decode(ast, m, is_uniq, is_pod, out); m = m + 1; }
+    true
+}

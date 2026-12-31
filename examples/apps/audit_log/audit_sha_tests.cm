@@ -1,0 +1,649 @@
+// Tests for the algorithm 2 (SHA-256) part of std/audit.cm (lane 383, B-1111). Run:
+//   caiman-proto test examples/apps/audit_log/audit_sha_tests.cm   (both engines)
+// std/audit.cm cannot call the crypto package, so the digest comes from the caller. These tests stand in for the caller with
+// a MODEL of SHA-256: a table of the inputs the fixtures hash and the digests that python3 hashlib made for them (the script
+// is the comment block at the end of this file); any other input gets a filler that differs from every stored hash. So a
+// damaged record, whose input is not in the table, reaches the verifier with a digest that does not match what it stores,
+// exactly as with a real hash. The real SHA-256 on real files is checked by prototype/tests/audit_383.rs.
+import std.data;
+import std.io;
+import std.audit;
+
+// ---------- helpers ----------
+
+fn unhex(s: Str): Bytes {
+    let t = bytes_from_str(s);
+    var w = bytes_with_cap(bytes_len(t) / 2 + 1);
+    var i = 0;
+    while i + 1 < bytes_len(t) {
+        bytes_push_be(w, 1, tx_hex_val(widen(bytes_get(t, i))) * 16 + tx_hex_val(widen(bytes_get(t, i + 1))));
+        i = i + 2;
+    }
+    w
+}
+
+fn hex(b: borrow Bytes): Bytes {
+    var w = io_w_new(512);
+    var i = 0;
+    while i < bytes_len(b) {
+        let v = widen(bytes_get(b, i));
+        let hi = v / 16;
+        let lo = v - hi * 16;
+        io_w_byte(w, if hi < 10 { 48 + hi } else { 87 + hi });
+        io_w_byte(w, if lo < 10 { 48 + lo } else { 87 + lo });
+        i = i + 1;
+    }
+    w
+}
+
+fn zero32(): Bytes {
+    au_hash32(0)
+}
+
+fn fe(seq: Int, act: AuAction, link: Int, outcome: Int): AuEntry {
+    AuEntry { seq: seq, time_utc: 1700000000 + seq, principal: 7, action: act, object: 40 + seq, link: link, outcome: outcome, reason: 5, input_digest: 99 }
+}
+
+fn plain_entry(seq: Int, act: AuAction, link: Int): AuEntry {
+    fe(seq, act, link, 0)
+}
+
+// ---------- fixture A: one algorithm 2 segment, header and three entries (digests made by python3 hashlib) ----------
+
+fn d_a(i: Int): Bytes {
+    match i {
+        0 => unhex("0f72e8bddd22ca9b96180dd2414037b778d817bdf6154734f19165e1ad2f96ab"),
+        1 => unhex("ab94672e07d17ec1ce011e92db63062fc00f0a1d9eafbefb6f552cbc9e28119f"),
+        2 => unhex("582096a695bdc39b1f3f933a4da3c21d6302a90d885744e8f44d07eceff91e9d"),
+        _ => unhex("1623ab84bd088f57df63a190f9f9322ec43b128dee56ca220e588067211e92bd"),
+    }
+}
+
+fn a_entry(seq: Int): AuEntry {
+    match seq {
+        1 => fe(1, AuAction::Intent, 3, 0),
+        2 => fe(2, AuAction::Outcome, 1, 1),
+        _ => fe(3, AuAction::Read, 0, 0),
+    }
+}
+
+fn a_label(seq: Int): Bytes {
+    match seq {
+        1 => bytes_new(0),
+        2 => bytes_from_str("ok"),
+        _ => bytes_from_str("end"),
+    }
+}
+
+fn a_prev(seq: Int): Bytes {
+    if seq == 1 { zero32() } else { d_a(seq - 1) }
+}
+
+fn a_header_part(): Bytes {
+    au_header_part_w(2, 1, zero32(), 1)
+}
+
+// The record body of entry seq of fixture A, sealed with the python3 digest.
+fn a_record(seq: Int): Bytes {
+    au_entry_seal(au_entry_body_w(a_entry(seq), a_label(seq)), a_prev(seq), d_a(seq))
+}
+
+fn a_header(): Bytes {
+    au_header_seal(a_header_part(), d_a(0))
+}
+
+fn framed(img: var Bytes, body: borrow Bytes) {
+    bytes_push_copy(img, au_frame(body), 0, 8 + bytes_len(body));
+}
+
+// Header and the first count entries of fixture A.
+fn a_image(count: Int): Bytes {
+    var img = bytes_with_cap(1024);
+    framed(img, a_header());
+    var k = 1;
+    while k <= count {
+        framed(img, a_record(k));
+        k = k + 1;
+    }
+    img
+}
+
+// ---------- fixture B: an algorithm 1 segment (2 entries), then an algorithm 2 segment (header and entry 3) ----------
+
+static B_H1: Int = 1008151833;
+
+fn d_b(i: Int): Bytes {
+    match i {
+        0 => unhex("6e738267f1e1277e2621c717661587a52b95e9e16b494f5c60b88555c4b5c31d"),
+        1 => unhex("cc2f8c31c6a557786ede1898eee30d35c9cc01e8809439927be6533c133b4740"),
+        _ => unhex("03741c58fa724e6b17c1677935cb21f9d3a8074ebdc5ae1d2eae50c293034a4c"),
+    }
+}
+
+fn b_entry3(): AuEntry {
+    fe(3, AuAction::Read, 0, 0)
+}
+
+// The old part: segment 1 of algorithm 1 with entries 1 and 2 (actions Read and Write, as audit_tests.cm builds them).
+fn id1_part(img: var Bytes): Int {
+    let hb = au_header_body(1, 1, 0, 1);
+    framed(img, hb);
+    var h = 0;
+    var seq = 1;
+    while seq <= 2 {
+        let body = au_encode(plain_entry(seq, if seq == 1 { AuAction::Read } else { AuAction::Write }, 0), bytes_new(0), h);
+        framed(img, body);
+        h = au_rec_hash(body, 0);
+        seq = seq + 1;
+    }
+    h
+}
+
+// prev_hdr: the previous-hash field of the second segment's header (the zero-extended old head, or something else).
+fn b_image(prev_hdr: borrow Bytes, dig_hdr: borrow Bytes): Bytes {
+    var img = bytes_with_cap(1024);
+    let h = id1_part(img);
+    framed(img, au_header_seal(au_header_part_w(2, 2, prev_hdr, 3), dig_hdr));
+    framed(img, au_entry_seal(au_entry_body_w(b_entry3(), bytes_from_str("mx")), au_hash32(h), d_b(1)));
+    img
+}
+
+// ---------- the model of SHA-256 ----------
+
+// Input k that the fixtures hash: 0 to 3 fixture A (header, entries 1 to 3), 4 to 6 fixture B (header, entry 3, header with a
+// wrong link).
+fn known_input(k: Int): Bytes {
+    match k {
+        0 => au_digest_input(zero32(), a_header_part()),
+        1 => au_digest_input(a_prev(1), au_entry_body_w(a_entry(1), a_label(1))),
+        2 => au_digest_input(a_prev(2), au_entry_body_w(a_entry(2), a_label(2))),
+        3 => au_digest_input(a_prev(3), au_entry_body_w(a_entry(3), a_label(3))),
+        4 => au_digest_input(au_hash32(B_H1), au_header_part_w(2, 2, au_hash32(B_H1), 3)),
+        5 => au_digest_input(au_hash32(B_H1), au_entry_body_w(b_entry3(), bytes_from_str("mx"))),
+        _ => au_digest_input(zero32(), au_header_part_w(2, 2, zero32(), 3)),
+    }
+}
+
+fn known_digest(k: Int): Bytes {
+    match k {
+        0 => d_a(0),
+        1 => d_a(1),
+        2 => d_a(2),
+        3 => d_a(3),
+        4 => d_b(0),
+        5 => d_b(1),
+        _ => d_b(2),
+    }
+}
+
+fn py_input(k: Int): Str {
+    match k {
+        0 => "0000000000000000000000000000000000000000000000000000000000000000014341494d4155443100010002000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001",
+        1 => "0000000000000000000000000000000000000000000000000000000000000000020000000000000001000000006553f101000000000000000708000000000000002900000000000000030000000000000000000000000000000500000000000000630000",
+        2 => "ab94672e07d17ec1ce011e92db63062fc00f0a1d9eafbefb6f552cbc9e28119f020000000000000002000000006553f102000000000000000709000000000000002a000000000000000100000000000000010000000000000005000000000000006300026f6b",
+        3 => "582096a695bdc39b1f3f933a4da3c21d6302a90d885744e8f44d07eceff91e9d020000000000000003000000006553f103000000000000000702000000000000002b00000000000000000000000000000000000000000000000500000000000000630003656e64",
+        4 => "000000000000000000000000000000000000000000000000000000003c172d19014341494d41554431000100020000000000000002000000000000000000000000000000000000000000000000000000003c172d190000000000000003",
+        5 => "000000000000000000000000000000000000000000000000000000003c172d19020000000000000003000000006553f103000000000000000702000000000000002b000000000000000000000000000000000000000000000005000000000000006300026d78",
+        _ => "0000000000000000000000000000000000000000000000000000000000000000014341494d4155443100010002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000003",
+    }
+}
+
+fn model_sha(inp: borrow Bytes): Bytes {
+    var k = 0;
+    while k < 7 {
+        if inp == known_input(k) {
+            return known_digest(k);
+        }
+        k = k + 1;
+    }
+    var filler = bytes_new(32);
+    var i = 0;
+    while i < 32 {
+        bytes_put_be(filler, i, 1, 90);
+        i = i + 1;
+    }
+    filler
+}
+
+// What a C driver does for every frame: the frame, the digest input, the digest, then the core.
+fn feed_image(st: var Bytes, op: var Bytes, img: borrow Bytes, last: Bool): Int {
+    var pos = 0;
+    let end = bytes_len(img);
+    au_set(st, AU_S_VALID_END, 0);
+    au_set(st, AU_S_HAVE_HDR, 0);
+    while pos < end {
+        let n = au_frame_len(img, pos, end);
+        if n < 0 {
+            return au_frame_problem(st, n, last);
+        }
+        let inp = au_feed_input(st, img, pos + AU_FRAME_HDR, n);
+        let dg = if bytes_len(inp) == 0 { bytes_new(0) } else { model_sha(inp) };
+        let r = au_feed_w(st, op, img, pos + AU_FRAME_HDR, n, dg);
+        if r != 0 {
+            return r;
+        }
+        pos = pos + AU_FRAME_HDR + n;
+        au_set(st, AU_S_VALID_END, pos);
+    }
+    AU_OK
+}
+
+fn run_w(img: borrow Bytes, allow: Bool): Bytes {
+    var st = au_vs_new(allow);
+    var op = au_open_new();
+    discard feed_image(st, op, img, true);
+    discard au_finish(st);
+    st
+}
+
+fn damage(img: borrow Bytes, at: Int): Bytes {
+    var c = bd_sub(img, 0, bytes_len(img));
+    bytes_put_be(c, at, 1, widen(bytes_get(c, at)) + 1);
+    c
+}
+
+// Frame sizes of fixture A: header 8 + 93, entry 1 is 8 + 132, entry 2 is 8 + 134, entry 3 is 8 + 135.
+static A_HDR_FRAME: Int = 101;
+static A_E1_FRAME: Int = 140;
+static A_E2_FRAME: Int = 142;
+
+// ---------- sizes and the codec ----------
+
+test "width: the stored hash is 8, 32 and 0 bytes for algorithms 1, 2 and 3" {
+    check au_hash_width(1) == 8;
+    check au_hash_width(2) == 32;
+    check au_hash_width(3) == 0;
+    check au_hash_width(0) == 0;
+}
+
+test "size: an entry is 68 + label + 2W bytes and a header 29 + 2W, the W = 8 wrappers give the old sizes" {
+    check au_entry_size_w(0, 32) == 132;
+    check au_entry_size_w(64, 32) == 196;
+    check au_entry_size_w(65, 32) == 0 - 1;
+    check au_entry_size_w(0, 8) == 84;
+    check au_entry_size(0) == 84;
+    check au_entry_size(64) == 148;
+    check au_header_len_w(32) == 93;
+    check au_header_len_w(8) == 45;
+    check AU_HEADER_LEN == 45;
+}
+
+test "size: a sealed algorithm 2 entry with a label of 0 and of 64 bytes has 68 + label + 64 bytes" {
+    var lab64 = bytes_new(64);
+    var i = 0;
+    while i < 64 {
+        bytes_put_be(lab64, i, 1, 65 + i - (i / 26) * 26);
+        i = i + 1;
+    }
+    let r0 = au_entry_seal(au_entry_body_w(plain_entry(1, AuAction::Login, 0), bytes_new(0)), zero32(), zero32());
+    let r64 = au_entry_seal(au_entry_body_w(plain_entry(1, AuAction::Login, 0), lab64), zero32(), zero32());
+    check bytes_len(r0) == 132;
+    check bytes_len(r64) == 196;
+    check au_rec_label_len(r64, 0) == 64;
+    check au_rec_label(r64, 0) == lab64;
+}
+
+test "size: the header of algorithm 2 has 93 bytes and the wrapper header of algorithm 1 still 45" {
+    check bytes_len(a_header()) == 93;
+    check bytes_len(a_header_part()) == 61;
+    check bytes_len(au_header_body(1, 1, 0, 1)) == 45;
+}
+
+test "codec: the body up to prev is the same for both algorithms (au_encode is au_entry_body_w plus prev and hash)" {
+    let e = plain_entry(5, AuAction::Write, 0);
+    let old = au_encode(e, bytes_from_str("abc"), 77);
+    let body = au_entry_body_w(e, bytes_from_str("abc"));
+    check bytes_len(body) == 68 + 3;
+    check bd_sub(old, 0, 71) == body;
+    check bytes_len(old) == 84 + 3;
+}
+
+test "codec: au_decode_w reads an algorithm 2 record and au_decode refuses it" {
+    let rec = a_record(2);
+    let d = au_decode_w(rec, 0, bytes_len(rec), 32)?;
+    check d == a_entry(2);
+    check au_decode(rec, 0, bytes_len(rec)) == Err(AuError::ShortRecord);
+    check au_rec_prev_w(rec, 0, 32) == d_a(1);
+    check au_rec_hash_w(rec, 0, 32) == d_a(2);
+}
+
+test "hash32: the old head zero-extended is 24 zero bytes and the 8 bytes; a fresh chain is 32 zero bytes" {
+    let z = au_hash32(0);
+    check bytes_len(z) == 32;
+    check bd_sub(z, 0, 32) == bytes_new(32);
+    let h = au_hash32(B_H1);
+    check bytes_len(h) == 32;
+    check bytes_get_be(h, 24, 8) == B_H1;
+    check bytes_get_be(h, 0, 8) == 0;
+    check bytes_get_be(h, 16, 8) == 0;
+}
+
+test "digest input: prev followed by the covered bytes, the fixture entry 1 matches the python3 bytes" {
+    let inp = known_input(1);
+    check bytes_len(inp) == 32 + 68;
+    check hex(inp) == hex(unhex("0000000000000000000000000000000000000000000000000000000000000000020000000000000001000000006553f101000000000000000708000000000000002900000000000000030000000000000000000000000000000500000000000000630000"));
+    let hin = known_input(0);
+    check bytes_len(hin) == 32 + 61;
+}
+
+test "digest input: all seven inputs the fixtures hash equal the bytes the python3 script built" {
+    var k = 0;
+    var bad = 0;
+    while k < 7 {
+        if hex(known_input(k)) != hex(unhex(py_input(k))) {
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    check bad == 0;
+}
+
+// ---------- the verifier core with algorithm 2 ----------
+
+test "verify: a three-entry algorithm 2 segment with the python3 digests verifies with au_vs_new(false)" {
+    let st = run_w(a_image(3), false);
+    check au_status(st) == 0;
+    check au_entries(st) == 3;
+    check au_last_seq(st) == 3;
+    check au_algo(st) == 2;
+    check au_segments(st) == 1;
+    check au_placeholder_segments(st) == 0;
+    check au_last_hash_w(st) == d_a(3);
+    check au_last_hash(st) == bytes_get_be(d_a(3), 24, 8);
+}
+
+test "verify: the Intent of entry 1 is in doubt until entry 2 (its Outcome) is read" {
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    check feed_image(st, op, a_image(1), true) == 0;
+    check au_in_doubt(op) == 1;
+    check au_in_doubt_seq(op, 0) == 1;
+    var st2 = au_vs_new(false);
+    var op2 = au_open_new();
+    check feed_image(st2, op2, a_image(3), true) == 0;
+    check au_in_doubt(op2) == 0;
+    check au_intents(st2) == 1;
+    check au_outcomes(st2) == 1;
+}
+
+test "verify: flipping any byte of the second entry's frame is a nonzero status at seq 2 and never a torn tail" {
+    let img = a_image(3);
+    var at = A_HDR_FRAME + A_E1_FRAME;
+    var bad = 0;
+    while at < A_HDR_FRAME + A_E1_FRAME + A_E2_FRAME {
+        let st = run_w(damage(img, at), false);
+        if au_status(st) == 0 || au_torn(st) || au_first_bad_seq(st) != 2 || au_last_seq(st) != 1 {
+            bad = bad + 1;
+        }
+        at = at + 1;
+    }
+    check bad == 0;
+}
+
+test "verify: flipping any byte of the first entry or of the header is also found" {
+    let img = a_image(3);
+    var at = 0;
+    var bad = 0;
+    while at < A_HDR_FRAME + A_E1_FRAME {
+        let st = run_w(damage(img, at), false);
+        if au_status(st) == 0 || au_torn(st) {
+            bad = bad + 1;
+        }
+        at = at + 1;
+    }
+    check bad == 0;
+}
+
+test "verify: a wrong digest for an entry is bad_hash, for a header bad_header" {
+    let img = a_image(1);
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    check au_feed_w(st, op, img, 8, 93, zero32()) == AU_E_HEADER;
+    var st2 = au_vs_new(false);
+    var op2 = au_open_new();
+    check au_feed_w(st2, op2, img, 8, 93, d_a(0)) == 0;
+    check au_feed_w(st2, op2, img, A_HDR_FRAME + 8, 132, zero32()) == AU_E_HASH;
+    check au_err_name(AU_E_HASH) == "bad_hash";
+    check au_err_name(AU_E_HEADER) == "bad_header";
+}
+
+test "verify: a digest of the wrong length is bad_hash" {
+    let img = a_image(1);
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    check au_feed_w(st, op, img, 8, 93, d_a(0)) == 0;
+    check au_feed_w(st, op, img, A_HDR_FRAME + 8, 132, bd_sub(d_a(1), 0, 31)) == AU_E_HASH;
+}
+
+test "verify: an entry before any header and a missing entry (a gap) are refused" {
+    let img = a_image(3);
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    check au_feed_w(st, op, img, A_HDR_FRAME + 8, 132, d_a(1)) == AU_E_HEADER;
+    // header, then entry 2 as if entry 1 was cut out: its prev is the hash of entry 1, which the state does not hold
+    var cut = bytes_with_cap(1024);
+    framed(cut, a_header());
+    framed(cut, a_record(2));
+    let st2 = run_w(cut, false);
+    check au_status(st2) == AU_E_GAP || au_status(st2) == AU_E_PREV;
+    check au_first_bad_seq(st2) == 1;
+}
+
+test "verify: the old API reads algorithm 1 only, an algorithm 2 header there is not accepted" {
+    let img = a_image(1);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_feed(st, op, img, 8, 93) != 0;
+    check au_entries(st) == 0;
+}
+
+test "header: algorithm 3 is unknown_algorithm, in the algorithm 1 size and in the algorithm 2 size" {
+    var img = bytes_with_cap(256);
+    framed(img, au_header_body(3, 1, 0, 1));
+    let st = run_w(img, true);
+    check au_status(st) == AU_E_ALGO_UNKNOWN;
+    var img2 = bytes_with_cap(256);
+    framed(img2, au_header_seal(au_header_part_w(3, 1, zero32(), 1), zero32()));
+    let st2 = run_w(img2, true);
+    check au_status(st2) == AU_E_HEADER;
+}
+
+// ---------- migration ----------
+
+test "migration: the algorithm 1 part of fixture B has the head the python3 script computed" {
+    var img = bytes_with_cap(512);
+    check id1_part(img) == B_H1;
+}
+
+test "migration: algorithm 1 then 2 verifies only with the allow flag and reports placeholder_segments 1" {
+    let img = b_image(au_hash32(B_H1), d_b(0));
+    let refused = run_w(img, false);
+    check au_status(refused) == AU_E_ALGO_PLACEHOLDER;
+    check au_entries(refused) == 0;
+    let st = run_w(img, true);
+    check au_status(st) == 0;
+    check au_entries(st) == 3;
+    check au_segments(st) == 2;
+    check au_placeholder_segments(st) == 1;
+    check au_algo(st) == 2;
+    check au_last_seq(st) == 3;
+    check au_last_hash_w(st) == d_b(1);
+}
+
+test "migration: the first algorithm 2 header's previous-hash field is the old head zero-extended" {
+    let img = b_image(au_hash32(B_H1), d_b(0));
+    // the second header's body starts after the first segment: header 53, two entries of 92 each
+    let h2 = 53 + 92 + 92 + 8;
+    check bd_sub(img, h2 + 21, 32) == au_hash32(B_H1);
+    check bd_sub(img, h2 + 21, 24) == bytes_new(24);
+}
+
+test "migration: a first algorithm 2 header that does not link to the old head is bad_segment" {
+    let st = run_w(b_image(zero32(), d_b(2)), true);
+    check au_status(st) == AU_E_SEGMENT;
+    check au_first_bad_seq(st) == 3;
+}
+
+test "migration: algorithm 2 then 1 is bad_segment (a downgrade), with and without the allow flag" {
+    var img = a_image(3);
+    framed(img, au_header_body(1, 2, bytes_get_be(d_a(3), 24, 8), 4));
+    check au_status(run_w(img, true)) == AU_E_SEGMENT;
+    check au_status(run_w(img, false)) == AU_E_SEGMENT;
+}
+
+test "migration: the last hash of an algorithm 1 log is also held zero-extended (the link used at a boundary)" {
+    var img = bytes_with_cap(512);
+    let h = id1_part(img);
+    let st = run_w(img, true);
+    check au_status(st) == 0;
+    check au_algo(st) == 1;
+    check au_last_hash(st) == h;
+    check au_last_hash_w(st) == au_hash32(h);
+    check au_placeholder_segments(st) == 1;
+}
+
+// ---------- checkpoints and the digest input of the driver ----------
+
+test "checkpoint: a 32-byte head at seq 3 passes, a changed byte is checkpoint_mismatch" {
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    au_vs_checkpoint_w(st, 3, d_a(3));
+    check feed_image(st, op, a_image(3), true) == 0;
+    check au_finish(st) == 0;
+    var bad = d_a(3);
+    bytes_put_be(bad, 5, 1, widen(bytes_get(bad, 5)) + 1);
+    var st2 = au_vs_new(false);
+    var op2 = au_open_new();
+    au_vs_checkpoint_w(st2, 3, bad);
+    check feed_image(st2, op2, a_image(3), true) == AU_E_CHECKPOINT;
+    check au_first_bad_seq(st2) == 3;
+}
+
+test "checkpoint: a log cut before the checkpoint's seq is truncated_against_checkpoint" {
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    au_vs_checkpoint_w(st, 3, d_a(3));
+    check feed_image(st, op, a_image(2), true) == 0;
+    check au_finish(st) == AU_E_TRUNCATED;
+}
+
+test "checkpoint: a number at an algorithm 2 entry, and a 32-byte hash at an algorithm 1 entry, are checkpoint_mismatch (the driver tells the shape by au_algo)" {
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    au_vs_checkpoint(st, 2, 12345);
+    check feed_image(st, op, a_image(3), true) == AU_E_CHECKPOINT;
+    check au_algo(st) == 2;
+    var img = bytes_with_cap(512);
+    discard id1_part(img);
+    var st2 = au_vs_new(true);
+    var op2 = au_open_new();
+    au_vs_checkpoint_w(st2, 2, d_a(3));
+    check feed_image(st2, op2, img, true) == AU_E_CHECKPOINT;
+    check au_algo(st2) == 1;
+}
+
+test "checkpoint: a number still works for an algorithm 1 head (the old API)" {
+    var img = bytes_with_cap(512);
+    let h = id1_part(img);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    au_vs_checkpoint(st, 2, h);
+    check feed_image(st, op, img, true) == 0;
+    var st2 = au_vs_new(true);
+    var op2 = au_open_new();
+    au_vs_checkpoint(st2, 2, h + 1);
+    check feed_image(st2, op2, img, true) == AU_E_CHECKPOINT;
+}
+
+test "driver input: au_feed_input is empty for algorithm 1 records and for a record of the wrong shape" {
+    var img = bytes_with_cap(512);
+    discard id1_part(img);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check bytes_len(au_feed_input(st, img, 8, 45)) == 0;
+    check au_feed_w(st, op, img, 8, 45, bytes_new(0)) == 0;
+    check bytes_len(au_feed_input(st, img, 61, 84)) == 0;
+    let a = a_image(1);
+    var st2 = au_vs_new(false);
+    check bytes_len(au_feed_input(st2, a, 8, 93)) == 93;
+    check bytes_len(au_feed_input(st2, a, 8, 92)) == 0;
+    check bytes_len(au_feed_input(st2, a, A_HDR_FRAME + 8, 132)) == 0;
+}
+
+test "checkpoint tag input: canonical 53-byte CAIMAUD1-CKPT payload for algo 2 and zero-extended algo 1" {
+    let inp2 = au_checkpoint_tag_input(3, d_a(3));
+    check bytes_len(inp2) == 53;
+    check bd_sub(inp2, 0, 13) == bytes_from_str("CAIMAUD1-CKPT");
+    check bytes_get_be(inp2, 13, 8) == 3;
+    check bd_sub(inp2, 21, 32) == d_a(3);
+    let inp1 = au_checkpoint_tag_input(2, au_hash32(B_H1));
+    check bytes_len(inp1) == 53;
+    check bytes_get_be(inp1, 13, 8) == 2;
+    check bd_sub(inp1, 21, 32) == au_hash32(B_H1);
+}
+
+test "trim mode: mid-chain segment is refused without trim and accepted with trim printing first_seq" {
+    // Take only segment 2 of fixture B (segno=2, first_seq=3, prev_last=au_hash32(B_H1)).
+    var seg2 = bytes_with_cap(512);
+    framed(seg2, au_header_seal(au_header_part_w(2, 2, au_hash32(B_H1), 3), d_b(0)));
+    framed(seg2, au_entry_seal(au_entry_body_w(b_entry3(), bytes_from_str("mx")), au_hash32(B_H1), d_b(1)));
+
+    let untrimmed = run_w(seg2, false);
+    check au_status(untrimmed) == AU_E_SEGMENT;
+    check au_first_bad_seq(untrimmed) == 1;
+
+    var st = au_vs_new(false);
+    au_vs_set_trim(st, true);
+    var op = au_open_new();
+    check feed_image(st, op, seg2, true) == 0;
+    check au_finish(st) == 0;
+    check au_first_seq(st) == 3;
+    check au_last_seq(st) == 3;
+    check au_entries(st) == 1;
+    check au_last_hash_w(st) == d_b(1);
+}
+
+// The script that made the digests and the inputs above, verbatim (python3 3.14.8, hashlib). Recover it with
+//   sed -n '/^\/\/ BEGIN gen_audit_sha_fixture.py/,/^\/\/ END gen_audit_sha_fixture.py/p' audit_sha_tests.cm | sed '1d;$d' | sed 's|^// \{0,1\}||' > gen.py
+// its sha256 is in lanes/done/383-HANDOFF.md. The constants B_H1 and the py_input table come from its output.
+// BEGIN gen_audit_sha_fixture.py
+// import hashlib, struct
+// def be(v, n): return v.to_bytes(n, "big")
+// def crc32c(d):
+//     c = 0xFFFFFFFF
+//     for x in d:
+//         c ^= x
+//         for _ in range(8): c = (c >> 1) ^ (0x82F63B78 if c & 1 else 0)
+//     return c ^ 0xFFFFFFFF
+// def entry_body(seq, act, link, outcome, label):
+//     return (be(2, 1) + be(seq, 8) + be(1700000000 + seq, 8) + be(7, 8) + be(act, 1) + be(40 + seq, 8) + be(link, 8)
+//             + be(outcome, 8) + be(5, 8) + be(99, 8) + be(len(label), 2) + label)
+// def header_part(algo, segno, prev, first): return be(1, 1) + b"CAIMAUD1" + be(1, 2) + be(algo, 2) + be(segno, 8) + prev + be(first, 8)
+// sha = lambda b: hashlib.sha256(b).digest()
+// Z = bytes(32)
+// print("python", __import__("sys").version.split()[0])
+// # A: one id-2 segment, header + 3 entries
+// hp = header_part(2, 1, Z, 1); print("A0", sha(Z + hp).hex())
+// prev = Z
+// for seq, act, link, out, lab in [(1, 8, 3, 0, b""), (2, 9, 1, 1, b"ok"), (3, 2, 0, 0, b"end")]:
+//     body = entry_body(seq, act, link, out, lab); inp = prev + body
+//     if seq == 1: print("A1_input", inp.hex())
+//     d = sha(inp); print("A%d" % seq, d.hex()); prev = d
+// # B: id-1 segment (2 entries, CRC-32C) then an id-2 segment (header + entry 3)
+// h = 0
+// for seq, act in [(1, 2), (2, 3)]:
+//     h = crc32c(be(h, 8) + entry_body(seq, act, 0, 0, b""))
+// z = bytes(24) + be(h, 8); print("B_h1", h)
+// print("B0", sha(z + header_part(2, 2, z, 3)).hex())
+// print("B1", sha(z + entry_body(3, 2, 0, 0, b"mx")).hex())
+// print("B2_wrong_link", sha(Z + header_part(2, 2, Z, 3)).hex())
+//
+// print("INPUTS")
+// ha=header_part(2,1,Z,1)
+// ins=[Z+ha]
+// prev=Z
+// for seq,act,link,out,lab in [(1,8,3,0,b""),(2,9,1,1,b"ok"),(3,2,0,0,b"end")]:
+//     ins.append(prev+entry_body(seq,act,link,out,lab)); prev=sha(ins[-1])
+// ins.append(z+header_part(2,2,z,3)); ins.append(z+entry_body(3,2,0,0,b"mx")); ins.append(Z+header_part(2,2,Z,3))
+// for i in ins: print(i.hex())
+// END gen_audit_sha_fixture.py

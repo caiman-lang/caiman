@@ -1,0 +1,585 @@
+// std/decimal/limbs.cm: Pure checked 64-bit Int multi-limb base-10^9 arithmetic, rounding, allocation heap, and zero-alloc text helpers.
+// Zero __int128, zero Float, zero heap allocations for scalar limb operations.
+
+static _LBASE: Int = 1000000000;
+static _LHALF: Int = 500000000;
+static _DEC_BASE: Int = 1000000000000000000;
+static _I64_MAX: Int = 9223372036854775807;
+
+struct Limbs4 { d0: Int, d1: Int, d2: Int, d3: Int }
+struct Limbs8 { d0: Int, d1: Int, d2: Int, d3: Int, d4: Int, d5: Int, d6: Int, d7: Int }
+struct Limbs12 {
+    d0: Int, d1: Int, d2: Int, d3: Int,
+    d4: Int, d5: Int, d6: Int, d7: Int,
+    d8: Int, d9: Int, d10: Int, d11: Int,
+}
+struct L4DivU { q: Limbs4, rem: Int }
+struct L12DivRem { q: Limbs12, r: Limbs12 }
+struct L8RoundInfo { q: Limbs8, rem_nz: Bool, tie_cmp: Int }
+struct DecParseScan { ok: Bool, neg: Bool, scale: Int, start: Int, end: Int }
+
+fn _dec_pow10(p: Int): Int {
+    var r = 1;
+    var i = 0;
+    while i < p {
+        r = r * 10;
+        i = i + 1;
+    }
+    r
+}
+
+fn _dec_tie_cmp(rem: Int, half: Int, sticky: Bool): Int {
+    if rem < half { 0 - 1 }
+    else if rem > half { 1 }
+    else if sticky { 1 }
+    else { 0 }
+}
+
+// ---------- Limbs4 (base 10^9, 36 decimal digits) ----------
+
+fn _l4_zero(): Limbs4 { Limbs4 { d0: 0, d1: 0, d2: 0, d3: 0 } }
+
+fn _l4_from_hl(hi: Int, lo: Int): Limbs4 {
+    Limbs4 { d0: lo % _LBASE, d1: lo / _LBASE, d2: hi % _LBASE, d3: hi / _LBASE }
+}
+
+fn _l4_from_u64(v: Int): Limbs4 {
+    let hi = v / _DEC_BASE;
+    let lo = v % _DEC_BASE;
+    Limbs4 { d0: lo % _LBASE, d1: lo / _LBASE, d2: hi % _LBASE, d3: hi / _LBASE }
+}
+
+fn _l4_hi(a: Limbs4): Int { a.d3 * _LBASE + a.d2 }
+fn _l4_lo(a: Limbs4): Int { a.d1 * _LBASE + a.d0 }
+fn _l4_is_zero(a: Limbs4): Bool { a.d0 == 0 && a.d1 == 0 && a.d2 == 0 && a.d3 == 0 }
+
+fn _l4_add(a: Limbs4, b: Limbs4): Limbs4 {
+    let s0 = a.d0 + b.d0; let s1 = a.d1 + b.d1 + s0 / _LBASE;
+    let s2 = a.d2 + b.d2 + s1 / _LBASE; let s3 = a.d3 + b.d3 + s2 / _LBASE;
+    Limbs4 { d0: s0 % _LBASE, d1: s1 % _LBASE, d2: s2 % _LBASE, d3: s3 % _LBASE }
+}
+
+fn _l4_sub(a: Limbs4, b: Limbs4): Limbs4 {
+    var r0 = a.d0 - b.d0; var bw = 0;
+    if r0 < 0 { r0 = r0 + _LBASE; bw = 1; }
+    var r1 = a.d1 - b.d1 - bw; bw = 0;
+    if r1 < 0 { r1 = r1 + _LBASE; bw = 1; }
+    var r2 = a.d2 - b.d2 - bw; bw = 0;
+    if r2 < 0 { r2 = r2 + _LBASE; bw = 1; }
+    Limbs4 { d0: r0, d1: r1, d2: r2, d3: a.d3 - b.d3 - bw }
+}
+
+fn _l4_add_u(a: Limbs4, u: Int): Limbs4 { _l4_add(a, Limbs4 { d0: u, d1: 0, d2: 0, d3: 0 }) }
+
+fn _l4_div_u(a: Limbs4, d: Int): L4DivU {
+    let q3 = a.d3 / d; let t2 = (a.d3 % d) * _LBASE + a.d2;
+    let q2 = t2 / d; let t1 = (t2 % d) * _LBASE + a.d1;
+    let q1 = t1 / d; let t0 = (t1 % d) * _LBASE + a.d0;
+    L4DivU { q: Limbs4 { d0: t0 / d, d1: q1, d2: q2, d3: q3 }, rem: t0 % d }
+}
+
+fn _l4_mul10_add(a: Limbs4, d: Int): L4DivU {
+    let t0 = a.d0 * 10 + d; let t1 = a.d1 * 10 + t0 / _LBASE;
+    let t2 = a.d2 * 10 + t1 / _LBASE; let t3 = a.d3 * 10 + t2 / _LBASE;
+    L4DivU { q: Limbs4 { d0: t0 % _LBASE, d1: t1 % _LBASE, d2: t2 % _LBASE, d3: t3 % _LBASE }, rem: t3 / _LBASE }
+}
+
+// ---------- Limbs8 (base 10^9, 72 decimal digits) ----------
+
+fn _l8_zero(): Limbs8 { Limbs8 { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 } }
+
+fn _l8_from_l4(a: Limbs4): Limbs8 {
+    Limbs8 { d0: a.d0, d1: a.d1, d2: a.d2, d3: a.d3, d4: 0, d5: 0, d6: 0, d7: 0 }
+}
+
+fn _l8_fits4(a: Limbs8): Bool { a.d4 == 0 && a.d5 == 0 && a.d6 == 0 && a.d7 == 0 }
+fn _l8_to_l4(a: Limbs8): Limbs4 { Limbs4 { d0: a.d0, d1: a.d1, d2: a.d2, d3: a.d3 } }
+
+fn _l8_is_zero(a: Limbs8): Bool {
+    a.d0 == 0 && a.d1 == 0 && a.d2 == 0 && a.d3 == 0
+        && a.d4 == 0 && a.d5 == 0 && a.d6 == 0 && a.d7 == 0
+}
+
+fn _l8_get(a: Limbs8, i: Int): Int {
+    match i {
+        0 => a.d0, 1 => a.d1, 2 => a.d2, 3 => a.d3,
+        4 => a.d4, 5 => a.d5, 6 => a.d6, 7 => a.d7,
+        _ => 0,
+    }
+}
+
+fn _l8_set(a: var Limbs8, i: Int, v: Int) {
+    match i {
+        0 => { a.d0 = v; }, 1 => { a.d1 = v; }, 2 => { a.d2 = v; }, 3 => { a.d3 = v; },
+        4 => { a.d4 = v; }, 5 => { a.d5 = v; }, 6 => { a.d6 = v; }, 7 => { a.d7 = v; },
+        _ => {},
+    }
+}
+
+fn _l8_cmp(a: Limbs8, b: Limbs8): Int {
+    var i = 7;
+    while i >= 0 {
+        let x = _l8_get(a, i);
+        let y = _l8_get(b, i);
+        if x < y { return 0 - 1; }
+        if x > y { return 1; }
+        i = i - 1;
+    }
+    0
+}
+
+fn _l8_add(a: Limbs8, b: Limbs8): Limbs8 {
+    var out = _l8_zero();
+    var carry = 0;
+    var i = 0;
+    while i < 8 {
+        let s = _l8_get(a, i) + _l8_get(b, i) + carry;
+        if s >= _LBASE { _l8_set(out, i, s - _LBASE); carry = 1; }
+        else { _l8_set(out, i, s); carry = 0; }
+        i = i + 1;
+    }
+    out
+}
+
+fn _l8_sub(a: Limbs8, b: Limbs8): Limbs8 {
+    var out = _l8_zero();
+    var bw = 0;
+    var i = 0;
+    while i < 8 {
+        let d = _l8_get(a, i) - _l8_get(b, i) - bw;
+        if d < 0 { _l8_set(out, i, d + _LBASE); bw = 1; }
+        else { _l8_set(out, i, d); bw = 0; }
+        i = i + 1;
+    }
+    out
+}
+
+fn _l8_add_u(a: Limbs8, u: Int): Limbs8 {
+    if u == 0 { return a; }
+    var out = a;
+    var carry = u;
+    var i = 0;
+    while i < 8 && carry > 0 {
+        let s = _l8_get(out, i) + carry;
+        _l8_set(out, i, s % _LBASE);
+        carry = s / _LBASE;
+        i = i + 1;
+    }
+    out
+}
+
+fn _l8_mul_u(a: Limbs8, m: Int): Limbs8 {
+    var out = _l8_zero();
+    var carry = 0;
+    var i = 0;
+    while i < 8 {
+        let t = _l8_get(a, i) * m + carry;
+        _l8_set(out, i, t % _LBASE);
+        carry = t / _LBASE;
+        i = i + 1;
+    }
+    out
+}
+
+fn _l8_shl10(a: Limbs8, k: Int): Limbs8 {
+    if k <= 0 { return a; }
+    let whole = k / 9;
+    let rem = k % 9;
+    var out = _l8_zero();
+    var i = 0;
+    while i + whole < 8 {
+        _l8_set(out, i + whole, _l8_get(a, i));
+        i = i + 1;
+    }
+    if rem > 0 { _l8_mul_u(out, _dec_pow10(rem)) } else { out }
+}
+
+fn _l8_shr_limbs(a: Limbs8, whole: Int): Limbs8 {
+    var out = _l8_zero();
+    var i = whole;
+    while i < 8 {
+        _l8_set(out, i - whole, _l8_get(a, i));
+        i = i + 1;
+    }
+    out
+}
+
+fn _l8_any_below(a: Limbs8, lim: Int): Bool {
+    var i = 0;
+    while i < lim {
+        if _l8_get(a, i) != 0 { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn _l8_digits(a: Limbs8): Int {
+    var i = 7;
+    while i >= 0 {
+        let v = _l8_get(a, i);
+        if v != 0 {
+            var d = 1;
+            var x = v;
+            while x >= 10 { x = x / 10; d = d + 1; }
+            return i * 9 + d;
+        }
+        i = i - 1;
+    }
+    0
+}
+
+fn _l8_div_u_rem(a: Limbs8, p: Int, out: var Limbs8): Int {
+    var carry = 0;
+    var i = 7;
+    while i >= 0 {
+        let cur = carry * _LBASE + _l8_get(a, i);
+        _l8_set(out, i, cur / p);
+        carry = cur % p;
+        i = i - 1;
+    }
+    carry
+}
+
+fn _l8_shr10_info(a: Limbs8, k: Int): L8RoundInfo {
+    if k <= 0 { return L8RoundInfo { q: a, rem_nz: false, tie_cmp: 0 - 1 }; }
+    if k >= 72 { return L8RoundInfo { q: _l8_zero(), rem_nz: !_l8_is_zero(a), tie_cmp: 0 - 1 }; }
+    let whole = k / 9;
+    let rem_d = k % 9;
+    if rem_d == 0 {
+        let sticky = _l8_any_below(a, whole - 1);
+        let lead = _l8_get(a, whole - 1);
+        let q = _l8_shr_limbs(a, whole);
+        return L8RoundInfo { q: q, rem_nz: lead != 0 || sticky, tie_cmp: _dec_tie_cmp(lead, _LHALF, sticky) };
+    }
+    let sticky = _l8_any_below(a, whole);
+    let sh = _l8_shr_limbs(a, whole);
+    let p = _dec_pow10(rem_d);
+    var q = _l8_zero();
+    let rem = _l8_div_u_rem(sh, p, q);
+    L8RoundInfo { q: q, rem_nz: rem != 0 || sticky, tie_cmp: _dec_tie_cmp(rem, p / 2, sticky) }
+}
+
+fn _l4_mul_l8(a: Limbs4, b: Limbs4): Limbs8 {
+    let la = _l8_from_l4(a);
+    let lb = _l8_from_l4(b);
+    var out = _l8_zero();
+    var i = 0;
+    while i < 4 {
+        let ai = _l8_get(la, i);
+        if ai != 0 {
+            var carry = 0;
+            var j = 0;
+            while j < 4 {
+                let t = _l8_get(out, i + j) + ai * _l8_get(lb, j) + carry;
+                _l8_set(out, i + j, t % _LBASE);
+                carry = t / _LBASE;
+                j = j + 1;
+            }
+            let prev = _l8_get(out, i + 4);
+            _l8_set(out, i + 4, prev + carry);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// ---------- Limbs12 (base 10^9, 108 decimal digits: exact div & allocate) ----------
+
+fn _l12_zero(): Limbs12 {
+    Limbs12 { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0, d8: 0, d9: 0, d10: 0, d11: 0 }
+}
+
+fn _l12_from_l4(a: Limbs4): Limbs12 {
+    Limbs12 { d0: a.d0, d1: a.d1, d2: a.d2, d3: a.d3, d4: 0, d5: 0, d6: 0, d7: 0, d8: 0, d9: 0, d10: 0, d11: 0 }
+}
+
+fn _l12_from_l8(a: Limbs8): Limbs12 {
+    Limbs12 { d0: a.d0, d1: a.d1, d2: a.d2, d3: a.d3, d4: a.d4, d5: a.d5, d6: a.d6, d7: a.d7, d8: 0, d9: 0, d10: 0, d11: 0 }
+}
+
+fn _l12_to_l4(a: Limbs12): Limbs4 { Limbs4 { d0: a.d0, d1: a.d1, d2: a.d2, d3: a.d3 } }
+
+fn _l12_fits4(a: Limbs12): Bool {
+    a.d4 == 0 && a.d5 == 0 && a.d6 == 0 && a.d7 == 0
+        && a.d8 == 0 && a.d9 == 0 && a.d10 == 0 && a.d11 == 0
+}
+
+fn _l12_get(a: Limbs12, i: Int): Int {
+    match i {
+        0 => a.d0, 1 => a.d1, 2 => a.d2, 3 => a.d3,
+        4 => a.d4, 5 => a.d5, 6 => a.d6, 7 => a.d7,
+        8 => a.d8, 9 => a.d9, 10 => a.d10, 11 => a.d11,
+        _ => 0,
+    }
+}
+
+fn _l12_set(a: var Limbs12, i: Int, v: Int) {
+    match i {
+        0 => { a.d0 = v; }, 1 => { a.d1 = v; }, 2 => { a.d2 = v; }, 3 => { a.d3 = v; },
+        4 => { a.d4 = v; }, 5 => { a.d5 = v; }, 6 => { a.d6 = v; }, 7 => { a.d7 = v; },
+        8 => { a.d8 = v; }, 9 => { a.d9 = v; }, 10 => { a.d10 = v; }, 11 => { a.d11 = v; },
+        _ => {},
+    }
+}
+
+fn _l12_top(a: Limbs12): Int {
+    var i = 11;
+    while i >= 0 {
+        if _l12_get(a, i) != 0 { return i; }
+        i = i - 1;
+    }
+    0 - 1
+}
+
+fn _l12_is_zero(a: Limbs12): Bool { _l12_top(a) < 0 }
+
+fn _l12_cmp(a: Limbs12, b: Limbs12): Int {
+    var i = 11;
+    while i >= 0 {
+        let x = _l12_get(a, i);
+        let y = _l12_get(b, i);
+        if x < y { return 0 - 1; }
+        if x > y { return 1; }
+        i = i - 1;
+    }
+    0
+}
+
+fn _l12_add(a: Limbs12, b: Limbs12): Limbs12 {
+    var out = _l12_zero();
+    var carry = 0;
+    var i = 0;
+    while i < 12 {
+        let s = _l12_get(a, i) + _l12_get(b, i) + carry;
+        if s >= _LBASE { _l12_set(out, i, s - _LBASE); carry = 1; }
+        else { _l12_set(out, i, s); carry = 0; }
+        i = i + 1;
+    }
+    out
+}
+
+fn _l12_sub(a: Limbs12, b: Limbs12): Limbs12 {
+    var out = _l12_zero();
+    var bw = 0;
+    var i = 0;
+    while i < 12 {
+        let d = _l12_get(a, i) - _l12_get(b, i) - bw;
+        if d < 0 { _l12_set(out, i, d + _LBASE); bw = 1; }
+        else { _l12_set(out, i, d); bw = 0; }
+        i = i + 1;
+    }
+    out
+}
+
+fn _l12_add_u(a: Limbs12, u: Int): Limbs12 {
+    if u == 0 { return a; }
+    var out = a;
+    var carry = u;
+    var i = 0;
+    while i < 12 && carry > 0 {
+        let s = _l12_get(out, i) + carry;
+        _l12_set(out, i, s % _LBASE);
+        carry = s / _LBASE;
+        i = i + 1;
+    }
+    out
+}
+
+fn _l12_mul_u(a: Limbs12, m: Int): Limbs12 {
+    var out = _l12_zero();
+    var carry = 0;
+    var i = 0;
+    while i < 12 {
+        let t = _l12_get(a, i) * m + carry;
+        _l12_set(out, i, t % _LBASE);
+        carry = t / _LBASE;
+        i = i + 1;
+    }
+    out
+}
+
+fn _l12_shl10(a: Limbs12, k: Int): Limbs12 {
+    if k <= 0 { return a; }
+    let whole = k / 9;
+    let rem = k % 9;
+    var out = _l12_zero();
+    var i = 0;
+    while i + whole < 12 {
+        _l12_set(out, i + whole, _l12_get(a, i));
+        i = i + 1;
+    }
+    if rem > 0 { _l12_mul_u(out, _dec_pow10(rem)) } else { out }
+}
+
+fn _l12_shl_limb(a: Limbs12, low: Int): Limbs12 {
+    Limbs12 {
+        d0: low, d1: a.d0, d2: a.d1, d3: a.d2, d4: a.d3, d5: a.d4,
+        d6: a.d5, d7: a.d6, d8: a.d7, d9: a.d8, d10: a.d9, d11: a.d10,
+    }
+}
+
+fn _l12_div_limb(r: Limbs12, b: Limbs12, nb: Int): Int {
+    if _l12_cmp(r, b) < 0 { return 0; }
+    if nb == 0 { return (r.d1 * _LBASE + r.d0) / b.d0; }
+    var lo = 1;
+    var hi = _LBASE - 1;
+    var best = 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = _l12_cmp(_l12_mul_u(b, mid), r);
+        if c == 0 { return mid; }
+        if c < 0 { best = mid; lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    best
+}
+
+fn _l12_div_rem(a: Limbs12, b: Limbs12): L12DivRem {
+    let na = _l12_top(a);
+    let nb = _l12_top(b);
+    if na < 0 || _l12_cmp(a, b) < 0 {
+        return L12DivRem { q: _l12_zero(), r: a };
+    }
+    var q = _l12_zero();
+    var r = _l12_zero();
+    var i = na;
+    while i >= 0 {
+        r = _l12_shl_limb(r, _l12_get(a, i));
+        let qi = _l12_div_limb(r, b, nb);
+        if qi > 0 {
+            r = _l12_sub(r, _l12_mul_u(b, qi));
+            _l12_set(q, i, qi);
+        }
+        i = i - 1;
+    }
+    L12DivRem { q: q, r: r }
+}
+
+// ---------- Allocation max-heap helpers (Hamilton largest-remainder, ties by smallest index) ----------
+
+fn _alloc_rem_gt(rhi: borrow Vec[Int], rlo: borrow Vec[Int], a: Int, b: Int): Bool {
+    if rhi[a] != rhi[b] { return rhi[a] > rhi[b]; }
+    if rlo[a] != rlo[b] { return rlo[a] > rlo[b]; }
+    a < b
+}
+
+fn _alloc_sift_down(heap: var Vec[Int], rhi: borrow Vec[Int], rlo: borrow Vec[Int], start: Int, n: Int) {
+    var root = start;
+    while root * 2 + 1 < n {
+        let left = root * 2 + 1;
+        let right = left + 1;
+        var best = root;
+        if _alloc_rem_gt(rhi, rlo, heap[left], heap[best]) { best = left; }
+        if right < n && _alloc_rem_gt(rhi, rlo, heap[right], heap[best]) { best = right; }
+        if best == root { return {}; }
+        let tmp = heap[root];
+        heap[root] = heap[best];
+        heap[best] = tmp;
+        root = best;
+    }
+}
+
+// ---------- Zero-allocation ASCII decimal text writers & strict scanner ----------
+
+fn _dec_w_uint(w: var Bytes, v: Int) {
+    var p = 1;
+    while p <= v / 10 { p = p * 10; }
+    while p > 0 {
+        bytes_push_be(w, 1, 48 + (v / p) % 10);
+        p = p / 10;
+    }
+}
+
+fn _dec_w_zpad(w: var Bytes, v: Int, width: Int) {
+    var p = _dec_pow10(width - 1);
+    var i = 0;
+    while i < width {
+        bytes_push_be(w, 1, 48 + (v / p) % 10);
+        p = p / 10;
+        i = i + 1;
+    }
+}
+
+fn _dec_w_u36(w: var Bytes, hi: Int, lo: Int) {
+    if hi == 0 {
+        _dec_w_uint(w, lo);
+    } else {
+        _dec_w_uint(w, hi);
+        _dec_w_zpad(w, lo, 18);
+    }
+}
+
+fn _dec_w_scaled(w: var Bytes, hi: Int, lo: Int, scale: Int) {
+    if scale == 0 { _dec_w_u36(w, hi, lo); return {}; }
+    if scale == 18 {
+        _dec_w_uint(w, hi);
+        bytes_push_be(w, 1, 46);
+        _dec_w_zpad(w, lo, 18);
+        return {};
+    }
+    if scale < 18 {
+        let ps = _dec_pow10(scale);
+        let pk = _dec_pow10(18 - scale);
+        _dec_w_u36(w, hi / ps, (hi % ps) * pk + lo / ps);
+        bytes_push_be(w, 1, 46);
+        _dec_w_zpad(w, lo % ps, scale);
+        return {};
+    }
+    let s2 = scale - 18;
+    let p2 = _dec_pow10(s2);
+    _dec_w_uint(w, hi / p2);
+    bytes_push_be(w, 1, 46);
+    _dec_w_zpad(w, hi % p2, s2);
+    _dec_w_zpad(w, lo, 18);
+}
+
+fn _dec_scan_digits(b: borrow Bytes, from: Int, end: Int): Int {
+    var i = from;
+    while i < end {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 { return i; }
+        i = i + 1;
+    }
+    i
+}
+
+fn _dec_scan_text(b: borrow Bytes, off: Int, n: Int): DecParseScan {
+    let bad = DecParseScan { ok: false, neg: false, scale: 0, start: 0, end: 0 };
+    if off < 0 || n <= 0 || off > bytes_len(b) || n > bytes_len(b) - off { return bad; }
+    let end = off + n;
+    let c0 = widen(bytes_get(b, off));
+    let neg = c0 == 45;
+    let start = if c0 == 45 || c0 == 43 { off + 1 } else { off };
+    let i1 = _dec_scan_digits(b, start, end);
+    if i1 == start { return bad; }
+    if i1 == end { return DecParseScan { ok: true, neg: neg, scale: 0, start: start, end: end }; }
+    if widen(bytes_get(b, i1)) != 46 { return bad; }
+    let i2 = _dec_scan_digits(b, i1 + 1, end);
+    if i2 == i1 + 1 || i2 != end { return bad; }
+    DecParseScan { ok: true, neg: neg, scale: i2 - i1 - 1, start: start, end: end }
+}
+
+examples _dec_pow10 {
+    (0) => 1;
+    (2) => 100;
+    (9) => 1000000000;
+}
+
+test "limbs 4x4 mul, 8-limb shift, and 12-limb exact div_rem" {
+    let a = _l4_from_hl(999999999999999999, 999999999999999999);
+    let b = _l4_from_hl(0, 999999999999999999);
+    let dr = _l12_div_rem(_l12_from_l4(a), _l12_from_l4(b));
+    check _l4_hi(_l12_to_l4(dr.q)) == 1;
+    check _l4_lo(_l12_to_l4(dr.q)) == 1;
+    check _l12_is_zero(dr.r);
+
+    let p = _l4_mul_l8(_l4_from_hl(1, 0), _l4_from_hl(1, 0));
+    check _l8_digits(p) == 37;
+    check !_l8_fits4(p);
+    let info = _l8_shr10_info(p, 1);
+    check !info.rem_nz;
+    check _l8_fits4(info.q);
+    check _l4_hi(_l8_to_l4(info.q)) == 100000000000000000;
+    check _l4_lo(_l8_to_l4(info.q)) == 0;
+}
+

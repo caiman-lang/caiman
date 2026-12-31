@@ -1,0 +1,573 @@
+// std/mlnn_batch/minibatch.cm (B-2489): Bit-exact C11/SIMD mini-batch forward/backward/AdamW engine.
+import std.num;
+import std.mlnn.layers;
+import std.mlnn.transformer;
+import std.mlnn.train_adamw;
+import minibatch_standin;
+
+static MB_MIN_BATCH: Int = 16;
+static MB_MAX_BATCH: Int = 64;
+static MB_THETA_BASE: Int = 23512;
+static MB_THETA_SKIP: Int = 23576;
+static MB_OFF_ALPHA: Int = 23512;
+
+struct MlnnBatchTrainCfg {
+    batch_size: Int,
+    epochs: Int,
+    warmup_steps: Int,
+    lr: Float,
+    weight_decay: Float,
+    grad_clip: Float,
+    tau: Float,
+    hard_neg_weight: Float,
+    margin: Float,
+    patience: Int,
+}
+
+unique type MlnnBatchWorkspace {
+    max_batch: Int,
+    max_pairs: Int,
+    tr_idx: Vec[Int],
+    b_idx: Vec[Int],
+    th: Vec[Float],
+    best_th: Vec[Float],
+    grad: Vec[Float],
+    m: Vec[Float],
+    v: Vec[Float],
+    fnv_triplets: Vec[Float],
+}
+
+@foreign(lib: MlnnBatchSimd, reason: "bit-exact IEEE-754 GEMM over big-endian f64 slices in slab; zero allocs; keeps nothing", symbol: "cm_mb_gemm_f64_simd")
+fn _mb_gemm_raw(slab: var Bytes, a_off: Int, b_off: Int, c_off: Int, m: Int, n_k_packed: Int): Int with Foreign[MlnnBatchSimd] {
+    mb_si_gemm(slab, a_off, b_off, c_off, m, n_k_packed)
+}
+
+@foreign(lib: MlnnBatchSimd, reason: "tokenizes borrowed UTF-8 text into bounded 400-byte slab slot; zero allocs; keeps nothing", symbol: "cm_mb_tokenize_into_slab")
+fn _mb_tokenize_raw(s: borrow Str, slab: var Bytes, slot_off: Int): Int with Foreign[MlnnBatchSimd] {
+    mb_si_tokenize(s, slab, slot_off)
+}
+
+@foreign(lib: MlnnBatchSimd, reason: "bit-exact 4-lane SIMD AdamW step over bounded big-endian f64 slab buffers; zero allocs; keeps nothing", symbol: "cm_mb_adamw_step_slab")
+fn _mb_adamw_raw(slab: var Bytes, n: Int, data_off: Int, hp_off: Int): Int with Foreign[MlnnBatchSimd] {
+    mb_si_adamw(slab, n, data_off, hp_off)
+}
+
+@foreign(lib: MlnnBatchSimd, reason: "bit-exact SIMD mini-batch forward/backward/InfoNCE/skip/AdamW kernel over bounded slab; zero allocs; keeps nothing", symbol: "cm_mb_batch_step_slab")
+fn _mb_batch_step_raw(slab: var Bytes, batch_size: Int, mode_flags: Int): Int with Foreign[MlnnBatchSimd] {
+    mb_si_batch_step(slab, batch_size, mode_flags)
+}
+
+fn _mb_rd(b: borrow Bytes, off: Int): Float { float_from_bits(widen(bytes_get_i64(b, off))) }
+fn _mb_wr(b: var Bytes, off: Int, x: Float) { bytes_put_be(b, off, 8, float_bits(x)); }
+fn _mb_fin(x: Float): Bool { x - x == 0.0 }
+fn _mb_vfin_n(v: borrow Vec[Float], n: Int): Bool {
+    var i = 0; while i < n { if !_mb_fin(v[i]) { return false; } i = i + 1; } true
+}
+fn _mb_pack_vec(src: borrow Vec[Float], n: Int, dst: var Bytes, dst_off: Int) {
+    var i = 0; while i < n { _mb_wr(dst, dst_off + i * 8, src[i]); i = i + 1; }
+}
+fn _mb_unpack_vec(src: borrow Bytes, src_off: Int, n: Int, dst: var Vec[Float]) {
+    var i = 0; while i < n { dst[i] = _mb_rd(src, src_off + i * 8); i = i + 1; }
+}
+fn _mb_zero_bytes(dst: var Bytes, off: Int, n_f64: Int) {
+    var i = 0; while i < n_f64 { bytes_put_be(dst, off + i * 8, 8, 0); i = i + 1; }
+}
+fn _mb_err_of(rc: Int): MlnnError {
+    if rc == -2 { return MlnnError::BufferTooSmall; }
+    if rc == -3 { return MlnnError::EmptyInput; }
+    if rc == -4 { return MlnnError::NonFinite; }
+    MlnnError::InvalidParam
+}
+fn _mb_rng(s: Int): Int {
+    var x = s & 4294967295; if x == 0 { x = 2463534242; }
+    x = x ^ ((x << 13) & 4294967295); x = x ^ (x >> 17); x = x ^ ((x << 5) & 4294967295);
+    if x == 0 { 2463534242 } else { x }
+}
+fn _mb_shuffle_ws_tr(ws: var MlnnBatchWorkspace, n: Int, s: Int) {
+    var rng = _mb_rng(s); var k = n - 1;
+    while k > 0 {
+        rng = _mb_rng(rng); let j = (rng & 2147483647) % (k + 1);
+        let tmp = ws.tr_idx[k]; ws.tr_idx[k] = ws.tr_idx[j]; ws.tr_idx[j] = tmp;
+        k = k - 1;
+    }
+}
+fn _mb_init_ws_theta(seed: Int, ws: var MlnnBatchWorkspace) {
+    var rng = _mb_rng((seed & 4294967295) + 1337); var i = 0;
+    while i < MB_THETA_BASE { rng = _mb_rng(rng); ws.th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.2; i = i + 1; }
+    i = 0;
+    while i < 64 {
+        ws.th[2552 + i] = 0.0; ws.th[2616 + i] = 1.0; ws.th[2680 + i] = 0.0;
+        ws.th[19128 + i] = 1.0; ws.th[19192 + i] = 0.0; ws.th[23384 + i] = 0.0;
+        i = i + 1;
+    }
+    i = 0; while i < 32 { ws.th[21304 + i] = 0.0; i = i + 1; }
+    i = 0; while i < 64 { ws.th[MB_OFF_ALPHA + i] = 0.0; i = i + 1; }
+}
+fn _mb_unpack_ws_best(slab: borrow Bytes, np: Int, ws: var MlnnBatchWorkspace) {
+    var i = 0; while i < np { ws.best_th[i] = _mb_rd(slab, SI_SLAB_THETA + i * 8); i = i + 1; }
+}
+fn _mb_lr(cfg: MlnnBatchTrainCfg, step: Int, total: Int): Float {
+    if step <= cfg.warmup_steps && cfg.warmup_steps > 0 { return cfg.lr * float(step) / float(cfg.warmup_steps); }
+    let rem = total - cfg.warmup_steps; if rem <= 0 { return cfg.lr; }
+    let p = float(step - cfg.warmup_steps) / float(rem);
+    let u = (if p >= 1.0 { 1.0 } else { p }) * 3.141592653589793 - 1.5707963267948966;
+    let u2 = u * u;
+    let c0 = 0.0 - u * (1.0 - u2 * (0.16666666666666666 - u2 * (0.008333333333333333 - u2 * (0.0001984126984126984 - u2 * 2.7557319223985893e-6))));
+    let c = if c0 < -1.0 { -1.0 } else if c0 > 1.0 { 1.0 } else { c0 };
+    cfg.lr * 0.5 * (1.0 + c)
+}
+
+/// Validates mini-batch training configuration (`batch_size` in `16..=64`, finite positive `lr`/`tau`, non-negative weights).
+pub fn mlnn_batch_cfg_check(cfg: MlnnBatchTrainCfg): Result[MlnnError, Unit] {
+    if !_mb_fin(cfg.lr) || !_mb_fin(cfg.weight_decay) || !_mb_fin(cfg.grad_clip)
+        || !_mb_fin(cfg.tau) || !_mb_fin(cfg.hard_neg_weight) || !_mb_fin(cfg.margin) {
+        return Err(MlnnError::NonFinite);
+    }
+    if cfg.batch_size < MB_MIN_BATCH || cfg.batch_size > MB_MAX_BATCH { return Err(MlnnError::InvalidParam); }
+    if cfg.epochs < 1 || cfg.epochs > 1048575 || cfg.warmup_steps < 0 || cfg.warmup_steps > 1048575
+        || cfg.patience < 0 || cfg.patience > 1048575 {
+        return Err(MlnnError::InvalidParam);
+    }
+    if cfg.lr <= 0.0 || cfg.tau <= 0.0 { return Err(MlnnError::InvalidParam); }
+    if cfg.weight_decay < 0.0 || cfg.grad_clip < 0.0 || cfg.hard_neg_weight < 0.0 || cfg.margin < 0.0 {
+        return Err(MlnnError::InvalidParam);
+    }
+    Ok({})
+}
+
+/// Returns required byte length of the reusable SIMD slab for batches up to `max_batch` (`1..=64`).
+pub fn mlnn_batch_slab_bytes(max_batch: Int): Int {
+    if max_batch < 1 || max_batch > MB_MAX_BATCH { return 0; }
+    SI_SLAB_SCRATCH + 561152 + 278528 * max_batch
+}
+
+/// Allocates one reusable SIMD slab sized for mini-batches up to `max_batch` (`1..=64`).
+pub fn mlnn_batch_slab_new(max_batch: Int): Result[MlnnError, Bytes] {
+    let n = mlnn_batch_slab_bytes(max_batch);
+    if n <= 0 { return Err(MlnnError::InvalidParam); }
+    Ok(bytes_new(n))
+}
+
+/// Allocates all reusable workspace vectors once with `vec_fill` (`alloc_grow == 0`).
+pub fn mlnn_batch_workspace_new(max_batch: Int, max_pairs: Int): Result[MlnnError, MlnnBatchWorkspace] {
+    if max_batch < 1 || max_batch > MB_MAX_BATCH || max_pairs < 1 || max_pairs > 1048575 {
+        return Err(MlnnError::InvalidParam);
+    }
+    Ok(MlnnBatchWorkspace {
+        max_batch: max_batch,
+        max_pairs: max_pairs,
+        tr_idx: vec_fill(max_pairs, 0),
+        b_idx: vec_fill(max_batch, 0),
+        th: vec_fill(MB_THETA_SKIP, 0.0),
+        best_th: vec_fill(MB_THETA_SKIP, 0.0),
+        grad: vec_fill(MB_THETA_SKIP, 0.0),
+        m: vec_fill(MB_THETA_SKIP, 0.0),
+        v: vec_fill(MB_THETA_SKIP, 0.0),
+        fnv_triplets: vec_fill(3 * max_batch * 64, 0.0),
+    })
+}
+
+/// Deterministically initializes encoder weights (`0..23512`) and cold-start skip gates `alpha = 0.0` (`23512..23576`).
+pub fn mlnn_batch_init_theta(seed: Int, use_skip: Bool, out_th: var Vec[Float]) {
+    let need = if use_skip { MB_THETA_SKIP } else { MB_THETA_BASE };
+    while vec_len(out_th) < need { vec_push(out_th, 0.0); }
+    var rng = _mb_rng((seed & 4294967295) + 1337); var i = 0;
+    while i < MB_THETA_BASE { rng = _mb_rng(rng); out_th[i] = (float(rng & 4294967295) / 4294967296.0 - 0.5) * 0.2; i = i + 1; }
+    i = 0;
+    while i < 64 {
+        out_th[2552 + i] = 0.0; out_th[2616 + i] = 1.0; out_th[2680 + i] = 0.0;
+        out_th[19128 + i] = 1.0; out_th[19192 + i] = 0.0; out_th[23384 + i] = 0.0;
+        i = i + 1;
+    }
+    i = 0; while i < 32 { out_th[21304 + i] = 0.0; i = i + 1; }
+    if vec_len(out_th) >= MB_THETA_SKIP {
+        i = 0; while i < 64 { out_th[MB_OFF_ALPHA + i] = 0.0; i = i + 1; }
+    }
+}
+
+fn _mb_qs(th: borrow Vec[Float], off: Int, len: Int, scale: Float): Vec[Int] {
+    var out = vec_fill(len, 0); var i = 0;
+    while i < len {
+        let s = th[off + i] * scale;
+        out[i] = if s - s != 0.0 { 0 } else if s <= -32767.0 { -32767 } else if s >= 32767.0 { 32767 } else { to_int(round(s)) };
+        i = i + 1;
+    }
+    out
+}
+
+fn _mb_cs(th: borrow Vec[Float], off: Int, len: Int): Vec[Float] {
+    var out = vec_fill(len, 0.0); var i = 0;
+    while i < len { out[i] = th[off + i]; i = i + 1; }
+    out
+}
+
+/// Quantizes and packs flat parameter vector `th` (`23512` or `23576` finite floats) into `MlnnBiEncoder`.
+pub fn mlnn_batch_pack_biencoder(th: borrow Vec[Float]): Result[MlnnError, MlnnBiEncoder] {
+    let n = vec_len(th);
+    if n != MB_THETA_BASE && n != MB_THETA_SKIP { return Err(MlnnError::InvalidShape); }
+    if !_mb_vfin_n(th, n) { return Err(MlnnError::NonFinite); }
+    let cnn = MlnnCharCnn {
+        char_emb: _mb_qs(th, 0, 512, 64.0), conv3_w: _mb_qs(th, 512, 528, 128.0),
+        conv4_w: _mb_qs(th, 1040, 672, 128.0), conv5_w: _mb_qs(th, 1712, 840, 128.0),
+        conv_b: _mb_qs(th, 2552, 64, 8192.0), use_gelu: true,
+    };
+    Ok(MlnnBiEncoder {
+        cnn: cnn, ln1_g: _mb_cs(th, 2616, 64), ln1_b: _mb_cs(th, 2680, 64),
+        wq: _mb_qs(th, 2744, 4096, 128.0), wk: _mb_qs(th, 6840, 4096, 128.0),
+        wv: _mb_qs(th, 10936, 4096, 128.0), wo: _mb_qs(th, 15032, 4096, 128.0),
+        ln2_g: _mb_cs(th, 19128, 64), ln2_b: _mb_cs(th, 19192, 64),
+        ffn_w1: _mb_qs(th, 19256, 2048, 128.0), ffn_b1: _mb_qs(th, 21304, 32, 8192.0),
+        ffn_w2: _mb_qs(th, 21336, 2048, 128.0), ffn_b2: _mb_qs(th, 23384, 64, 8192.0),
+        attn_pool_w: _mb_cs(th, 23448, 64),
+    })
+}
+
+/// Bit-exact SIMD `C[m x n] = A[m x k] * B[k x n]` over big-endian f64 in `slab` (`n_k_packed = (n << 32) | k`).
+pub fn mlnn_batch_gemm_f64_simd(slab: var Bytes, a_off: Int, b_off: Int, c_off: Int, m: Int, n_k_packed: Int): Int with Foreign[MlnnBatchSimd] {
+    _mb_gemm_raw(slab, a_off, b_off, c_off, m, n_k_packed)
+}
+
+fn _mb_tok_batch_direct(pairs: borrow MlnnPairBatch, b: Int, slab: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnBatchSimd] {
+    var bi = 0;
+    while bi < b {
+        if _mb_tokenize_raw(pairs.anchors[bi], slab, SI_SLAB_TOKS + bi * SI_TOK_SLOT) < 1 { return Err(MlnnError::EmptyInput); }
+        if _mb_tokenize_raw(pairs.positives[bi], slab, SI_SLAB_TOKS + (b + bi) * SI_TOK_SLOT) < 1 { return Err(MlnnError::EmptyInput); }
+        if _mb_tokenize_raw(pairs.hard_negs[bi], slab, SI_SLAB_TOKS + (2 * b + bi) * SI_TOK_SLOT) < 1 { return Err(MlnnError::EmptyInput); }
+        bi = bi + 1;
+    }
+    Ok({})
+}
+
+fn _mb_tok_indexed(pairs: borrow MlnnPairBatch, b_idx: borrow Vec[Int], b: Int, slab: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnBatchSimd] {
+    var bi = 0;
+    while bi < b {
+        let idx = b_idx[bi];
+        if _mb_tokenize_raw(pairs.anchors[idx], slab, SI_SLAB_TOKS + bi * SI_TOK_SLOT) < 1 { return Err(MlnnError::EmptyInput); }
+        if _mb_tokenize_raw(pairs.positives[idx], slab, SI_SLAB_TOKS + (b + bi) * SI_TOK_SLOT) < 1 { return Err(MlnnError::EmptyInput); }
+        if _mb_tokenize_raw(pairs.hard_negs[idx], slab, SI_SLAB_TOKS + (2 * b + bi) * SI_TOK_SLOT) < 1 { return Err(MlnnError::EmptyInput); }
+        bi = bi + 1;
+    }
+    Ok({})
+}
+
+fn _mb_pack_fnv_indexed(fnv_all: borrow Vec[Float], b_idx: borrow Vec[Int], b: Int, slab: var Bytes) {
+    var bi = 0;
+    while bi < b {
+        let src = b_idx[bi] * 192;
+        var d = 0;
+        while d < 64 {
+            _mb_wr(slab, SI_SLAB_FNV + (bi * 64 + d) * 8, fnv_all[src + d]);
+            _mb_wr(slab, SI_SLAB_FNV + ((b + bi) * 64 + d) * 8, fnv_all[src + 64 + d]);
+            _mb_wr(slab, SI_SLAB_FNV + ((2 * b + bi) * 64 + d) * 8, fnv_all[src + 128 + d]);
+            d = d + 1;
+        }
+        bi = bi + 1;
+    }
+}
+
+/// Computes InfoNCE + smooth hard-negative contrast loss and analytical gradient (infers `use_skip` from `fnv_triplets`).
+pub fn mlnn_batch_loss_grad_core(th: borrow Vec[Float], pairs: borrow MlnnPairBatch, fnv_triplets: borrow Vec[Float], cfg: MlnnBatchTrainCfg, slab: var Bytes, grad: var Vec[Float]): Result[MlnnError, Float] with Foreign[MlnnBatchSimd] {
+    let b = vec_len(pairs.anchors);
+    if b < 1 || b > MB_MAX_BATCH || vec_len(pairs.positives) != b || vec_len(pairs.hard_negs) != b || vec_len(pairs.is_cal) != b {
+        return Err(MlnnError::InvalidShape);
+    }
+    let fnv_len = vec_len(fnv_triplets);
+    let use_skip = fnv_len != 0;
+    if use_skip && fnv_len != 3 * b * 64 { return Err(MlnnError::InvalidShape); }
+    let np = if use_skip { MB_THETA_SKIP } else { MB_THETA_BASE };
+    if vec_len(th) != np || vec_len(grad) != np { return Err(MlnnError::InvalidShape); }
+    if !_mb_fin(cfg.tau) || !_mb_fin(cfg.hard_neg_weight) || !_mb_fin(cfg.margin) { return Err(MlnnError::NonFinite); }
+    if cfg.tau <= 0.0 || cfg.hard_neg_weight < 0.0 || cfg.margin < 0.0 { return Err(MlnnError::InvalidParam); }
+    if bytes_len(slab) < mlnn_batch_slab_bytes(b) { return Err(MlnnError::BufferTooSmall); }
+    if !_mb_vfin_n(th, np) { return Err(MlnnError::NonFinite); }
+    if use_skip && !_mb_vfin_n(fnv_triplets, fnv_len) { return Err(MlnnError::NonFinite); }
+    match _mb_tok_batch_direct(pairs, b, slab) { Err(e) => { return Err(e); } Ok(_) => {} }
+    _mb_wr(slab, 0, cfg.tau); _mb_wr(slab, 8, cfg.hard_neg_weight); _mb_wr(slab, 16, cfg.margin);
+    _mb_pack_vec(th, np, slab, SI_SLAB_THETA);
+    if use_skip { _mb_pack_vec(fnv_triplets, fnv_len, slab, SI_SLAB_FNV); }
+    let rc = _mb_batch_step_raw(slab, b, if use_skip { 1 } else { 0 });
+    if rc != 0 { return Err(_mb_err_of(rc)); }
+    _mb_unpack_vec(slab, SI_SLAB_GRAD, np, grad);
+    Ok(_mb_rd(slab, 64))
+}
+
+/// Computes InfoNCE + smooth hard-negative contrast loss and analytical gradient without FNV-1a skip connection.
+pub fn mlnn_batch_loss_grad(th: borrow Vec[Float], pairs: borrow MlnnPairBatch, cfg: MlnnBatchTrainCfg, slab: var Bytes, grad: var Vec[Float]): Result[MlnnError, Float] with Foreign[MlnnBatchSimd] {
+    let empty_fnv: Vec[Float] = [];
+    mlnn_batch_loss_grad_core(th, pairs, empty_fnv, cfg, slab, grad)
+}
+
+/// Bit-exact 4-lane SIMD AdamW step over `th`, `grad`, `m`, `v` using `hp = [lr, wd, grad_clip, step]` and `slab`.
+pub fn mlnn_batch_adamw_step_simd(th: var Vec[Float], grad: borrow Vec[Float], m: var Vec[Float], v: var Vec[Float], hp: borrow Vec[Float], slab: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnBatchSimd] {
+    if vec_len(hp) < 4 { return Err(MlnnError::InvalidShape); }
+    if !_mb_fin(hp[0]) || !_mb_fin(hp[1]) || !_mb_fin(hp[2]) || !_mb_fin(hp[3]) { return Err(MlnnError::NonFinite); }
+    if hp[0] < 0.0 || hp[1] < 0.0 || hp[2] < 0.0 || hp[3] < 1.0 { return Err(MlnnError::InvalidParam); }
+    let n = vec_len(th);
+    if n < 1 || vec_len(grad) != n || vec_len(m) != n || vec_len(v) != n { return Err(MlnnError::InvalidShape); }
+    if !_mb_vfin_n(th, n) || !_mb_vfin_n(grad, n) || !_mb_vfin_n(m, n) || !_mb_vfin_n(v, n) { return Err(MlnnError::NonFinite); }
+    var vi = 0;
+    while vi < n { if v[vi] < 0.0 { return Err(MlnnError::InvalidParam); } vi = vi + 1; }
+    if bytes_len(slab) < 40 + n * 32 { return Err(MlnnError::BufferTooSmall); }
+    let bc1 = 1.0 - num_pow(0.9, hp[3]); let bc2 = 1.0 - num_pow(0.999, hp[3]);
+    _mb_wr(slab, 0, hp[0]); _mb_wr(slab, 8, hp[1]); _mb_wr(slab, 16, hp[2]);
+    _mb_wr(slab, 24, bc1); _mb_wr(slab, 32, bc2);
+    let vb = n * 8;
+    _mb_pack_vec(th, n, slab, 40); _mb_pack_vec(grad, n, slab, 40 + vb);
+    _mb_pack_vec(m, n, slab, 40 + vb * 2); _mb_pack_vec(v, n, slab, 40 + vb * 3);
+    let rc = _mb_adamw_raw(slab, n, 40, 0);
+    if rc != 0 { return Err(_mb_err_of(rc)); }
+    _mb_unpack_vec(slab, 40, n, th);
+    _mb_unpack_vec(slab, 40 + vb * 2, n, m);
+    _mb_unpack_vec(slab, 40 + vb * 3, n, v);
+    Ok({})
+}
+
+fn _mb_validate_pairs_all(pairs: borrow MlnnPairBatch, n: Int, slab: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnBatchSimd] {
+    var i = 0;
+    while i < n {
+        if _mb_tokenize_raw(pairs.anchors[i], slab, SI_SLAB_TOKS) < 1 { return Err(MlnnError::EmptyInput); }
+        if _mb_tokenize_raw(pairs.positives[i], slab, SI_SLAB_TOKS) < 1 { return Err(MlnnError::EmptyInput); }
+        if _mb_tokenize_raw(pairs.hard_negs[i], slab, SI_SLAB_TOKS) < 1 { return Err(MlnnError::EmptyInput); }
+        i = i + 1;
+    }
+    Ok({})
+}
+
+fn _mb_eval_cal_slab(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, fnv_all: borrow Vec[Float], use_skip: Bool, ws: var MlnnBatchWorkspace, slab: var Bytes): Result[MlnnError, Float] with Foreign[MlnnBatchSimd] {
+    let n = vec_len(pairs.anchors); let flags = if use_skip { 5 } else { 4 };
+    var tot = 0.0; var n_cal = 0; var cb = 0; var i = 0;
+    while i <= n {
+        if i < n && pairs.is_cal[i] != 0 { ws.b_idx[cb] = i; cb = cb + 1; }
+        if cb == cfg.batch_size || (i == n && cb > 0) {
+            match _mb_tok_indexed(pairs, ws.b_idx, cb, slab) { Err(e) => { return Err(e); } Ok(_) => {} }
+            if use_skip { _mb_pack_fnv_indexed(fnv_all, ws.b_idx, cb, slab); }
+            let rc = _mb_batch_step_raw(slab, cb, flags);
+            if rc != 0 { return Err(_mb_err_of(rc)); }
+            tot = tot + _mb_rd(slab, 64); n_cal = n_cal + cb; cb = 0;
+        }
+        i = i + 1;
+    }
+    Ok(if n_cal == 0 { 0.0 } else { tot / float(n_cal) })
+}
+
+fn _mb_validate_train_args(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, fnv_all: borrow Vec[Float], ws: borrow MlnnBatchWorkspace, slab: borrow Bytes): Result[MlnnError, Bool] {
+    match mlnn_batch_cfg_check(cfg) { Err(e) => { return Err(e); } Ok(_) => {} }
+    let n = vec_len(pairs.anchors);
+    if n < 1 || vec_len(pairs.positives) != n || vec_len(pairs.hard_negs) != n || vec_len(pairs.is_cal) != n {
+        return Err(MlnnError::InvalidShape);
+    }
+    if n > 1048575 { return Err(MlnnError::InvalidParam); }
+    let fl = vec_len(fnv_all);
+    let use_skip = fl != 0;
+    if use_skip && fl != n * 192 { return Err(MlnnError::InvalidShape); }
+    if use_skip && !_mb_vfin_n(fnv_all, fl) { return Err(MlnnError::NonFinite); }
+    if ws.max_batch < cfg.batch_size || ws.max_pairs < n || bytes_len(slab) < mlnn_batch_slab_bytes(cfg.batch_size) {
+        return Err(MlnnError::BufferTooSmall);
+    }
+    if vec_len(ws.tr_idx) < n || vec_len(ws.b_idx) < cfg.batch_size || vec_len(ws.th) < MB_THETA_SKIP
+        || vec_len(ws.best_th) < MB_THETA_SKIP || vec_len(ws.grad) < MB_THETA_SKIP
+        || vec_len(ws.m) < MB_THETA_SKIP || vec_len(ws.v) < MB_THETA_SKIP {
+        return Err(MlnnError::BufferTooSmall);
+    }
+    Ok(use_skip)
+}
+
+fn _mb_run_epoch(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, fnv_all: borrow Vec[Float], m_step_tot: Int, ws: var MlnnBatchWorkspace, slab: var Bytes): Result[MlnnError, Float] with Foreign[MlnnBatchSimd] {
+    let m_tr = (m_step_tot >> 40) & 1048575;
+    var step = (m_step_tot >> 20) & 1048575;
+    let total = m_step_tot & 1048575;
+    let use_skip = vec_len(fnv_all) != 0;
+    let flags = if use_skip { 3 } else { 2 };
+    var ep_loss = 0.0; var n_b = 0; var b0 = 0;
+    while b0 < m_tr {
+        var b = cfg.batch_size; if m_tr - b0 < b { b = m_tr - b0; }
+        var j = 0; while j < b { ws.b_idx[j] = ws.tr_idx[b0 + j]; j = j + 1; }
+        match _mb_tok_indexed(pairs, ws.b_idx, b, slab) { Err(e) => { return Err(e); } Ok(_) => {} }
+        if use_skip { _mb_pack_fnv_indexed(fnv_all, ws.b_idx, b, slab); }
+        step = step + 1;
+        let lr = _mb_lr(cfg, step, total);
+        let sf = float(step);
+        _mb_wr(slab, 24, lr); _mb_wr(slab, 32, cfg.weight_decay); _mb_wr(slab, 40, cfg.grad_clip);
+        _mb_wr(slab, 48, 1.0 - num_pow(0.9, sf)); _mb_wr(slab, 56, 1.0 - num_pow(0.999, sf));
+        let rc = _mb_batch_step_raw(slab, b, flags);
+        if rc != 0 { return Err(_mb_err_of(rc)); }
+        ep_loss = ep_loss + _mb_rd(slab, 64); n_b = n_b + 1; b0 = b0 + b;
+    }
+    Ok(if n_b == 0 { 0.0 } else { ep_loss / float(n_b) })
+}
+
+fn _mb_finalize_ws(slab: borrow Bytes, np: Int, use_skip: Bool, has_cal: Bool, ws: var MlnnBatchWorkspace) {
+    var i = 0;
+    while i < np {
+        let th_i = _mb_rd(slab, SI_SLAB_THETA + i * 8);
+        ws.th[i] = th_i;
+        ws.grad[i] = _mb_rd(slab, SI_SLAB_GRAD + i * 8);
+        ws.m[i] = _mb_rd(slab, SI_SLAB_M + i * 8);
+        ws.v[i] = _mb_rd(slab, SI_SLAB_V + i * 8);
+        if !has_cal { ws.best_th[i] = th_i; }
+        i = i + 1;
+    }
+    if !use_skip {
+        var z = MB_THETA_BASE;
+        while z < MB_THETA_SKIP {
+            ws.th[z] = 0.0; ws.best_th[z] = 0.0; ws.grad[z] = 0.0; ws.m[z] = 0.0; ws.v[z] = 0.0;
+            z = z + 1;
+        }
+    }
+}
+
+/// Zero-alloc in-slab mini-batch AdamW trainer supporting optional FNV-1a skip (`fnv_all` len `0` or `n * 192`).
+pub fn mlnn_batch_train_core_ws(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, fnv_all: borrow Vec[Float], seed: Int, ws: var MlnnBatchWorkspace, slab: var Bytes): Result[MlnnError, Float] with Foreign[MlnnBatchSimd] {
+    let use_skip = match _mb_validate_train_args(cfg, pairs, fnv_all, ws, slab) { Ok(u) => u, Err(e) => { return Err(e); } };
+    let n = vec_len(pairs.anchors);
+    match _mb_validate_pairs_all(pairs, n, slab) { Err(e) => { return Err(e); } Ok(_) => {} }
+    var m_tr = 0; var i = 0;
+    while i < n { if pairs.is_cal[i] == 0 { ws.tr_idx[m_tr] = i; m_tr = m_tr + 1; } i = i + 1; }
+    let has_cal = m_tr > 0 && m_tr < n;
+    if m_tr == 0 { i = 0; while i < n { ws.tr_idx[i] = i; i = i + 1; } m_tr = n; }
+    let np = if use_skip { MB_THETA_SKIP } else { MB_THETA_BASE };
+    _mb_init_ws_theta(seed, ws);
+    _mb_pack_vec(ws.th, np, slab, SI_SLAB_THETA);
+    _mb_unpack_ws_best(slab, np, ws);
+    _mb_zero_bytes(slab, SI_SLAB_M, np); _mb_zero_bytes(slab, SI_SLAB_V, np);
+    _mb_wr(slab, 0, cfg.tau); _mb_wr(slab, 8, cfg.hard_neg_weight); _mb_wr(slab, 16, cfg.margin);
+    let batches_per_ep = (m_tr + cfg.batch_size - 1) / cfg.batch_size;
+    if cfg.epochs > 1048575 / batches_per_ep { return Err(MlnnError::InvalidParam); }
+    let total = cfg.epochs * batches_per_ep;
+    var best_loss = 1e30; var last_tr = 0.0; var bad_ep = 0; var step = 0; var ep = 0;
+    while ep < cfg.epochs {
+        _mb_shuffle_ws_tr(ws, m_tr, (seed & 4294967295) + (((ep & 4294967295) * 1000003) & 4294967295) + 17);
+        let packed = (m_tr << 40) | (step << 20) | total;
+        last_tr = match _mb_run_epoch(cfg, pairs, fnv_all, packed, ws, slab) { Ok(v) => v, Err(e) => { return Err(e); } };
+        step = step + batches_per_ep;
+        if has_cal {
+            let cal = match _mb_eval_cal_slab(cfg, pairs, fnv_all, use_skip, ws, slab) { Ok(v) => v, Err(e) => { return Err(e); } };
+            if _mb_fin(cal) && cal < best_loss {
+                best_loss = cal; _mb_unpack_ws_best(slab, np, ws); bad_ep = 0;
+            } else { bad_ep = bad_ep + 1; if cfg.patience > 0 && bad_ep >= cfg.patience { break; } }
+        }
+        ep = ep + 1;
+    }
+    _mb_finalize_ws(slab, np, use_skip, has_cal, ws);
+    Ok(if has_cal { best_loss } else { last_tr })
+}
+
+/// Zero-alloc mini-batch AdamW trainer reusing caller workspace and slab, returning packed `MlnnBiEncoder`.
+pub fn mlnn_batch_train_biencoder_adamw_ws(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, seed: Int, ws: var MlnnBatchWorkspace, slab: var Bytes): Result[MlnnError, MlnnBiEncoder] with Foreign[MlnnBatchSimd] {
+    let empty_fnv: Vec[Float] = [];
+    match mlnn_batch_train_core_ws(cfg, pairs, empty_fnv, seed, ws, slab) {
+        Err(e) => Err(e),
+        Ok(_) => mlnn_batch_pack_biencoder(ws.best_th),
+    }
+}
+
+/// Convenience mini-batch AdamW bi-encoder trainer allocating workspace and slab once internally.
+pub fn mlnn_batch_train_biencoder_adamw(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, seed: Int): Result[MlnnError, MlnnBiEncoder] with Foreign[MlnnBatchSimd] {
+    match mlnn_batch_cfg_check(cfg) { Err(e) => { return Err(e); } Ok(_) => {} }
+    let n = vec_len(pairs.anchors);
+    if n < 1 { return Err(MlnnError::InvalidShape); }
+    var ws = match mlnn_batch_workspace_new(cfg.batch_size, n) { Ok(w) => w, Err(e) => { return Err(e); } };
+    var slab = match mlnn_batch_slab_new(cfg.batch_size) { Ok(s) => s, Err(e) => { return Err(e); } };
+    mlnn_batch_train_biencoder_adamw_ws(cfg, pairs, seed, ws, slab)
+}
+
+test "minibatch: gemm, adamw, cfg, and validation errors" {
+    let bad_cfg = MlnnBatchTrainCfg { batch_size: 8, epochs: 1, warmup_steps: 0, lr: 0.01, weight_decay: 0.0, grad_clip: 1.0, tau: 0.1, hard_neg_weight: 0.0, margin: 0.0, patience: 0 };
+    check mlnn_batch_cfg_check(bad_cfg) is Err(InvalidParam);
+    let ok_cfg = MlnnBatchTrainCfg { batch_size: 16, epochs: 2, warmup_steps: 1, lr: 0.01, weight_decay: 0.01, grad_clip: 1.0, tau: 0.2, hard_neg_weight: 0.5, margin: 0.1, patience: 1 };
+    check mlnn_batch_cfg_check(ok_cfg) is Ok(_);
+    check mlnn_batch_slab_bytes(0) == 0 && mlnn_batch_slab_bytes(16) > 0;
+    check mlnn_batch_slab_new(0) is Err(InvalidParam);
+    check mlnn_batch_workspace_new(0, 4) is Err(InvalidParam);
+    var gslab = bytes_new(2048);
+    var i = 0;
+    while i < 15 { _mb_wr(gslab, i * 8, float(i + 1) * 0.25); i = i + 1; }
+    i = 0;
+    while i < 35 { _mb_wr(gslab, 256 + i * 8, float((i % 7) - 3) * 0.5); i = i + 1; }
+    check mlnn_batch_gemm_f64_simd(gslab, 0, 256, 768, 3, (7 << 32) | 5) == 21;
+    check mlnn_batch_gemm_f64_simd(gslab, 0, 256, 8, 3, (7 << 32) | 5) == -3;
+    var th = vec_fill(7, 1.0); var gr = vec_fill(7, 0.4); var mm = vec_fill(7, 0.0); var vv = vec_fill(7, 0.0);
+    let hp: Vec[Float] = [0.02, 0.01, 0.5, 1.0];
+    check mlnn_batch_adamw_step_simd(th, gr, mm, vv, hp, gslab) is Ok(_);
+    check th[0] < 1.0 && th[6] < 1.0 && float_bits(th[0]) == float_bits(th[6]);
+}
+
+test "minibatch: central finite-diff gradcheck base" {
+    let cfg = MlnnBatchTrainCfg { batch_size: 16, epochs: 1, warmup_steps: 0, lr: 0.01, weight_decay: 0.0, grad_clip: 0.0, tau: 0.25, hard_neg_weight: 0.5, margin: 0.15, patience: 0 };
+    let pairs = MlnnPairBatch { anchors: ["abc def"], positives: ["abx dey"], hard_negs: ["pqr tuv"], is_cal: [0] };
+    var slab = match mlnn_batch_slab_new(1) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var th_b = vec_fill(MB_THETA_BASE, 0.0);
+    mlnn_batch_init_theta(7, false, th_b);
+    var gr_b = vec_fill(MB_THETA_BASE, 0.0);
+    let l_b = match mlnn_batch_loss_grad(th_b, pairs, cfg, slab, gr_b) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check l_b > 0.0;
+    let idxs_b: Vec[Int] = [2744, 23448];
+    var gr_tmp = vec_fill(MB_THETA_BASE, 0.0);
+    let eps = 1e-5; var k = 0;
+    while k < vec_len(idxs_b) {
+        let p = idxs_b[k]; let orig = th_b[p];
+        th_b[p] = orig + eps;
+        let lp = match mlnn_batch_loss_grad(th_b, pairs, cfg, slab, gr_tmp) { Ok(v) => v, Err(_) => { check false; return {}; } };
+        th_b[p] = orig - eps;
+        let lm = match mlnn_batch_loss_grad(th_b, pairs, cfg, slab, gr_tmp) { Ok(v) => v, Err(_) => { check false; return {}; } };
+        th_b[p] = orig;
+        let num_g = (lp - lm) / (2.0 * eps);
+        check abs(gr_b[p]) > 1e-7 && abs(gr_b[p] - num_g) < 1e-5;
+        k = k + 1;
+    }
+}
+
+test "minibatch: central finite-diff gradcheck skip and alpha" {
+    let cfg = MlnnBatchTrainCfg { batch_size: 16, epochs: 1, warmup_steps: 0, lr: 0.01, weight_decay: 0.0, grad_clip: 0.0, tau: 0.25, hard_neg_weight: 0.5, margin: 0.15, patience: 0 };
+    let pairs = MlnnPairBatch { anchors: ["abc def"], positives: ["abx dey"], hard_negs: ["pqr tuv"], is_cal: [0] };
+    var slab = match mlnn_batch_slab_new(1) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var th_s = vec_fill(MB_THETA_SKIP, 0.0);
+    mlnn_batch_init_theta(11, true, th_s);
+    check th_s[MB_OFF_ALPHA] == 0.0;
+    var ai = 0; while ai < 64 { th_s[MB_OFF_ALPHA + ai] = 0.25; ai = ai + 1; }
+    var fnv = vec_fill(3 * 64, 0.0); var fi = 0;
+    while fi < vec_len(fnv) { fnv[fi] = float(((fi * 17 + 3) % 11) - 5) * 0.05; fi = fi + 1; }
+    var gr_s = vec_fill(MB_THETA_SKIP, 0.0);
+    let l_s = match mlnn_batch_loss_grad_core(th_s, pairs, fnv, cfg, slab, gr_s) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check l_s > 0.0;
+    let idxs_s: Vec[Int] = [2744, 23512];
+    var gr_st = vec_fill(MB_THETA_SKIP, 0.0);
+    let eps = 1e-5; var k = 0;
+    while k < vec_len(idxs_s) {
+        let p = idxs_s[k]; let orig = th_s[p];
+        th_s[p] = orig + eps;
+        let lp = match mlnn_batch_loss_grad_core(th_s, pairs, fnv, cfg, slab, gr_st) { Ok(v) => v, Err(_) => { check false; return {}; } };
+        th_s[p] = orig - eps;
+        let lm = match mlnn_batch_loss_grad_core(th_s, pairs, fnv, cfg, slab, gr_st) { Ok(v) => v, Err(_) => { check false; return {}; } };
+        th_s[p] = orig;
+        let num_g = (lp - lm) / (2.0 * eps);
+        check abs(gr_s[p]) > 1e-7 && abs(gr_s[p] - num_g) < 1e-5;
+        k = k + 1;
+    }
+}
+
+test "minibatch: end-to-end base training determinism and pack" {
+    let cfg = MlnnBatchTrainCfg { batch_size: 16, epochs: 1, warmup_steps: 1, lr: 0.015, weight_decay: 0.01, grad_clip: 1.0, tau: 0.2, hard_neg_weight: 0.25, margin: 0.1, patience: 2 };
+    let pairs = MlnnPairBatch { anchors: ["alp", "bet", "gam"], positives: ["alp", "bet", "gam"], hard_negs: ["omg", "tht", "kap"], is_cal: [0, 0, 1] };
+    var ws = match mlnn_batch_workspace_new(16, 3) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var slab = match mlnn_batch_slab_new(16) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    let e1 = match mlnn_batch_train_biencoder_adamw_ws(cfg, pairs, 42, ws, slab) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    let e2 = match mlnn_batch_train_biencoder_adamw(cfg, pairs, 42) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    var enc_ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var b1 = bytes_new(64); var b2 = bytes_new(64);
+    check mlnn_char_cnn_pool(bytes_from_str("alp"), e1.cnn, enc_ws) is Ok(_) && mlnn_mhsa_1block_encode(e1, enc_ws, b1) is Ok(_);
+    check mlnn_char_cnn_pool(bytes_from_str("alp"), e2.cnn, enc_ws) is Ok(_) && mlnn_mhsa_1block_encode(e2, enc_ws, b2) is Ok(_);
+    check bytes_eq(b1, 0, b2, 0, 64);
+}
+
+test "minibatch: skip training with cal early stop" {
+    let cfg = MlnnBatchTrainCfg { batch_size: 16, epochs: 2, warmup_steps: 1, lr: 0.015, weight_decay: 0.01, grad_clip: 1.0, tau: 0.2, hard_neg_weight: 0.25, margin: 0.1, patience: 1 };
+    let pairs = MlnnPairBatch { anchors: ["alp", "bet", "gam"], positives: ["alp", "bet", "gam"], hard_negs: ["omg", "tht", "kap"], is_cal: [0, 0, 1] };
+    var ws = match mlnn_batch_workspace_new(16, 3) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var slab = match mlnn_batch_slab_new(16) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var fnv_all = vec_fill(3 * 192, 0.0); var fi = 0;
+    while fi < vec_len(fnv_all) { fnv_all[fi] = float(((fi * 13 + 7) % 9) - 4) * 0.04; fi = fi + 1; }
+    let cal_loss = match mlnn_batch_train_core_ws(cfg, pairs, fnv_all, 42, ws, slab) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check cal_loss >= 0.0 && cal_loss - cal_loss == 0.0;
+    check mlnn_batch_pack_biencoder(ws.best_th) is Ok(_);
+}

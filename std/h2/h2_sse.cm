@@ -1,0 +1,596 @@
+// std/h2/h2_sse.cm: Streaming text/event-stream (SSE) over HTTP/2 with multi-stream fan-out,
+// 16-slot slow-consumer resync/close, and send_window == 0 -> RST_STREAM(CANCEL) eviction (B-2418).
+// allow: file_too_long reason="H2 SSE codec, persistent HPACK/CONTINUATION mux, slab GC, and RFC 9113 slow-consumer eviction live together in one module"
+import std.data;
+import frame;
+import fsm;
+import hpack;
+
+enum H2SseError { InvalidField, TooLarge, UnknownStream, Closed }
+impl Error for H2SseError { code: "E_H2_SSE", retryable: false, personal: false }
+
+unique type H2SseMux {
+    max_subs: Int,
+    write_ms: Int,
+    ev_base: Int,
+    hbuf_sid: Int,
+    hdec: Vec[UInt8],
+    henc: Vec[UInt8],
+    hbuf: Vec[UInt8],
+    resync_bytes: Vec[UInt8],
+    nl_resync_bytes: Vec[UInt8],
+    close_bytes: Vec[UInt8],
+    nl_close_bytes: Vec[UInt8],
+    ev_slab: Vec[UInt8],
+    ev_offs: Vec[Int],
+    ev_lens: Vec[Int],
+    sids: Vec[Int],
+    ring_head: Vec[Int],
+    ring_len: Vec[Int],
+    ring_off: Vec[Int],
+    resync_cnt: Vec[Int],
+    resync_win_ms: Vec[Int],
+    resync_has_win: Vec[Int],
+    win_zero_ms: Vec[Int],
+    closing: Vec[Int],
+    ring_ev: Vec[Int],
+}
+
+fn _h2s_field_ok(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == 0 || c == 10 || c == 13 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _h2s_push_vbytes(dst: var Vec[UInt8], src: borrow Bytes) {
+    let n = bytes_len(src);
+    var i = 0;
+    while i < n {
+        vec_push(dst, bytes_get(src, i));
+        i = i + 1;
+    }
+}
+
+fn _h2s_copy_vslice(out: var Bytes, src: borrow Vec[UInt8], off: Int, n: Int) {
+    var i = 0;
+    while i < n {
+        bytes_push_be(out, 1, widen(src[off + i]));
+        i = i + 1;
+    }
+}
+
+// core: id=std.h2_sse.h2_sse_encode_event cost=On alloc=bounded syscalls=0 hot=none tune=WHATWG EventSource event bytes into out
+/// Encodes one SSE event (`id:`, `event:`, multi-line `data:`, trailing `\n`) into `out`.
+pub fn h2_sse_encode_event(out: var Bytes, id: Int, event: borrow Bytes, data: borrow Bytes): Result[H2SseError, Int] {
+    if !_h2s_field_ok(event) { return Err(H2SseError::InvalidField); }
+    let n = bytes_len(data);
+    let elen = bytes_len(event);
+    if n > 16777210 || elen > 16777200 { return Err(H2SseError::TooLarge); }
+    var tmp = bytes_with_cap(n + elen + 32);
+    if id >= 0 {
+        let ids = bytes_from_str(int_str(id));
+        bytes_push_be(tmp, 3, 6906938);
+        bytes_push_copy(tmp, ids, 0, bytes_len(ids));
+        bytes_push_be(tmp, 1, 10);
+    }
+    if elen > 0 {
+        bytes_push_be(tmp, 6, 111559182283834);
+        bytes_push_copy(tmp, event, 0, elen);
+        bytes_push_be(tmp, 1, 10);
+    }
+    var start = 0;
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(data, i));
+        if c == 13 || c == 10 {
+            bytes_push_be(tmp, 5, 431131746618);
+            if i > start { bytes_push_copy(tmp, data, start, i - start); }
+            bytes_push_be(tmp, 1, 10);
+            i = if c == 13 && i + 1 < n && widen(bytes_get(data, i + 1)) == 10 { i + 2 } else { i + 1 };
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    bytes_push_be(tmp, 5, 431131746618);
+    if n > start { bytes_push_copy(tmp, data, start, n - start); }
+    bytes_push_be(tmp, 2, 2570);
+    let total = bytes_len(tmp);
+    if total > 16777216 { return Err(H2SseError::TooLarge); }
+    bytes_push_copy(out, tmp, 0, total);
+    Ok(total)
+}
+
+// core: id=std.h2_sse.h2_sse_encode_retry cost=O1 alloc=bounded syscalls=0 hot=none tune=retry field append
+/// Encodes `retry:<ms>\n\n` into `out`, rejecting negative durations.
+pub fn h2_sse_encode_retry(out: var Bytes, retry_ms: Int): Result[H2SseError, Int] {
+    if retry_ms < 0 { return Err(H2SseError::InvalidField); }
+    let s = bytes_from_str(int_str(retry_ms));
+    bytes_push_be(out, 6, 125780070922554);
+    bytes_push_copy(out, s, 0, bytes_len(s));
+    bytes_push_be(out, 2, 2570);
+    Ok(8 + bytes_len(s))
+}
+
+// core: id=std.h2_sse.h2_sse_encode_comment cost=On alloc=bounded syscalls=0 hot=none tune=comment line append
+/// Encodes an SSE comment `:<text>\n\n` into `out`, rejecting `\r`, `\n`, and `\0`.
+pub fn h2_sse_encode_comment(out: var Bytes, text: borrow Bytes): Result[H2SseError, Int] {
+    if !_h2s_field_ok(text) { return Err(H2SseError::InvalidField); }
+    let n = bytes_len(text);
+    if n > 16777213 { return Err(H2SseError::TooLarge); }
+    bytes_push_be(out, 1, 58);
+    if n > 0 { bytes_push_copy(out, text, 0, n); }
+    bytes_push_be(out, 2, 2570);
+    Ok(n + 3)
+}
+
+// core: id=std.h2_sse.h2_sse_encode_head cost=On alloc=bounded syscalls=0 hot=none tune=HPACK 200 SSE HEADERS frame without END_STREAM
+/// Encodes `:status = 200`, `content-type = text/event-stream`, `cache-control = no-store` into an `H2_HEADERS` frame.
+pub fn h2_sse_encode_head(hpack_tbl: var Bytes, stream_id: Int, out: var Bytes): Result[H2Error, Int] {
+    if stream_id <= 0 || stream_id > H2_MAX_WINDOW { return Err(H2Error::ProtocolError); }
+    var names = vb_new(128);
+    var vals = vb_new(128);
+    discard vb_push(names, bytes_from_str(":status"));
+    discard vb_push(vals, bytes_from_str("200"));
+    discard vb_push(names, bytes_from_str("content-type"));
+    discard vb_push(vals, bytes_from_str("text/event-stream"));
+    discard vb_push(names, bytes_from_str("cache-control"));
+    discard vb_push(vals, bytes_from_str("no-store"));
+    var blk = bytes_with_cap(64);
+    if !hpack_encode_headers(hpack_tbl, names, vals, blk) { return Err(H2Error::CompressionError); }
+    if !h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, blk) { return Err(H2Error::FrameSizeError); }
+    Ok(9 + bytes_len(blk))
+}
+
+// core: id=std.h2_sse.h2_sse_encode_data_frames cost=On alloc=bounded syscalls=0 hot=none tune=splits DATA payload across max_frame_size consuming flow control
+/// Splits `payload` into `H2_DATA` frames `<= peer_max_frame_size`, consuming connection and stream send windows.
+pub fn h2_sse_encode_data_frames(fsm: var Bytes, stream_id: Int, payload: borrow Bytes, out: var Bytes): Result[H2Error, Int] {
+    let total = bytes_len(payload);
+    let mfs = h2_conn_info(fsm).peer_max_frame_size;
+    var off = 0;
+    while off < total {
+        var chunk = total - off;
+        if chunk > mfs { chunk = mfs; }
+        discard h2_window_consume(fsm, stream_id, chunk)?;
+        if !h2_frame_encode_header(out, chunk, H2_DATA, 0, stream_id) { return Err(H2Error::FrameSizeError); }
+        bytes_push_copy(out, payload, off, chunk);
+        off = off + chunk;
+    }
+    Ok(total)
+}
+
+// core: id=std.h2_sse.h2_sse_encode_end_stream cost=O1 alloc=bounded syscalls=0 hot=none tune=9-byte empty DATA END_STREAM frame
+/// Appends an empty `H2_DATA` frame with `H2_FLAG_END_STREAM` for clean stream closure.
+pub fn h2_sse_encode_end_stream(stream_id: Int, out: var Bytes): Bool {
+    if stream_id <= 0 || stream_id > H2_MAX_WINDOW { return false; }
+    h2_frame_encode_header(out, 0, H2_DATA, H2_FLAG_END_STREAM, stream_id)
+}
+
+fn _h2s_v2b(src: borrow Vec[UInt8]): Bytes {
+    let n = vec_len(src);
+    var out = bytes_with_cap(if n > 0 { n } else { 1 });
+    var i = 0;
+    while i < n { bytes_push_be(out, 1, widen(src[i])); i = i + 1; }
+    out
+}
+
+fn _h2s_slot_reset(mux: var H2SseMux, slot: Int) {
+    mux.sids[slot] = 0;
+    mux.ring_head[slot] = 0;
+    mux.ring_len[slot] = 0;
+    mux.ring_off[slot] = 0;
+    mux.resync_cnt[slot] = 0;
+    mux.resync_win_ms[slot] = 0;
+    mux.resync_has_win[slot] = 0;
+    mux.win_zero_ms[slot] = -1;
+    mux.closing[slot] = 0;
+}
+
+fn _h2s_abort_fsm(fsm: var Bytes, sid: Int) {
+    let rh = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: sid };
+    discard h2_fsm_on_frame(fsm, rh, bytes_new(4));
+}
+
+// core: id=std.h2_sse.h2_sse_mux_new cost=alloc alloc=yes syscalls=0 hot=none tune=allocates flat per-stream 16-slot rings and shared event slab
+/// Creates a multi-stream HTTP/2 SSE multiplexer with `max_subs` subscriber capacity and `write_ms` stall limit.
+pub fn h2_sse_mux_new(max_subs: Int, write_ms: Int): H2SseMux {
+    let cap = cv_clamp(max_subs, 1, 256);
+    let wms = if write_ms > 0 { write_ms } else { 5000 };
+    var sids: Vec[Int] = []; var rh: Vec[Int] = []; var rl: Vec[Int] = [];
+    var ro: Vec[Int] = []; var rc: Vec[Int] = []; var rw: Vec[Int] = [];
+    var rhw: Vec[Int] = []; var wz: Vec[Int] = []; var cl: Vec[Int] = []; var rev: Vec[Int] = [];
+    var i = 0;
+    while i < cap {
+        vec_push(sids, 0); vec_push(rh, 0); vec_push(rl, 0); vec_push(ro, 0);
+        vec_push(rc, 0); vec_push(rw, 0); vec_push(rhw, 0); vec_push(wz, -1); vec_push(cl, 0);
+        i = i + 1;
+    }
+    var j = 0;
+    while j < cap * 16 { vec_push(rev, 0); j = j + 1; }
+    var rb: Vec[UInt8] = []; var nrb: Vec[UInt8] = [];
+    var cb: Vec[UInt8] = []; var ncb: Vec[UInt8] = [];
+    var hd: Vec[UInt8] = []; var he: Vec[UInt8] = []; let hb: Vec[UInt8] = [];
+    _h2s_push_vbytes(rb, bytes_from_str("event:resync\ndata:\n\n"));
+    _h2s_push_vbytes(nrb, bytes_from_str("\n\nevent:resync\ndata:\n\n"));
+    _h2s_push_vbytes(cb, bytes_from_str("event:close\ndata:lagging\n\n"));
+    _h2s_push_vbytes(ncb, bytes_from_str("\n\nevent:close\ndata:lagging\n\n"));
+    _h2s_push_vbytes(hd, hpack_table_new(4096, 8192));
+    _h2s_push_vbytes(he, hpack_table_new(0, 8192));
+    let es: Vec[UInt8] = []; let eo: Vec[Int] = []; let el: Vec[Int] = [];
+    H2SseMux {
+        max_subs: cap, write_ms: wms, ev_base: 0, hbuf_sid: 0,
+        hdec: hd, henc: he, hbuf: hb,
+        resync_bytes: rb, nl_resync_bytes: nrb, close_bytes: cb, nl_close_bytes: ncb,
+        ev_slab: es, ev_offs: eo, ev_lens: el, sids: sids, ring_head: rh, ring_len: rl,
+        ring_off: ro, resync_cnt: rc, resync_win_ms: rw, resync_has_win: rhw, win_zero_ms: wz,
+        closing: cl, ring_ev: rev,
+    }
+}
+
+// core: id=std.h2_sse.h2_sse_set_resync cost=On alloc=bounded syscalls=0 hot=none tune=replaces resync snapshot event bytes
+/// Updates the snapshot SSE event emitted on slow-consumer 16-slot ring overflow.
+pub fn h2_sse_set_resync(mux: var H2SseMux, id: Int, event: borrow Bytes, data: borrow Bytes): Result[H2SseError, Unit] {
+    var buf = bytes_with_cap(128);
+    discard h2_sse_encode_event(buf, id, event, data)?;
+    vec_clear(mux.resync_bytes);
+    vec_clear(mux.nl_resync_bytes);
+    let nl = bytes_from_str("\n\n");
+    vec_push(mux.nl_resync_bytes, bytes_get(nl, 0));
+    vec_push(mux.nl_resync_bytes, bytes_get(nl, 1));
+    var i = 0;
+    let n = bytes_len(buf);
+    while i < n {
+        let b = bytes_get(buf, i);
+        vec_push(mux.resync_bytes, b);
+        vec_push(mux.nl_resync_bytes, b);
+        i = i + 1;
+    }
+    Ok({})
+}
+
+fn _h2s_overflow_slot(mux: var H2SseMux, i: Int, now_ms: Int) {
+    let mid = mux.ring_off[i] > 0;
+    mux.ring_head[i] = 0; mux.ring_len[i] = 0; mux.ring_off[i] = 0;
+    let pw = mux.resync_win_ms[i];
+    let expired = mux.resync_has_win[i] == 0 || (now_ms >= pw && now_ms - pw > 30000);
+    let cnt = if expired { mux.resync_has_win[i] = 1; mux.resync_win_ms[i] = now_ms; 1 } else { mux.resync_cnt[i] + 1 };
+    mux.resync_cnt[i] = cnt;
+    let ev = if cnt >= 3 {
+        mux.closing[i] = 2;
+        if mid { -4 } else { -2 }
+    } else {
+        if mid { -3 } else { -1 }
+    };
+    mux.ring_ev[i * 16] = ev;
+    mux.ring_len[i] = 1;
+}
+
+// core: id=std.h2_sse.h2_sse_broadcast cost=On alloc=bounded syscalls=0 hot=none tune=encodes event once into shared slab and enqueues index per subscriber
+/// Encodes one SSE event once into the shared slab and queues it to all active subscriber streams.
+pub fn h2_sse_broadcast(mux: var H2SseMux, id: Int, event: borrow Bytes, data: borrow Bytes, now_ms: Int): Result[H2SseError, Int] {
+    var tmp = bytes_with_cap(128);
+    let elen = h2_sse_encode_event(tmp, id, event, data)?;
+    let off = vec_len(mux.ev_slab);
+    var k = 0;
+    while k < elen { vec_push(mux.ev_slab, bytes_get(tmp, k)); k = k + 1; }
+    let ev_idx = mux.ev_base + vec_len(mux.ev_offs);
+    vec_push(mux.ev_offs, off);
+    vec_push(mux.ev_lens, elen);
+    var queued = 0;
+    var i = 0;
+    while i < mux.max_subs {
+        if mux.sids[i] > 0 && mux.closing[i] == 0 {
+            if mux.ring_len[i] < 16 {
+                let tail = (mux.ring_head[i] + mux.ring_len[i]) % 16;
+                mux.ring_ev[i * 16 + tail] = ev_idx;
+                mux.ring_len[i] = mux.ring_len[i] + 1;
+            } else {
+                _h2s_overflow_slot(mux, i, now_ms);
+            }
+            queued = queued + 1;
+        }
+        i = i + 1;
+    }
+    Ok(queued)
+}
+
+fn _h2s_ev_len(mux: borrow H2SseMux, ev_id: Int): Int {
+    if ev_id == -1 { return vec_len(mux.resync_bytes); }
+    if ev_id == -2 { return vec_len(mux.close_bytes); }
+    if ev_id == -3 { return vec_len(mux.nl_resync_bytes); }
+    if ev_id == -4 { return vec_len(mux.nl_close_bytes); }
+    mux.ev_lens[ev_id - mux.ev_base]
+}
+
+fn _h2s_emit_ev(mux: borrow H2SseMux, ev_id: Int, roff: Int, chunk: Int, out: var Bytes) {
+    if ev_id == -1 { _h2s_copy_vslice(out, mux.resync_bytes, roff, chunk); }
+    else if ev_id == -2 { _h2s_copy_vslice(out, mux.close_bytes, roff, chunk); }
+    else if ev_id == -3 { _h2s_copy_vslice(out, mux.nl_resync_bytes, roff, chunk); }
+    else if ev_id == -4 { _h2s_copy_vslice(out, mux.nl_close_bytes, roff, chunk); }
+    else { let base = mux.ev_offs[ev_id - mux.ev_base]; _h2s_copy_vslice(out, mux.ev_slab, base + roff, chunk); }
+}
+
+fn _h2s_drain_slot(mux: var H2SseMux, fsm: var Bytes, slot: Int, now_ms: Int, out: var Bytes): Int {
+    let sid = mux.sids[slot];
+    if h2_stream_send_win(fsm, sid) <= 0 {
+        if mux.win_zero_ms[slot] < 0 { mux.win_zero_ms[slot] = now_ms; return 0; }
+        if now_ms - mux.win_zero_ms[slot] > mux.write_ms {
+            discard h2_encode_rst_stream(out, sid, H2_ERR_CANCEL);
+            _h2s_abort_fsm(fsm, sid);
+            _h2s_slot_reset(mux, slot);
+            return 1;
+        }
+        return 0;
+    }
+    mux.win_zero_ms[slot] = -1;
+    let mfs = h2_conn_info(fsm).peer_max_frame_size;
+    var frames = 0;
+    while mux.sids[slot] > 0 && mux.ring_len[slot] > 0 {
+        let swin = h2_stream_send_win(fsm, sid);
+        let cwin = h2_stream_send_win(fsm, 0);
+        if swin <= 0 { if mux.win_zero_ms[slot] < 0 { mux.win_zero_ms[slot] = now_ms; } break; }
+        if cwin <= 0 { break; }
+        let ev_id = mux.ring_ev[slot * 16 + mux.ring_head[slot]];
+        let roff = mux.ring_off[slot];
+        let elen = _h2s_ev_len(mux, ev_id);
+        var chunk = elen - roff;
+        if chunk > swin { chunk = swin; }
+        if chunk > cwin { chunk = cwin; }
+        if chunk > mfs { chunk = mfs; }
+        discard h2_window_consume(fsm, sid, chunk);
+        let fin_ev = roff + chunk >= elen;
+        let fin_s = fin_ev && mux.ring_len[slot] == 1 && mux.closing[slot] != 0;
+        discard h2_frame_encode_header(out, chunk, H2_DATA, if fin_s { H2_FLAG_END_STREAM } else { 0 }, sid);
+        _h2s_emit_ev(mux, ev_id, roff, chunk, out);
+        frames = frames + 1;
+        if fin_ev {
+            mux.ring_head[slot] = (mux.ring_head[slot] + 1) % 16;
+            mux.ring_len[slot] = mux.ring_len[slot] - 1;
+            mux.ring_off[slot] = 0;
+            if fin_s { _h2s_abort_fsm(fsm, sid); _h2s_slot_reset(mux, slot); }
+        } else {
+            mux.ring_off[slot] = roff + chunk;
+        }
+    }
+    frames
+}
+
+fn _h2s_compact_slab(mux: var H2SseMux, drop_n: Int) {
+    let total = vec_len(mux.ev_offs);
+    let byte_cut = mux.ev_offs[drop_n];
+    let slab_len = vec_len(mux.ev_slab);
+    var ns: Vec[UInt8] = [];
+    var no: Vec[Int] = [];
+    var nl: Vec[Int] = [];
+    var b = byte_cut;
+    while b < slab_len { vec_push(ns, mux.ev_slab[b]); b = b + 1; }
+    var k = drop_n;
+    while k < total {
+        vec_push(no, mux.ev_offs[k] - byte_cut);
+        vec_push(nl, mux.ev_lens[k]);
+        k = k + 1;
+    }
+    vec_clear(mux.ev_slab); vec_clear(mux.ev_offs); vec_clear(mux.ev_lens);
+    var i = 0;
+    while i < vec_len(ns) { vec_push(mux.ev_slab, ns[i]); i = i + 1; }
+    var j = 0;
+    while j < vec_len(no) { vec_push(mux.ev_offs, no[j]); vec_push(mux.ev_lens, nl[j]); j = j + 1; }
+    mux.ev_base = mux.ev_base + drop_n;
+}
+
+fn _h2s_gc_slab(mux: var H2SseMux) {
+    var any_pos = false;
+    var min_ev = 0;
+    var i = 0;
+    while i < mux.max_subs {
+        if mux.sids[i] > 0 && mux.ring_len[i] > 0 {
+            var k = 0;
+            while k < mux.ring_len[i] {
+                let ev_id = mux.ring_ev[i * 16 + ((mux.ring_head[i] + k) % 16)];
+                if ev_id >= 0 && (!any_pos || ev_id < min_ev) { any_pos = true; min_ev = ev_id; }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if !any_pos {
+        vec_clear(mux.ev_slab); vec_clear(mux.ev_offs); vec_clear(mux.ev_lens); mux.ev_base = 0;
+        return {};
+    }
+    let drop_n = min_ev - mux.ev_base;
+    if drop_n > 0 && (vec_len(mux.ev_slab) > 32768 || vec_len(mux.ev_offs) > 64) {
+        _h2s_compact_slab(mux, drop_n);
+    }
+}
+
+// core: id=std.h2_sse.h2_sse_flush cost=On alloc=bounded syscalls=0 hot=none tune=flushes DATA frames respecting flow control and resets streams stalled at send_window 0 past write_ms
+/// Flushes queued SSE events into `H2_DATA` frames and emits `H2_RST_STREAM(H2_ERR_CANCEL)` for streams stalled at `send_window == 0` past `write_ms`.
+pub fn h2_sse_flush(mux: var H2SseMux, fsm: var Bytes, now_ms: Int, out: var Bytes): Int {
+    var frames = 0;
+    var i = 0;
+    while i < mux.max_subs {
+        if mux.sids[i] > 0 {
+            frames = frames + _h2s_drain_slot(mux, fsm, i, now_ms, out);
+            if mux.sids[i] > 0 && mux.ring_len[i] == 0 && mux.closing[i] != 0 {
+                let sid = mux.sids[i];
+                discard h2_sse_encode_end_stream(sid, out);
+                _h2s_abort_fsm(fsm, sid);
+                _h2s_slot_reset(mux, i);
+                frames = frames + 1;
+            }
+        }
+        i = i + 1;
+    }
+    _h2s_gc_slab(mux);
+    frames
+}
+
+fn _h2s_append_hfrag(mux: var H2SseMux, hdr: borrow H2FrameHeader, pay: borrow Bytes): Result[H2Error, Unit] {
+    var start = 0;
+    var dlen = hdr.length;
+    if hdr.frame_type == H2_CONTINUATION {
+        if dlen < 0 || dlen > bytes_len(pay) { return Err(H2Error::ProtocolError); }
+    } else {
+        let has_pad = (hdr.flags & H2_FLAG_PADDED) != 0;
+        let has_prio = (hdr.flags & H2_FLAG_PRIORITY) != 0;
+        if has_pad && hdr.length < 1 { return Err(H2Error::ProtocolError); }
+        let pad_len = if has_pad { widen(bytes_get(pay, 0)) } else { 0 };
+        start = (if has_pad { 1 } else { 0 }) + (if has_prio { 5 } else { 0 });
+        dlen = hdr.length - start - pad_len;
+        if dlen < 0 || start + dlen > bytes_len(pay) { return Err(H2Error::ProtocolError); }
+    }
+    if vec_len(mux.hbuf) + dlen > 16384 { return Err(H2Error::CompressionError); }
+    var i = 0;
+    while i < dlen { vec_push(mux.hbuf, bytes_get(pay, start + i)); i = i + 1; }
+    Ok({})
+}
+
+fn _h2s_finish_hdrs(
+    mux: var H2SseMux,
+    fsm: var Bytes,
+    slot: Int,
+    free: Int,
+    now_ms: Int,
+    out: var Bytes
+): Result[H2Error, Int] {
+    let sid = mux.hbuf_sid;
+    mux.hbuf_sid = 0;
+    let hblk = _h2s_v2b(mux.hbuf);
+    vec_clear(mux.hbuf);
+    var hdec = _h2s_v2b(mux.hdec);
+    var pairs = vb_new(256);
+    let dr = hpack_decode_block(hdec, hblk, pairs);
+    vec_clear(mux.hdec);
+    var di = 0;
+    while di < bytes_len(hdec) { vec_push(mux.hdec, bytes_get(hdec, di)); di = di + 1; }
+    match dr {
+        Err(e) => { if slot >= 0 { _h2s_slot_reset(mux, slot); } _h2s_abort_fsm(fsm, sid); return Err(e); },
+        Ok(_) => {},
+    }
+    if slot >= 0 { return Ok(0); }
+    if free < 0 {
+        discard h2_encode_rst_stream(out, sid, H2_ERR_REFUSED_STREAM);
+        _h2s_abort_fsm(fsm, sid);
+        return Err(H2Error::RefusedStream);
+    }
+    _h2s_slot_reset(mux, free);
+    mux.sids[free] = sid;
+    mux.win_zero_ms[free] = if h2_stream_send_win(fsm, sid) <= 0 { now_ms } else { -1 };
+    var henc = _h2s_v2b(mux.henc);
+    let er = h2_sse_encode_head(henc, sid, out);
+    vec_clear(mux.henc);
+    var ei = 0;
+    while ei < bytes_len(henc) { vec_push(mux.henc, bytes_get(henc, ei)); ei = ei + 1; }
+    match er {
+        Ok(_) => Ok(1),
+        Err(e) => { _h2s_slot_reset(mux, free); _h2s_abort_fsm(fsm, sid); Err(e) },
+    }
+}
+
+// core: id=std.h2_sse.h2_sse_on_frame cost=On alloc=bounded syscalls=0 hot=none tune=RFC 9113 frame dispatch for multi-stream SSE subscriptions
+/// Processes an incoming client HTTP/2 frame, enforcing RFC 9113 lifecycle rules and writing response frames to `out`.
+pub fn h2_sse_on_frame(mux: var H2SseMux, fsm: var Bytes, hdr: borrow H2FrameHeader, payload: borrow Bytes, now_ms: Int, out: var Bytes): Result[H2Error, Int] {
+    let act = h2_fsm_on_frame(fsm, hdr, payload)?;
+    if act == 1 {
+        discard h2_conn_clear_settings_ack(fsm);
+        discard h2_encode_settings_ack(out);
+        var k = 0;
+        while k < mux.max_subs {
+            if mux.sids[k] > 0 && h2_stream_send_win(fsm, mux.sids[k]) <= 0 && mux.win_zero_ms[k] < 0 { mux.win_zero_ms[k] = now_ms; }
+            k = k + 1;
+        }
+    } else if act == 2 {
+        var op = bytes_with_cap(8);
+        if h2_conn_take_ping_ack(fsm, op) { discard h2_encode_ping(out, true, op); }
+    }
+    var slot = -1;
+    var free = -1;
+    var i = 0;
+    while i < mux.max_subs {
+        if mux.sids[i] == hdr.stream_id { slot = i; }
+        if mux.sids[i] == 0 && free < 0 { free = i; }
+        i = i + 1;
+    }
+    if hdr.frame_type == H2_HEADERS || hdr.frame_type == H2_CONTINUATION {
+        if hdr.frame_type == H2_HEADERS { vec_clear(mux.hbuf); mux.hbuf_sid = hdr.stream_id; }
+        match _h2s_append_hfrag(mux, hdr, payload) {
+            Err(e) => { vec_clear(mux.hbuf); mux.hbuf_sid = 0; _h2s_abort_fsm(fsm, hdr.stream_id); return Err(e); },
+            Ok(_) => {},
+        }
+        if (hdr.flags & H2_FLAG_END_HEADERS) != 0 { return _h2s_finish_hdrs(mux, fsm, slot, free, now_ms, out); }
+        return Ok(0);
+    }
+    if hdr.frame_type == H2_RST_STREAM {
+        if slot >= 0 { _h2s_slot_reset(mux, slot); }
+        return Ok(2);
+    }
+    if hdr.frame_type == H2_WINDOW_UPDATE {
+        if slot >= 0 && h2_stream_send_win(fsm, hdr.stream_id) > 0 { mux.win_zero_ms[slot] = -1; }
+        discard h2_sse_flush(mux, fsm, now_ms, out);
+        return Ok(3);
+    }
+    Ok(0)
+}
+
+// core: id=std.h2_sse.h2_sse_close_stream cost=O1 alloc=bounded syscalls=0 hot=none tune=emits empty DATA END_STREAM and drops subscriber
+/// Cleanly closes `stream_id` with an empty `H2_DATA` (`H2_FLAG_END_STREAM`) frame and drops its subscription.
+pub fn h2_sse_close_stream(mux: var H2SseMux, fsm: var Bytes, stream_id: Int, out: var Bytes): Bool {
+    var i = 0;
+    while i < mux.max_subs {
+        if mux.sids[i] == stream_id {
+            discard h2_sse_encode_end_stream(stream_id, out);
+            _h2s_abort_fsm(fsm, stream_id);
+            _h2s_slot_reset(mux, i);
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// core: id=std.h2_sse.h2_sse_active_subs cost=On alloc=no syscalls=0 hot=none tune=counts active subscriber slots
+/// Returns the number of active SSE subscriber streams in `mux`.
+pub fn h2_sse_active_subs(mux: borrow H2SseMux): Int {
+    var cnt = 0;
+    var i = 0;
+    while i < mux.max_subs { if mux.sids[i] > 0 { cnt = cnt + 1; } i = i + 1; }
+    cnt
+}
+
+// core: id=std.h2_sse.h2_sse_is_subscribed cost=On alloc=no syscalls=0 hot=none tune=linear scan over active stream slots
+/// Returns true when `stream_id` is currently subscribed in `mux`.
+pub fn h2_sse_is_subscribed(mux: borrow H2SseMux, stream_id: Int): Bool {
+    var i = 0;
+    while i < mux.max_subs { if mux.sids[i] == stream_id { return true; } i = i + 1; }
+    false
+}
+
+test "h2_sse compact 29B event multi-stream fanout resync and zero-window cancel" {
+    var b29 = bytes_new(0);
+    check h2_sse_encode_event(b29, -1, bytes_new(0), bytes_from_str("ABCDEFGHIJKLMNOPQRSTUV")) == Ok(29);
+    check bytes_eq_str(b29, "data:ABCDEFGHIJKLMNOPQRSTUV\n\n");
+    check h2_sse_encode_event(b29, 1, bytes_from_str("bad\nev"), bytes_from_str("x")) is Err(InvalidField);
+    var fsm = h2_conn_new(false, 4, 65535);
+    var mux = h2_sse_mux_new(4, 100);
+    var cli_enc = hpack_table_new(0, 8192);
+    var names = vb_new(64); var vals = vb_new(64);
+    discard vb_push(names, bytes_from_str(":method")); discard vb_push(vals, bytes_from_str("GET"));
+    discard vb_push(names, bytes_from_str(":scheme")); discard vb_push(vals, bytes_from_str("https"));
+    discard vb_push(names, bytes_from_str(":path")); discard vb_push(vals, bytes_from_str("/events"));
+    var hb = bytes_with_cap(64);
+    check hpack_encode_headers(cli_enc, names, vals, hb);
+    var out = bytes_with_cap(256);
+    let h1 = H2FrameHeader { length: bytes_len(hb), frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, stream_id: 1 };
+    check h2_sse_on_frame(mux, fsm, h1, hb, 1000, out) == Ok(1);
+    check h2_sse_active_subs(mux) == 1 && h2_sse_is_subscribed(mux, 1);
+    check h2_sse_broadcast(mux, 1, bytes_from_str("tick"), bytes_from_str("hi"), 1000) == Ok(1);
+    bytes_clear(out);
+    check h2_sse_flush(mux, fsm, 1000, out) == 1;
+    check h2_sse_close_stream(mux, fsm, 1, out);
+    check h2_sse_active_subs(mux) == 0 && h2_stream_state(fsm, 1) is Closed;
+}

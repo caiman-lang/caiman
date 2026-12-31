@@ -1,0 +1,863 @@
+// Lane 332 (C2): errors, limits and no stop of std/jsondecode.cm. Every code, field id and offset is written by hand from the rules of D2; the @ in a document stands where the offending token starts.
+import std.data;
+import std.io;
+import std.jsonstream;
+import std.jsondecode;
+
+// ---------- helpers shared by the lane 332 test files (each file carries its own copy) ----------
+
+fn tx(b: borrow Bytes): Str {
+    match str_from_bytes(b) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+// Bytes of a text where #hh stands for the byte hh, ' stands for a double quote and @ marks a position (dropped from
+// the output); answers the index in the output where @ stood, -1 when there is none. The corpus below is plain ASCII.
+// prep_b reads Bytes, so a text the test assembles byte by byte makes no Str (B-700); prep (a Str) and body_of_b close the file.
+fn prep_b(b: borrow Bytes, out: var Bytes): Int {
+    var m = -1;
+    var i = 0;
+    while i < bytes_len(b) {
+        let c = widen(bytes_get(b, i));
+        if c == 35 {
+            bytes_push_be(out, 1, tx_hex_val(widen(bytes_get(b, i + 1))) * 16 + tx_hex_val(widen(bytes_get(b, i + 2))));
+            i = i + 3;
+        } else if c == 64 {
+            m = bytes_len(out);
+            i = i + 1;
+        } else if c == 39 {
+            bytes_push_be(out, 1, 34);
+            i = i + 1;
+        } else {
+            bytes_push_be(out, 1, c);
+            i = i + 1;
+        }
+    }
+    m
+}
+
+fn body_of(s: Str): Bytes {
+    var out = bytes_with_cap(bytes_len(bytes_from_str(s)) + 1);
+    discard prep(s, out);
+    out
+}
+
+// Counters: word 0 documents, word 1 mismatches, word 2 getter checks.
+fn ct_new(): Bytes {
+    bytes_new(32)
+}
+
+fn ct_add(ct: var Bytes, k: Int, d: Int) {
+    bytes_put_be(ct, k * 8, 8, bytes_get_be(ct, k * 8, 8) + d);
+}
+
+fn ct_get(ct: borrow Bytes, k: Int): Int {
+    bytes_get_be(ct, k * 8, 8)
+}
+
+// ---------- schemas (field ids in declaration order; the kinds string has one letter per id:
+// i Int, f Float, b Bool, s Str, o Obj, I Int array, F Float array, S Str array) ----------
+
+// kinds "ifbsii"
+fn sch_flat(): Bytes {
+    var sc = jd_schema(8);
+    discard jd_add_int(sc, -1, "a", 0);
+    discard jd_add_float(sc, -1, "b", 0);
+    discard jd_add_bool(sc, -1, "ok", 0);
+    discard jd_add_str(sc, -1, "s", 0, 8);
+    discard jd_add_int(sc, -1, "n", 1);
+    discard jd_add_int(sc, -1, "nl", 3);
+    sc
+}
+
+// kinds "iosoiobI": id, meta{ch, deep{x, inner{z}}}, tags (optional)
+fn sch_nested(): Bytes {
+    var sc = jd_schema(8);
+    discard jd_add_int(sc, -1, "id", 0);
+    let meta = jd_add_obj(sc, -1, "meta", 0);
+    discard jd_add_str(sc, meta, "ch", 0, 8);
+    let deep = jd_add_obj(sc, meta, "deep", 0);
+    discard jd_add_int(sc, deep, "x", 0);
+    let inner = jd_add_obj(sc, deep, "inner", 0);
+    discard jd_add_bool(sc, inner, "z", 0);
+    discard jd_add_ints(sc, -1, "tags", 1, 3);
+    sc
+}
+
+// kinds "iiiiiii": Int8, UInt8, Int16, UInt16, Int32, UInt32, Int
+fn sch_wide(): Bytes {
+    var sc = jd_schema(8);
+    discard jd_add_int_range(sc, -1, "i8", 0, -128, 127);
+    discard jd_add_int_range(sc, -1, "u8", 0, 0, 255);
+    discard jd_add_int_range(sc, -1, "i16", 0, -32768, 32767);
+    discard jd_add_int_range(sc, -1, "u16", 0, 0, 65535);
+    discard jd_add_int_range(sc, -1, "i32", 0, -2147483648, 2147483647);
+    discard jd_add_int_range(sc, -1, "u32", 0, 0, 4294967295);
+    discard jd_add_int(sc, -1, "i64", 0);
+    sc
+}
+
+// kinds "IFSi": arrays are optional
+fn sch_arr(): Bytes {
+    var sc = jd_schema(4);
+    discard jd_add_ints(sc, -1, "ints", 1, 4);
+    discard jd_add_floats(sc, -1, "fl", 1, 3);
+    discard jd_add_strs(sc, -1, "ss", 1, 3, 5);
+    discard jd_add_int(sc, -1, "n", 0);
+    sc
+}
+
+// kinds "isoi": every field optional except d inside c
+fn sch_opt(): Bytes {
+    var sc = jd_schema(4);
+    discard jd_add_int(sc, -1, "a", 1);
+    discard jd_add_str(sc, -1, "b", 1, 4);
+    let c = jd_add_obj(sc, -1, "c", 1);
+    discard jd_add_int(sc, c, "d", 0);
+    sc
+}
+
+// kinds "is": only optional fields
+fn sch_only_opt(): Bytes {
+    var sc = jd_schema(2);
+    discard jd_add_int(sc, -1, "a", 1);
+    discard jd_add_str(sc, -1, "b", 1, 4);
+    sc
+}
+
+// ---------- the dump: every field through the public getters, in id order ----------
+
+fn dump_str(o: borrow Bytes, f: Int, w: var Bytes) {
+    var t = bytes_with_cap(8);
+    io_w_text(w, "\"");
+    if jd_get_str_into(o, f, t) {
+        io_w_bytes(w, t);
+    }
+    io_w_text(w, "\"");
+}
+
+fn dump_float(x: Float, w: var Bytes) {
+    io_w_int(w, to_int(x * 1000.0));
+}
+
+fn dump_field(o: borrow Bytes, f: Int, k: Int, w: var Bytes) {
+    io_w_int(w, f);
+    io_w_text(w, ":");
+    if jd_is_null(o, f) {
+        io_w_text(w, "~");
+    } else if !jd_has(o, f) {
+        io_w_text(w, "-");
+    } else if k == 105 {
+        io_w_int(w, jd_get_int(o, f));
+    } else if k == 102 {
+        dump_float(jd_get_float(o, f), w);
+    } else if k == 98 {
+        io_w_text(w, if jd_get_bool(o, f) { "T" } else { "F" });
+    } else if k == 115 {
+        dump_str(o, f, w);
+    } else if k == 111 {
+        io_w_text(w, "o");
+    } else {
+        io_w_text(w, "[");
+        var i = 0;
+        while i < jd_arr_len(o, f) {
+            if i > 0 {
+                io_w_text(w, ",");
+            }
+            if k == 73 {
+                io_w_int(w, jd_arr_int(o, f, i));
+            } else if k == 70 {
+                dump_float(jd_arr_float(o, f, i), w);
+            } else {
+                var t = bytes_with_cap(8);
+                io_w_text(w, "\"");
+                if jd_arr_str_into(o, f, i, t) {
+                    io_w_bytes(w, t);
+                }
+                io_w_text(w, "\"");
+            }
+            i = i + 1;
+        }
+        io_w_text(w, "]");
+    }
+}
+
+fn dump(o: borrow Bytes, kinds: Str): Bytes {
+    let kb = bytes_from_str(kinds);
+    var w = io_w_new(64);
+    var f = 0;
+    while f < bytes_len(kb) {
+        if f > 0 {
+            io_w_text(w, " ");
+        }
+        dump_field(o, f, widen(bytes_get(kb, f)), w);
+        f = f + 1;
+    }
+    w
+}
+
+fn edump(code: Int, field: Int, off: Int): Bytes {
+    var w = io_w_new(16);
+    io_w_text(w, "E");
+    io_w_int(w, code);
+    io_w_text(w, "/");
+    io_w_int(w, field);
+    io_w_text(w, "/");
+    io_w_int(w, off);
+    w
+}
+
+fn got_of(sc: borrow Bytes, kinds: Str, body: borrow Bytes, flags: Int): Bytes {
+    let o = jd_decode(sc, body, flags);
+    if jd_ok(o) {
+        dump(o, kinds)
+    } else {
+        edump(jd_err(o), jd_err_field(o), jd_err_offset(o))
+    }
+}
+
+fn miss(ct: var Bytes, label: Str, text: Str, want: borrow Bytes, got: borrow Bytes) {
+    ct_add(ct, 1, 1);
+    print("MISMATCH", label, "doc", text, "want", tx(want), "got", tx(got));
+}
+
+// A valid body: w is the dump the getters must give.
+fn check_ok(ct: var Bytes, sc: borrow Bytes, kinds: Str, flags: Int, body: borrow Bytes, w: borrow Bytes) {
+    ct_add(ct, 0, 1);
+    ct_add(ct, 2, bytes_len(bytes_from_str(kinds)));
+    let g = got_of(sc, kinds, body, flags);
+    if !same(w, g) {
+        miss(ct, "ok", tx(body), w, g);
+    }
+}
+
+// A valid document: want is the dump (flags 0).
+fn ok_case(ct: var Bytes, sc: borrow Bytes, kinds: Str, text: Str, want: Str) {
+    check_ok(ct, sc, kinds, 0, body_of(text), body_of(want));
+}
+
+// Same with the flags the caller gives.
+fn ok_flags(ct: var Bytes, sc: borrow Bytes, kinds: Str, flags: Int, text: Str, want: Str) {
+    check_ok(ct, sc, kinds, flags, body_of(text), body_of(want));
+}
+
+// A rejected document: the code and field are written by hand, the offset is where the @ stands in the text.
+fn err_flags(ct: var Bytes, sc: borrow Bytes, flags: Int, text: Str, code: Int, field: Int) {
+    ct_add(ct, 0, 1);
+    var body = bytes_with_cap(64);
+    let m = prep(text, body);
+    let w = edump(code, field, m);
+    let g = got_of(sc, "", body, flags);
+    if !same(w, g) {
+        miss(ct, "err", text, w, g);
+    }
+}
+
+fn err_case(ct: var Bytes, sc: borrow Bytes, text: Str, code: Int, field: Int) {
+    err_flags(ct, sc, 0, text, code, field);
+}
+
+// ---------- malformed documents: code, field id and absolute offset (the @ stands where the offending token starts) ----------
+
+fn good(): Str {
+    "'a':1,'b':1,'ok':true,'s':'x'"
+}
+
+fn run_syntax(ct: var Bytes) {
+    let sc = sch_flat();
+    err_case(ct, sc, "@", 1, -1);
+    err_case(ct, sc, "{'a':1,@", 1, -1);
+    err_case(ct, sc, "{'a':1 @x}", 1, -1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x'} @x", 1, -1);
+    err_case(ct, sc, "{'a':1,@}", 1, -1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x@#0ay'}", 1, -1);
+    err_case(ct, sc, "{'a' @1}", 1, -1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'xy@", 1, -1);
+    // a lone surrogate escape is refused by the reader (B-1016, lane 355): error 1 at the first byte that cannot be part of
+    // a valid pair, field -1 (before the fix the reader accepted it and the Str field reported it at the string start, field 3)
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'\\ud800@'}", 1, -1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'a\\ud@c00b'}", 1, -1);
+    // the same inside a skipped value and in a key (the valid file used to skip the first)
+    err_case(ct, sc, "{'zz':'\\ud800@','a':1,'b':1,'ok':true,'s':'x'}", 1, -1);
+    err_case(ct, sc, "{'a\\ud@c00':1}", 1, -1);
+    err_case(ct, sc, "{@a:1}", 1, -1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x'}@{}", 1, -1);
+}
+
+fn run_type(ct: var Bytes) {
+    let sc = sch_flat();
+    err_case(ct, sc, "{'a':@'two','b':1,'ok':true,'s':'x'}", 2, 0);
+    err_case(ct, sc, "{'a':@2.0,'b':1,'ok':true,'s':'x'}", 2, 0);
+    err_case(ct, sc, "{'a':@1e2,'b':1,'ok':true,'s':'x'}", 2, 0);
+    err_case(ct, sc, "{'a':@null,'b':1,'ok':true,'s':'x'}", 2, 0);
+    err_case(ct, sc, "{'a':1,'b':@'x','ok':true,'s':'x'}", 2, 1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':@1,'s':'x'}", 2, 2);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':@'true','s':'x'}", 2, 2);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':@5}", 2, 3);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':@null}", 2, 3);
+    err_case(ct, sc, "{'a':@true,'b':1,'ok':true,'s':'x'}", 2, 0);
+    err_case(ct, sc, "{'a':@[1],'b':1,'ok':true,'s':'x'}", 2, 0);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x','n':@'7'}", 2, 4);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x','nl':@{}}", 2, 5);
+    err_case(ct, sc, "@[1,2]", 2, -1);
+    err_case(ct, sc, "@5", 2, -1);
+    err_case(ct, sc, "@'x'", 2, -1);
+    err_case(ct, sc, "  @null", 2, -1);
+    let sn = sch_nested();
+    err_case(ct, sn, "{'id':1,'meta':@5}", 2, 1);
+    err_case(ct, sn, "{'id':1,'meta':@[]}", 2, 1);
+    err_case(ct, sn, "{'id':1,'meta':@null}", 2, 1);
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w','deep':{'x':@'5'}}}", 2, 4);
+    let sa = sch_arr();
+    err_case(ct, sa, "{'ints':[1,@'x'],'n':1}", 2, 0);
+    err_case(ct, sa, "{'ints':@{},'n':1}", 2, 0);
+    err_case(ct, sa, "{'ints':[1,@null],'n':1}", 2, 0);
+    err_case(ct, sa, "{'ints':[1,@2.5],'n':1}", 2, 0);
+    err_case(ct, sa, "{'ints':[1,@[2]],'n':1}", 2, 0);
+    err_case(ct, sa, "{'fl':[1,@'x'],'n':1}", 2, 1);
+    err_case(ct, sa, "{'ss':['a',@5],'n':1}", 2, 2);
+    err_case(ct, sa, "{'ss':@'a','n':1}", 2, 2);
+}
+
+fn run_missing(ct: var Bytes) {
+    let sc = sch_flat();
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true@}", 3, 3);
+    err_case(ct, sc, "{@}", 3, 0);
+    err_case(ct, sc, "{'s':'x','ok':true,'b':1@}", 3, 0);
+    err_case(ct, sc, "{'a':1,'ok':true,'s':'x'@}", 3, 1);
+    err_case(ct, sc, "{'a':1,'b':1,'s':'x','n':2@}", 3, 2);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'zz':1@}", 3, 3);
+    let sn = sch_nested();
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w','deep':{'x':5,'inner':{@}}}}", 3, 6);
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w'@}}", 3, 3);
+    err_case(ct, sn, "{'id':1@}", 3, 1);
+    err_case(ct, sn, "{'meta':{'ch':'w','deep':{'x':5,'inner':{'z':true}}}@}", 3, 0);
+    err_case(ct, sn, "{'meta':{@}}", 3, 2);
+    err_case(ct, sn, "{'id':1,'meta':{'deep':{'x':1,'inner':{'z':true}}@}}", 3, 2);
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w','deep':{'inner':{'z':true}@}}}", 3, 4);
+    let sa = sch_arr();
+    err_case(ct, sa, "{'ints':[1]@}", 3, 3);
+    let sw = sch_wide();
+    err_case(ct, sw, "{'i8':1,'u8':2,'i16':3,'u16':4@}", 3, 4);
+    let so = sch_opt();
+    err_case(ct, so, "{'c':{@}}", 3, 3);
+    // a field that is nullable but not optional must be present
+    var sr = jd_schema(2);
+    discard jd_add_int(sr, -1, "v", 2);
+    err_case(ct, sr, "{@}", 3, 0);
+    ok_case(ct, sr, "i", "{'v':null}", "0:~");
+    ok_case(ct, sr, "i", "{'v':4}", "0:4");
+}
+
+fn run_duplicate(ct: var Bytes) {
+    let sc = sch_flat();
+    err_case(ct, sc, "{'a':1,@'a':1}", 4, 0);
+    err_case(ct, sc, "{'a':1,'b':1,@'a':2}", 4, 0);
+    err_case(ct, sc, "{'a':1,@'\\u0061':1}", 4, 0);
+    err_case(ct, sc, "{'n':null,@'n':1}", 4, 4);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x','nl':null,@'nl':null}", 4, 5);
+    err_case(ct, sc, "{'s':'x',@'s':'y'}", 4, 3);
+    err_case(ct, sc, "{'ok':false,@'ok':false}", 4, 2);
+    let sn = sch_nested();
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w','deep':{'x':5,'inner':{'z':true}}},@'meta':{}}", 4, 1);
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w',@'ch':'v'}}", 4, 2);
+    err_case(ct, sn, "{'id':1,'meta':{'ch':'w','deep':{'x':5,@'x':5}}}", 4, 4);
+    let sa = sch_arr();
+    err_case(ct, sa, "{'ints':[1],@'ints':[2],'n':1}", 4, 0);
+}
+
+fn run_range(ct: var Bytes) {
+    let sc = sch_flat();
+    err_case(ct, sc, "{'a':@99999999999999999999,'b':1,'ok':true,'s':'x'}", 5, 0);
+    err_case(ct, sc, "{'a':@-9223372036854775809,'b':1,'ok':true,'s':'x'}", 5, 0);
+    err_case(ct, sc, "{'a':@9223372036854775808,'b':1,'ok':true,'s':'x'}", 5, 0);
+    err_case(ct, sc, "{'a':1,'b':@1e999,'ok':true,'s':'x'}", 5, 1);
+    err_case(ct, sc, "{'a':1,'b':@-1e999,'ok':true,'s':'x'}", 5, 1);
+    err_case(ct, sc, "{'a':1,'b':@1E400,'ok':true,'s':'x'}", 5, 1);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':'x','n':@123456789012345678901}", 5, 4);
+    let sw = sch_wide();
+    err_case(ct, sw, "{'i8':@128}", 5, 0);
+    err_case(ct, sw, "{'i8':@-129}", 5, 0);
+    err_case(ct, sw, "{'i8':1,'u8':@256}", 5, 1);
+    err_case(ct, sw, "{'i8':1,'u8':@-1}", 5, 1);
+    err_case(ct, sw, "{'i16':@32768}", 5, 2);
+    err_case(ct, sw, "{'i16':@-32769}", 5, 2);
+    err_case(ct, sw, "{'u16':@65536}", 5, 3);
+    err_case(ct, sw, "{'i32':@2147483648}", 5, 4);
+    err_case(ct, sw, "{'i32':@-2147483649}", 5, 4);
+    err_case(ct, sw, "{'u32':@4294967296}", 5, 5);
+    err_case(ct, sw, "{'u32':@-1}", 5, 5);
+    let sa = sch_arr();
+    err_case(ct, sa, "{'ints':[1,@99999999999999999999],'n':1}", 5, 0);
+    err_case(ct, sa, "{'fl':[@1e999],'n':1}", 5, 1);
+    err_case(ct, sa, "{'fl':[1,2,@-1e999],'n':1}", 5, 1);
+}
+
+fn run_unknown(ct: var Bytes) {
+    let sc = sch_flat();
+    err_flags(ct, sc, 1, "{'a':1,@'zz':1}", 6, -1);
+    err_flags(ct, sc, 1, "{@'zz':{}}", 6, -1);
+    err_flags(ct, sc, 1, "{'a':1,@'A':1}", 6, -1);
+    err_flags(ct, sc, 1, "{@'\\u007a':1}", 6, -1);
+    err_flags(ct, sc, 1, "{'a':1,'b':1,'ok':true,'s':'x',@'ch':'no'}", 6, -1);
+    err_flags(ct, sc, 1, "{'a':1,@'aa':[1,2]}", 6, -1);
+    let sn = sch_nested();
+    err_flags(ct, sn, 1, "{'id':1,'meta':{'ch':'w',@'zz':1}}", 6, -1);
+    err_flags(ct, sn, 1, "{'id':1,'meta':{@'id':1}}", 6, -1);
+    err_flags(ct, sn, 1, "{'id':1,'meta':{'ch':'w','deep':{'x':5,'inner':{'z':true,@'q':null}}}}", 6, -1);
+    // with flags 0 the same documents are valid or fail for another rule
+    ok_flags(ct, sc, "ifbsii", 0, "{'a':1,'zz':1,'b':1,'ok':true,'s':'x'}", "0:1 1:1000 2:T 3:'x' 4:- 5:-");
+}
+
+// ---------- limits at their exact edge and one over ----------
+
+fn pad_doc(total: Int): Bytes {
+    // a valid document of exactly `total` bytes: {..} followed by blanks
+    var d = bytes_with_cap(total + 8);
+    let core = body_of("{'a':1,'b':1,'ok':true,'s':'x'}");
+    bytes_push_copy(d, core, 0, bytes_len(core));
+    while bytes_len(d) < total {
+        bytes_push_be(d, 1, 32);
+    }
+    d
+}
+
+fn run_limits(ct: var Bytes) {
+    let sc = sch_flat();
+    // Str: exactly max_len (8) accepted, 9 bytes is Limit at the string start
+    ok_case(ct, sc, "ifbsii", "{'a':1,'b':1,'ok':true,'s':'12345678'}", "0:1 1:1000 2:T 3:'12345678' 4:- 5:-");
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':@'123456789'}", 7, 3);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':@'\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9'}", 7, 3);
+    err_case(ct, sc, "{'a':1,'b':1,'ok':true,'s':@'1234567\\u00e9'}", 7, 3);
+    // arrays: exactly max_count accepted, one more is Limit at the element
+    let sa = sch_arr();
+    ok_case(ct, sa, "IFSi", "{'ints':[1,2,3,4],'fl':[1,2,3],'ss':['a','b','c'],'n':0}", "0:[1,2,3,4] 1:[1000,2000,3000] 2:['a','b','c'] 3:0");
+    err_case(ct, sa, "{'ints':[1,2,3,4,@5],'n':0}", 7, 0);
+    err_case(ct, sa, "{'fl':[1,2,3,@4],'n':0}", 7, 1);
+    err_case(ct, sa, "{'ss':['a','b','c',@'d'],'n':0}", 7, 2);
+    err_case(ct, sa, "{'ss':[@'abcdef'],'n':0}", 7, 2);
+    ok_case(ct, sa, "IFSi", "{'ss':['abcde'],'n':0}", "0:- 1:- 2:['abcde'] 3:0");
+    // the body: 1,048,576 bytes accepted, one more is Limit with no read (offset 1,048,576)
+    let big = pad_doc(1048576);
+    check_ok(ct, sc, "ifbsii", 0, big, body_of("0:1 1:1000 2:T 3:'x' 4:- 5:-"));
+    let over = pad_doc(1048577);
+    ct_add(ct, 0, 1);
+    let g = got_of(sc, "", over, 0);
+    if !same(g, edump(7, -1, 1048576)) {
+        miss(ct, "body over the window", "(1048577 bytes)", edump(7, -1, 1048576), g);
+    }
+    // a token: a Str token of 4096 raw bytes is a Limit by max_len; an unknown key's value of 4096 raw bytes is skipped,
+    // one more is the reader's token limit at the first byte past it
+    var t1 = bytes_with_cap(5000);
+    io_w_text(t1, "{'a':1,'zz':'");
+    var i = 0;
+    while i < 4094 {
+        bytes_push_be(t1, 1, 120);
+        i = i + 1;
+    }
+    io_w_text(t1, "','b':1,'ok':true,'s':'x'}");
+    check_ok(ct, sc, "ifbsii", 0, body_of_b(t1), body_of("0:1 1:1000 2:T 3:'x' 4:- 5:-"));
+    var t2 = bytes_with_cap(5000);
+    io_w_text(t2, "{'a':1,'zz':'");
+    i = 0;
+    while i < 4095 {
+        bytes_push_be(t2, 1, 120);
+        i = i + 1;
+    }
+    io_w_text(t2, "','b':1,'ok':true,'s':'x'}");
+    ct_add(ct, 0, 1);
+    let g2 = got_of(sc, "", body_of_b(t2), 0);
+    // the string token starts at byte 12; the limit is the first byte past 4096 raw bytes: 12 + 4096
+    if !same(g2, edump(7, -1, 12 + 4096)) {
+        miss(ct, "token over 4096", "(string of 4097 raw bytes)", edump(7, -1, 12 + 4096), g2);
+    }
+    // nesting: the reader allows 64 open containers in all; the root object is one of them
+    var n63 = bytes_with_cap(300);
+    io_w_text(n63, "{'a':1,'zz':");
+    i = 0;
+    while i < 63 {
+        bytes_push_be(n63, 1, 91);
+        i = i + 1;
+    }
+    io_w_text(n63, "1");
+    i = 0;
+    while i < 63 {
+        bytes_push_be(n63, 1, 93);
+        i = i + 1;
+    }
+    io_w_text(n63, ",'b':1,'ok':true,'s':'x'}");
+    check_ok(ct, sc, "ifbsii", 0, body_of_b(n63), body_of("0:1 1:1000 2:T 3:'x' 4:- 5:-"));
+    var n64 = bytes_with_cap(300);
+    io_w_text(n64, "{'a':1,'zz':");
+    i = 0;
+    while i < 64 {
+        bytes_push_be(n64, 1, 91);
+        i = i + 1;
+    }
+    io_w_text(n64, "1");
+    i = 0;
+    while i < 64 {
+        bytes_push_be(n64, 1, 93);
+        i = i + 1;
+    }
+    io_w_text(n64, ",'b':1,'ok':true,'s':'x'}");
+    ct_add(ct, 0, 1);
+    let g3 = got_of(sc, "", body_of_b(n64), 0);
+    // the 65th opener is the 64th bracket after the 12 bytes of the prefix
+    if !same(g3, edump(7, -1, 12 + 63)) {
+        miss(ct, "nesting 65", "(65 open containers)", edump(7, -1, 12 + 63), g3);
+    }
+}
+
+// ---------- the schema builder: limits and bad arguments ----------
+
+fn exp_i(ct: var Bytes, label: Str, got: Int, want: Int) {
+    ct_add(ct, 0, 1);
+    if got != want {
+        ct_add(ct, 1, 1);
+        print("MISMATCH", label, "want", want, "got", got);
+    }
+}
+
+fn run_builder(ct: var Bytes) {
+    // a schema of exactly max_fields, then one more
+    var s = jd_schema(3);
+    exp_i(ct, "first id", jd_add_int(s, -1, "a", 0), 0);
+    exp_i(ct, "second id", jd_add_bool(s, -1, "b", 0), 1);
+    exp_i(ct, "third id", jd_add_float(s, -1, "c", 0), 2);
+    exp_i(ct, "full schema", jd_add_int(s, -1, "d", 0), -1);
+    // nesting by jd_add_obj: eight levels accepted, the ninth is -1
+    var n = jd_schema(12);
+    var parent = -1;
+    var lvl = 0;
+    while lvl < 8 {
+        parent = jd_add_obj(n, parent, "o", 0);
+        exp_i(ct, "obj level", parent, lvl);
+        lvl = lvl + 1;
+    }
+    exp_i(ct, "ninth object level", jd_add_obj(n, parent, "o", 0), -1);
+    exp_i(ct, "a scalar under the eighth level is fine", jd_add_int(n, parent, "v", 0), 8);
+    // bad arguments give -1 and leave the schema usable
+    var b = jd_schema(16);
+    exp_i(ct, "id 0", jd_add_int(b, -1, "a", 0), 0);
+    exp_i(ct, "negative max_len", jd_add_str(b, -1, "s", 0, -1), -1);
+    exp_i(ct, "inverted range", jd_add_int_range(b, -1, "r", 0, 5, 4), -1);
+    exp_i(ct, "empty key", jd_add_int(b, -1, "", 0), -1);
+    exp_i(ct, "parent not an object", jd_add_int(b, 0, "x", 0), -1);
+    exp_i(ct, "parent out of range", jd_add_int(b, 7, "x", 0), -1);
+    exp_i(ct, "parent below -1", jd_add_int(b, -2, "x", 0), -1);
+    exp_i(ct, "key twice under one parent", jd_add_int(b, -1, "a", 0), -1);
+    exp_i(ct, "bad flags", jd_add_int(b, -1, "f", 4), -1);
+    exp_i(ct, "negative flags", jd_add_int(b, -1, "f", -1), -1);
+    exp_i(ct, "negative max_count", jd_add_ints(b, -1, "arr", 0, -1), -1);
+    exp_i(ct, "strs negative max_len", jd_add_strs(b, -1, "strs", 0, 2, -1), -1);
+    exp_i(ct, "strs negative max_count", jd_add_strs(b, -1, "strs", 0, -2, 4), -1);
+    exp_i(ct, "floats negative max_count", jd_add_floats(b, -1, "fl", 0, -1), -1);
+    exp_i(ct, "id 1 after the failures", jd_add_int(b, -1, "ok1", 0), 1);
+    // a key of exactly 64 bytes is accepted, 65 is -1
+    exp_i(ct, "key of 64 bytes", jd_add_int(b, -1, key64(), 0), 2);
+    exp_i(ct, "key of 65 bytes", jd_add_int(b, -1, key65(), 0), -1);
+    // the same key under two parents is fine
+    let o1 = jd_add_obj(b, -1, "o1", 0);
+    let o2 = jd_add_obj(b, -1, "o2", 0);
+    exp_i(ct, "same key, first parent", jd_add_int(b, o1, "k", 0), o2 + 1);
+    exp_i(ct, "same key, second parent", jd_add_int(b, o2, "k", 0), o2 + 2);
+    // a schema that was refused at creation answers -1 to every adder
+    var z = jd_schema(0);
+    exp_i(ct, "schema of 0 fields", jd_add_int(z, -1, "a", 0), -1);
+    var neg = jd_schema(-4);
+    exp_i(ct, "schema of -4 fields", jd_add_int(neg, -1, "a", 0), -1);
+}
+
+// A key of 64 bytes and one of 65 bytes as literals: a Str built from Bytes in test code is never freed in C (B-700).
+fn key64(): Str {
+    "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+}
+
+fn key65(): Str {
+    "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+}
+
+// ---------- status 8, the name of the failing field, and getters that never stop ----------
+
+fn run_status8(ct: var Bytes) {
+    let body = body_of("{'a':1,'b':1,'ok':true,'s':'x'}");
+    var bads = 0;
+    let s0 = jd_schema(0);
+    let s1 = jd_schema(-3);
+    let s2 = jd_schema(1000000);
+    let s3 = bytes_new(0);
+    let s4 = bytes_from_str("not a schema at all, just text of some length so the header is there");
+    let all = sch_flat();
+    let r0 = jd_decode(s0, body, 0);
+    let r1 = jd_decode(s1, body, 0);
+    let r2 = jd_decode(s2, body, 0);
+    let r3 = jd_decode(s3, body, 0);
+    let r4 = jd_decode(s4, body, 0);
+    let r5 = jd_decode(all, body, 2);
+    let r6 = jd_decode(all, body, -1);
+    exp_i(ct, "schema of 0 fields", jd_err(r0), 8);
+    exp_i(ct, "schema of -3 fields", jd_err(r1), 8);
+    exp_i(ct, "schema of 1000000 fields", jd_err(r2), 8);
+    exp_i(ct, "empty schema bytes", jd_err(r3), 8);
+    exp_i(ct, "text for a schema", jd_err(r4), 8);
+    exp_i(ct, "flags 2", jd_err(r5), 8);
+    exp_i(ct, "flags -1", jd_err(r6), 8);
+    exp_i(ct, "status 8 field", jd_err_field(r0), -1);
+    exp_i(ct, "status 8 not ok", if jd_ok(r6) { 1 } else { 0 }, 0);
+}
+
+fn name_of(sc: borrow Bytes, o: borrow Bytes): Bytes {
+    var out = bytes_with_cap(8);
+    discard jd_err_name_into(sc, o, out);
+    out
+}
+
+fn exp_s(ct: var Bytes, label: Str, got: borrow Bytes, want: Str) {
+    ct_add(ct, 0, 1);
+    if !bytes_eq_str(got, want) {
+        ct_add(ct, 1, 1);
+        print("MISMATCH", label, "want", want, "got", tx(got));
+    }
+}
+
+fn run_names(ct: var Bytes) {
+    let sc = sch_flat();
+    let sn = sch_nested();
+    exp_s(ct, "type", name_of(sc, jd_decode(sc, body_of("{'a':'x'}"), 0)), "a");
+    exp_s(ct, "range", name_of(sc, jd_decode(sc, body_of("{'a':1,'b':1e999}"), 0)), "b");
+    exp_s(ct, "missing", name_of(sc, jd_decode(sc, body_of("{'a':1,'b':1}"), 0)), "ok");
+    exp_s(ct, "duplicate", name_of(sc, jd_decode(sc, body_of("{'a':1,'a':1}"), 0)), "a");
+    exp_s(ct, "nested field", name_of(sn, jd_decode(sn, body_of("{'id':1,'meta':{'ch':5}}"), 0)), "ch");
+    exp_s(ct, "unknown key", name_of(sc, jd_decode(sc, body_of("{'a':1,'zz':1}"), 1)), "zz");
+    exp_s(ct, "unknown escaped key", name_of(sc, jd_decode(sc, body_of("{'\\u007a\\u007a':1}"), 1)), "zz");
+    exp_s(ct, "ok has no name", name_of(sc, jd_decode(sc, body_of("{'a':1,'b':1,'ok':true,'s':'x'}"), 0)), "");
+    exp_s(ct, "syntax has no name", name_of(sc, jd_decode(sc, body_of("{'a':"), 0)), "");
+}
+
+// One getter sweep on a status o: every getter at field ids -1, 0..n-1, n and far out, index -1, 0 and far out.
+// Counts the getter calls and the answers that are not a zero value.
+fn sweep_zero(ct: var Bytes, o: borrow Bytes, n: Int) {
+    var f = -2;
+    while f <= n + 2 {
+        var out = bytes_with_cap(4);
+        var calls = 0;
+        var nz = 0;
+        if jd_get_int(o, f) != 0 { nz = nz + 1; }
+        if jd_get_float(o, f) != 0.0 { nz = nz + 1; }
+        if jd_get_bool(o, f) { nz = nz + 1; }
+        if jd_get_str_into(o, f, out) { nz = nz + 1; }
+        if len(jd_get_str(o, f)) != 0 { nz = nz + 1; }
+        if jd_has(o, f) { nz = nz + 1; }
+        if jd_is_null(o, f) { nz = nz + 1; }
+        if jd_arr_len(o, f) != 0 { nz = nz + 1; }
+        var i = -1;
+        while i <= 2 {
+            if jd_arr_int(o, f, i) != 0 { nz = nz + 1; }
+            if jd_arr_float(o, f, i) != 0.0 { nz = nz + 1; }
+            if jd_arr_str_into(o, f, i, out) { nz = nz + 1; }
+            i = i + 1;
+        }
+        if bytes_len(out) != 0 { nz = nz + 1; }
+        calls = 8 + 3 * 4;
+        ct_add(ct, 2, calls);
+        ct_add(ct, 0, calls);
+        ct_add(ct, 1, nz);
+        f = f + 1;
+    }
+}
+
+fn run_nostop(ct: var Bytes) {
+    let sc = sch_flat();
+    let body_bad = body_of("{'a':1");
+    // one status per error code, each swept at 100 or more getter calls
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':"), 0), 6);
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':'x'}"), 0), 6);
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':1}"), 0), 6);
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':1,'a':1}"), 0), 6);
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':99999999999999999999}"), 0), 6);
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':1,'zz':2}"), 1), 6);
+    sweep_zero(ct, jd_decode(sc, body_of("{'a':1,'b':1,'ok':true,'s':'123456789'}"), 0), 6);
+    sweep_zero(ct, jd_decode(sc, body_b(), 2), 6);
+    sweep_zero(ct, jd_decode(sc, body_bad, 0), 6);
+    // the status of an empty or foreign Bytes
+    sweep_zero(ct, bytes_new(0), 6);
+    sweep_zero(ct, bytes_new(10), 6);
+    // a successful decode: absent field, wrong kind, index out of range
+    let o = jd_decode(sc, body_of("{'a':5,'b':2.5,'ok':true,'s':'hi'}"), 0);
+    exp_i(ct, "ok a", jd_get_int(o, 0), 5);
+    exp_i(ct, "wrong kind int on float", jd_get_int(o, 1), 0);
+    exp_i(ct, "wrong kind int on str", jd_get_int(o, 3), 0);
+    exp_i(ct, "wrong kind int on bool", jd_get_int(o, 2), 0);
+    exp_i(ct, "absent n", jd_get_int(o, 4), 0);
+    exp_i(ct, "absent has", if jd_has(o, 4) { 1 } else { 0 }, 0);
+    exp_i(ct, "absent is_null", if jd_is_null(o, 4) { 1 } else { 0 }, 0);
+    exp_i(ct, "wrong kind bool on int", if jd_get_bool(o, 0) { 1 } else { 0 }, 0);
+    exp_i(ct, "str on int", len(jd_get_str(o, 0)), 0);
+    exp_i(ct, "str ok", len(jd_get_str(o, 3)), 2);
+    exp_i(ct, "arr_len on int", jd_arr_len(o, 0), 0);
+    exp_i(ct, "arr_int on int", jd_arr_int(o, 0, 0), 0);
+    exp_i(ct, "jd_err on ok", jd_err(o), 0);
+    exp_i(ct, "jd_err_field on ok", jd_err_field(o), -1);
+    exp_i(ct, "jd_err_offset on ok", jd_err_offset(o), -1);
+    exp_i(ct, "jd_ok on ok", if jd_ok(o) { 1 } else { 0 }, 1);
+    let oa = jd_decode(sch_arr(), body_of("{'ints':[7,8],'fl':[1.5],'ss':['a'],'n':1}"), 0);
+    exp_i(ct, "arr_len", jd_arr_len(oa, 0), 2);
+    exp_i(ct, "arr_int idx -1", jd_arr_int(oa, 0, -1), 0);
+    exp_i(ct, "arr_int idx len", jd_arr_int(oa, 0, 2), 0);
+    exp_i(ct, "arr_int idx big", jd_arr_int(oa, 0, 1000000), 0);
+    exp_i(ct, "arr_float idx len", if jd_arr_float(oa, 1, 1) == 0.0 { 0 } else { 1 }, 0);
+    var out = bytes_with_cap(4);
+    exp_i(ct, "arr_str idx len", if jd_arr_str_into(oa, 2, 1, out) { 1 } else { 0 }, 0);
+    exp_i(ct, "arr_str idx -1", if jd_arr_str_into(oa, 2, -1, out) { 1 } else { 0 }, 0);
+    exp_i(ct, "arr_int on the float array", jd_arr_int(oa, 1, 0), 0);
+    exp_i(ct, "arr_len on a scalar", jd_arr_len(oa, 3), 0);
+}
+
+fn body_b(): Bytes {
+    body_of("{'a':1,'b':1,'ok':true,'s':'x'}")
+}
+
+fn summary(label: Str, ct: borrow Bytes, kinds: Str) {
+    print(label, "inputs", ct_get(ct, 0), kinds, ct_get(ct, 2), "mismatches", ct_get(ct, 1));
+}
+
+fn run_codes(): Int {
+    var ct = ct_new();
+    run_syntax(ct);
+    let n1 = ct_get(ct, 0);
+    run_type(ct);
+    let n2 = ct_get(ct, 0);
+    run_missing(ct);
+    let n3 = ct_get(ct, 0);
+    run_duplicate(ct);
+    let n4 = ct_get(ct, 0);
+    run_range(ct);
+    let n5 = ct_get(ct, 0);
+    run_unknown(ct);
+    let n6 = ct_get(ct, 0);
+    print("inputs per code: syntax", n1, "type", n2 - n1, "missing", n3 - n2, "duplicate", n4 - n3, "range", n5 - n4, "unknown", n6 - n5, "mismatches", ct_get(ct, 1));
+    var bad = ct_get(ct, 1);
+    // at least 5 malformed inputs per code and 40 in all
+    if n1 < 5 || n2 - n1 < 5 || n3 - n2 < 5 || n4 - n3 < 5 || n5 - n4 < 5 || n6 - n5 < 5 || n6 < 40 {
+        bad = bad + 1;
+    }
+    bad
+}
+
+fn run_lims(): Int {
+    var ct = ct_new();
+    run_limits(ct);
+    summary("limits", ct, "getters");
+    ct_get(ct, 1) + if ct_get(ct, 0) >= 15 { 0 } else { 1 }
+}
+
+fn run_bld(): Int {
+    var ct = ct_new();
+    run_builder(ct);
+    run_status8(ct);
+    run_names(ct);
+    summary("builder, status 8, names", ct, "getters");
+    ct_get(ct, 1)
+}
+
+fn run_stop(): Int {
+    var ct = ct_new();
+    run_nostop(ct);
+    summary("no stop", ct, "getter calls");
+    // 100 getter calls per error code, 9 codes swept
+    ct_get(ct, 1) + if ct_get(ct, 2) >= 900 { 0 } else { 1 }
+}
+
+test "errors: syntax, type, missing, duplicate, range and unknown key with field id and offset" {
+    check run_codes() == 0;
+}
+
+test "limits are exact: max_len, max_count, the body, the token, the nesting" {
+    check run_lims() == 0;
+}
+
+test "the schema builder refuses bad arguments with -1; the decoder answers status 8" {
+    check run_bld() == 0;
+}
+
+test "after an error every getter answers its zero value and never stops" {
+    check run_stop() == 0;
+}
+
+test "jd_rows_next and jd_stream_next on invalid reader buffer return -1 with status 8 (B-2318)" {
+    var sc = jd_schema(1);
+    discard jd_add_int(sc, 0 - 1, "id", 0);
+    var o = bytes_new(0);
+    var bad_empty = bytes_new(0);
+    var bad_big = bytes_new(400);
+    var st = jd_stream_new(true);
+    check jd_rows_next(bad_empty, sc, o, 0) == -1 && jd_err(o) == 8;
+    check jd_rows_next(bad_big, sc, o, 0) == -1 && jd_err(o) == 8;
+    check jd_stream_next(bad_empty, st, sc, o, 0) == -1 && jd_err(o) == 8;
+    var st2 = jd_stream_new(false);
+    check jd_stream_next(bad_big, st2, sc, o, 0) == -1 && jd_err(o) == 8;
+}
+
+fn check_long_unknown_key(key_len: Int): Bool {
+    var sc = jd_schema(1);
+    discard jd_add_int(sc, 0 - 1, "id", 0);
+    var r = jsr_new(131072, 131072, false);
+    var st = jd_stream_new(false);
+    var o = bytes_new(0);
+    var doc = bytes_with_cap(key_len + 16);
+    bytes_push_be(doc, 1, 123);
+    bytes_push_be(doc, 1, 34);
+    bytes_push_be(doc, 1, 88); // 'X'
+    var seed = bytes_with_cap(1024);
+    var k = 0;
+    while k < 1024 {
+        bytes_push_be(seed, 1, 97); // 'a'
+        k = k + 1;
+    }
+    var rem = key_len - 1;
+    while rem > 0 {
+        let take = if rem < 1024 { rem } else { 1024 };
+        bytes_push_copy(doc, seed, 0, take);
+        rem = rem - take;
+    }
+    bytes_push_be(doc, 1, 34);
+    bytes_push_be(doc, 1, 58);
+    bytes_push_be(doc, 1, 49);
+    bytes_push_be(doc, 1, 125);
+    let took = jsr_feed(r, doc, 0, bytes_len(doc));
+    jsr_end(r);
+    let rc = jd_stream_next(r, st, sc, o, 1);
+    var out_name = bytes_new(0);
+    let has_name = jd_err_name_into(sc, o, out_name);
+    took == bytes_len(doc) && rc == 2 && jd_err(o) == 6 && has_name
+        && bytes_len(out_name) == 65535 && widen(bytes_get(out_name, 0)) == 88
+}
+
+test "unknown keys >= 65536 bytes clamp length to 65535 without wrapping word 3 (B-2317)" {
+    check check_long_unknown_key(65536);
+    check check_long_unknown_key(65537);
+}
+
+pub fn main() {
+    print("mismatch total", run_codes() + run_lims() + run_bld() + run_stop());
+}
+
+// ---------- Bytes variants of prep and body_of (B-700): a text that is already Bytes needs no Str ----------
+
+fn prep(s: Str, out: var Bytes): Int {
+    prep_b(bytes_from_str(s), out)
+}
+
+// body_of for a text that is already Bytes.
+fn body_of_b(b: borrow Bytes): Bytes {
+    var out = bytes_with_cap(bytes_len(b) + 1);
+    discard prep_b(b, out);
+    out
+}

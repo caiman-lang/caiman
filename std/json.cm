@@ -1,0 +1,1036 @@
+// std/json.cm: a JSON reader and writer over Bytes, written in Caiman (lane 016; STDLIB_LAYERS Layer 2, DECISIONS 76, 77).
+// The reader is a set of pure functions of a `borrow Bytes` and a position: no tree is built and nothing is
+// allocated unless the caller asks for a copy (js_str_get). A value is named by the position of its first byte.
+// Grammar: RFC 8259 for structure, numbers (as text), literals and string escapes, with these limits, all answered
+// as malformed (-1): nesting deeper than 64, a control byte below 0x20 inside a string, a lone UTF-16 surrogate in a
+// \u escape, a byte sequence of 0x80 or more inside a string that is not well-formed UTF-8 (RFC 3629; B-189).
+// Numbers: js_int_at reads integers that fit Int; a number with a fraction or exponent answers None to js_int_at.
+// js_float_at reads any valid JSON number as a Float (lane 161: bytes_parse_float, R-FLT-8), fraction or exponent included.
+// Writers append to a growable `var Bytes`; js_w_sep puts the comma, so a caller never tracks "first element".
+// Writers never emit ill-formed UTF-8: js_w_str replaces each offending source byte with U+FFFD, js_w_str_checked refuses (B-921).
+// allow: file_too_long reason="reader, writer and canonical copy share the byte-scan helpers; the split into files waits for the import lane"
+import std.data;
+import std.io;
+
+// kinds returned by js_kind
+// 0 not a JSON value start, 1 null, 2 false, 3 true, 4 number, 5 string, 6 array, 7 object
+
+// ---------- reader ----------
+
+// core: id=std.json.js_skip_ws cost=On alloc=no syscalls=0 hot=none
+fn js_skip_ws(b: borrow Bytes, pos: Int): Int {
+    tx_skip_space(b, pos)
+}
+
+fn _js_at(b: borrow Bytes, pos: Int): Int {
+    if pos < 0 || pos >= bytes_len(b) {
+        -1
+    } else {
+        widen(bytes_get(b, pos))
+    }
+}
+
+fn _js_digits(b: borrow Bytes, pos: Int): Int {
+    var p = pos;
+    while tx_is_digit(_js_at(b, p)) {
+        p = p + 1;
+    }
+    p
+}
+
+// End (one past the last byte) of the number token at pos, or -1 when it is not a valid JSON number.
+// core: id=std.json.js_num_end cost=On alloc=no syscalls=0 hot=none
+fn js_num_end(b: borrow Bytes, pos: Int): Int {
+    var p = pos;
+    if _js_at(b, p) == 45 {
+        p = p + 1;
+    }
+    let c = _js_at(b, p);
+    if c == 48 {
+        p = p + 1;
+    } else if c >= 49 && c <= 57 {
+        p = _js_digits(b, p);
+    } else {
+        return -1;
+    }
+    if _js_at(b, p) == 46 {
+        let q = _js_digits(b, p + 1);
+        if q == p + 1 {
+            return -1;
+        }
+        p = q;
+    }
+    let e = _js_at(b, p);
+    if e == 101 || e == 69 {
+        p = p + 1;
+        let s = _js_at(b, p);
+        if s == 43 || s == 45 {
+            p = p + 1;
+        }
+        let q = _js_digits(b, p);
+        if q == p {
+            return -1;
+        }
+        p = q;
+    }
+    p
+}
+
+// allow: too_complex reason="one lead-byte table (RFC 3629 Table 3-7) kept in one place; splitting it adds package items"
+// Length of the well-formed UTF-8 sequence that starts at i (RFC 3629: no overlong form, no surrogate, nothing above
+// U+10FFFF), or -1 for a lone continuation byte, an invalid lead byte or a truncated sequence.
+fn _js_u8_len(b: borrow Bytes, i: Int): Int {
+    let c = _js_at(b, i);
+    var n = 0;
+    var lo = 128;
+    var hi = 191;
+    if c >= 194 && c <= 223 {
+        n = 2;
+    } else if c >= 224 && c <= 239 {
+        n = 3;
+        if c == 224 {
+            lo = 160;
+        }
+        if c == 237 {
+            hi = 159;
+        }
+    } else if c >= 240 && c <= 244 {
+        n = 4;
+        if c == 240 {
+            lo = 144;
+        }
+        if c == 244 {
+            hi = 143;
+        }
+    } else {
+        return -1;
+    }
+    let c1 = _js_at(b, i + 1);
+    if c1 < lo || c1 > hi {
+        return -1;
+    }
+    var k = 2;
+    while k < n {
+        let ck = _js_at(b, i + k);
+        if ck < 128 || ck > 191 {
+            return -1;
+        }
+        k = k + 1;
+    }
+    n
+}
+
+// The length of the \u escape at i (which holds a backslash and u, then four hex digits): 6, or 12 for a high surrogate
+// and the \u escape of a low one that must follow it at once; -1 for a high surrogate without its low one and for a low
+// surrogate alone (RFC 8259 section 8.2; B-1016).
+fn _js_esc_len(b: borrow Bytes, i: Int): Int {
+    let cp = _js_hex4(b, i + 2);
+    if cp >= 56320 && cp <= 57343 {
+        return -1;
+    }
+    if cp < 55296 || cp > 56319 {
+        return 6;
+    }
+    if _js_at(b, i + 6) != 92 || _js_at(b, i + 7) != 117 {
+        return -1;
+    }
+    var m = 0;
+    while m < 4 {
+        if tx_hex_val(_js_at(b, i + 8 + m)) < 0 {
+            return -1;
+        }
+        m = m + 1;
+    }
+    let lo = _js_hex4(b, i + 8);
+    if lo < 56320 || lo > 57343 {
+        return -1;
+    }
+    12
+}
+
+// allow: too_deep reason="byte scanner for a string token; the escape cases are one state machine and splitting would hide the transitions"
+// allow: too_complex reason="byte scanner for a string token; the escape cases are one state machine and splitting would hide the transitions"
+// End of the string token at pos (which must hold the opening quote), or -1 when it is malformed or unterminated. A \u
+// escape of a high surrogate must be followed at once by a \u escape of a low one (the pair is consumed as twelve bytes),
+// and a low surrogate may not stand alone: js_str_into and js_str_get accept exactly the strings this accepts (B-1016).
+// core: id=std.json.js_str_end cost=On alloc=no syscalls=0 hot=none
+fn js_str_end(b: borrow Bytes, pos: Int): Int {
+    if _js_at(b, pos) != 34 {
+        return -1;
+    }
+    var i = pos + 1;
+    let n = bytes_len(b);
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == 34 {
+            return i + 1;
+        }
+        if c < 32 {
+            return -1;
+        }
+        if c == 92 {
+            let e = _js_at(b, i + 1);
+            if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                i = i + 2;
+            } else if e == 117 {
+                var k = 0;
+                while k < 4 {
+                    if tx_hex_val(_js_at(b, i + 2 + k)) < 0 {
+                        return -1;
+                    }
+                    k = k + 1;
+                }
+                let n = _js_esc_len(b, i);
+                if n < 0 {
+                    return -1;
+                }
+                i = i + n;
+            } else {
+                return -1;
+            }
+        } else if c >= 128 {
+            let u = _js_u8_len(b, i);
+            if u < 0 {
+                return -1;
+            }
+            i = i + u;
+        } else {
+            i = i + 1;
+        }
+    }
+    -1
+}
+
+fn _js_lit(b: borrow Bytes, pos: Int, lit: Str): Int {
+    let l = bytes_from_str(lit);
+    if bd_eq_range(b, pos, l, 0, bytes_len(l)) {
+        pos + bytes_len(l)
+    } else {
+        -1
+    }
+}
+
+// allow: too_long reason="value scanner for every JSON kind in one match; it is the grammar, so it stays in one place"
+// allow: too_complex reason="value scanner for every JSON kind in one match; it is the grammar, so it stays in one place"
+// End of the value at pos, nesting depth counted from `depth`; -1 when malformed.
+fn _js_val(b: borrow Bytes, pos: Int, depth: Int): Int {
+    let c = _js_at(b, pos);
+    // B-718: the limit applies to a container before its empty-container return, so 65 nested containers are refused
+    // whatever the innermost holds. A scalar sits inside at most 64 brackets, so it needs no check of its own.
+    if (c == 123 || c == 91) && depth >= 64 {
+        return -1;
+    }
+    if c == 123 {
+        var p = js_skip_ws(b, pos + 1);
+        if _js_at(b, p) == 125 {
+            return p + 1;
+        }
+        while true {
+            let ke = js_str_end(b, p);
+            if ke < 0 {
+                return -1;
+            }
+            p = js_skip_ws(b, ke);
+            if _js_at(b, p) != 58 {
+                return -1;
+            }
+            let ve = _js_val(b, js_skip_ws(b, p + 1), depth + 1);
+            if ve < 0 {
+                return -1;
+            }
+            p = js_skip_ws(b, ve);
+            let d = _js_at(b, p);
+            if d == 125 {
+                return p + 1;
+            }
+            if d != 44 {
+                return -1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 91 {
+        var p = js_skip_ws(b, pos + 1);
+        if _js_at(b, p) == 93 {
+            return p + 1;
+        }
+        while true {
+            let ve = _js_val(b, p, depth + 1);
+            if ve < 0 {
+                return -1;
+            }
+            p = js_skip_ws(b, ve);
+            let d = _js_at(b, p);
+            if d == 93 {
+                return p + 1;
+            }
+            if d != 44 {
+                return -1;
+            }
+            p = js_skip_ws(b, p + 1);
+        }
+        return -1;
+    }
+    if c == 34 {
+        return js_str_end(b, pos);
+    }
+    if c == 116 {
+        return _js_lit(b, pos, "true");
+    }
+    if c == 102 {
+        return _js_lit(b, pos, "false");
+    }
+    if c == 110 {
+        return _js_lit(b, pos, "null");
+    }
+    js_num_end(b, pos)
+}
+
+// End of the (validated) value starting at pos; -1 when the value is malformed anywhere inside.
+// core: id=std.json.js_value_end cost=On alloc=no syscalls=0 hot=none
+fn js_value_end(b: borrow Bytes, pos: Int): Int {
+    _js_val(b, pos, 0)
+}
+
+// True when b holds exactly one JSON value, with optional whitespace around it.
+// core: id=std.json.js_valid cost=On alloc=no syscalls=0 hot=none
+fn js_valid(b: borrow Bytes): Bool {
+    let s = js_skip_ws(b, 0);
+    let e = _js_val(b, s, 0);
+    if e < 0 {
+        return false;
+    }
+    js_skip_ws(b, e) == bytes_len(b)
+}
+
+// Kind of the value starting at pos (by its first byte only; use js_value_end to validate).
+// core: id=std.json.js_kind cost=O1 alloc=no syscalls=0 hot=none
+fn js_kind(b: borrow Bytes, pos: Int): Int {
+    let c = _js_at(b, pos);
+    if c == 110 {
+        1
+    } else if c == 102 {
+        2
+    } else if c == 116 {
+        3
+    } else if c == 45 || tx_is_digit(c) {
+        4
+    } else if c == 34 {
+        5
+    } else if c == 91 {
+        6
+    } else if c == 123 {
+        7
+    } else {
+        0
+    }
+}
+
+// The integer at pos: Some when the token is an integer (no fraction or exponent) that fits Int.
+// core: id=std.json.js_int_at cost=O1 alloc=no syscalls=0 hot=none
+// allow: too_complex reason="one-pass integer token reader; the sign, leading zero, digit loop and overflow test share the cursor"
+fn js_int_at(b: borrow Bytes, pos: Int): Option[Int] {
+    // one pass; same accept set as js_num_end followed by tx_parse_int: a leading 0 ends the token, a fraction or
+    // exponent or an overflow answers None
+    var p = pos;
+    var neg = false;
+    if _js_at(b, p) == 45 {
+        neg = true;
+        p = p + 1;
+    }
+    let c = _js_at(b, p);
+    var v = 0;
+    if c == 48 {
+        p = p + 1;
+    } else if c >= 49 && c <= 57 {
+        let n = bytes_len(b);
+        var d = c - 48;
+        while d >= 0 && d <= 9 {
+            if v <= -922337203685477580 && v < (-9223372036854775807 - 1 + d) / 10 {
+                return None;
+            }
+            v = v * 10 - d;
+            p = p + 1;
+            d = 99;
+            if p < n {
+                d = widen(bytes_get(b, p)) - 48;
+            }
+        }
+    } else {
+        return None;
+    }
+    let e = _js_at(b, p);
+    if e == 46 || e == 101 || e == 69 {
+        return None;
+    }
+    if neg {
+        Some(v)
+    } else if v == -9223372036854775807 - 1 {
+        None
+    } else {
+        Some(0 - v)
+    }
+}
+
+// 1 for true, 0 for false, -1 when pos holds neither.
+// core: id=std.json.js_bool_at cost=O1 alloc=no syscalls=0 hot=none
+fn js_bool_at(b: borrow Bytes, pos: Int): Int {
+    if _js_lit(b, pos, "true") >= 0 {
+        1
+    } else if _js_lit(b, pos, "false") >= 0 {
+        0
+    } else {
+        -1
+    }
+}
+
+// True when pos holds the literal null.
+// core: id=std.json.js_is_null cost=O1 alloc=no syscalls=0 hot=none
+fn js_is_null(b: borrow Bytes, pos: Int): Bool {
+    _js_lit(b, pos, "null") >= 0
+}
+
+fn _js_put_utf8(out: var Bytes, cp: Int) {
+    if cp < 128 {
+        bytes_push_be(out, 1, cp);
+    } else if cp < 2048 {
+        bytes_push_be(out, 1, 192 | (cp >> 6));
+        bytes_push_be(out, 1, 128 | (cp & 63));
+    } else if cp < 65536 {
+        bytes_push_be(out, 1, 224 | (cp >> 12));
+        bytes_push_be(out, 1, 128 | ((cp >> 6) & 63));
+        bytes_push_be(out, 1, 128 | (cp & 63));
+    } else {
+        bytes_push_be(out, 1, 240 | (cp >> 18));
+        bytes_push_be(out, 1, 128 | ((cp >> 12) & 63));
+        bytes_push_be(out, 1, 128 | ((cp >> 6) & 63));
+        bytes_push_be(out, 1, 128 | (cp & 63));
+    }
+}
+
+fn _js_hex4(b: borrow Bytes, p: Int): Int {
+    tx_hex_val(_js_at(b, p)) * 4096 + tx_hex_val(_js_at(b, p + 1)) * 256 + tx_hex_val(_js_at(b, p + 2)) * 16 + tx_hex_val(_js_at(b, p + 3))
+}
+
+// allow: too_deep reason="unescapes a string in one pass including the surrogate pair rules; the cases share the cursor"
+// allow: too_complex reason="unescapes a string in one pass including the surrogate pair rules; the cases share the cursor"
+// Appends the unescaped bytes of the string at pos to out; false (out unchanged) when the string is malformed or
+// holds a lone surrogate. \u escapes become UTF-8.
+// core: id=std.json.js_str_into cost=On alloc=bounded syscalls=0 hot=none
+fn js_str_into(b: borrow Bytes, pos: Int, out: var Bytes): Bool {
+    let e = js_str_end(b, pos);
+    if e < 0 {
+        return false;
+    }
+    var tmp = bytes_with_cap(e - pos);
+    var i = pos + 1;
+    while i < e - 1 {
+        let c = widen(bytes_get(b, i));
+        if c != 92 {
+            bytes_push_be(tmp, 1, c);
+            i = i + 1;
+        } else {
+            let x = widen(bytes_get(b, i + 1));
+            if x == 117 {
+                var cp = _js_hex4(b, i + 2);
+                i = i + 6;
+                if cp >= 55296 && cp <= 56319 {
+                    if _js_at(b, i) == 92 && _js_at(b, i + 1) == 117 {
+                        let lo = _js_hex4(b, i + 2);
+                        if lo >= 56320 && lo <= 57343 {
+                            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                            i = i + 6;
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if cp >= 56320 && cp <= 57343 {
+                    return false;
+                }
+                _js_put_utf8(tmp, cp);
+            } else {
+                var r = x;
+                if x == 98 {
+                    r = 8;
+                } else if x == 102 {
+                    r = 12;
+                } else if x == 110 {
+                    r = 10;
+                } else if x == 114 {
+                    r = 13;
+                } else if x == 116 {
+                    r = 9;
+                }
+                bytes_push_be(tmp, 1, r);
+                i = i + 2;
+            }
+        }
+    }
+    bytes_push_copy(out, tmp, 0, bytes_len(tmp));
+    true
+}
+
+// A copy of the unescaped string at pos; empty when malformed (check js_str_end to tell the cases apart).
+// core: id=std.json.js_str_get cost=On alloc=yes syscalls=0 hot=none
+fn js_str_get(b: borrow Bytes, pos: Int): Bytes {
+    var out = bytes_with_cap(if js_str_end(b, pos) < 0 { 0 } else { js_str_end(b, pos) - pos });
+    if !js_str_into(b, pos, out) {
+        bytes_clear(out);
+    }
+    out
+}
+
+// True when the string at pos, unescaped, equals key.
+// core: id=std.json.js_str_eq cost=On alloc=yes syscalls=0 hot=none
+fn js_str_eq(b: borrow Bytes, pos: Int, key: borrow Bytes): Bool {
+    let e = js_str_end(b, pos);
+    if e < 0 {
+        return false;
+    }
+    let n = e - pos - 2;
+    var plain = true;
+    var i = pos + 1;
+    while i < e - 1 {
+        if widen(bytes_get(b, i)) == 92 {
+            plain = false;
+        }
+        i = i + 1;
+    }
+    if plain {
+        return n == bytes_len(key) && bytes_eq(b, pos + 1, key, 0, n);
+    }
+    var tmp = bytes_with_cap(e - pos);
+    if !js_str_into(b, pos, tmp) {
+        return false;
+    }
+    bytes_len(tmp) == bytes_len(key) && bytes_eq(tmp, 0, key, 0, bytes_len(key))
+}
+
+// Number of elements of the array at pos; -1 when pos is not a valid array.
+// core: id=std.json.js_arr_len cost=On alloc=no syscalls=0 hot=none
+fn js_arr_len(b: borrow Bytes, pos: Int) : Int {
+    if _js_at(b, pos) != 91 || _js_val(b, pos, 0) < 0 {
+        return -1;
+    }
+    var p = js_skip_ws(b, pos + 1);
+    if _js_at(b, p) == 93 {
+        return 0;
+    }
+    var k = 0;
+    while true {
+        p = js_skip_ws(b, _js_val(b, p, 1));
+        k = k + 1;
+        if _js_at(b, p) == 93 {
+            return k;
+        }
+        p = js_skip_ws(b, p + 1);
+    }
+    k
+}
+
+// Position of element i of the array at pos; -1 when i is out of range or the array is malformed.
+// core: id=std.json.js_arr_item cost=On alloc=no syscalls=0 hot=none
+fn js_arr_item(b: borrow Bytes, pos: Int, i: Int): Int {
+    if i < 0 || _js_at(b, pos) != 91 || _js_val(b, pos, 0) < 0 {
+        return -1;
+    }
+    var p = js_skip_ws(b, pos + 1);
+    if _js_at(b, p) == 93 {
+        return -1;
+    }
+    var k = 0;
+    while true {
+        if k == i {
+            return p;
+        }
+        p = js_skip_ws(b, _js_val(b, p, 1));
+        if _js_at(b, p) == 93 {
+            return -1;
+        }
+        p = js_skip_ws(b, p + 1);
+        k = k + 1;
+    }
+    -1
+}
+
+// Cursor form (B-188): a loop over an array or object visits each item with one scan of that item, not one scan of the
+// whole container per call. Start with js_arr_item(b, pos, 0) or js_obj_key_at(b, pos, 0), which validate the container once; the next calls walk forward from the previous position.
+
+// Position of the item after the one at itempos (a position from js_arr_first or js_arr_next); -1 at the last item.
+// core: id=std.json.js_arr_next cost=On alloc=no syscalls=0 hot=none
+fn js_arr_next(b: borrow Bytes, itempos: Int): Int {
+    // numbers, the common item, skip the generic dispatch; a blank-free comma skips the whitespace calls
+    let c = _js_at(b, itempos);
+    var ve = 0;
+    if c == 45 || (c >= 48 && c <= 57) {
+        ve = js_num_end(b, itempos);
+    } else {
+        ve = _js_val(b, itempos, 1);
+    }
+    if ve < 0 {
+        return -1;
+    }
+    var p = ve;
+    if _js_at(b, p) != 44 {
+        p = js_skip_ws(b, ve);
+        if _js_at(b, p) != 44 {
+            return -1;
+        }
+    }
+    // B-722: a closer after the comma is not an item; -1 (the fast path tests it only on its own branch)
+    let nc = _js_at(b, p + 1);
+    if nc > 32 {
+        if nc == 93 || nc == 125 {
+            return -1;
+        }
+        return p + 1;
+    }
+    let ns = js_skip_ws(b, p + 1);
+    let ne = _js_at(b, ns);
+    if ne == 93 || ne == 125 {
+        return -1;
+    }
+    ns
+}
+
+// One step of an integer array loop (B-188): the integer value of the item at itempos and the position of the next item,
+// in one pass over the item. ok is false (val 0) when the item is not an integer that fits Int (a string, a fraction, an
+// exponent, an overflow); next is the next item position, or -1 at the last item or when the array is malformed.
+struct JsStep { next: Int, val: Int, ok: Bool }
+
+// allow: too_complex reason="one-pass integer item reader plus the comma step; the sign, digit loop, overflow test and fallback share the cursor"
+// allow: too_long reason="the B-722 closer test adds one branch to the one-pass reader; the split would put a call on the integer hot loop"
+// core: id=std.json.js_arr_next_int cost=On alloc=no syscalls=0 hot=none
+fn js_arr_next_int(b: borrow Bytes, itempos: Int): JsStep {
+    let n = bytes_len(b);
+    var p = itempos;
+    var neg = false;
+    if _js_at(b, p) == 45 {
+        neg = true;
+        p = p + 1;
+    }
+    let c = _js_at(b, p);
+    var v = 0;
+    var ok = false;
+    if c == 48 {
+        p = p + 1;
+        ok = true;
+    } else if c >= 49 && c <= 57 {
+        ok = true;
+        var d = c - 48;
+        while ok && d >= 0 && d <= 9 {
+            if v <= -922337203685477580 && v < (-9223372036854775807 - 1 + d) / 10 {
+                ok = false;
+            } else {
+                v = v * 10 - d;
+                p = p + 1;
+                d = 99;
+                if p < n {
+                    d = widen(bytes_get(b, p)) - 48;
+                }
+            }
+        }
+    }
+    let e = _js_at(b, p);
+    if ok && (e == 46 || e == 101 || e == 69) {
+        ok = false;
+    }
+    if ok && !neg && v == -9223372036854775807 - 1 {
+        ok = false;
+    }
+    var ve = p;
+    if !ok {
+        v = 0;
+        ve = _js_val(b, itempos, 1);
+        if ve < 0 {
+            return JsStep { next: -1, val: 0, ok: false };
+        }
+    } else if !neg {
+        v = 0 - v;
+    }
+    var q = ve;
+    if _js_at(b, q) != 44 {
+        q = js_skip_ws(b, ve);
+        if _js_at(b, q) != 44 {
+            return JsStep { next: -1, val: v, ok: ok };
+        }
+    }
+    // B-722: a closer after the comma is not an item; next -1, the value of the item before it is still returned
+    let nc = _js_at(b, q + 1);
+    if nc > 32 {
+        if nc == 93 || nc == 125 {
+            return JsStep { next: -1, val: v, ok: ok };
+        }
+        return JsStep { next: q + 1, val: v, ok: ok };
+    }
+    let ns = js_skip_ws(b, q + 1);
+    let ne = _js_at(b, ns);
+    if ne == 93 || ne == 125 {
+        return JsStep { next: -1, val: v, ok: ok };
+    }
+    JsStep { next: ns, val: v, ok: ok }
+}
+
+// Number of members of the object at pos; -1 when pos is not a valid object.
+// core: id=std.json.js_obj_len cost=On alloc=no syscalls=0 hot=none
+fn js_obj_len(b: borrow Bytes, pos: Int): Int {
+    if _js_at(b, pos) != 123 || _js_val(b, pos, 0) < 0 {
+        return -1;
+    }
+    var p = js_skip_ws(b, pos + 1);
+    if _js_at(b, p) == 125 {
+        return 0;
+    }
+    var k = 0;
+    while true {
+        p = js_skip_ws(b, js_str_end(b, p));
+        p = js_skip_ws(b, _js_val(b, js_skip_ws(b, p + 1), 1));
+        k = k + 1;
+        if _js_at(b, p) == 125 {
+            return k;
+        }
+        p = js_skip_ws(b, p + 1);
+    }
+    k
+}
+
+// Position of the key string of member i of the object at pos; -1 when out of range or malformed.
+// core: id=std.json.js_obj_key_at cost=On alloc=no syscalls=0 hot=none
+fn js_obj_key_at(b: borrow Bytes, pos: Int, i: Int): Int {
+    if i < 0 || _js_at(b, pos) != 123 || _js_val(b, pos, 0) < 0 {
+        return -1;
+    }
+    var p = js_skip_ws(b, pos + 1);
+    if _js_at(b, p) == 125 {
+        return -1;
+    }
+    var k = 0;
+    while true {
+        if k == i {
+            return p;
+        }
+        p = js_skip_ws(b, js_str_end(b, p));
+        p = js_skip_ws(b, _js_val(b, js_skip_ws(b, p + 1), 1));
+        if _js_at(b, p) == 125 {
+            return -1;
+        }
+        p = js_skip_ws(b, p + 1);
+        k = k + 1;
+    }
+    -1
+}
+
+// Position of the key of the member after the one whose value is at valpos (from js_val_of_key); -1 at the last member.
+// core: id=std.json.js_obj_next_key cost=On alloc=no syscalls=0 hot=none
+fn js_obj_next_key(b: borrow Bytes, valpos: Int): Int {
+    let c = _js_at(b, valpos);
+    var ve = 0;
+    if c == 45 || (c >= 48 && c <= 57) {
+        ve = js_num_end(b, valpos);
+    } else {
+        ve = _js_val(b, valpos, 1);
+    }
+    if ve < 0 {
+        return -1;
+    }
+    var p = ve;
+    if _js_at(b, p) != 44 {
+        p = js_skip_ws(b, ve);
+        if _js_at(b, p) != 44 {
+            return -1;
+        }
+    }
+    // B-722: a closer after the comma is not a key; -1 (the fast path tests it only on its own branch)
+    let nc = _js_at(b, p + 1);
+    if nc > 32 {
+        if nc == 93 || nc == 125 {
+            return -1;
+        }
+        return p + 1;
+    }
+    let ns = js_skip_ws(b, p + 1);
+    let ne = _js_at(b, ns);
+    if ne == 93 || ne == 125 {
+        return -1;
+    }
+    ns
+}
+
+// Position of the value belonging to the key string at keypos; -1 when keypos is not a key.
+// core: id=std.json.js_val_of_key cost=O1 alloc=no syscalls=0 hot=none
+fn js_val_of_key(b: borrow Bytes, keypos: Int): Int {
+    let ke = js_str_end(b, keypos);
+    if ke < 0 {
+        return -1;
+    }
+    let p = js_skip_ws(b, ke);
+    if _js_at(b, p) != 58 {
+        return -1;
+    }
+    js_skip_ws(b, p + 1)
+}
+
+// Position of the value of member `key` in the object at pos; -1 when absent (the first match wins).
+// core: id=std.json.js_obj_get cost=On alloc=bounded syscalls=0 hot=none
+fn js_obj_get(b: borrow Bytes, pos: Int, key: borrow Bytes): Int {
+    var kp = js_obj_key_at(b, pos, 0);
+    while kp >= 0 {
+        let vp = js_val_of_key(b, kp);
+        if js_str_eq(b, kp, key) {
+            return vp;
+        }
+        kp = js_obj_next_key(b, vp);
+    }
+    -1
+}
+
+// ---------- writer ----------
+
+// core: id=std.json.js_w_null cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_null(w: var Bytes) {
+    io_w_text(w, "null");
+}
+
+// core: id=std.json.js_w_bool cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_bool(w: var Bytes, v: Bool) {
+    if v {
+        io_w_text(w, "true");
+    } else {
+        io_w_text(w, "false");
+    }
+}
+
+// core: id=std.json.js_w_int cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_int(w: var Bytes, n: Int) {
+    io_w_int(w, n);
+}
+
+// A comma, unless w is empty or ends with `[`, `{` or `:`.
+// core: id=std.json.js_w_sep cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_sep(w: var Bytes) {
+    let n = bytes_len(w);
+    if n > 0 {
+        let c = widen(bytes_get(w, n - 1));
+        if c != 91 && c != 123 && c != 58 {
+            bytes_push_be(w, 1, 44);
+        }
+    }
+}
+
+// A JSON string holding the bytes of src, escaped (quote, backslash, control bytes; \u00XX for the rest below 0x20). A byte that
+// does not start or continue a well-formed UTF-8 sequence (RFC 3629) is written as U+FFFD, one per byte, so the output is always
+// text that js_valid accepts; js_w_str_checked refuses such a source instead.
+// core: id=std.json.js_w_str cost=On alloc=bounded syscalls=0 hot=none
+fn js_w_str(w: var Bytes, src: borrow Bytes) {
+    discard _js_w_str_run(w, src, false);
+}
+
+// The same string as js_w_str and true when src is well-formed UTF-8; for an ill-formed src w is left exactly as it was and the
+// answer is false (the refusal status). One scan, no allocation beyond the growth of w.
+// core: id=std.json.js_w_str_checked cost=On alloc=bounded syscalls=0 hot=none
+fn js_w_str_checked(w: var Bytes, src: borrow Bytes): Bool {
+    _js_w_str_run(w, src, true)
+}
+
+// allow: too_complex reason="writer for one escaped string; the escape cases share the output cursor"
+// One pass over src: the quote, the escaped bytes, and each sequence of 0x80 or more that _js_u8_len accepts copied as it is.
+// An offending byte is replaced by U+FFFD (EF BF BD) and the walk goes on one byte later (strict false); with strict true the
+// first offending byte cuts w back to its length at the call and the answer is false (B-921, DECISIONS 117.420).
+fn _js_w_str_run(w: var Bytes, src: borrow Bytes, strict: Bool): Bool {
+    let start = bytes_len(w);
+    bytes_push_be(w, 1, 34);
+    let n = bytes_len(src);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(src, i));
+        var step = 1;
+        if c == 34 || c == 92 {
+            bytes_push_be(w, 1, 92);
+            bytes_push_be(w, 1, c);
+        } else if c == 10 {
+            io_w_text(w, "\\n");
+        } else if c == 13 {
+            io_w_text(w, "\\r");
+        } else if c == 9 {
+            io_w_text(w, "\\t");
+        } else if c < 32 {
+            io_w_text(w, "\\u00");
+            bytes_push_be(w, 1, if (c >> 4) < 10 { 48 + (c >> 4) } else { 87 + (c >> 4) });
+            bytes_push_be(w, 1, if (c & 15) < 10 { 48 + (c & 15) } else { 87 + (c & 15) });
+        } else if c < 128 {
+            bytes_push_be(w, 1, c);
+        } else {
+            let u = _js_u8_len(src, i);
+            if u > 0 {
+                bytes_push_copy(w, src, i, u);
+                step = u;
+            } else if strict {
+                bytes_truncate(w, start);
+                return false;
+            } else {
+                bytes_push_be(w, 1, 239);
+                bytes_push_be(w, 1, 191);
+                bytes_push_be(w, 1, 189);
+            }
+        }
+        i = i + step;
+    }
+    bytes_push_be(w, 1, 34);
+    true
+}
+
+// Member name: separator, the string, then a colon.
+// core: id=std.json.js_w_key cost=On alloc=bounded syscalls=0 hot=none
+fn js_w_key(w: var Bytes, key: borrow Bytes) {
+    js_w_sep(w);
+    js_w_str(w, key);
+    bytes_push_be(w, 1, 58);
+}
+
+// core: id=std.json.js_w_open_arr cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_open_arr(w: var Bytes) {
+    js_w_sep(w);
+    bytes_push_be(w, 1, 91);
+}
+
+// core: id=std.json.js_w_close_arr cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_close_arr(w: var Bytes) {
+    bytes_push_be(w, 1, 93);
+}
+
+// core: id=std.json.js_w_open_obj cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_open_obj(w: var Bytes) {
+    js_w_sep(w);
+    bytes_push_be(w, 1, 123);
+}
+
+// core: id=std.json.js_w_close_obj cost=O1 alloc=bounded syscalls=0 hot=none
+fn js_w_close_obj(w: var Bytes) {
+    bytes_push_be(w, 1, 125);
+}
+
+// An array value (separator included) of the elements of the Int vector v.
+// core: id=std.json.js_w_vec cost=On alloc=bounded syscalls=0 hot=none
+fn js_w_vec(w: var Bytes, v: borrow Bytes) {
+    js_w_open_arr(w);
+    let n = vi_len(v);
+    var i = 0;
+    while i < n {
+        js_w_sep(w);
+        js_w_int(w, vi_get(v, i));
+        i = i + 1;
+    }
+    js_w_close_arr(w);
+}
+
+// Member "key": n of the current object.
+// core: id=std.json.js_w_member_int cost=On alloc=bounded syscalls=0 hot=none
+fn js_w_member_int(w: var Bytes, key: borrow Bytes, n: Int) {
+    js_w_key(w, key);
+    js_w_int(w, n);
+}
+
+// Member "key": "value" of the current object.
+// core: id=std.json.js_w_member_str cost=On alloc=bounded syscalls=0 hot=none
+fn js_w_member_str(w: var Bytes, key: borrow Bytes, v: borrow Bytes) {
+    js_w_key(w, key);
+    js_w_str(w, v);
+}
+
+// ---------- copy ----------
+
+// allow: too_long reason="canonical copy walks every JSON kind in one match, like the reader it mirrors"
+// allow: too_complex reason="canonical copy walks every JSON kind in one match, like the reader it mirrors"
+fn _js_canon(b: borrow Bytes, pos: Int, out: var Bytes, depth: Int): Bool {
+    let k = js_kind(b, pos);
+    // B-718: same limit as _js_val: a container at depth 64 or more is refused, empty or not.
+    if (k == 6 || k == 7) && depth >= 64 {
+        return false;
+    }
+    if k == 5 {
+        let se = js_str_end(b, pos);
+        if se < 0 {
+            return false;
+        }
+        js_w_sep(out);
+        var s = bytes_with_cap(se - pos);
+        if !js_str_into(b, pos, s) {
+            return false;
+        }
+        js_w_str(out, s);
+        return true;
+    }
+    if k == 6 {
+        if js_arr_len(b, pos) < 0 {
+            return false;
+        }
+        js_w_open_arr(out);
+        let n = js_arr_len(b, pos);
+        var i = 0;
+        while i < n {
+            if !_js_canon(b, js_arr_item(b, pos, i), out, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        js_w_close_arr(out);
+        return true;
+    }
+    if k == 7 {
+        if js_obj_len(b, pos) < 0 {
+            return false;
+        }
+        js_w_open_obj(out);
+        let n = js_obj_len(b, pos);
+        var i = 0;
+        while i < n {
+            let kp = js_obj_key_at(b, pos, i);
+            var ks = bytes_with_cap(js_str_end(b, kp) - kp);
+            if !js_str_into(b, kp, ks) {
+                return false;
+            }
+            js_w_key(out, ks);
+            if !_js_canon(b, js_val_of_key(b, kp), out, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        js_w_close_obj(out);
+        return true;
+    }
+    let e = _js_val(b, pos, 0);
+    if e < 0 {
+        return false;
+    }
+    js_w_sep(out);
+    bytes_push_copy(out, b, pos, e - pos);
+    true
+}
+
+// Appends the value at pos to out in canonical form: no whitespace, strings unescaped then escaped again by js_w_str,
+// numbers and literals copied. false when the value is malformed or holds a lone surrogate; out may then hold a
+// partial copy. Idempotent: canon(canon(x)) is canon(x). Written after a non-empty out, it adds a comma first.
+// core: id=std.json.js_canon cost=On alloc=bounded syscalls=0 hot=none
+fn js_canon(b: borrow Bytes, pos: Int, out: var Bytes): Bool {
+    _js_canon(b, pos, out, 0)
+}
+
+// The number at pos as a Float: None when no valid JSON number starts at pos, or when the number is not the whole token
+// (the byte after it is neither the end of the buffer nor a space, tab, CR, LF, comma, `]` or `}`: `0x10` and `01` are
+// None); else the value of the number's text.
+// core: id=std.json.js_float_at cost=On alloc=no syscalls=0 hot=none
+fn js_float_at(b: borrow Bytes, pos: Int): Option[Float] {
+    let e = js_num_end(b, pos);
+    if e < 0 {
+        return None;
+    }
+    let c = _js_at(b, e);
+    if c == -1 || c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 93 || c == 125 {
+        bytes_parse_float(b, pos, e - pos)
+    } else {
+        None
+    }
+}

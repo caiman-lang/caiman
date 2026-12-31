@@ -1,0 +1,354 @@
+// std/kms_aws/sigv4.cm: Pure-Caiman AWS Signature Version 4 (AWS4-HMAC-SHA256)
+// canonical request builder, header sorting, STS x-amz-security-token support,
+// and 4-step HMAC-SHA256 signing key chain with immediate wipe() (OPENSSL_cleanse).
+import std.data;
+import std.io;
+import std.time;
+import std.crypto.crypto;
+import std.kms.kms;
+
+struct AwsKmsSignMeta {
+    access_key_id: Str,
+    region: Str,
+    service: Str,
+    amz_date: Str,
+    method: Str,
+    canonical_uri: Str,
+    canonical_query: Str,
+    host: Str,
+    content_type: Str,
+    amz_target: Str,
+}
+
+/// Formats `epoch_ms` (UTC milliseconds) as `YYYYMMDDTHHMMSSZ`.
+pub fn kms_aws_amz_date_str(epoch_ms: Int): Str {
+    match time_civil(epoch_ms, 0) {
+        Some(c) => {
+            var w = io_w_new(16);
+            io_w_int_zpad(w, c.year, 4);
+            io_w_int_zpad(w, c.month, 2);
+            io_w_int_zpad(w, c.day, 2);
+            io_w_text(w, "T");
+            io_w_int_zpad(w, c.hour, 2);
+            io_w_int_zpad(w, c.minute, 2);
+            io_w_int_zpad(w, c.second, 2);
+            io_w_text(w, "Z");
+            match str_from_bytes(w) { Ok(s) => s, Err(_) => "" }
+        },
+        None => "",
+    }
+}
+
+fn _sv4_is_digit(c: Int): Bool { c >= 48 && c <= 57 }
+
+/// Validates `YYYYMMDDTHHMMSSZ` and returns the 8-character `YYYYMMDD` date stamp, or `""`.
+pub fn kms_aws_date_stamp(amz_date: borrow Str): Str {
+    let b = bytes_from_str(amz_date);
+    if bytes_len(b) != 16 || widen(bytes_get(b, 8)) != 84 || widen(bytes_get(b, 15)) != 90 {
+        return "";
+    }
+    var i = 0;
+    while i < 15 {
+        if i != 8 && !_sv4_is_digit(widen(bytes_get(b, i))) { return ""; }
+        i = i + 1;
+    }
+    match str_from_bytes(bd_sub(b, 0, 8)) { Ok(s) => s, Err(_) => "" }
+}
+
+/// Lowercase hexadecimal encoding of `src`.
+pub fn kms_aws_hex_lower(src: borrow Bytes): Str {
+    var w = bytes_with_cap(bytes_len(src) * 2);
+    tx_hex_put(w, src, 0, bytes_len(src));
+    match str_from_bytes(w) { Ok(s) => s, Err(_) => "" }
+}
+
+fn _sv4_trim_ws_bytes(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    var lo = 0;
+    while lo < n && (widen(bytes_get(src, lo)) == 32 || widen(bytes_get(src, lo)) == 9) {
+        lo = lo + 1;
+    }
+    var hi = n;
+    while hi > lo && (widen(bytes_get(src, hi - 1)) == 32 || widen(bytes_get(src, hi - 1)) == 9) {
+        hi = hi - 1;
+    }
+    var out = bytes_with_cap(hi - lo);
+    var prev_sp = false;
+    var i = lo;
+    while i < hi {
+        let c = widen(bytes_get(src, i));
+        let is_sp = c == 32 || c == 9;
+        if is_sp {
+            if !prev_sp { bytes_push_be(out, 1, 32); }
+            prev_sp = true;
+        } else {
+            bytes_push_be(out, 1, c);
+            prev_sp = false;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn _sv4_bytes_lt(a: borrow Bytes, b: borrow Bytes): Bool {
+    let na = bytes_len(a);
+    let nb = bytes_len(b);
+    let lim = if na < nb { na } else { nb };
+    var i = 0;
+    while i < lim {
+        let ca = widen(bytes_get(a, i));
+        let cb = widen(bytes_get(b, i));
+        if ca != cb { return ca < cb; }
+        i = i + 1;
+    }
+    na < nb
+}
+
+fn _sv4_sort_header_indices(names: borrow Bytes, cnt: Int): Vec[Int] {
+    var order: Vec[Int] = [];
+    var i = 0;
+    while i < cnt {
+        vec_push(order, i);
+        i = i + 1;
+    }
+    var j = 1;
+    while j < cnt {
+        let cur = order[j];
+        let cur_b = vb_get(names, cur);
+        var k = j - 1;
+        while k >= 0 && _sv4_bytes_lt(cur_b, vb_get(names, order[k])) {
+            order[k + 1] = order[k];
+            k = k - 1;
+        }
+        order[k + 1] = cur;
+        j = j + 1;
+    }
+    order
+}
+
+fn _sv4_extract_hdr_names(hdr_pairs: borrow Bytes): Bytes {
+    let total = vb_len(hdr_pairs);
+    var names = vb_new(bytes_len(hdr_pairs) + 16);
+    var i = 0;
+    while i + 1 < total {
+        let raw_k = vb_get(hdr_pairs, i);
+        discard vb_push(names, tx_to_lower(_sv4_trim_ws_bytes(raw_k)));
+        i = i + 2;
+    }
+    names
+}
+
+/// Builds sorted canonical headers (`name:value\n...`) from `vb_` `[name, value, ...]` pairs.
+pub fn kms_aws_canonical_headers(hdr_pairs: borrow Bytes): Str {
+    let total = vb_len(hdr_pairs);
+    if total < 2 || total % 2 != 0 { return ""; }
+    let names = _sv4_extract_hdr_names(hdr_pairs);
+    let cnt = vb_len(names);
+    let order = _sv4_sort_header_indices(names, cnt);
+    var out = bytes_with_cap(bytes_len(hdr_pairs) + cnt * 4);
+    var i = 0;
+    while i < cnt {
+        let idx = order[i];
+        let k = vb_get(names, idx);
+        let v = _sv4_trim_ws_bytes(vb_get(hdr_pairs, idx * 2 + 1));
+        bytes_push_copy(out, k, 0, bytes_len(k));
+        bytes_push_be(out, 1, 58);
+        bytes_push_copy(out, v, 0, bytes_len(v));
+        bytes_push_be(out, 1, 10);
+        i = i + 1;
+    }
+    match str_from_bytes(out) { Ok(s) => s, Err(_) => "" }
+}
+
+/// Builds sorted semicolon-joined signed header names from `vb_` `[name, value, ...]` pairs.
+pub fn kms_aws_signed_headers(hdr_pairs: borrow Bytes): Str {
+    let total = vb_len(hdr_pairs);
+    if total < 2 || total % 2 != 0 { return ""; }
+    let names = _sv4_extract_hdr_names(hdr_pairs);
+    let cnt = vb_len(names);
+    let order = _sv4_sort_header_indices(names, cnt);
+    var out = bytes_with_cap(bytes_len(names));
+    var i = 0;
+    while i < cnt {
+        if i > 0 { bytes_push_be(out, 1, 59); }
+        let k = vb_get(names, order[i]);
+        bytes_push_copy(out, k, 0, bytes_len(k));
+        i = i + 1;
+    }
+    match str_from_bytes(out) { Ok(s) => s, Err(_) => "" }
+}
+
+/// Builds the SigV4 canonical request string.
+pub fn kms_aws_canonical_request(
+    method: borrow Str,
+    canonical_uri: borrow Str,
+    canonical_query: borrow Str,
+    canonical_headers: borrow Str,
+    signed_headers: borrow Str,
+    payload_hash_hex: borrow Str
+): Str {
+    let uri = if len(canonical_uri) == 0 { "/" } else { canonical_uri + "" };
+    method + "\n" + uri + "\n" + canonical_query + "\n" + canonical_headers + "\n" + signed_headers + "\n" + payload_hash_hex
+}
+
+/// Builds `<YYYYMMDD>/<region>/<service>/aws4_request`.
+pub fn kms_aws_credential_scope(amz_date: borrow Str, region: borrow Str, service: borrow Str): Str {
+    let ds = kms_aws_date_stamp(amz_date);
+    if len(ds) != 8 || len(region) == 0 || len(service) == 0 { return ""; }
+    ds + "/" + region + "/" + service + "/aws4_request"
+}
+
+/// Builds the `AWS4-HMAC-SHA256` StringToSign.
+pub fn kms_aws_string_to_sign(amz_date: borrow Str, scope: borrow Str, canonical_req_hash_hex: borrow Str): Str {
+    "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + canonical_req_hash_hex
+}
+
+fn _sv4_hmac_step(key: var Bytes, data: borrow Bytes): Result[KmsError, Bytes] with Foreign[Crypto] {
+    let r = hmac_sha256(key, data);
+    wipe(key);
+    match r {
+        Ok(b) => Ok(b),
+        Err(_) => Err(KmsError::InternalError),
+    }
+}
+
+fn _sv4_derive_sig(
+    secret_key: borrow Bytes,
+    date_stamp: borrow Str,
+    region: borrow Str,
+    service: borrow Str,
+    sts: borrow Str
+): Result[KmsError, Bytes] with Foreign[Crypto] {
+    var k_sec = match secret_new(4 + bytes_len(secret_key)) {
+        Ok(b) => b,
+        Err(_) => { return Err(KmsError::InternalError); },
+    };
+    discard secret_append(k_sec, bytes_from_str("AWS4"));
+    discard secret_append(k_sec, secret_key);
+    var k_date = _sv4_hmac_step(k_sec, bytes_from_str(date_stamp))?;
+    var k_region = _sv4_hmac_step(k_date, bytes_from_str(region))?;
+    var k_service = _sv4_hmac_step(k_region, bytes_from_str(service))?;
+    var k_signing = _sv4_hmac_step(k_service, bytes_from_str("aws4_request"))?;
+    _sv4_hmac_step(k_signing, bytes_from_str(sts))
+}
+
+fn _sv4_write_auth(
+    access_key_id: borrow Str,
+    scope: borrow Str,
+    signed_headers: borrow Str,
+    sig: var Bytes,
+    out_auth: var Bytes
+): Result[KmsError, Int] with Foreign[Crypto] {
+    var sig_hex = match secret_new(64) {
+        Ok(b) => b,
+        Err(_) => { wipe(sig); return Err(KmsError::InternalError); },
+    };
+    tx_hex_put(sig_hex, sig, 0, 32);
+    wipe(sig);
+    let prefix = "AWS4-HMAC-SHA256 Credential=" + access_key_id + "/" + scope + ", SignedHeaders=" + signed_headers + ", Signature=";
+    let need = len(prefix) + 64;
+    if bytes_cap(out_auth) < need {
+        wipe(sig_hex);
+        wipe(out_auth);
+        return Err(KmsError::InvalidInput);
+    }
+    bytes_clear(out_auth);
+    discard secret_append(out_auth, bytes_from_str(prefix));
+    discard secret_append(out_auth, sig_hex);
+    wipe(sig_hex);
+    Ok(need)
+}
+
+/// Computes the SigV4 `Authorization` header value into `out_auth` (`secret_new` buffer),
+/// wiping `kSecret`, `kDate`, `kRegion`, `kService`, `kSigning`, and intermediate signature bytes.
+pub fn kms_aws_sigv4_sign_into(
+    secret_key: borrow Bytes,
+    req: borrow AwsSigV4Req,
+    payload: borrow Bytes,
+    out_auth: var Bytes
+): Result[KmsError, Int] with Foreign[Crypto] {
+    let ds = kms_aws_date_stamp(req.amz_date);
+    if bytes_len(secret_key) == 0 || len(ds) != 8 || len(req.access_key_id) == 0
+        || len(req.region) == 0 || len(req.service) == 0 || len(req.signed_headers) == 0 {
+        wipe(out_auth);
+        return Err(KmsError::InvalidInput);
+    }
+    let pay_h = match sha256(payload) { Ok(h) => h, Err(_) => { wipe(out_auth); return Err(KmsError::InternalError); } };
+    let creq = kms_aws_canonical_request(
+        req.method, req.canonical_uri, req.canonical_query,
+        req.canonical_headers, req.signed_headers, kms_aws_hex_lower(pay_h)
+    );
+    let creq_h = match sha256(bytes_from_str(creq)) {
+        Ok(h) => h,
+        Err(_) => { wipe(out_auth); return Err(KmsError::InternalError); },
+    };
+    let scope = kms_aws_credential_scope(req.amz_date, req.region, req.service);
+    let sts = kms_aws_string_to_sign(req.amz_date, scope, kms_aws_hex_lower(creq_h));
+    var sig = match _sv4_derive_sig(secret_key, ds, req.region, req.service, sts) {
+        Ok(s) => s,
+        Err(e) => { wipe(out_auth); return Err(e); },
+    };
+    _sv4_write_auth(req.access_key_id, scope, req.signed_headers, sig, out_auth)
+}
+
+fn _sv4_build_kms_creq(
+    meta: borrow AwsKmsSignMeta,
+    session_token: borrow Bytes,
+    pay_hex: borrow Str,
+    signed_hdrs: borrow Str
+): Result[KmsError, Bytes] with Foreign[Crypto] {
+    let st_len = bytes_len(session_token);
+    let uri = if len(meta.canonical_uri) == 0 { "/" } else { meta.canonical_uri + "" };
+    let cap = 256 + len(meta.method) + len(uri) + len(meta.canonical_query)
+        + len(meta.content_type) + len(meta.host) + len(meta.amz_date)
+        + len(meta.amz_target) + st_len + len(signed_hdrs);
+    var creq = match secret_new(cap) { Ok(b) => b, Err(_) => { return Err(KmsError::InternalError); } };
+    let head = meta.method + "\n" + uri + "\n" + meta.canonical_query + "\ncontent-type:"
+        + meta.content_type + "\nhost:" + meta.host + "\nx-amz-date:" + meta.amz_date + "\n";
+    discard secret_append(creq, bytes_from_str(head));
+    if st_len > 0 {
+        discard secret_append(creq, bytes_from_str("x-amz-security-token:"));
+        discard secret_append(creq, session_token);
+        discard secret_append(creq, bytes_from_str("\n"));
+    }
+    let tail = "x-amz-target:" + meta.amz_target + "\n\n" + signed_hdrs + "\n" + pay_hex;
+    discard secret_append(creq, bytes_from_str(tail));
+    Ok(creq)
+}
+
+/// Computes SigV4 `Authorization` for AWS KMS (including optional STS `x-amz-security-token`)
+/// directly inside `secret_new` buffers so the session token is wiped immediately after hashing.
+pub fn kms_aws_sigv4_sign_kms_into(
+    secret_key: borrow Bytes,
+    session_token: borrow Bytes,
+    meta: borrow AwsKmsSignMeta,
+    payload: borrow Bytes,
+    out_auth: var Bytes
+): Result[KmsError, Int] with Foreign[Crypto] {
+    let ds = kms_aws_date_stamp(meta.amz_date);
+    if bytes_len(secret_key) == 0 || len(ds) != 8 || len(meta.access_key_id) == 0
+        || len(meta.region) == 0 || len(meta.service) == 0 || len(meta.host) == 0 {
+        wipe(out_auth);
+        return Err(KmsError::InvalidInput);
+    }
+    let pay_h = match sha256(payload) { Ok(h) => h, Err(_) => { wipe(out_auth); return Err(KmsError::InternalError); } };
+    let signed_hdrs = if bytes_len(session_token) > 0 {
+        "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+    } else {
+        "content-type;host;x-amz-date;x-amz-target"
+    };
+    var creq = match _sv4_build_kms_creq(meta, session_token, kms_aws_hex_lower(pay_h), signed_hdrs) {
+        Ok(b) => b,
+        Err(e) => { wipe(out_auth); return Err(e); },
+    };
+    let creq_r = sha256(creq);
+    wipe(creq);
+    let creq_h = match creq_r { Ok(h) => h, Err(_) => { wipe(out_auth); return Err(KmsError::InternalError); } };
+    let scope = kms_aws_credential_scope(meta.amz_date, meta.region, meta.service);
+    let sts = kms_aws_string_to_sign(meta.amz_date, scope, kms_aws_hex_lower(creq_h));
+    var sig = match _sv4_derive_sig(secret_key, ds, meta.region, meta.service, sts) {
+        Ok(s) => s,
+        Err(e) => { wipe(out_auth); return Err(e); },
+    };
+    _sv4_write_auth(meta.access_key_id, scope, signed_hdrs, sig, out_auth)
+}

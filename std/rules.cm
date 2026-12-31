@@ -1,0 +1,2094 @@
+// std/rules.cm: fraud rules as data, written in Caiman (lane 348; B-988; docs/design/STREAM_CORE_DESIGN.md sections 10 and 11;
+// docs/spec/STD_RULES.md). Caiman has no closures, so a rule that changes without a rebuild is a table read by compiled code:
+// a text form (`ruleset`, `rule`, `end` lines) is parsed to a canonical `Bytes`, evaluated over the features of std/stream.cm,
+// identified by a digest, moved through a lifecycle (propose, shadow, approve by a second principal, activate, roll back)
+// recorded in a log of checksummed records, and run in shadow mode next to the active set with its differences written as text.
+// DIGEST: rl_digest is the v1 CRC-32C placeholder (kept for interpreter/v1 compatibility); B-1232 adds 32-byte digests and
+// hash-chained v2 log records (`rl_digest32_*`, `rl_log2_*`, `*2_payload`, `rl_log2_commit*`) using `frc2_` frames from
+// std/frame.cm so pure CRC-32C (algo 1, both engines) and SHA-256 via std/crypto (algo 2, C) share one tamper-evident format.
+// Canonical table (8-byte big-endian slots): header of 8 slots (magic and format, version, threshold, cooldown_ms, rule count,
+// three zero slots), then per rule 272 bytes: weight, condition count, name length, four conditions of 7 slots (operator, then
+// two terms of 3 slots: kind 0 integer, 1 feature, 2 feature * feature, 3 integer * feature; then the two values), the name in
+// 24 bytes. Features: amount 0, wcount 1, wsum 2, pcount 3, psum 4, since 5. Operators: < 1, <= 2, > 3, >= 4, == 5, != 6.
+// allow: file_too_long reason="one flat file in package std (tools/core_map.py scans std/*.cm only, B-979); the parser, the evaluator, the log and the shadow step share one table layout"
+
+import std.stream;
+import std.acl;
+import std.frame;
+import std.io;
+
+static RL_MAGIC: Int = 1380733697;
+static RL_HDR: Int = 64;
+static RL_RULE: Int = 272;
+static RL_LIM: Int = 4611686018427387904;
+static RL_LIT: Int = 999999999999999999;
+static RL_TEXT_MAX: Int = 16384;
+
+struct RlOut { score: Int, mask: Int, alert: Bool, ovf: Int }
+
+// ---------- internal helpers ----------
+
+fn _rl_rd(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off, 8)
+}
+
+// The byte at i as an Int (the caller keeps i inside the buffer).
+fn _rl_by(b: borrow Bytes, i: Int): Int {
+    widen(bytes_get(b, i))
+}
+
+// A table: right length for its rule count and the magic. This is the cheap check rl_eval runs; rl_valid is the full one.
+fn _rl_ok(t: borrow Bytes): Bool {
+    let n = bytes_len(t);
+    if n < 64 || (n - 64) % 272 != 0 {
+        return false;
+    }
+    if _rl_rd(t, 0) != RL_MAGIC {
+        return false;
+    }
+    let c = _rl_rd(t, 32);
+    c >= 0 && c <= 32 && n == 64 + 272 * c
+}
+
+// ---------- accessors ----------
+
+// Number of rules of a table; 0 for bytes that are not a table.
+// core: id=std.rules.rl_count cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_count(t: borrow Bytes): Int {
+    if _rl_ok(t) { _rl_rd(t, 32) } else { 0 }
+}
+
+// Version of the rule set (1 to 2^31 - 1); 0 for bytes that are not a table.
+// core: id=std.rules.rl_version cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_version(t: borrow Bytes): Int {
+    if _rl_ok(t) { _rl_rd(t, 8) } else { 0 }
+}
+
+// Threshold of the score (1 to 32,000); 0 for bytes that are not a table.
+// core: id=std.rules.rl_threshold cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_threshold(t: borrow Bytes): Int {
+    if _rl_ok(t) { _rl_rd(t, 16) } else { 0 }
+}
+
+// Cooldown in milliseconds (0 to 86,400,000); 0 for bytes that are not a table.
+// core: id=std.rules.rl_cooldown cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_cooldown(t: borrow Bytes): Int {
+    if _rl_ok(t) { _rl_rd(t, 24) } else { 0 }
+}
+
+// The rule-set digest: CRC-32C of the canonical bytes, widened to an Int (0 to 2^32 - 1). A PLACEHOLDER, not collision
+// resistant against an adversary, until SHA-256 exists (lane 317). The only place the algorithm lives.
+// core: id=std.rules.rl_digest cost=On alloc=no hot=none syscalls=0 tune=one pass over at most 8,768 bytes
+fn rl_digest(t: borrow Bytes): Int {
+    widen(crc32c(t, 0, bytes_len(t)))
+}
+
+// ---------- full validation ----------
+
+fn _rl_zero(t: borrow Bytes, off: Int, n: Int): Bool {
+    var i = 0;
+    while i < n {
+        if _rl_by(t, off + i) != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _rl_term_ok(t: borrow Bytes, off: Int): Bool {
+    let k = _rl_rd(t, off);
+    let a = _rl_rd(t, off + 8);
+    let b = _rl_rd(t, off + 16);
+    if k == 0 {
+        a >= 0 && a <= RL_LIT && b == 0
+    } else if k == 1 {
+        a >= 0 && a <= 5 && b == 0
+    } else if k == 2 {
+        a >= 0 && a <= 5 && b >= 0 && b <= 5
+    } else if k == 3 {
+        a >= 0 && a <= RL_LIT && b >= 0 && b <= 5
+    } else {
+        false
+    }
+}
+
+fn _rl_name_ch(c: Int): Bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn _rl_rule_ok(t: borrow Bytes, o: Int): Bool {
+    let w = _rl_rd(t, o);
+    let nc = _rl_rd(t, o + 8);
+    let nl = _rl_rd(t, o + 16);
+    if w < 1 || w > 1000 || nc < 1 || nc > 4 || nl < 1 || nl > 24 {
+        return false;
+    }
+    var k = 0;
+    while k < 4 {
+        let c = o + 24 + k * 56;
+        if k < nc {
+            let op = _rl_rd(t, c);
+            if op < 1 || op > 6 || !_rl_term_ok(t, c + 8) || !_rl_term_ok(t, c + 32) {
+                return false;
+            }
+        } else if !_rl_zero(t, c, 56) {
+            return false;
+        }
+        k = k + 1;
+    }
+    var i = 0;
+    while i < 24 {
+        let ch = _rl_by(t, o + 248 + i);
+        if i < nl {
+            if !_rl_name_ch(ch) {
+                return false;
+            }
+        } else if ch != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// True when the name of rule i is the name of an earlier rule.
+fn _rl_name_seen(t: borrow Bytes, i: Int): Bool {
+    let o = RL_HDR + i * RL_RULE;
+    var j = 0;
+    while j < i {
+        let q = RL_HDR + j * RL_RULE;
+        if _rl_rd(t, q + 16) == _rl_rd(t, o + 16) && bytes_eq(t, q + 248, t, o + 248, _rl_rd(t, o + 16)) {
+            return true;
+        }
+        j = j + 1;
+    }
+    false
+}
+
+// True when the bytes are a canonical table in every field: magic, ranges of the header, every rule (weight 1 to 1,000, 1 to 4
+// conditions with known operators and terms, a name of 1 to 24 characters of a-z0-9_ that no earlier rule has, zero padding).
+// A table made by rl_parse is valid.
+// core: id=std.rules.rl_valid cost=On alloc=no hot=none syscalls=0 tune=one pass over at most 8,768 bytes
+fn rl_valid(t: borrow Bytes): Bool {
+    if !_rl_ok(t) {
+        return false;
+    }
+    let v = _rl_rd(t, 8);
+    let th = _rl_rd(t, 16);
+    let cd = _rl_rd(t, 24);
+    if v < 1 || v > 2147483647 || th < 1 || th > 32000 || cd < 0 || cd > 86400000 || !_rl_zero(t, 40, 24) {
+        return false;
+    }
+    var i = 0;
+    while i < _rl_rd(t, 32) {
+        if !_rl_rule_ok(t, RL_HDR + i * RL_RULE) || _rl_name_seen(t, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// ---------- evaluation ----------
+
+struct RlV { v: Int, bad: Bool }
+
+fn _rl_clamp(x: Int): Int {
+    if x > RL_LIM {
+        RL_LIM
+    } else if x < 0 - RL_LIM {
+        0 - RL_LIM
+    } else {
+        x
+    }
+}
+
+// The product of two Ints clamped into -2^62 to 2^62; `bad` when the product would pass 2^62 in size (no Int overflows).
+fn _rl_mul(x0: Int, y0: Int): RlV {
+    let x = _rl_clamp(x0);
+    let y = _rl_clamp(y0);
+    let ax = if x < 0 { 0 - x } else { x };
+    let ay = if y < 0 { 0 - y } else { y };
+    if ax != 0 && ay > RL_LIM / ax {
+        return RlV { v: 0, bad: true };
+    }
+    RlV { v: x * y, bad: false }
+}
+
+fn _rl_feature(f: borrow SeFeat, since: Int, i: Int): Int {
+    if i == 0 {
+        f.amount
+    } else if i == 1 {
+        f.wcount
+    } else if i == 2 {
+        f.wsum
+    } else if i == 3 {
+        f.pcount
+    } else if i == 4 {
+        f.psum
+    } else {
+        since
+    }
+}
+
+fn _rl_term(t: borrow Bytes, off: Int, f: borrow SeFeat, since: Int): RlV {
+    let k = _rl_rd(t, off);
+    let a = _rl_rd(t, off + 8);
+    let b = _rl_rd(t, off + 16);
+    if k == 0 {
+        RlV { v: a, bad: false }
+    } else if k == 1 {
+        RlV { v: _rl_feature(f, since, a), bad: false }
+    } else if k == 2 {
+        _rl_mul(_rl_feature(f, since, a), _rl_feature(f, since, b))
+    } else {
+        _rl_mul(a, _rl_feature(f, since, b))
+    }
+}
+
+fn _rl_cmp(op: Int, l: Int, r: Int): Bool {
+    if op == 1 {
+        l < r
+    } else if op == 2 {
+        l <= r
+    } else if op == 3 {
+        l > r
+    } else if op == 4 {
+        l >= r
+    } else if op == 5 {
+        l == r
+    } else if op == 6 {
+        l != r
+    } else {
+        false
+    }
+}
+
+// One condition: 1 holds, 0 does not hold, 2 a product passed 2^62 (the condition is false and counted).
+fn _rl_cond(t: borrow Bytes, c: Int, f: borrow SeFeat, since: Int): Int {
+    let l = _rl_term(t, c + 8, f, since);
+    let r = _rl_term(t, c + 32, f, since);
+    if l.bad || r.bad {
+        return 2;
+    }
+    if _rl_cmp(_rl_rd(t, c), l.v, r.v) { 1 } else { 0 }
+}
+
+// Evaluates the table over the features of one event. `slot_since` is the milliseconds since the last alert of THIS rule set
+// (slot A for the active set, slot S for a shadow set); it is the value of the feature `since` and the cooldown test. The score
+// is the sum of the weights of the rules whose conditions all hold; bit i of `mask` is rule i; the set alerts when the score
+// reaches the threshold and `slot_since` is at least the cooldown. EVERY condition of every rule is evaluated, in order; a
+// product that would pass 2^62 makes its condition false (also for !=) and adds one to `ovf` (the two factors of a product are
+// clamped into -2^62 to 2^62 first; a feature compared on its own is compared as it is). Bytes that are not a table
+// answer a score of 0, no alert. No allocation, no write: the table is read only.
+// core: id=std.rules.rl_eval cost=On alloc=no hot=percall syscalls=0 tune=at most 128 conditions per call
+fn rl_eval(t: borrow Bytes, f: borrow SeFeat, slot_since: Int): RlOut {
+    if !_rl_ok(t) {
+        return RlOut { score: 0, mask: 0, alert: false, ovf: 0 };
+    }
+    let n = _rl_rd(t, 32);
+    var score = 0;
+    var mask = 0;
+    var ovf = 0;
+    var bit = 1;
+    var i = 0;
+    while i < n {
+        let o = RL_HDR + i * RL_RULE;
+        var nc = _rl_rd(t, o + 8);
+        if nc > 4 {
+            nc = 4;
+        }
+        var ok = nc >= 1;
+        var k = 0;
+        while k < nc {
+            let c = _rl_cond(t, o + 24 + k * 56, f, slot_since);
+            if c == 2 {
+                ovf = ovf + 1;
+                ok = false;
+            } else if c == 0 {
+                ok = false;
+            }
+            k = k + 1;
+        }
+        if ok {
+            var w = _rl_rd(t, o);
+            if w < 0 || w > 1000 {
+                w = 0;
+            }
+            score = score + w;
+            mask = mask + bit;
+        }
+        bit = bit * 2;
+        i = i + 1;
+    }
+    RlOut { score: score, mask: mask, alert: score >= _rl_rd(t, 16) && slot_since >= _rl_rd(t, 24), ovf: ovf }
+}
+
+// ---------- the text parser ----------
+// Lines end at LF; a CR is white space. Space, tab and CR separate tokens. A `#` starts a comment. A token is a word (a run of
+// characters that are not white space and not one of `<>=!*`), an operator run (a run of `<>=!`) or a star. Keywords
+// (ruleset, rule, end, when, and, weight, version, name, threshold, cooldown_ms) ignore case; features, rule names and
+// set names are lower case. Error codes: 1 unknown feature, 2 bad operator, 3 bad number, 4 too many conditions, 5 too many
+// rules, 6 bad weight, 7 bad name, 8 duplicate name, 9 bad header field, 10 missing end, 11 text after end, 12 text too long,
+// 13 bad argument, 14 syntax error. rl_parse answers 0, or line * 64 + code.
+
+// kind: 0 end of line, 1 word, 2 operator run, 3 star
+struct RlTok { kind: Int, s: Int, e: Int }
+
+fn _rl_wsp(c: Int): Bool {
+    c == 32 || c == 9 || c == 13
+}
+
+fn _rl_opch(c: Int): Bool {
+    c == 60 || c == 61 || c == 62 || c == 33
+}
+
+fn _rl_next(b: borrow Bytes, pos: Int, end: Int): RlTok {
+    var i = pos;
+    while i < end && _rl_wsp(_rl_by(b, i)) {
+        i = i + 1;
+    }
+    if i >= end {
+        return RlTok { kind: 0, s: end, e: end };
+    }
+    let c = _rl_by(b, i);
+    if c == 42 {
+        return RlTok { kind: 3, s: i, e: i + 1 };
+    }
+    var j = i;
+    if _rl_opch(c) {
+        while j < end && _rl_opch(_rl_by(b, j)) {
+            j = j + 1;
+        }
+        return RlTok { kind: 2, s: i, e: j };
+    }
+    while j < end && !_rl_wsp(_rl_by(b, j)) && !_rl_opch(_rl_by(b, j)) && _rl_by(b, j) != 42 {
+        j = j + 1;
+    }
+    RlTok { kind: 1, s: i, e: j }
+}
+
+fn _rl_lc(c: Int): Int {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+// True when the word [s, e) equals the lower-case keyword, ignoring case.
+fn _rl_kw(b: borrow Bytes, s: Int, e: Int, kw: Str): Bool {
+    let k = bytes_from_str(kw);
+    if e - s != bytes_len(k) {
+        return false;
+    }
+    var i = 0;
+    while i < e - s {
+        if _rl_lc(_rl_by(b, s + i)) != _rl_by(k, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// The same, case sensitive.
+fn _rl_same(b: borrow Bytes, s: Int, e: Int, lit: Str): Bool {
+    let k = bytes_from_str(lit);
+    e - s == bytes_len(k) && bytes_eq(b, s, k, 0, e - s)
+}
+
+fn _rl_err(code: Int, line: Int): Int {
+    line * 64 + code
+}
+
+// A decimal number of 1 to 18 digits at [s, e), else -1.
+fn _rl_num(b: borrow Bytes, s: Int, e: Int): Int {
+    if e - s < 1 || e - s > 18 {
+        return -1;
+    }
+    var v = 0;
+    var i = s;
+    while i < e {
+        let c = _rl_by(b, i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    v
+}
+
+// 1 to 24 characters of a-z0-9_.
+fn _rl_name_text(b: borrow Bytes, s: Int, e: Int): Bool {
+    if e - s < 1 || e - s > 24 {
+        return false;
+    }
+    var i = s;
+    while i < e {
+        if !_rl_name_ch(_rl_by(b, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _rl_feature_id(b: borrow Bytes, s: Int, e: Int): Int {
+    if _rl_same(b, s, e, "amount") {
+        0
+    } else if _rl_same(b, s, e, "wcount") {
+        1
+    } else if _rl_same(b, s, e, "wsum") {
+        2
+    } else if _rl_same(b, s, e, "pcount") {
+        3
+    } else if _rl_same(b, s, e, "psum") {
+        4
+    } else if _rl_same(b, s, e, "since") {
+        5
+    } else {
+        -1
+    }
+}
+
+// The operator code of an operator run, 0 when it is none of the six.
+fn _rl_opcode(b: borrow Bytes, s: Int, e: Int): Int {
+    let c0 = _rl_by(b, s);
+    if e - s == 1 {
+        if c0 == 60 { return 1; }
+        if c0 == 62 { return 3; }
+        return 0;
+    }
+    if e - s == 2 && _rl_by(b, s + 1) == 61 {
+        if c0 == 60 { return 2; }
+        if c0 == 62 { return 4; }
+        if c0 == 61 { return 5; }
+        if c0 == 33 { return 6; }
+    }
+    0
+}
+
+fn _rl_push(t: var Bytes, v: Int) {
+    bytes_push_be(t, 8, v);
+}
+
+// code 0, or the error; kind 1 integer, 2 feature
+struct RlF { code: Int, kind: Int, val: Int, pos: Int }
+
+fn _rl_factor(b: borrow Bytes, pos: Int, te: Int): RlF {
+    let k = _rl_next(b, pos, te);
+    if k.kind != 1 {
+        return RlF { code: 14, kind: 0, val: 0, pos: pos };
+    }
+    let c = _rl_by(b, k.s);
+    if (c >= 48 && c <= 57) || c == 45 {
+        let v = _rl_num(b, k.s, k.e);
+        if v < 0 {
+            return RlF { code: 3, kind: 0, val: 0, pos: pos };
+        }
+        return RlF { code: 0, kind: 1, val: v, pos: k.e };
+    }
+    let id = _rl_feature_id(b, k.s, k.e);
+    if id < 0 {
+        return RlF { code: 1, kind: 0, val: 0, pos: pos };
+    }
+    RlF { code: 0, kind: 2, val: id, pos: k.e }
+}
+
+// A term: a factor, or factor * factor (feature * feature, or integer * feature). Appends its three slots to t.
+// Answers the position after it, or -code when the text is wrong.
+fn _rl_term_parse(b: borrow Bytes, pos: Int, te: Int, t: var Bytes): Int {
+    let f1 = _rl_factor(b, pos, te);
+    if f1.code != 0 {
+        return 0 - f1.code;
+    }
+    let nx = _rl_next(b, f1.pos, te);
+    if nx.kind == 3 {
+        let f2 = _rl_factor(b, nx.e, te);
+        if f2.code != 0 {
+            return 0 - f2.code;
+        }
+        if f1.kind == 2 && f2.kind == 2 {
+            _rl_push(t, 2);
+        } else if f1.kind == 1 && f2.kind == 2 {
+            _rl_push(t, 3);
+        } else {
+            return -14;
+        }
+        _rl_push(t, f1.val);
+        _rl_push(t, f2.val);
+        return f2.pos;
+    }
+    if f1.kind == 1 {
+        _rl_push(t, 0);
+    } else {
+        _rl_push(t, 1);
+    }
+    _rl_push(t, f1.val);
+    _rl_push(t, 0);
+    f1.pos
+}
+
+// One condition `term op term`: appends its seven slots. Answers the position after it, or -code.
+fn _rl_cond_parse(b: borrow Bytes, pos: Int, te: Int, t: var Bytes): Int {
+    let at = bytes_len(t);
+    _rl_push(t, 0);
+    let p1 = _rl_term_parse(b, pos, te, t);
+    if p1 < 0 {
+        return p1;
+    }
+    let o = _rl_next(b, p1, te);
+    var code = 0;
+    if o.kind == 2 {
+        code = _rl_opcode(b, o.s, o.e);
+    }
+    if code == 0 {
+        return -2;
+    }
+    bytes_put_be(t, at, 8, code);
+    _rl_term_parse(b, o.e, te, t)
+}
+
+fn _rl_dup(t: borrow Bytes, b: borrow Bytes, s: Int, e: Int): Bool {
+    var i = 0;
+    while i < _rl_rd(t, 32) {
+        let o = RL_HDR + i * RL_RULE;
+        if _rl_rd(t, o + 16) == e - s && bytes_eq(t, o + 248, b, s, e - s) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// The conditions of a rule (one to four, joined by `and`), appended to t; patches the condition count into the rule that starts
+// at `at` and pads the unused conditions with zeros. Answers 0 or the error code.
+fn _rl_conds_parse(b: borrow Bytes, pos: Int, te: Int, t: var Bytes, at: Int): Int {
+    var nc = 0;
+    var p = pos;
+    while true {
+        p = _rl_cond_parse(b, p, te, t);
+        if p < 0 {
+            return 0 - p;
+        }
+        nc = nc + 1;
+        let nx = _rl_next(b, p, te);
+        if nx.kind == 0 {
+            break;
+        }
+        if nx.kind != 1 || !_rl_kw(b, nx.s, nx.e, "and") {
+            return 14;
+        }
+        if nc == 4 {
+            return 4;
+        }
+        p = nx.e;
+    }
+    bytes_put_be(t, at + 8, 8, nc);
+    var z = nc;
+    while z < 4 {
+        var q = 0;
+        while q < 7 {
+            _rl_push(t, 0);
+            q = q + 1;
+        }
+        z = z + 1;
+    }
+    0
+}
+
+// A `rule` line: the tokens after the keyword start at `pos`. Appends the rule to t, or answers the error code.
+fn _rl_rule_parse(b: borrow Bytes, pos: Int, te: Int, t: var Bytes): Int {
+    if _rl_rd(t, 32) >= 32 {
+        return 5;
+    }
+    let nm = _rl_next(b, pos, te);
+    if nm.kind != 1 || !_rl_name_text(b, nm.s, nm.e) {
+        return 7;
+    }
+    if _rl_dup(t, b, nm.s, nm.e) {
+        return 8;
+    }
+    let wk = _rl_next(b, nm.e, te);
+    let eq = _rl_next(b, wk.e, te);
+    let wv = _rl_next(b, eq.e, te);
+    if wk.kind != 1 || !_rl_kw(b, wk.s, wk.e, "weight") || eq.kind != 2 || eq.e - eq.s != 1 || _rl_by(b, eq.s) != 61 {
+        return 6;
+    }
+    let w = _rl_num(b, wv.s, wv.e);
+    if wv.kind != 1 || w < 1 || w > 1000 {
+        return 6;
+    }
+    let wh = _rl_next(b, wv.e, te);
+    if wh.kind != 1 || !_rl_kw(b, wh.s, wh.e, "when") {
+        return 14;
+    }
+    let at = bytes_len(t);
+    _rl_push(t, w);
+    _rl_push(t, 0);
+    _rl_push(t, nm.e - nm.s);
+    let cc = _rl_conds_parse(b, wh.e, te, t, at);
+    if cc != 0 {
+        return cc;
+    }
+    bytes_push_copy(t, b, nm.s, nm.e - nm.s);
+    var pad = nm.e - nm.s;
+    while pad < 24 {
+        bytes_push_be(t, 1, 0);
+        pad = pad + 1;
+    }
+    let cnt = _rl_rd(t, 32) + 1;
+    bytes_put_be(t, 32, 8, cnt);
+    0
+}
+
+// The bit of a header field name (version 1, name 2, threshold 4, cooldown_ms 8), 0 for another word.
+fn _rl_key_bit(b: borrow Bytes, s: Int, e: Int): Int {
+    if _rl_kw(b, s, e, "version") {
+        1
+    } else if _rl_kw(b, s, e, "name") {
+        2
+    } else if _rl_kw(b, s, e, "threshold") {
+        4
+    } else if _rl_kw(b, s, e, "cooldown_ms") {
+        8
+    } else {
+        0
+    }
+}
+
+// The `ruleset` line: the fields version, name, threshold and cooldown_ms, each once, in any order. Appends the header to t.
+fn _rl_header_parse(b: borrow Bytes, pos: Int, te: Int, t: var Bytes): Int {
+    var seen = 0;
+    var ver = 0;
+    var thr = 0;
+    var cd = 0;
+    var p = pos;
+    while true {
+        let k = _rl_next(b, p, te);
+        if k.kind == 0 {
+            break;
+        }
+        let eq = _rl_next(b, k.e, te);
+        let v = _rl_next(b, eq.e, te);
+        if eq.kind == 0 || v.kind == 0 || eq.kind != 2 || eq.e - eq.s != 1 || _rl_by(b, eq.s) != 61 || k.kind != 1 {
+            return 9;
+        }
+        let bitv = _rl_key_bit(b, k.s, k.e);
+        if bitv == 0 || seen % (bitv * 2) >= bitv {
+            return 9;
+        }
+        seen = seen + bitv;
+        if bitv == 2 {
+            if v.kind != 1 || !_rl_name_text(b, v.s, v.e) {
+                return 7;
+            }
+        } else {
+            let n = _rl_num(b, v.s, v.e);
+            if v.kind != 1 || n < 0 {
+                return 9;
+            }
+            if bitv == 1 {
+                ver = n;
+            } else if bitv == 4 {
+                thr = n;
+            } else {
+                cd = n;
+            }
+        }
+        p = v.e;
+    }
+    if seen != 15 || ver < 1 || ver > 2147483647 || thr < 1 || thr > 32000 || cd > 86400000 {
+        return 9;
+    }
+    _rl_push(t, RL_MAGIC);
+    _rl_push(t, ver);
+    _rl_push(t, thr);
+    _rl_push(t, cd);
+    _rl_push(t, 0);
+    _rl_push(t, 0);
+    _rl_push(t, 0);
+    _rl_push(t, 0);
+    0
+}
+
+// Text of an error code, for messages.
+// core: id=std.rules.rl_err_text cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_err_text(code: Int): Str {
+    if code == 1 {
+        "unknown feature"
+    } else if code == 2 {
+        "bad operator"
+    } else if code == 3 {
+        "bad number"
+    } else if code == 4 {
+        "too many conditions"
+    } else if code == 5 {
+        "too many rules"
+    } else if code == 6 {
+        "bad weight"
+    } else if code == 7 {
+        "bad name"
+    } else if code == 8 {
+        "duplicate name"
+    } else if code == 9 {
+        "bad header field"
+    } else if code == 10 {
+        "missing end"
+    } else if code == 11 {
+        "text after end"
+    } else if code == 12 {
+        "text too long"
+    } else if code == 13 {
+        "bad argument"
+    } else if code == 14 {
+        "syntax error"
+    } else {
+        "no error"
+    }
+}
+
+// The error code of an rl_parse answer (0 for success).
+// core: id=std.rules.rl_err_code cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_err_code(r: Int): Int {
+    if r < 0 { 13 } else { r % 64 }
+}
+
+// The 1-based line of an rl_parse error (0 for success and for a bad argument).
+// core: id=std.rules.rl_err_line cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_err_line(r: Int): Int {
+    if r < 0 { 0 } else { r / 64 }
+}
+
+// Parses the rule-set text in b[off, off + n) (at most 16 KiB) into the canonical table, appended to `out`, which must be empty.
+// Answers 0, or line * 64 + code (rl_err_code, rl_err_line) and leaves `out` untouched. Never stops the program on bad text,
+// on an offset or length outside the buffer, or on a non-empty `out` (code 13, line 0).
+// core: id=std.rules.rl_parse cost=On alloc=bounded hot=none syscalls=0 tune=one pass over at most 16 KiB; one working table of at most 8,768 bytes
+fn rl_parse(b: borrow Bytes, off: Int, n: Int, out: var Bytes): Int {
+    let len = bytes_len(b);
+    if off < 0 || n < 0 || off > len || n > len - off || bytes_len(out) != 0 {
+        return _rl_err(13, 0);
+    }
+    if n > RL_TEXT_MAX {
+        return _rl_err(12, 1);
+    }
+    var t = bytes_with_cap(8832);
+    let end = off + n;
+    var pos = off;
+    var ln = 0;
+    var ended = false;
+    while pos < end {
+        ln = ln + 1;
+        var le = pos;
+        while le < end && _rl_by(b, le) != 10 {
+            le = le + 1;
+        }
+        var ce = pos;
+        while ce < le && _rl_by(b, ce) != 35 {
+            ce = ce + 1;
+        }
+        let first = _rl_next(b, pos, ce);
+        if first.kind != 0 {
+            if ended {
+                return _rl_err(11, ln);
+            }
+            let have = bytes_len(t) > 0;
+            var code = 14;
+            if first.kind == 1 && _rl_kw(b, first.s, first.e, "ruleset") {
+                if !have {
+                    code = _rl_header_parse(b, first.e, ce, t);
+                }
+            } else if !have {
+                code = 14;
+            } else if first.kind == 1 && _rl_kw(b, first.s, first.e, "rule") {
+                code = _rl_rule_parse(b, first.e, ce, t);
+            } else if first.kind == 1 && _rl_kw(b, first.s, first.e, "end") {
+                if _rl_next(b, first.e, ce).kind == 0 {
+                    ended = true;
+                    code = 0;
+                }
+            }
+            if code != 0 {
+                return _rl_err(code, ln);
+            }
+        }
+        pos = le + 1;
+    }
+    if bytes_len(t) == 0 {
+        return _rl_err(14, ln + 1);
+    }
+    if !ended {
+        return _rl_err(10, ln + 1);
+    }
+    bytes_push_copy(out, t, 0, bytes_len(t));
+    0
+}
+
+// ---------- the printer ----------
+
+fn _rl_fname(i: Int): Str {
+    if i == 0 {
+        "amount"
+    } else if i == 1 {
+        "wcount"
+    } else if i == 2 {
+        "wsum"
+    } else if i == 3 {
+        "pcount"
+    } else if i == 4 {
+        "psum"
+    } else {
+        "since"
+    }
+}
+
+fn _rl_opname(op: Int): Str {
+    if op == 1 {
+        "<"
+    } else if op == 2 {
+        "<="
+    } else if op == 3 {
+        ">"
+    } else if op == 4 {
+        ">="
+    } else if op == 5 {
+        "=="
+    } else {
+        "!="
+    }
+}
+
+fn _rl_w_term(w: var Bytes, t: borrow Bytes, off: Int) {
+    let k = _rl_rd(t, off);
+    let a = _rl_rd(t, off + 8);
+    let b = _rl_rd(t, off + 16);
+    if k == 0 {
+        io_w_int(w, a);
+    } else if k == 1 {
+        io_w_text(w, _rl_fname(a));
+    } else if k == 2 {
+        io_w_text(w, _rl_fname(a));
+        io_w_text(w, " * ");
+        io_w_text(w, _rl_fname(b));
+    } else {
+        io_w_int(w, a);
+        io_w_text(w, " * ");
+        io_w_text(w, _rl_fname(b));
+    }
+}
+
+// Appends the table as text that rl_parse turns back into the same table (the set name is printed as `set`, it is not part
+// of the table). Every line ends with LF. Writes nothing for bytes that are not a valid table.
+// core: id=std.rules.rl_w_text cost=On alloc=bounded hot=none syscalls=0 tune=one pass over the table
+fn rl_w_text(w: var Bytes, t: borrow Bytes) {
+    if rl_valid(t) {        io_w_text(w, "ruleset version=");
+        io_w_int(w, _rl_rd(t, 8));
+        io_w_text(w, " name=set threshold=");
+        io_w_int(w, _rl_rd(t, 16));
+        io_w_text(w, " cooldown_ms=");
+        io_w_int(w, _rl_rd(t, 24));
+        io_w_byte(w, 10);
+        var i = 0;
+        while i < _rl_rd(t, 32) {
+            let o = RL_HDR + i * RL_RULE;
+            io_w_text(w, "rule ");
+            bytes_push_copy(w, t, o + 248, _rl_rd(t, o + 16));
+            io_w_text(w, " weight=");
+            io_w_int(w, _rl_rd(t, o));
+            io_w_text(w, " when ");
+            var k = 0;
+            while k < _rl_rd(t, o + 8) {
+                let c = o + 24 + k * 56;
+                if k > 0 {
+                    io_w_text(w, " and ");
+                }
+                _rl_w_term(w, t, c + 8);
+                io_w_byte(w, 32);
+                io_w_text(w, _rl_opname(_rl_rd(t, c)));
+                io_w_byte(w, 32);
+                _rl_w_term(w, t, c + 32);
+                k = k + 1;
+            }
+            io_w_byte(w, 10);
+            i = i + 1;
+        }
+        io_w_text(w, "end\n");
+    }
+}
+
+// ---------- the lifecycle log ----------
+// A record is one v1 frc_ frame (std/frame: u32 size, u32 CRC-32C of body, body) around a body of nine 8-byte big-endian slots:
+// 0 seq (1, 2, 3, ...), 1 kind (1 PROPOSE, 2 SHADOW_START, 3 SHADOW_STOP, 4 APPROVE, 5 ACTIVATE, 6 ROLLBACK), 2 principal id,
+// 3 digest, 4 version of the rule set, 5 offset (the input offset the record applies from; for ACTIVATE and ROLLBACK it is the
+// EFFECTIVE offset: events from that offset on use the new set), 6 events seen (SHADOW_STOP), 7 differing decisions
+// (SHADOW_STOP), 8 previous active digest. A record is 80 bytes.
+// Compatibility boundary (B-1225): existing v1 logs keep the 80-byte frc_ format with fixed 72-byte body size so existing
+// logs remain readable; _rl_scan detects flipped size bytes via `size != 72`. Variable-size logs that cannot assume a fixed
+// record length should use `frc2_` in std/frame.cm (which protects the size field with an explicit header CRC-32C).
+// Rules of the log (rl_log_check): seq is the 1-based index;
+// offsets never decrease; SHADOW_START needs a PROPOSE of the digest and no shadow running; SHADOW_STOP needs that shadow and
+// no more differences than events; APPROVE needs a PROPOSE of the digest by ANOTHER principal and a SHADOW_STOP of the digest
+// with at least `min_shadow_events` events; ACTIVATE needs an APPROVE of the digest that is not the active one; ROLLBACK activates the previous active
+// digest and needs no new approval.
+
+static RL_REC: Int = 80;
+
+// Appends one record without checking any rule (the transitions below check; tests use this to build bad logs).
+// core: id=std.rules.rl_log_put cost=O1 alloc=bounded hot=none syscalls=0 tune=one 72-byte body and one frame
+// allow: too_many_params reason="a record has nine fields and the tests build bad logs field by field"
+fn rl_log_put(log: var Bytes, seq: Int, kind: Int, principal: Int, digest: Int, version: Int, offset: Int, events: Int, diffs: Int, previous: Int) {
+    var body = bytes_with_cap(72);
+    _rl_push(body, seq);
+    _rl_push(body, kind);
+    _rl_push(body, principal);
+    _rl_push(body, digest);
+    _rl_push(body, version);
+    _rl_push(body, offset);
+    _rl_push(body, events);
+    _rl_push(body, diffs);
+    _rl_push(body, previous);
+    frc_put(log, body);
+}
+
+struct RlScan { status: Int, valid: Int, count: Int }
+
+fn _rl_scan(log: borrow Bytes): RlScan {
+    var pos = 0;
+    var n = 0;
+    while pos < bytes_len(log) {
+        // Every record has the same size. A complete 8-byte header whose size field is not 72 is damage, not a torn tail: a cut
+        // keeps the bytes it wrote and the frame CRC does not cover the size, so only the size can tell the two apart.
+        if pos + 8 <= bytes_len(log) && bytes_get_be(log, pos, 4) != 72 {
+            return RlScan { status: 2, valid: pos, count: n };
+        }
+        let sz = frc_size(log, pos);
+        if sz == -1 {
+            return RlScan { status: 1, valid: pos, count: n };
+        }
+        if sz != 72 {
+            return RlScan { status: 2, valid: pos, count: n };
+        }
+        pos = pos + RL_REC;
+        n = n + 1;
+    }
+    RlScan { status: 0, valid: pos, count: n }
+}
+
+// 0 clean, 1 a torn tail (the last record is incomplete), 2 corruption (a record whose CRC does not match, whose size field is
+// not 72 or whose body is not nine slots). Never stops the program.
+// core: id=std.rules.rl_log_scan cost=On alloc=no hot=none syscalls=0 tune=one CRC-32C pass over the log
+fn rl_log_scan(log: borrow Bytes): Int {
+    _rl_scan(log).status
+}
+
+// The length of the longest prefix made of whole, correct records: the boundary to cut a torn or damaged log back to.
+// core: id=std.rules.rl_log_valid_len cost=On alloc=no hot=none syscalls=0 tune=one CRC-32C pass over the log
+fn rl_log_valid_len(log: borrow Bytes): Int {
+    _rl_scan(log).valid
+}
+
+// The number of whole, correct records at the start of the log.
+// core: id=std.rules.rl_log_count cost=On alloc=no hot=none syscalls=0 tune=one CRC-32C pass over the log
+fn rl_log_count(log: borrow Bytes): Int {
+    _rl_scan(log).count
+}
+
+fn _rl_f(log: borrow Bytes, i: Int, field: Int): Int {
+    bytes_get_be(log, i * RL_REC + 8 + field * 8, 8)
+}
+
+// Field 0 to 8 of record i (0-based), or -1 when there is no such whole record. Meant for tools and tests.
+// core: id=std.rules.rl_log_rec cost=On alloc=no hot=none syscalls=0 tune=one CRC-32C pass over the log
+fn rl_log_rec(log: borrow Bytes, i: Int, field: Int): Int {
+    if i < 0 || field < 0 || field > 8 || i >= _rl_scan(log).count {
+        return -1;
+    }
+    _rl_f(log, i, field)
+}
+
+struct RlState { active: Int, shadow: Int, previous: Int, active_off: Int, shadow_off: Int, records: Int, status: Int }
+
+// Replays the whole records before any damage: the active digest, the shadow digest (0 when none runs), the digest active
+// before the last activation or rollback, the effective offset of the active set, the offset the shadow set started at, the
+// number of records and the scan status. It applies the records as they are; rl_log_check is the judge of the rules.
+// core: id=std.rules.rl_log_state cost=On alloc=no hot=none syscalls=0 tune=one pass over the log
+fn rl_log_state(log: borrow Bytes): RlState {
+    let sc = _rl_scan(log);
+    var active = 0;
+    var shadow = 0;
+    var previous = 0;
+    var aoff = 0;
+    var soff = 0;
+    var i = 0;
+    while i < sc.count {
+        let kind = _rl_f(log, i, 1);
+        let dig = _rl_f(log, i, 3);
+        let off = _rl_f(log, i, 5);
+        if kind == 2 {
+            shadow = dig;
+            soff = off;
+        } else if kind == 3 {
+            shadow = 0;
+        } else if kind == 5 || kind == 6 {
+            previous = active;
+            active = dig;
+            aoff = off;
+        }
+        i = i + 1;
+    }
+    RlState { active: active, shadow: shadow, previous: previous, active_off: aoff, shadow_off: soff, records: sc.count, status: sc.status }
+}
+
+// The digest of the rule set that was active for an event at input offset `offset` (0 when none): the last ACTIVATE or
+// ROLLBACK whose effective offset is at most `offset`. Recovery replays the input with this answer, so an event is judged by the
+// set that was active for it and not by the one active at recovery time.
+// core: id=std.rules.rl_active_at cost=On alloc=no hot=none syscalls=0 tune=one pass over the log
+fn rl_active_at(log: borrow Bytes, offset: Int): Int {
+    let sc = _rl_scan(log);
+    var a = 0;
+    var i = 0;
+    while i < sc.count {
+        let kind = _rl_f(log, i, 1);
+        if (kind == 5 || kind == 6) && _rl_f(log, i, 5) <= offset {
+            a = _rl_f(log, i, 3);
+        }
+        i = i + 1;
+    }
+    a
+}
+
+// True when a record before `upto` has the kind and the digest (and, when `differ`, a principal other than `who`).
+fn _rl_has(log: borrow Bytes, upto: Int, kind: Int, dig: Int, who: Int, differ: Bool): Bool {
+    var j = 0;
+    while j < upto {
+        if _rl_f(log, j, 1) == kind && _rl_f(log, j, 3) == dig && (!differ || _rl_f(log, j, 2) != who) {
+            return true;
+        }
+        j = j + 1;
+    }
+    false
+}
+
+// The largest `events` of the SHADOW_STOP records before `upto` for the digest, -1 when there is none.
+fn _rl_best_stop(log: borrow Bytes, upto: Int, dig: Int): Int {
+    var best = -1;
+    var j = 0;
+    while j < upto {
+        if _rl_f(log, j, 1) == 3 && _rl_f(log, j, 3) == dig && _rl_f(log, j, 6) > best {
+            best = _rl_f(log, j, 6);
+        }
+        j = j + 1;
+    }
+    best
+}
+
+// Is record i a violation, given the replayed shadow, active and previous digests and the last offset before it?
+// allow: too_many_params reason="the record and the replayed state it is judged against"
+fn _rl_bad(log: borrow Bytes, i: Int, shadow: Int, active: Int, previous: Int, last_off: Int, min_events: Int): Bool {
+    let kind = _rl_f(log, i, 1);
+    let who = _rl_f(log, i, 2);
+    let dig = _rl_f(log, i, 3);
+    if _rl_f(log, i, 0) != i + 1 || kind < 1 || kind > 6 || _rl_f(log, i, 5) < last_off {
+        return true;
+    }
+    if kind == 2 {
+        !_rl_has(log, i, 1, dig, who, false) || shadow != 0
+    } else if kind == 3 {
+        shadow == 0 || shadow != dig || _rl_f(log, i, 7) > _rl_f(log, i, 6)
+    } else if kind == 4 {
+        !_rl_has(log, i, 1, dig, who, true) || _rl_best_stop(log, i, dig) < min_events
+    } else if kind == 5 {
+        !_rl_has(log, i, 4, dig, who, false) || dig == active
+    } else if kind == 6 {
+        previous == 0 || dig != previous
+    } else {
+        false
+    }
+}
+
+// The 1-based position of the first record that breaks a rule of the log (see the header of this section; it is the record's
+// seq in every log whose seq runs 1, 2, 3, ...), -1 when there is none, -2 when the log has a damaged record (rl_log_scan 2).
+// A torn tail is not a violation: only the whole records are judged (a flipped size field is corruption, status 2, because
+// _rl_scan checks the size against the record size itself: the frame CRC covers the body and not the size).
+// min_shadow_events is the fewest events a shadow run must have seen before its rule set may be approved.
+// core: id=std.rules.rl_log_check cost=On alloc=no hot=none syscalls=0 tune=quadratic in the number of records (a scan back per record)
+fn rl_log_check(log: borrow Bytes, min_shadow_events: Int): Int {
+    let sc = _rl_scan(log);
+    if sc.status == 2 {
+        return -2;
+    }
+    let min_events = if min_shadow_events < 0 { 0 } else { min_shadow_events };
+    var shadow = 0;
+    var active = 0;
+    var previous = 0;
+    var last_off = 0;
+    var i = 0;
+    while i < sc.count {
+        if _rl_bad(log, i, shadow, active, previous, last_off, min_events) {
+            return i + 1;
+        }
+        let kind = _rl_f(log, i, 1);
+        last_off = _rl_f(log, i, 5);
+        if kind == 2 {
+            shadow = _rl_f(log, i, 3);
+        } else if kind == 3 {
+            shadow = 0;
+        } else if kind == 5 || kind == 6 {
+            previous = active;
+            active = _rl_f(log, i, 3);
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// Appends the log in the 40-byte record shape of std/acl (seq, kind, principal, subject, perm) so that acl_sod_check can run
+// over it: PROPOSE is an author record, APPROVE an approve record, ACTIVATE and ROLLBACK act records, the digest is the
+// subject, the permission is 0. SHADOW_START and SHADOW_STOP have no counterpart there and are left out.
+// core: id=std.rules.rl_log_to_acl cost=On alloc=bounded hot=none syscalls=0 tune=one pass over the log
+fn rl_log_to_acl(log: borrow Bytes, out: var Bytes) {
+    let sc = _rl_scan(log);
+    var i = 0;
+    while i < sc.count {
+        let kind = _rl_f(log, i, 1);
+        var k = 0;
+        if kind == 1 {
+            k = 1;
+        } else if kind == 4 {
+            k = 2;
+        } else if kind == 5 || kind == 6 {
+            k = 3;
+        }
+        if k != 0 {
+            acl_rec_push(out, _rl_f(log, i, 0), k, _rl_f(log, i, 2), _rl_f(log, i, 3), 0);
+        }
+        i = i + 1;
+    }
+}
+
+// ---------- transitions over std/acl ----------
+// Each transition re-derives the state from the log, checks in this order: the permission of the principal (std/acl:
+// NoSuchRole, NoPermission, BadPolicy, BadPrincipal), the log (BadLog for a torn tail or a damaged record), the offset
+// (BadOffset when it is negative or below the offset of the last record), then the rule of the transition. A refusal appends
+// nothing. An accepted transition appends one record and answers its seq. The permissions are the application's: it maps four
+// variants of its own enum to bits (std/acl `Permission`) and gives them to rl_perms once.
+
+enum RlErr {
+    NoPermission,
+    NoSuchRole,
+    BadPolicy,
+    SameDuty,
+    BadPrincipal,
+    BadTable,
+    BadLog,
+    BadOffset,
+    BadCount,
+    NotProposed,
+    ShadowRunning,
+    NoShadow,
+    ShadowTooShort,
+    NotApproved,
+    NothingToRollBack,
+    AlreadyActive,
+}
+impl Error for RlErr { code: "E_RULES", retryable: false, personal: false }
+
+// The permission bits of the four transitions: propose (also shadow start and stop), approve, activate, rollback.
+struct RlPerms { propose: Int, approve: Int, activate: Int, rollback: Int }
+
+// A permission given as a bit, so that acl_approve can be called with it.
+struct RlBit { b: Int }
+impl Permission for RlBit {
+    fn bit(self): Int {
+        self.b
+    }
+}
+
+// core: id=std.rules.rl_perms cost=O1 alloc=no hot=none syscalls=0 tune=none
+fn rl_perms[P: Permission](propose: P, approve: P, activate: P, rollback: P): RlPerms {
+    RlPerms { propose: propose.bit(), approve: approve.bit(), activate: activate.bit(), rollback: rollback.bit() }
+}
+
+// The error number (1 to 16, the order of the variants of RlErr) as the error.
+fn _rl_e(code: Int): RlErr {
+    if code == 1 {
+        RlErr::NoPermission
+    } else if code == 2 {
+        RlErr::NoSuchRole
+    } else if code == 3 {
+        RlErr::BadPolicy
+    } else if code == 4 {
+        RlErr::SameDuty
+    } else if code == 5 {
+        RlErr::BadPrincipal
+    } else if code == 6 {
+        RlErr::BadTable
+    } else if code == 7 {
+        RlErr::BadLog
+    } else if code == 8 {
+        RlErr::BadOffset
+    } else if code == 9 {
+        RlErr::BadCount
+    } else if code == 10 {
+        RlErr::NotProposed
+    } else if code == 11 {
+        RlErr::ShadowRunning
+    } else if code == 12 {
+        RlErr::NoShadow
+    } else if code == 13 {
+        RlErr::ShadowTooShort
+    } else if code == 14 {
+        RlErr::NotApproved
+    } else if code == 15 {
+        RlErr::NothingToRollBack
+    } else {
+        RlErr::AlreadyActive
+    }
+}
+
+fn _rl_denied(d: Denied): Int {
+    match d {
+        Denied::NoPermission => 1,
+        Denied::NoSuchRole => 2,
+        Denied::BadPolicy => 3,
+        Denied::SameDuty => 4,
+        Denied::BadPrincipal => 5,
+    }
+}
+
+// 0 when the principal holds the permission bit, else the error number.
+fn _rl_auth(policy: borrow Bytes, who: borrow Principal, bit: Int): Int {
+    match acl_authorize_bit(policy, who, bit) {
+        Ok(_) => 0,
+        Err(d) => _rl_denied(d),
+    }
+}
+
+// 0, or 7 (the log has a torn tail or a damaged record) or 8 (the offset is negative or below the last record's).
+fn _rl_pre(log: borrow Bytes, offset: Int): Int {
+    let sc = _rl_scan(log);
+    if sc.status != 0 {
+        return 7;
+    }
+    if offset < 0 || (sc.count > 0 && offset < _rl_f(log, sc.count - 1, 5)) {
+        return 8;
+    }
+    0
+}
+
+// The first non-zero of the permission check and the log check.
+fn _rl_gate(policy: borrow Bytes, who: borrow Principal, bit: Int, offset: Int, log: borrow Bytes): Int {
+    let a = _rl_auth(policy, who, bit);
+    if a != 0 {
+        return a;
+    }
+    _rl_pre(log, offset)
+}
+
+// The version of the rule set proposed with this digest, 0 when none was.
+fn _rl_version_of(log: borrow Bytes, dig: Int): Int {
+    var j = 0;
+    let n = _rl_scan(log).count;
+    while j < n {
+        if _rl_f(log, j, 1) == 1 && _rl_f(log, j, 3) == dig {
+            return _rl_f(log, j, 4);
+        }
+        j = j + 1;
+    }
+    0
+}
+
+fn _rl_proposer(log: borrow Bytes, dig: Int, approver: Int): Int {
+    var first = -1;
+    var j = 0;
+    let n = _rl_scan(log).count;
+    while j < n {
+        if _rl_f(log, j, 1) == 1 && _rl_f(log, j, 3) == dig {
+            if _rl_f(log, j, 2) != approver {
+                return _rl_f(log, j, 2);
+            }
+            if first < 0 {
+                first = _rl_f(log, j, 2);
+            }
+        }
+        j = j + 1;
+    }
+    first
+}
+
+// Appends a record with the next seq and answers the seq.
+// allow: too_many_params reason="the fields of one record"
+fn _rl_append(log: var Bytes, kind: Int, who: Int, dig: Int, offset: Int, events: Int, diffs: Int, prev: Int): Int {
+    let seq = _rl_scan(log).count + 1;
+    let ver = _rl_version_of(log, dig);
+    rl_log_put(log, seq, kind, who, dig, ver, offset, events, diffs, prev);
+    seq
+}
+
+// Propose a rule set (a valid table): records its digest and version. Needs the propose permission.
+// core: id=std.rules.rl_propose cost=On alloc=bounded hot=none syscalls=0 tune=quadratic in the number of records
+fn rl_propose(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, table: borrow Bytes, offset: Int, log: var Bytes): Result[RlErr, Int] {
+    let e = _rl_gate(policy, who, perms.propose, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    if !rl_valid(table) || rl_digest(table) == 0 {
+        return Err(RlErr::BadTable);
+    }
+    let seq = _rl_scan(log).count + 1;
+    rl_log_put(log, seq, 1, who.id, rl_digest(table), rl_version(table), offset, 0, 0, 0);
+    Ok(seq)
+}
+
+// Start a shadow run of a proposed digest (one shadow at a time). Needs the propose permission.
+// core: id=std.rules.rl_shadow_start cost=On alloc=bounded hot=none syscalls=0 tune=quadratic in the number of records
+fn rl_shadow_start(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest: Int, offset: Int, log: var Bytes): Result[RlErr, Int] {
+    let e = _rl_gate(policy, who, perms.propose, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    if !_rl_has(log, _rl_scan(log).count, 1, digest, 0, false) {
+        return Err(RlErr::NotProposed);
+    }
+    if rl_log_state(log).shadow != 0 {
+        return Err(RlErr::ShadowRunning);
+    }
+    Ok(_rl_append(log, 2, who.id, digest, offset, 0, 0, 0))
+}
+
+// Stop the running shadow run of the digest and record the events it saw and the decisions that differed.
+// Needs the propose permission.
+// core: id=std.rules.rl_shadow_stop cost=On alloc=bounded hot=none syscalls=0 tune=quadratic in the number of records
+// allow: too_many_params reason="policy, principal, permissions, digest, offset, events, differences and the log are all inputs of one transition"
+fn rl_shadow_stop(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest: Int, offset: Int, events: Int, diffs: Int, log: var Bytes): Result[RlErr, Int] {
+    let e = _rl_gate(policy, who, perms.propose, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let sh = rl_log_state(log).shadow;
+    if sh == 0 || sh != digest {
+        return Err(RlErr::NoShadow);
+    }
+    if events < 0 || diffs < 0 || diffs > events {
+        return Err(RlErr::BadCount);
+    }
+    Ok(_rl_append(log, 3, who.id, digest, offset, events, diffs, 0))
+}
+
+// Approve a proposed digest. The approver needs the approve permission and must not be the principal who proposed it
+// (std/acl acl_approve: SameDuty); a shadow run of the digest must have stopped having seen at least min_shadow_events events.
+// core: id=std.rules.rl_approve cost=On alloc=bounded hot=none syscalls=0 tune=quadratic in the number of records
+// allow: too_many_params reason="policy, principal, permissions, digest, offset, minimum events and the log are all inputs of one transition"
+fn rl_approve(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest: Int, offset: Int, min_shadow_events: Int, log: var Bytes): Result[RlErr, Int] {
+    let e = _rl_gate(policy, who, perms.approve, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let author = _rl_proposer(log, digest, who.id);
+    if author < 0 {
+        return Err(RlErr::NotProposed);
+    }
+    match acl_approve(policy, digest, Principal { id: author, roles: 0, tab_id: 0, epoch: 0 }, who, RlBit { b: perms.approve }) {
+        Err(d) => {
+            return Err(_rl_e(_rl_denied(d)));
+        },
+        Ok(_) => {},
+    }
+    let best = _rl_best_stop(log, _rl_scan(log).count, digest);
+    if best < 0 {
+        return Err(RlErr::NoShadow);
+    }
+    if best < min_shadow_events {
+        return Err(RlErr::ShadowTooShort);
+    }
+    Ok(_rl_append(log, 4, who.id, digest, offset, 0, 0, 0))
+}
+
+// Make an approved digest the active rule set from the effective offset on. Needs the activate permission. A digest that is
+// already active is refused (AlreadyActive): activating it again would make it its own previous set and break the rollback.
+// core: id=std.rules.rl_activate cost=On alloc=bounded hot=none syscalls=0 tune=quadratic in the number of records
+fn rl_activate(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest: Int, offset: Int, log: var Bytes): Result[RlErr, Int] {
+    let e = _rl_gate(policy, who, perms.activate, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    if !_rl_has(log, _rl_scan(log).count, 4, digest, 0, false) {
+        return Err(RlErr::NotApproved);
+    }
+    let prev = rl_log_state(log).active;
+    if prev == digest {
+        return Err(RlErr::AlreadyActive);
+    }
+    Ok(_rl_append(log, 5, who.id, digest, offset, 0, 0, prev))
+}
+
+// Roll back: activate the digest that was active before the last activation, from the effective offset on, without a new
+// approval. Needs its own permission (the rollback permission), not the approve permission.
+// core: id=std.rules.rl_rollback cost=On alloc=bounded hot=none syscalls=0 tune=quadratic in the number of records
+fn rl_rollback(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, offset: Int, log: var Bytes): Result[RlErr, Int] {
+    let e = _rl_gate(policy, who, perms.rollback, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let st = rl_log_state(log);
+    if st.previous == 0 {
+        return Err(RlErr::NothingToRollBack);
+    }
+    Ok(_rl_append(log, 6, who.id, st.previous, offset, 0, 0, st.active))
+}
+
+// ---------- shadow mode ----------
+
+// The two decisions over the same features; `differ` when the alert decisions differ.
+struct RlDiff { differ: Bool, a: RlOut, s: RlOut }
+
+// Evaluates the active and the shadow table over the same features of one event. `since_a` and `since_s` are the milliseconds
+// since the last alert of the key in cooldown slot A and slot S (SeFeat.since_a and since_s), so the two sets keep their own
+// cooldowns. The step reads tables and numbers and returns a value: it has no sink, no state and no counter that it could
+// write. The caller marks slot S (se_mark_alert with set 1) when the shadow set alerts; it never touches slot A for it.
+// core: id=std.rules.rl_shadow_step cost=On alloc=no hot=percall syscalls=0 tune=two rl_eval calls
+fn rl_shadow_step(active: borrow Bytes, shadow: borrow Bytes, f: borrow SeFeat, since_a: Int, since_s: Int): RlDiff {
+    let a = rl_eval(active, f, since_a);
+    let s = rl_eval(shadow, f, since_s);
+    RlDiff { differ: a.alert != s.alert, a: a, s: s }
+}
+
+// Appends the line of a decision that differs, with LF at the end: `diff offset=O key=K active=A shadow=S score_a=..
+// score_s=.. mask_a=.. mask_s=..` (A and S are 1 for an alert, 0 for none). Writes nothing when the decisions agree.
+// core: id=std.rules.rl_w_diff cost=O1 alloc=bounded hot=none syscalls=0 tune=one line of about 90 bytes
+fn rl_w_diff(w: var Bytes, offset: Int, key: Int, d: borrow RlDiff) {
+    if d.differ {
+        io_w_text(w, "diff offset=");
+        io_w_int(w, offset);
+        io_w_text(w, " key=");
+        io_w_int(w, key);
+        io_w_text(w, " active=");
+        io_w_int(w, if d.a.alert { 1 } else { 0 });
+        io_w_text(w, " shadow=");
+        io_w_int(w, if d.s.alert { 1 } else { 0 });
+        io_w_text(w, " score_a=");
+        io_w_int(w, d.a.score);
+        io_w_text(w, " score_s=");
+        io_w_int(w, d.s.score);
+        io_w_text(w, " mask_a=");
+        io_w_int(w, d.a.mask);
+        io_w_text(w, " mask_s=");
+        io_w_int(w, d.s.mask);
+        io_w_byte(w, 10);
+    }
+}
+
+// ---------- v2 32-byte digest & hash-chained lifecycle log (B-1232) ----------
+// Pure Caiman interface compatible with std/audit.cm: algo 1 = CRC-32C (32B zero-extended placeholder, runs on both engines);
+// algo 2 = SHA-256 (32B digest computed by caller via std/crypto and sealed/verified here). Every v2 record is a 204-byte
+// `frc2_` frame (12-byte size+CRCs header + 192-byte body):
+//   [0..64)   8 x 8B BE slots: seq, kind, principal, version, offset, events, diffs, algo
+//   [64..96)  digest32 (32B)
+//   [96..128) prev_active32 (32B)
+//   [128..160) chain_prev32 (32B; 0^32 for seq 1)
+//   [160..192) chain_hash32 (32B; H(chain_prev32 || body[0..128)))
+
+static RL_ALGO_CRC32C: Int = 1;
+static RL_ALGO_SHA256: Int = 2;
+static RL_REC2_BODY: Int = 192;
+static RL_REC2: Int = 204;
+
+fn _rl2_sub(b: borrow Bytes, off: Int, n: Int): Bytes {
+    var w = bytes_with_cap(n);
+    bytes_push_copy(w, b, off, n);
+    w
+}
+
+fn _rl2_is_zero32(b: borrow Bytes): Bool {
+    if bytes_len(b) != 32 {
+        return false;
+    }
+    var i = 0;
+    while i < 32 {
+        if widen(bytes_get(b, i)) != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// 32 zero bytes: the v2 sentinel for "no digest" and the genesis chain_prev32.
+// core: id=std.rules.rl_digest32_zero cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn rl_digest32_zero(): Bytes {
+    var w = bytes_with_cap(32);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    w
+}
+
+// True when `d` is 32 bytes and not all zero.
+// core: id=std.rules.rl_digest32_ok cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rl_digest32_ok(d: borrow Bytes): Bool {
+    bytes_len(d) == 32 && !_rl2_is_zero32(d)
+}
+
+// True when `a` and `b` are identical 32-byte digests.
+// core: id=std.rules.rl_digest_eq cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rl_digest_eq(a: borrow Bytes, b: borrow Bytes): Bool {
+    if bytes_len(a) != 32 || bytes_len(b) != 32 {
+        return false;
+    }
+    var i = 0;
+    while i < 32 {
+        if widen(bytes_get(a, i)) != widen(bytes_get(b, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Algorithm 1 (CRC-32C placeholder) 32-byte digest of a canonical table: 24 zero bytes followed by 8B BE rl_digest(table),
+// or 32 zero bytes when `table` is invalid. Compatible with std/audit.cm `au_hash32`.
+// core: id=std.rules.rl_digest32_crc cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_digest32_crc(table: borrow Bytes): Bytes {
+    if !rl_valid(table) {
+        return rl_digest32_zero();
+    }
+    var w = bytes_with_cap(32);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, rl_digest(table));
+    w
+}
+
+// Positive non-zero 56-bit subject tag derived from a 32-byte digest for std/acl `acl_approve` checks.
+// core: id=std.rules.rl_digest32_tag cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn rl_digest32_tag(d: borrow Bytes): Int {
+    if !rl_digest32_ok(d) {
+        return 0;
+    }
+    let low = bytes_get_be(d, 25, 7);
+    if low == 0 { 1 } else { low }
+}
+
+// Builds the 128-byte covered payload of a v2 rule-change record (slots 0..7 + digest32 + prev_active32).
+// core: id=std.rules.rl_log2_payload cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="v2 chained log record carries header slots, 32-byte digests, and algorithm id"
+fn rl_log2_payload(seq: Int, kind: Int, principal: Int, digest32: borrow Bytes, version: Int, offset: Int, events: Int, diffs: Int, prev_active32: borrow Bytes, algo: Int): Bytes {
+    var w = bytes_with_cap(128);
+    _rl_push(w, seq);
+    _rl_push(w, kind);
+    _rl_push(w, principal);
+    _rl_push(w, version);
+    _rl_push(w, offset);
+    _rl_push(w, events);
+    _rl_push(w, diffs);
+    _rl_push(w, algo);
+    if bytes_len(digest32) == 32 {
+        bytes_push_copy(w, digest32, 0, 32);
+    } else {
+        bytes_push_copy(w, rl_digest32_zero(), 0, 32);
+    }
+    if bytes_len(prev_active32) == 32 {
+        bytes_push_copy(w, prev_active32, 0, 32);
+    } else {
+        bytes_push_copy(w, rl_digest32_zero(), 0, 32);
+    }
+    w
+}
+
+// Exact 160-byte digest input for v2 hash chaining: chain_prev32 (32B) || payload (128B). Compatible with std/audit au_digest_input.
+// core: id=std.rules.rl_log2_digest_input cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_digest_input(chain_prev32: borrow Bytes, payload: borrow Bytes): Bytes {
+    var w = bytes_with_cap(bytes_len(chain_prev32) + bytes_len(payload));
+    bytes_push_copy(w, chain_prev32, 0, bytes_len(chain_prev32));
+    bytes_push_copy(w, payload, 0, bytes_len(payload));
+    w
+}
+
+// Algorithm 1 (pure CRC-32C placeholder) 32-byte chain hash over chain_prev32 || payload.
+// core: id=std.rules.rl_log2_chain_crc cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_chain_crc(chain_prev32: borrow Bytes, payload: borrow Bytes): Bytes {
+    let inp = rl_log2_digest_input(chain_prev32, payload);
+    let h = widen(crc32c(inp, 0, bytes_len(inp)));
+    var w = bytes_with_cap(32);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, h);
+    w
+}
+
+// Appends a sealed v2 record (frc2_ frame around payload || chain_prev32 || chain_hash32).
+// core: id=std.rules.rl_log2_put_sealed cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_put_sealed(log: var Bytes, payload: borrow Bytes, chain_prev32: borrow Bytes, chain_hash32: borrow Bytes) {
+    var body = bytes_with_cap(RL_REC2_BODY);
+    bytes_push_copy(body, payload, 0, bytes_len(payload));
+    bytes_push_copy(body, chain_prev32, 0, bytes_len(chain_prev32));
+    bytes_push_copy(body, chain_hash32, 0, bytes_len(chain_hash32));
+    frc2_put(log, body);
+}
+
+fn _rl2_scan(log: borrow Bytes): RlScan {
+    var pos = 0;
+    var n = 0;
+    while pos < bytes_len(log) {
+        let sz = frc2_size(log, pos);
+        if sz == -1 {
+            return RlScan { status: 1, valid: pos, count: n };
+        }
+        if sz != RL_REC2_BODY {
+            return RlScan { status: 2, valid: pos, count: n };
+        }
+        pos = pos + RL_REC2;
+        n = n + 1;
+    }
+    RlScan { status: 0, valid: pos, count: n }
+}
+
+// 0 clean, 1 torn tail, 2 corruption (frc2_ header/body CRC mismatch or record body size != 192).
+// core: id=std.rules.rl_log2_scan cost=On alloc=no syscalls=0 hot=none tune=none
+fn rl_log2_scan(log: borrow Bytes): Int {
+    _rl2_scan(log).status
+}
+
+// Byte length of the longest clean prefix of whole v2 records.
+// core: id=std.rules.rl_log2_valid_len cost=On alloc=no syscalls=0 hot=none tune=none
+fn rl_log2_valid_len(log: borrow Bytes): Int {
+    _rl2_scan(log).valid
+}
+
+// Number of whole clean v2 records at the start of `log`.
+// core: id=std.rules.rl_log2_count cost=On alloc=no syscalls=0 hot=none tune=none
+fn rl_log2_count(log: borrow Bytes): Int {
+    _rl2_scan(log).count
+}
+
+fn _rl2_f(log: borrow Bytes, i: Int, slot: Int): Int {
+    bytes_get_be(log, i * RL_REC2 + 12 + slot * 8, 8)
+}
+
+fn _rl2_h(log: borrow Bytes, i: Int, which: Int): Bytes {
+    let off = if which == 0 { 64 } else if which == 1 { 96 } else if which == 2 { 128 } else { 160 };
+    _rl2_sub(log, i * RL_REC2 + 12 + off, 32)
+}
+
+// Slot 0..7 of v2 record `i` (0-based), or -1 when out of range.
+// core: id=std.rules.rl_log2_rec_slot cost=On alloc=no syscalls=0 hot=none tune=none
+fn rl_log2_rec_slot(log: borrow Bytes, i: Int, slot: Int): Int {
+    if i < 0 || slot < 0 || slot > 7 || i >= _rl2_scan(log).count {
+        return -1;
+    }
+    _rl2_f(log, i, slot)
+}
+
+// 32-byte hash field `which` (0=digest32, 1=prev_active32, 2=chain_prev32, 3=chain_hash32) of v2 record `i`, or 0^32 when out of range.
+// core: id=std.rules.rl_log2_rec_hash cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_rec_hash(log: borrow Bytes, i: Int, which: Int): Bytes {
+    if i < 0 || which < 0 || which > 3 || i >= _rl2_scan(log).count {
+        return rl_digest32_zero();
+    }
+    _rl2_h(log, i, which)
+}
+
+// Chain hash of the last whole v2 record in `log`, or 32 zero bytes when empty.
+// core: id=std.rules.rl_log2_head_hash cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_head_hash(log: borrow Bytes): Bytes {
+    let n = _rl2_scan(log).count;
+    if n <= 0 {
+        return rl_digest32_zero();
+    }
+    _rl2_h(log, n - 1, 3)
+}
+
+// Appends one v2 record chained under algorithm 1 (pure CRC-32C placeholder, both engines).
+// core: id=std.rules.rl_log2_put_crc cost=On alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="v2 chained log record carries header slots and 32-byte digests"
+fn rl_log2_put_crc(log: var Bytes, seq: Int, kind: Int, principal: Int, digest32: borrow Bytes, version: Int, offset: Int, events: Int, diffs: Int, prev_active32: borrow Bytes) {
+    let head = rl_log2_head_hash(log);
+    let pay = rl_log2_payload(seq, kind, principal, digest32, version, offset, events, diffs, prev_active32, RL_ALGO_CRC32C);
+    let h = rl_log2_chain_crc(head, pay);
+    rl_log2_put_sealed(log, pay, head, h);
+}
+
+// Exact 160-byte digest input (chain_prev32 || payload) for v2 record `i`, or empty Bytes when out of range.
+// core: id=std.rules.rl_log2_digest_input_at cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_digest_input_at(log: borrow Bytes, i: Int): Bytes {
+    if i < 0 || i >= _rl2_scan(log).count {
+        return bytes_new(0);
+    }
+    let pay = _rl2_sub(log, i * RL_REC2 + 12, 128);
+    let prev = _rl2_h(log, i, 2);
+    rl_log2_digest_input(prev, pay)
+}
+
+// True when v2 record `i` links cleanly to record `i - 1` (or 0^32 for `i == 0`) and its stored chain_hash32 matches `computed_hash32`.
+// core: id=std.rules.rl_log2_verify_hash_at cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_verify_hash_at(log: borrow Bytes, i: Int, computed_hash32: borrow Bytes): Bool {
+    if i < 0 || i >= _rl2_scan(log).count || bytes_len(computed_hash32) != 32 {
+        return false;
+    }
+    let want_prev = if i == 0 { rl_digest32_zero() } else { _rl2_h(log, i - 1, 3) };
+    rl_digest_eq(_rl2_h(log, i, 2), want_prev) && rl_digest_eq(_rl2_h(log, i, 3), computed_hash32)
+}
+
+fn _rl2_has(log: borrow Bytes, upto: Int, kind: Int, dig: borrow Bytes, who: Int, differ: Bool): Bool {
+    var j = 0;
+    while j < upto {
+        if _rl2_f(log, j, 1) == kind && rl_digest_eq(_rl2_h(log, j, 0), dig) && (!differ || _rl2_f(log, j, 2) != who) {
+            return true;
+        }
+        j = j + 1;
+    }
+    false
+}
+
+fn _rl2_best_stop(log: borrow Bytes, upto: Int, dig: borrow Bytes): Int {
+    var best = -1;
+    var j = 0;
+    while j < upto {
+        if _rl2_f(log, j, 1) == 3 && rl_digest_eq(_rl2_h(log, j, 0), dig) && _rl2_f(log, j, 5) > best {
+            best = _rl2_f(log, j, 5);
+        }
+        j = j + 1;
+    }
+    best
+}
+
+fn _rl2_chain_bad(log: borrow Bytes, i: Int): Bool {
+    let want_prev = if i == 0 { rl_digest32_zero() } else { _rl2_h(log, i - 1, 3) };
+    if !rl_digest_eq(_rl2_h(log, i, 2), want_prev) {
+        return true;
+    }
+    let algo = _rl2_f(log, i, 7);
+    if algo != RL_ALGO_CRC32C && algo != RL_ALGO_SHA256 {
+        return true;
+    }
+    if algo == RL_ALGO_CRC32C {
+        let exp = rl_log2_chain_crc(want_prev, _rl2_sub(log, i * RL_REC2 + 12, 128));
+        if !rl_digest_eq(_rl2_h(log, i, 3), exp) {
+            return true;
+        }
+    }
+    false
+}
+
+// allow: too_many_params reason="v2 record and replayed 32-byte digests it is judged against"
+fn _rl2_bad(log: borrow Bytes, i: Int, shadow: borrow Bytes, active: borrow Bytes, previous: borrow Bytes, last_off: Int, min_events: Int): Bool {
+    let kind = _rl2_f(log, i, 1);
+    let who = _rl2_f(log, i, 2);
+    let dig = _rl2_h(log, i, 0);
+    if _rl2_chain_bad(log, i) || _rl2_f(log, i, 0) != i + 1 || kind < 1 || kind > 6 || _rl2_f(log, i, 4) < last_off {
+        return true;
+    }
+    if kind == 2 {
+        !_rl2_has(log, i, 1, dig, who, false) || !_rl2_is_zero32(shadow)
+    } else if kind == 3 {
+        _rl2_is_zero32(shadow) || !rl_digest_eq(shadow, dig) || _rl2_f(log, i, 6) > _rl2_f(log, i, 5)
+    } else if kind == 4 {
+        !_rl2_has(log, i, 1, dig, who, true) || _rl2_best_stop(log, i, dig) < min_events
+    } else if kind == 5 {
+        !_rl2_has(log, i, 4, dig, who, false) || rl_digest_eq(dig, active)
+    } else if kind == 6 {
+        _rl2_is_zero32(previous) || !rl_digest_eq(dig, previous)
+    } else {
+        false
+    }
+}
+
+// 1-based position of the first rule or hash-chain violation in a v2 log, -1 when valid, -2 when a frame is damaged.
+// Verifies chain_prev32 continuity across all records and CRC-32C chain hashes for algo 1; for algo 2 also verify each
+// SHA-256 chain_hash32 with rl_log2_verify_hash_at(log, i, sha256(rl_log2_digest_input_at(log, i))).
+// core: id=std.rules.rl_log2_check cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_check(log: borrow Bytes, min_shadow_events: Int): Int {
+    let sc = _rl2_scan(log);
+    if sc.status == 2 {
+        return -2;
+    }
+    let min_events = if min_shadow_events < 0 { 0 } else { min_shadow_events };
+    var shadow = rl_digest32_zero();
+    var active = rl_digest32_zero();
+    var previous = rl_digest32_zero();
+    var last_off = 0;
+    var i = 0;
+    while i < sc.count {
+        if _rl2_bad(log, i, shadow, active, previous, last_off, min_events) {
+            return i + 1;
+        }
+        let kind = _rl2_f(log, i, 1);
+        last_off = _rl2_f(log, i, 4);
+        if kind == 2 {
+            shadow = _rl2_h(log, i, 0);
+        } else if kind == 3 {
+            shadow = rl_digest32_zero();
+        } else if kind == 5 || kind == 6 {
+            previous = active;
+            active = _rl2_h(log, i, 0);
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+// Active 32-byte digest at the end of clean v2 records, or 0^32 when none.
+// core: id=std.rules.rl_log2_active cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_active(log: borrow Bytes): Bytes {
+    let n = _rl2_scan(log).count;
+    var a = rl_digest32_zero();
+    var i = 0;
+    while i < n {
+        let kind = _rl2_f(log, i, 1);
+        if kind == 5 || kind == 6 {
+            a = _rl2_h(log, i, 0);
+        }
+        i = i + 1;
+    }
+    a
+}
+
+// Active 32-byte shadow digest at the end of clean v2 records, or 0^32 when none.
+// core: id=std.rules.rl_log2_shadow cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_shadow(log: borrow Bytes): Bytes {
+    let n = _rl2_scan(log).count;
+    var s = rl_digest32_zero();
+    var i = 0;
+    while i < n {
+        let kind = _rl2_f(log, i, 1);
+        if kind == 2 {
+            s = _rl2_h(log, i, 0);
+        } else if kind == 3 {
+            s = rl_digest32_zero();
+        }
+        i = i + 1;
+    }
+    s
+}
+
+// Previous active 32-byte digest before the last activation/rollback in v2 records, or 0^32 when none.
+// core: id=std.rules.rl_log2_previous cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_previous(log: borrow Bytes): Bytes {
+    let n = _rl2_scan(log).count;
+    var a = rl_digest32_zero();
+    var p = rl_digest32_zero();
+    var i = 0;
+    while i < n {
+        let kind = _rl2_f(log, i, 1);
+        if kind == 5 || kind == 6 {
+            p = a;
+            a = _rl2_h(log, i, 0);
+        }
+        i = i + 1;
+    }
+    p
+}
+
+// 32-byte digest active for an event at input `offset`, or 0^32 when none.
+// core: id=std.rules.rl_log2_active_at cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_active_at(log: borrow Bytes, offset: Int): Bytes {
+    let n = _rl2_scan(log).count;
+    var a = rl_digest32_zero();
+    var i = 0;
+    while i < n {
+        let kind = _rl2_f(log, i, 1);
+        if (kind == 5 || kind == 6) && _rl2_f(log, i, 4) <= offset {
+            a = _rl2_h(log, i, 0);
+        }
+        i = i + 1;
+    }
+    a
+}
+
+fn _rl2_pre(log: borrow Bytes, offset: Int): Int {
+    let sc = _rl2_scan(log);
+    if sc.status != 0 {
+        return 7;
+    }
+    if offset < 0 || (sc.count > 0 && offset < _rl2_f(log, sc.count - 1, 4)) {
+        return 8;
+    }
+    0
+}
+
+fn _rl2_gate(policy: borrow Bytes, who: borrow Principal, bit: Int, offset: Int, log: borrow Bytes): Int {
+    let a = _rl_auth(policy, who, bit);
+    if a != 0 {
+        return a;
+    }
+    _rl2_pre(log, offset)
+}
+
+fn _rl2_version_of(log: borrow Bytes, dig: borrow Bytes): Int {
+    var j = 0;
+    let n = _rl2_scan(log).count;
+    while j < n {
+        if _rl2_f(log, j, 1) == 1 && rl_digest_eq(_rl2_h(log, j, 0), dig) {
+            return _rl2_f(log, j, 3);
+        }
+        j = j + 1;
+    }
+    0
+}
+
+fn _rl2_proposer(log: borrow Bytes, dig: borrow Bytes, approver: Int): Int {
+    var first = -1;
+    var j = 0;
+    let n = _rl2_scan(log).count;
+    while j < n {
+        if _rl2_f(log, j, 1) == 1 && rl_digest_eq(_rl2_h(log, j, 0), dig) {
+            if _rl2_f(log, j, 2) != approver {
+                return _rl2_f(log, j, 2);
+            }
+            if first < 0 {
+                first = _rl2_f(log, j, 2);
+            }
+        }
+        j = j + 1;
+    }
+    first
+}
+
+// Prepares the 128-byte PROPOSE payload for a valid table and non-zero 32-byte digest.
+// core: id=std.rules.rl_propose2_payload cost=On alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="policy, principal, permissions, table, 32-byte digest, offset, algorithm id, and log are inputs of one v2 transition"
+fn rl_propose2_payload(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, table: borrow Bytes, digest32: borrow Bytes, offset: Int, algo: Int, log: borrow Bytes): Result[RlErr, Bytes] {
+    let e = _rl2_gate(policy, who, perms.propose, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    if !rl_valid(table) || !rl_digest32_ok(digest32) {
+        return Err(RlErr::BadTable);
+    }
+    let seq = _rl2_scan(log).count + 1;
+    Ok(rl_log2_payload(seq, 1, who.id, digest32, rl_version(table), offset, 0, 0, rl_digest32_zero(), algo))
+}
+
+// Prepares the 128-byte SHADOW_START payload.
+// core: id=std.rules.rl_shadow_start2_payload cost=On alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="policy, principal, permissions, 32-byte digest, offset, algorithm id, and log are inputs of one v2 transition"
+fn rl_shadow_start2_payload(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest32: borrow Bytes, offset: Int, algo: Int, log: borrow Bytes): Result[RlErr, Bytes] {
+    let e = _rl2_gate(policy, who, perms.propose, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let n = _rl2_scan(log).count;
+    if !_rl2_has(log, n, 1, digest32, 0, false) {
+        return Err(RlErr::NotProposed);
+    }
+    if !_rl2_is_zero32(rl_log2_shadow(log)) {
+        return Err(RlErr::ShadowRunning);
+    }
+    Ok(rl_log2_payload(n + 1, 2, who.id, digest32, _rl2_version_of(log, digest32), offset, 0, 0, rl_digest32_zero(), algo))
+}
+
+// Prepares the 128-byte SHADOW_STOP payload.
+// core: id=std.rules.rl_shadow_stop2_payload cost=On alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="policy, principal, permissions, 32-byte digest, offset, events, diffs, algorithm id, and log are inputs of one v2 transition"
+fn rl_shadow_stop2_payload(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest32: borrow Bytes, offset: Int, events: Int, diffs: Int, algo: Int, log: borrow Bytes): Result[RlErr, Bytes] {
+    let e = _rl2_gate(policy, who, perms.propose, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let sh = rl_log2_shadow(log);
+    if _rl2_is_zero32(sh) || !rl_digest_eq(sh, digest32) {
+        return Err(RlErr::NoShadow);
+    }
+    if events < 0 || diffs < 0 || diffs > events {
+        return Err(RlErr::BadCount);
+    }
+    let n = _rl2_scan(log).count;
+    Ok(rl_log2_payload(n + 1, 3, who.id, digest32, _rl2_version_of(log, digest32), offset, events, diffs, rl_digest32_zero(), algo))
+}
+
+// Prepares the 128-byte APPROVE payload enforcing separation of duties and minimum shadow events.
+// core: id=std.rules.rl_approve2_payload cost=On alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="policy, principal, permissions, 32-byte digest, offset, min events, algorithm id, and log are inputs of one v2 transition"
+fn rl_approve2_payload(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest32: borrow Bytes, offset: Int, min_shadow_events: Int, algo: Int, log: borrow Bytes): Result[RlErr, Bytes] {
+    let e = _rl2_gate(policy, who, perms.approve, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let author = _rl2_proposer(log, digest32, who.id);
+    if author < 0 {
+        return Err(RlErr::NotProposed);
+    }
+    match acl_approve(policy, rl_digest32_tag(digest32), Principal { id: author, roles: 0, tab_id: 0, epoch: 0 }, who, RlBit { b: perms.approve }) {
+        Err(d) => {
+            return Err(_rl_e(_rl_denied(d)));
+        },
+        Ok(_) => {},
+    }
+    let n = _rl2_scan(log).count;
+    let best = _rl2_best_stop(log, n, digest32);
+    if best < 0 {
+        return Err(RlErr::NoShadow);
+    }
+    if best < min_shadow_events {
+        return Err(RlErr::ShadowTooShort);
+    }
+    Ok(rl_log2_payload(n + 1, 4, who.id, digest32, _rl2_version_of(log, digest32), offset, 0, 0, rl_digest32_zero(), algo))
+}
+
+// Prepares the 128-byte ACTIVATE payload.
+// core: id=std.rules.rl_activate2_payload cost=On alloc=bounded syscalls=0 hot=none tune=none
+// allow: too_many_params reason="policy, principal, permissions, 32-byte digest, offset, algorithm id, and log are inputs of one v2 transition"
+fn rl_activate2_payload(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, digest32: borrow Bytes, offset: Int, algo: Int, log: borrow Bytes): Result[RlErr, Bytes] {
+    let e = _rl2_gate(policy, who, perms.activate, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let n = _rl2_scan(log).count;
+    if !_rl2_has(log, n, 4, digest32, 0, false) {
+        return Err(RlErr::NotApproved);
+    }
+    let prev = rl_log2_active(log);
+    if rl_digest_eq(prev, digest32) {
+        return Err(RlErr::AlreadyActive);
+    }
+    Ok(rl_log2_payload(n + 1, 5, who.id, digest32, _rl2_version_of(log, digest32), offset, 0, 0, prev, algo))
+}
+
+// Prepares the 128-byte ROLLBACK payload.
+// core: id=std.rules.rl_rollback2_payload cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_rollback2_payload(policy: borrow Bytes, who: borrow Principal, perms: borrow RlPerms, offset: Int, algo: Int, log: borrow Bytes): Result[RlErr, Bytes] {
+    let e = _rl2_gate(policy, who, perms.rollback, offset, log);
+    if e != 0 {
+        return Err(_rl_e(e));
+    }
+    let prev = rl_log2_previous(log);
+    if _rl2_is_zero32(prev) {
+        return Err(RlErr::NothingToRollBack);
+    }
+    let act = rl_log2_active(log);
+    let n = _rl2_scan(log).count;
+    Ok(rl_log2_payload(n + 1, 6, who.id, prev, _rl2_version_of(log, prev), offset, 0, 0, act, algo))
+}
+
+// Seals and appends a prepared 128-byte v2 payload with caller-supplied 32-byte chain_hash32 (e.g. sha256(rl_log2_digest_input(head, payload))), returning seq.
+// core: id=std.rules.rl_log2_commit cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_commit(log: var Bytes, payload: borrow Bytes, chain_hash32: borrow Bytes): Result[RlErr, Int] {
+    if bytes_len(payload) != 128 || bytes_len(chain_hash32) != 32 {
+        return Err(RlErr::BadLog);
+    }
+    let sc = _rl2_scan(log);
+    if sc.status != 0 {
+        return Err(RlErr::BadLog);
+    }
+    let head = if sc.count == 0 { rl_digest32_zero() } else { _rl2_h(log, sc.count - 1, 3) };
+    rl_log2_put_sealed(log, payload, head, chain_hash32);
+    Ok(sc.count + 1)
+}
+
+// Pure CRC-32C convenience commit (algo 1, runs on both engines) for a prepared 128-byte payload.
+// core: id=std.rules.rl_log2_commit_crc cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn rl_log2_commit_crc(log: var Bytes, payload: borrow Bytes): Result[RlErr, Int] {
+    if bytes_len(payload) != 128 {
+        return Err(RlErr::BadLog);
+    }
+    let sc = _rl2_scan(log);
+    if sc.status != 0 {
+        return Err(RlErr::BadLog);
+    }
+    let head = if sc.count == 0 { rl_digest32_zero() } else { _rl2_h(log, sc.count - 1, 3) };
+    let h = rl_log2_chain_crc(head, payload);
+    rl_log2_put_sealed(log, payload, head, h);
+    Ok(sc.count + 1)
+}

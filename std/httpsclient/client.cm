@@ -1,0 +1,500 @@
+// std/httpsclient/client.cm: Pooled keep-alive HTTPS/1.1 & H2 client using per-connection riverflows (B-2419).
+// Every connection verifies the peer certificate chain and hostname via std/tls.
+import std.data;
+import std.http;
+import std.ctx.ctx;
+import std.dns.dns_types;
+import std.dns.resolve;
+import std.tls.tls;
+import std.h2.frame;
+import std.h2.fsm;
+import std.h2.hpack;
+import hc_types;
+import h1;
+import h2_wire;
+import pool;
+
+impl Convert[CtxErr, HttpsError] for CtxErr {
+    fn convert(self): HttpsError {
+        match self {
+            CtxErr::DeadlineExceeded => HttpsError::ResponseTimeout,
+            CtxErr::Canceled => HttpsError::Closed,
+            _ => HttpsError::ProtocolError,
+        }
+    }
+}
+
+struct HttpsClient {
+    tls_ctx: Int,
+    cfg: HttpsConfig,
+    req_ch: Channel[_HcPoolMsg],
+    done_ch: Channel[Int],
+}
+
+resource type _HcCoGuard closes HttpsError {
+    co: Channel[_HcCheckout],
+    token_ch: Channel[Int],
+    on_unwind(self) deadline 50 {
+        let _HcCoGuard { co, token_ch } = self;
+        discard try_recv(token_ch);
+        match try_recv(co) {
+            Some(_HcCheckout::Hit(w)) => { discard send(w.kill_ch, 1); },
+            _ => {},
+        }
+    }
+}
+
+resource type _HcLeaseGuard closes HttpsError {
+    kill_ch: Channel[Int],
+    on_unwind(self) deadline 50 {
+        let _HcLeaseGuard { kill_ch } = self;
+        discard send(kill_ch, 1);
+    }
+}
+
+fn _hc_exit_close(ack: Channel[Int]): _HcLoopExit {
+    _HcLoopExit { is_close: true, ack_ch: ack, resp_ch: channel(1, Block), res: Err(HttpsError::Closed) }
+}
+
+fn _hc_exit_done(rch: Channel[Result[HttpsError, _HcRawResp]], res: Result[HttpsError, _HcRawResp]): _HcLoopExit {
+    _HcLoopExit { is_close: false, ack_ch: channel(1, Block), resp_ch: rch, res: res }
+}
+
+fn _hc_h1_serve(conn: borrow Conn, tls: borrow TlsSession, max_body: Int, cmd_ch: Channel[_HcWorkerCmd]): _HcLoopExit with Foreign[Tls], Net, Suspend, Clock {
+    var st = http_new(1, 65536, 16384, 64, max_body, 0);
+    while true {
+        let cmd = recv(cmd_ch);
+        if cmd.op == 0 { return _hc_exit_close(cmd.done_ch); }
+        match hc_h1_exchange(conn, tls, st, cmd) {
+            Ok(r) => {
+                if r.keep_alive {
+                    discard send(cmd.resp_ch, Ok(r));
+                } else {
+                    return _hc_exit_done(cmd.resp_ch, Ok(r));
+                }
+            },
+            Err(e) => { return _hc_exit_done(cmd.resp_ch, Err(e)); },
+        }
+    }
+    _hc_exit_close(channel(1, Block))
+}
+
+fn _hc_h1_loop(conn: Conn, tls: TlsSession, max_body: Int, cmd_ch: Channel[_HcWorkerCmd]) with Foreign[Tls], Net, Suspend, Clock {
+    let ex = _hc_h1_serve(conn, tls, max_body, cmd_ch);
+    discard tls_shutdown_send(conn, tls, 200);
+    discard tls.close();
+    discard conn.close();
+    let _HcLoopExit { is_close, ack_ch, resp_ch, res } = ex;
+    if is_close { discard send(ack_ch, 1); } else { discard send(resp_ch, res); }
+}
+
+fn _hc_h2_serve(conn: borrow Conn, tls: borrow TlsSession, max_body: Int, cmd_ch: Channel[_HcWorkerCmd]): _HcLoopExit with Foreign[Tls], Net, Suspend, Clock {
+    var fsm = h2_conn_new(true, 64, H2_DEFAULT_INIT_WINDOW);
+    var enc = hpack_table_new(4096, 8192);
+    var dec = hpack_table_new(4096, 8192);
+    var rx = bytes_with_cap(4096);
+    var next_sid = 1;
+    while true {
+        let cmd = recv(cmd_ch);
+        if cmd.op == 0 {
+            var go = bytes_with_cap(24);
+            discard h2_encode_goaway(go, next_sid - 2, H2_ERR_NO_ERROR);
+            discard hc_tls_write_all(conn, tls, go, monotonic_ms(), 100);
+            return _hc_exit_close(cmd.done_ch);
+        }
+        let sid = next_sid;
+        next_sid = next_sid + 2;
+        let t0 = monotonic_ms();
+        let res = if cmd.response_ms <= 0 {
+            Err(HttpsError::ResponseTimeout)
+        } else {
+            match hc_h2_build_req(fsm, enc, sid, cmd) {
+                Err(e) => Err(e),
+                Ok(wire) => match hc_tls_write_all(conn, tls, wire, t0, cmd.response_ms) {
+                    Err(e) => Err(e),
+                    Ok(_) => hc_h2_recv_loop(conn, tls, fsm, dec, rx, _HcH2Meta { sid: sid, max_body_bytes: max_body, t0: t0, response_ms: cmd.response_ms }),
+                },
+            }
+        };
+        match res {
+            Ok(r) => {
+                if r.keep_alive {
+                    discard send(cmd.resp_ch, Ok(r));
+                } else {
+                    return _hc_exit_done(cmd.resp_ch, Ok(r));
+                }
+            },
+            Err(e) => { return _hc_exit_done(cmd.resp_ch, Err(e)); },
+        }
+    }
+    _hc_exit_close(channel(1, Block))
+}
+
+fn _hc_h2_loop(conn: Conn, tls: TlsSession, max_body: Int, cmd_ch: Channel[_HcWorkerCmd]) with Foreign[Tls], Net, Suspend, Clock {
+    let ex = _hc_h2_serve(conn, tls, max_body, cmd_ch);
+    discard tls_shutdown_send(conn, tls, 200);
+    discard tls.close();
+    discard conn.close();
+    let _HcLoopExit { is_close, ack_ch, resp_ch, res } = ex;
+    if is_close { discard send(ack_ch, 1); } else { discard send(resp_ch, res); }
+}
+
+fn _hc_run_tls_session(
+    conn: Conn,
+    tls: TlsSession,
+    spec: _HcDialSpec,
+    hs_ms: Int,
+    cmd_ch: Channel[_HcWorkerCmd],
+    ready_ch: Channel[Result[HttpsError, Int]]
+) with Foreign[Tls], Net, Suspend, Clock {
+    let t0 = monotonic_ms();
+    let hr = tls_connect(conn, tls, hs_ms);
+    match hr {
+        Err(TlsError::Timeout) => {
+            discard tls.close(); discard conn.close();
+            discard send(ready_ch, Err(HttpsError::HandshakeTimeout));
+        },
+        Err(TlsError::Verify) => {
+            discard tls.close(); discard conn.close();
+            discard send(ready_ch, Err(HttpsError::VerifyFailed));
+        },
+        Err(_) => {
+            discard tls.close(); discard conn.close();
+            discard send(ready_ch, Err(HttpsError::HandshakeFailed));
+        },
+        Ok(_) => match spec.proto {
+            HttpsProto::H2 => {
+                var abuf = bytes_new(16);
+                let an = tls_alpn_into(tls, abuf);
+                if an != 2 || !bytes_eq_str(bd_sub(abuf, 0, 2), "h2") {
+                    discard tls_shutdown_send(conn, tls, 100);
+                    discard tls.close(); discard conn.close();
+                    discard send(ready_ch, Err(HttpsError::HandshakeFailed));
+                    return {};
+                }
+                let rem = hs_ms - (monotonic_ms() - t0);
+                match hc_h2_send_preface(conn, tls, rem) {
+                    Err(e) => {
+                        discard tls_shutdown_send(conn, tls, 100);
+                        discard tls.close(); discard conn.close();
+                        discard send(ready_ch, Err(e));
+                    },
+                    Ok(_) => {
+                        discard send(ready_ch, Ok(1));
+                        _hc_h2_loop(conn, tls, spec.max_body_bytes, cmd_ch);
+                    },
+                }
+            },
+            HttpsProto::Http11 => {
+                discard send(ready_ch, Ok(1));
+                _hc_h1_loop(conn, tls, spec.max_body_bytes, cmd_ch);
+            },
+        },
+    }
+}
+
+fn _hc_tcp_connect_ctx(ctx: borrow Context, ip_addr: Str, port: Int, connect_ms: Int): Result[HttpsError, Conn] with Net, Suspend, Clock {
+    with sub = ctx_timeout(ctx, connect_ms)? {
+        let _sc = scope_ctx(sub);
+        let res = tcp_connect_to(ip_addr, port);
+        discard sub.close();
+        match res {
+            Ok(c) => Ok(c),
+            Err(IoError::TimedOut) => Err(if ctx_was_canceled() { HttpsError::Closed } else { HttpsError::ConnectTimeout }),
+            Err(_) => if ctx_was_canceled() { Err(HttpsError::Closed) } else { match ctx_check(ctx) { Err(ce) => Err(convert(ce)), Ok(_) => Err(HttpsError::ConnectFailed) } },
+        }
+    }
+}
+
+fn _hc_conn_worker_body(ctx: borrow Context, spec: _HcDialSpec, cmd_ch: Channel[_HcWorkerCmd], ready_ch: Channel[Result[HttpsError, Int]]) with Foreign[Tls], Net, Suspend, Clock {
+    if spec.connect_ms <= 0 { discard send(ready_ch, Err(HttpsError::ConnectTimeout)); return {}; }
+    let conn = match _hc_tcp_connect_ctx(ctx, spec.ip_addr, spec.port, spec.connect_ms) { Ok(c) => c, Err(e) => { discard send(ready_ch, Err(e)); return {}; } };
+    let hs_eff = _hc_cap_budget(spec.handshake_ms, spec.t0, spec.total_ms);
+    if hs_eff <= 0 {
+        discard conn.close();
+        discard send(ready_ch, Err(HttpsError::HandshakeTimeout));
+        return {};
+    }
+    match tls_session_new(spec.tls_ctx, spec.host) {
+        None => {
+            discard conn.close();
+            discard send(ready_ch, Err(HttpsError::HandshakeFailed));
+        },
+        Some(tls) => { _hc_run_tls_session(conn, tls, spec, hs_eff, cmd_ch, ready_ch); },
+    }
+}
+
+fn _hc_conn_worker(
+    ctx: Context,
+    spec: _HcDialSpec,
+    cmd_ch: Channel[_HcWorkerCmd],
+    ready_ch: Channel[Result[HttpsError, Int]],
+    ev_ch: Channel[Int]
+) with Foreign[Tls], Net, Suspend, Clock {
+    _hc_conn_worker_body(ctx, spec, cmd_ch, ready_ch);
+    discard send(ev_ch, 0);
+}
+
+fn _hc_wait_kill(kill_ch: Channel[Int], ev_ch: Channel[Int]) with Suspend {
+    discard recv(kill_ch);
+    discard send(ev_ch, 1);
+}
+
+fn _hc_conn_supervisor(
+    ctx: Context,
+    spec: _HcDialSpec,
+    cmd_ch: Channel[_HcWorkerCmd],
+    ready_ch: Channel[Result[HttpsError, Int]],
+    kill_ch: Channel[Int]
+) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let ev_ch = channel(2, DropNewest);
+    let wh = spawn _hc_conn_worker(ctx, spec, cmd_ch, ready_ch, ev_ch);
+    let kh = spawn _hc_wait_kill(kill_ch, ev_ch);
+    if recv(ev_ch) == 1 { cancel(wh); } else { cancel(kh); }
+}
+
+/// Creates a pooled HTTPS client with mandatory certificate and hostname verification via `std/tls`.
+pub fn https_client_new(cfg: HttpsConfig): Result[HttpsError, HttpsClient] with Foreign[Tls], Suspend, Spawn {
+    let ctx = match cfg.proto {
+        HttpsProto::H2 => match tls_ctx_client_opts(cfg.ca_path, TlsProfile::HighThroughput) {
+            Ok(id) => {
+                if !tls_ctx_set_alpn_h2(id, true) { return Err(HttpsError::HandshakeFailed); }
+                id
+            },
+            Err(_) => { return Err(HttpsError::HandshakeFailed); },
+        },
+        HttpsProto::Http11 => match tls_ctx_client(cfg.ca_path) {
+            Ok(id) => id,
+            Err(_) => { return Err(HttpsError::HandshakeFailed); },
+        },
+    };
+    let mph = if cfg.max_per_host < 0 { 0 } else if cfg.max_per_host > 64 { 64 } else { cfg.max_per_host };
+    let ttl = if cfg.idle_ttl_ms <= 0 { 60000 } else { cfg.idle_ttl_ms };
+    let mbb = if cfg.max_body_bytes <= 0 { 4194304 } else if cfg.max_body_bytes > 16777216 { 16777216 } else { cfg.max_body_bytes };
+    let safe_cfg = HttpsConfig {
+        ca_path: cfg.ca_path, max_per_host: mph, idle_ttl_ms: ttl,
+        max_body_bytes: mbb, follow_redirects: cfg.follow_redirects, proto: cfg.proto,
+    };
+    let req_ch = channel(64, Block);
+    let done_ch = channel(1, Block);
+    discard spawn hc_pool_loop(mph, ttl, req_ch, done_ch);
+    Ok(HttpsClient { tls_ctx: ctx, cfg: safe_cfg, req_ch: req_ch, done_ch: done_ch })
+}
+
+/// Returns the current count of idle pooled TLS connections.
+pub fn https_client_idle_count(cl: borrow HttpsClient): Int with Suspend {
+    let ack = channel(1, Block);
+    let co = channel(1, Block);
+    let tok = channel(1, DropNewest);
+    let m = _HcPoolMsg { op: 4, key: "", now_ms: 0, worker: None, checkout_ch: co, token_ch: tok, ack_ch: ack };
+    discard send(cl.req_ch, m);
+    recv(ack)
+}
+
+/// Evicts idle pooled connections whose age at `now_ms` is `>= idle_ttl_ms` and returns remaining count.
+pub fn https_client_sweep_at(cl: borrow HttpsClient, now_ms: Int): Int with Suspend {
+    let ack = channel(1, Block);
+    let co = channel(1, Block);
+    let tok = channel(1, DropNewest);
+    let m = _HcPoolMsg { op: 3, key: "", now_ms: now_ms, worker: None, checkout_ch: co, token_ch: tok, ack_ch: ack };
+    discard send(cl.req_ch, m);
+    recv(ack)
+}
+
+/// Closes all pooled keep-alive TLS connections and drains the pool coordinator (`tls_sessions_live() == 0`).
+pub fn https_client_close(cl: borrow HttpsClient) with Suspend {
+    let ack = channel(1, Block);
+    let co = channel(1, Block);
+    let tok = channel(1, DropNewest);
+    let m = _HcPoolMsg { op: 0, key: "", now_ms: 0, worker: None, checkout_ch: co, token_ch: tok, ack_ch: ack };
+    discard send(cl.req_ch, m);
+    discard recv(ack);
+    discard recv(cl.done_ch);
+}
+
+fn _hc_first_ipv4(addrs: borrow Vec[Str]): Option[Str] {
+    let n = vec_len(addrs);
+    var i = 0;
+    while i < n {
+        if https_is_ipv4(addrs[i]) { return Some(addrs[i]); }
+        i = i + 1;
+    }
+    None
+}
+
+fn _hc_resolve_ip(host: borrow Str, port: Int, dns_ms: Int): Result[HttpsError, Str] with Foreign[Dns], Suspend, Clock {
+    if https_is_ipv4(host) { return Ok(host + ""); }
+    if dns_ms <= 0 { return Err(HttpsError::DnsTimeout); }
+    let r = if dns_has_override_servers() {
+        dns_lookup_a(host, dns_ms)
+    } else {
+        dns_resolve_host(host, port, dns_ms)
+    };
+    match r {
+        Err(DnsError::Timeout) => Err(HttpsError::DnsTimeout),
+        Err(_) => Err(HttpsError::DnsFailed),
+        Ok(addrs) => match _hc_first_ipv4(addrs) { Some(ip) => Ok(ip), None => Err(HttpsError::DnsFailed) },
+    }
+}
+
+fn _hc_pool_key(host: borrow Str, port: Int, proto: HttpsProto): Str {
+    let tag = match proto { HttpsProto::H2 => "#h2", HttpsProto::Http11 => "#h1" };
+    host + ":" + int_str(port) + tag
+}
+
+fn _hc_cap_budget(phase_ms: Int, t0: Int, total_ms: Int): Int with Clock {
+    let rem = total_ms - (monotonic_ms() - t0);
+    if rem <= 0 { return 0; }
+    if phase_ms < rem { phase_ms } else { rem }
+}
+
+fn _hc_dial_worker(
+    cl: borrow HttpsClient,
+    u: HttpsUrl,
+    dl: HttpsDeadlines,
+    t0: Int
+): Result[HttpsError, _HcWorkerRef] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let dns_b = _hc_cap_budget(dl.dns_ms, t0, dl.total_ms);
+    let ip = _hc_resolve_ip(u.host, u.port, dns_b)?;
+    let conn_b = _hc_cap_budget(dl.connect_ms, t0, dl.total_ms);
+    let spec = _HcDialSpec {
+        tls_ctx: cl.tls_ctx, host: u.host, ip_addr: ip, port: u.port,
+        t0: t0, total_ms: dl.total_ms, connect_ms: conn_b, handshake_ms: dl.handshake_ms,
+        max_body_bytes: cl.cfg.max_body_bytes, proto: cl.cfg.proto,
+    };
+    let wch = channel(2, Block);
+    let rdy = channel(1, Block);
+    let kch = channel(1, DropNewest);
+    discard spawn _hc_conn_supervisor(ctx_background(), spec, wch, rdy, kch);
+    let dguard = _HcLeaseGuard { kill_ch: kch };
+    let rr = recv(rdy);
+    let _HcLeaseGuard { kill_ch } = dguard;
+    match rr {
+        Ok(_) => Ok(_HcWorkerRef { ch: wch, kill_ch: kill_ch }),
+        Err(e) => Err(e),
+    }
+}
+
+fn _hc_checkout_guarded(cl: borrow HttpsClient, key: Str, now_ms: Int): _HcCheckout with Suspend {
+    let co_ch = channel(1, Block);
+    let ack = channel(1, Block);
+    let tok_ch = channel(1, DropNewest);
+    discard send(tok_ch, 1);
+    let cguard = _HcCoGuard { co: co_ch, token_ch: tok_ch };
+    let cmsg = _HcPoolMsg { op: 1, key: key, now_ms: now_ms, worker: None, checkout_ch: co_ch, token_ch: tok_ch, ack_ch: ack };
+    discard send(cl.req_ch, cmsg);
+    let hit = recv(co_ch);
+    let _HcCoGuard { co, token_ch } = cguard;
+    discard co;
+    discard token_ch;
+    hit
+}
+
+fn _hc_checkin_start(cl: borrow HttpsClient, key: Str, w: _HcWorkerRef, now_ms: Int): Channel[Int] with Suspend {
+    let ack = channel(1, Block);
+    let co = channel(1, Block);
+    let tok = channel(1, DropNewest);
+    let m = _HcPoolMsg { op: 2, key: key, now_ms: now_ms, worker: Some(w), checkout_ch: co, token_ch: tok, ack_ch: ack };
+    discard send(cl.req_ch, m);
+    ack
+}
+
+fn _hc_exec_on_worker(
+    wch: Channel[_HcWorkerCmd],
+    u: HttpsUrl,
+    req: HttpsRequest,
+    resp_b: Int
+): Result[HttpsError, _HcRawResp] with Suspend {
+    let HttpsRequest { method, url, headers, body } = req;
+    discard url;
+    let rch = channel(1, Block);
+    let dch = channel(1, Block);
+    let cmd = _HcWorkerCmd {
+        op: 1, method: method, authority: u.authority, path: u.path,
+        extra_headers: headers, body: body, response_ms: resp_b, resp_ch: rch, done_ch: dch,
+    };
+    discard send(wch, cmd);
+    recv(rch)
+}
+
+/// Executes `req` over a pooled or freshly dialed verified TLS connection using explicit `now_ms` for pool TTL checks.
+pub fn https_send_at(
+    cl: borrow HttpsClient,
+    req: HttpsRequest,
+    dl: HttpsDeadlines,
+    now_ms: Int
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let u = https_parse_url(req.url)?;
+    let t0 = monotonic_ms();
+    let key = _hc_pool_key(u.host, u.port, cl.cfg.proto);
+    let hit = _hc_checkout_guarded(cl, key, now_ms);
+    let reused = match hit { _HcCheckout::Hit(_) => true, _HcCheckout::Miss => false };
+    let w = match hit {
+        _HcCheckout::Hit(wr) => wr,
+        _HcCheckout::Miss => _hc_dial_worker(cl, u, dl, t0)?,
+    };
+    let lguard = _HcLeaseGuard { kill_ch: w.kill_ch };
+    let resp_b = _hc_cap_budget(dl.response_ms, t0, dl.total_ms);
+    let raw_res = _hc_exec_on_worker(w.ch, u, req, resp_b);
+    match raw_res {
+        Err(e) => {
+            let _HcLeaseGuard { kill_ch } = lguard;
+            discard kill_ch;
+            Err(e)
+        },
+        Ok(raw) => {
+            let _HcRawResp { status, headers, body, keep_alive, proto } = raw;
+            if keep_alive {
+                let ack = _hc_checkin_start(cl, key, w, now_ms);
+                let _HcLeaseGuard { kill_ch } = lguard;
+                discard kill_ch;
+                discard recv(ack);
+            } else {
+                let _HcLeaseGuard { kill_ch } = lguard;
+                discard kill_ch;
+            }
+            if https_is_redirect(status) && cl.cfg.follow_redirects {
+                return Err(HttpsError::RedirectDisabled);
+            }
+            Ok(HttpsResponse { status: status, headers: headers, body: body, reused: reused, proto: proto })
+        },
+    }
+}
+
+/// Executes `req` with split deadlines `dl` using the current monotonic clock for idle TTL enforcement.
+pub fn https_send(
+    cl: borrow HttpsClient,
+    req: HttpsRequest,
+    dl: HttpsDeadlines
+): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    https_send_at(cl, req, dl, monotonic_ms())
+}
+
+/// Performs an HTTPS `GET` to `url` using `https_split_deadline(deadline_ms)`.
+pub fn https_get(cl: borrow HttpsClient, url: borrow Str, deadline_ms: Int): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    https_send(cl, https_req_new("GET", url + ""), https_split_deadline(deadline_ms))
+}
+
+/// Performs an HTTPS `POST` to `url` with `body` using `https_split_deadline(deadline_ms)`.
+pub fn https_post(cl: borrow HttpsClient, url: borrow Str, body: borrow Bytes, deadline_ms: Int): Result[HttpsError, HttpsResponse] with Foreign[Dns], Foreign[Tls], Net, Suspend, Clock, Spawn {
+    var bcopy = bytes_with_cap(bytes_len(body));
+    if bytes_len(body) > 0 { bytes_push_copy(bcopy, body, 0, bytes_len(body)); }
+    https_send(cl, https_req_with_body("POST", url + "", vb_new(16), bcopy), https_split_deadline(deadline_ms))
+}
+
+/// Internal package helper for `std/httpsclient/hc_ctx.cm` scoped dialing.
+pub fn hc_spawn_conn_sup(ctx: borrow Context, spec: _HcDialSpec, wch: Channel[_HcWorkerCmd], rdy: Channel[Result[HttpsError, Int]], kch: Channel[Int]) with Foreign[Tls], Net, Suspend, Clock, Spawn {
+    let c = ctx_with_tenant_hash(ctx, ctx_tenant_hash(ctx));
+    discard spawn _hc_conn_supervisor(c, spec, wch, rdy, kch);
+}
+
+/// Internal package helper forwarding `_hc_resolve_ip` to `hc_ctx.cm`.
+pub fn hc_resolve_ip_ctx(host: borrow Str, port: Int, dns_ms: Int): Result[HttpsError, Str] with Foreign[Dns], Suspend, Clock { _hc_resolve_ip(host, port, dns_ms) }
+/// Internal package helper forwarding `_hc_pool_key` to `hc_ctx.cm`.
+pub fn hc_pool_key_ctx(host: borrow Str, port: Int, proto: HttpsProto): Str { _hc_pool_key(host, port, proto) }
+/// Internal package helper forwarding `_hc_cap_budget` to `hc_ctx.cm`.
+pub fn hc_cap_ms_ctx(phase_ms: Int, t0: Int, total_ms: Int): Int with Clock { _hc_cap_budget(phase_ms, t0, total_ms) }
+/// Internal package helper forwarding `_hc_checkout_guarded` to `hc_ctx.cm`.
+pub fn hc_checkout_ctx(cl: borrow HttpsClient, key: Str, now_ms: Int): _HcCheckout with Suspend { _hc_checkout_guarded(cl, key, now_ms) }
+/// Internal package helper forwarding `_hc_checkin_start` to `hc_ctx.cm`.
+pub fn hc_checkin_ctx(cl: borrow HttpsClient, key: Str, w: _HcWorkerRef, now_ms: Int): Channel[Int] with Suspend { _hc_checkin_start(cl, key, w, now_ms) }

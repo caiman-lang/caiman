@@ -1,0 +1,340 @@
+// Lane 336 (DECISIONS 117.336, B-968 first part; docs/spec/STD_SQLITE.md; docs/design/SQL_CLIENT_DESIGN.md): SQLite from the system
+// libsqlite3 through the F2 handle API and the shim cm_sqlite.c. A client only: no SQL is parsed or run in Caiman. There is no
+// stand-in (a stand-in would be an engine), so the handle API runs on the C engine only (`--run-c`, `caiman test --engine c`).
+// One connection handle `Db` owns a table of 64 statements; a statement is an Int id (slot + 64 * generation) that a stale id
+// cannot reuse. Text and blob cells are copied into a Bytes, never returned as a Str by the library, so a corrupt cell is
+// `Err(Utf8)` and not a stopped program. Calls run on the scheduler thread: a long statement stalls every riverflow.
+
+/// Why a call failed. Busy and Locked can be retried (`sql_retryable`); the others cannot. `Utf8`: a text cell or a column name that
+/// is not valid UTF-8 (the bytes are still readable with `sqlite_col_blob`).
+enum SqlError { Busy, Locked, Constraint, Syntax, Misuse, Range, Io, Full, Corrupt, Limit, Utf8, ReadOnly, Other }
+impl Error for SqlError { code: "sql", retryable: false, personal: false }
+
+/// True for `Busy` and `Locked`: another connection holds a lock and the same call may succeed later. The `Error` impl above is one
+/// literal for the whole type, so this function carries the per-value answer.
+// core: id=std.sqlite.sql_retryable cost=O1 alloc=no syscalls=0 hot=none tune=a match on the error value
+pub fn sql_retryable(e: SqlError): Bool {
+    match e {
+        SqlError::Busy => true,
+        SqlError::Locked => true,
+        SqlError::Constraint => false,
+        SqlError::Syntax => false,
+        SqlError::Misuse => false,
+        SqlError::Range => false,
+        SqlError::Io => false,
+        SqlError::Full => false,
+        SqlError::Corrupt => false,
+        SqlError::Limit => false,
+        SqlError::Utf8 => false,
+        SqlError::ReadOnly => false,
+        SqlError::Other => false,
+    }
+}
+
+@foreign(lib: Sqlite, reason: "finalizes every statement of the connection, rolls back an unfinished transaction, closes the database (close_v2) and frees the record; takes the one pointer sqlite_open_raw returned", closes: cm_sqlite_close)
+resource type Db closes SqlError { }
+
+@foreign(lib: Sqlite, reason: "returns NULL when the database cannot be opened or hardened; reads path inside its length and keeps nothing of it; allocates the connection record the handle owns", symbol: "cm_sqlite_open")
+fn sq_open_raw(path: borrow Str, read_only: Int): Option[Db] with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the result code of the last open, no pointer", symbol: "cm_sqlite_open_status")
+fn sq_open_status_raw(): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "copies the text into a NUL-terminated buffer of its own, prepares exactly one statement, returns a statement id of the connection or a negative status, keeps nothing of the text", symbol: "cm_sqlite_prepare")
+fn sq_prepare_raw(db: borrow Db, sql: borrow Str): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "finalizes one statement of the connection and frees its slot", symbol: "cm_sqlite_finalize")
+fn sq_finalize_raw(db: borrow Db, st: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "binds an integer to a parameter of one statement; copies it", symbol: "cm_sqlite_bind_int")
+fn sq_bind_int_raw(db: borrow Db, st: Int, i: Int, v: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "binds a float to a parameter of one statement; copies it", symbol: "cm_sqlite_bind_float")
+fn sq_bind_float_raw(db: borrow Db, st: Int, i: Int, v: Float): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "binds NULL to a parameter of one statement", symbol: "cm_sqlite_bind_null")
+fn sq_bind_null_raw(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "binds the text; SQLite copies it (TRANSIENT) so no pointer outlives the call; reads t inside its length", symbol: "cm_sqlite_bind_text")
+fn sq_bind_text_raw(db: borrow Db, st: Int, i: Int, t: borrow Str): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "binds the blob; SQLite copies it (TRANSIENT) so no pointer outlives the call; reads b inside its length", symbol: "cm_sqlite_bind_blob")
+fn sq_bind_blob_raw(db: borrow Db, st: Int, i: Int, b: borrow Bytes): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the parameter count kept for the statement", symbol: "cm_sqlite_param_count")
+fn sq_param_count_raw(db: borrow Db, st: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the bound bitmap kept for the statement, returns the first index not bound since the last reset or 0", symbol: "cm_sqlite_unbound")
+fn sq_unbound_raw(db: borrow Db, st: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "runs the statement one step; 100 is a row, 101 is done, another value is a primary result code; this can run a long time on the scheduler thread", symbol: "cm_sqlite_step")
+fn sq_step_raw(db: borrow Db, st: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "resets the statement, clears its bindings and its bound bitmap", symbol: "cm_sqlite_reset")
+fn sq_reset_raw(db: borrow Db, st: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the column count of the statement", symbol: "cm_sqlite_columns")
+fn sq_columns_raw(db: borrow Db, st: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the storage class of the current row's column (1 integer, 2 float, 3 text, 4 blob, 5 null) or a negative status", symbol: "cm_sqlite_col_type")
+fn sq_col_type_raw(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads an integer cell of the current row, 0 when there is no such cell", symbol: "cm_sqlite_col_int")
+fn sq_col_int_raw(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads a float cell of the current row, 0.0 when there is no such cell", symbol: "cm_sqlite_col_float")
+fn sq_col_float_raw(db: borrow Db, st: Int, i: Int): Float with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the byte length of a cell of the current row (blob view, no text conversion) or a negative status", symbol: "cm_sqlite_col_len")
+fn sq_col_len_raw(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "copies the cell's bytes into buf, at most its length, writes inside buf only and keeps nothing", symbol: "cm_sqlite_col_copy")
+fn sq_col_copy_raw(db: borrow Db, st: Int, i: Int, buf: var Bytes): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the byte length of a column name", symbol: "cm_sqlite_col_name_len")
+fn sq_col_name_len_raw(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "copies a column name into buf, at most its length, writes inside buf only and keeps nothing", symbol: "cm_sqlite_col_name_copy")
+fn sq_col_name_copy_raw(db: borrow Db, st: Int, i: Int, buf: var Bytes): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the extended result code of the connection's last failure", symbol: "cm_sqlite_errcode")
+fn sq_errcode_raw(db: borrow Db): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the number of rows the last insert, update or delete changed", symbol: "cm_sqlite_changes")
+fn sq_changes_raw(db: borrow Db): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the number of rows changed since the connection opened", symbol: "cm_sqlite_total_changes")
+fn sq_total_changes_raw(db: borrow Db): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the rowid of the last insert", symbol: "cm_sqlite_last_rowid")
+fn sq_last_rowid_raw(db: borrow Db): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads the byte length of the connection's last error message", symbol: "cm_sqlite_errmsg_len")
+fn sq_errmsg_len_raw(db: borrow Db): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "copies the last error message into buf, at most its length, writes inside buf only and keeps nothing", symbol: "cm_sqlite_errmsg_copy")
+fn sq_errmsg_copy_raw(db: borrow Db, buf: var Bytes): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads a counter of the shim (connections open now)", symbol: "cm_sqlite_live")
+fn sq_live_raw(): Int with Foreign[Sqlite];
+@foreign(lib: Sqlite, reason: "reads a counter of the shim (connections closed so far)", symbol: "cm_sqlite_closed")
+fn sq_closed_raw(): Int with Foreign[Sqlite];
+
+// The status table (STD_SQLITE.md section 2). A status below -999 is a code of the shim; a status from -1 to -255 is minus an SQLite
+// primary code; a non-negative status is an SQLite primary code. `prepare` is true when the status came from a prepare, where
+// SQLITE_ERROR (1) is a syntax or name error; at any other call it is Other.
+fn sq_err(status: Int, prepare: Bool): SqlError {
+    if status <= -1000 {
+        if status == -1002 || status == -1003 || status == -1005 {
+            SqlError::Misuse
+        } else if status == -1006 {
+            SqlError::Range
+        } else {
+            SqlError::Limit
+        }
+    } else {
+        let p = if status < 0 { 0 - status } else { status };
+        if p == 5 { SqlError::Busy }
+        else if p == 6 { SqlError::Locked }
+        else if p == 19 { SqlError::Constraint }
+        else if p == 1 { if prepare { SqlError::Syntax } else { SqlError::Other } }
+        else if p == 21 { SqlError::Misuse }
+        else if p == 25 { SqlError::Range }
+        else if p == 10 || p == 14 { SqlError::Io }
+        else if p == 13 { SqlError::Full }
+        else if p == 11 || p == 26 { SqlError::Corrupt }
+        else if p == 18 { SqlError::Limit }
+        else if p == 8 { SqlError::ReadOnly }
+        else { SqlError::Other }
+    }
+}
+
+fn sq_unit(status: Int): Result[SqlError, Unit] {
+    if status == 0 { Ok({}) } else { Err(sq_err(status, false)) }
+}
+
+fn sq_text(b: borrow Bytes): Result[SqlError, Str] {
+    match str_from_bytes(b) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(SqlError::Utf8),
+    }
+}
+
+/// Opens the database at `path` (`:memory:` is allowed; an empty path is a private temporary database; a path is a path: no URI
+/// handling, and a symbolic link in the path is refused). `read_only` opens an existing file without write access. The connection is hardened (STD_SQLITE.md section 5).
+// core: id=std.sqlite.sqlite_open cost=syscall alloc=yes syscalls=3 hot=none tune=opens the file; one connection record, the hardening calls and a path copy; the first open loads the library
+pub fn sqlite_open(path: borrow Str, read_only: Bool): Result[SqlError, Db] with Foreign[Sqlite] {
+    match sq_open_raw(path, if read_only { 1 } else { 0 }) {
+        Some(db) => Ok(db),
+        None => Err(sq_err(sq_open_status_raw(), true)),
+    }
+}
+
+/// Prepares exactly one statement and returns its id (slot + 64 * generation). A second statement in `sql` is `Misuse` and the text
+/// has no effect (the shim never prepares a text it refuses). 64 live statements make the next one `Limit`, SQL over 1,048,576 bytes
+/// is `Limit`. An id belongs to the connection that made it.
+// core: id=std.sqlite.sqlite_prepare cost=On alloc=yes syscalls=0 hot=none tune=copies the SQL once and compiles it; a long text costs more
+pub fn sqlite_prepare(db: borrow Db, sql: borrow Str): Result[SqlError, Int] with Foreign[Sqlite] {
+    let id = sq_prepare_raw(db, sql);
+    if id < 0 { Err(sq_err(id, true)) } else { Ok(id) }
+}
+
+/// Releases a statement. An id that is stale, negative or out of range is `Misuse`.
+// core: id=std.sqlite.sqlite_finalize cost=O1 alloc=no syscalls=0 hot=none tune=frees one statement
+pub fn sqlite_finalize(db: borrow Db, st: Int): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_finalize_raw(db, st))
+}
+
+/// Runs one statement that takes no parameters to its end, discards its rows and returns the number of rows it changed.
+// core: id=std.sqlite.sqlite_exec cost=On alloc=yes syscalls=0 hot=none tune=prepare, step to the end and finalize; the cost is the statement, run on the scheduler thread
+pub fn sqlite_exec(db: borrow Db, sql: borrow Str): Result[SqlError, Int] with Foreign[Sqlite] {
+    let before = sq_total_changes_raw(db);
+    let id = sq_prepare_raw(db, sql);
+    if id < 0 {
+        Err(sq_err(id, true))
+    } else if sq_param_count_raw(db, id) > 0 {
+        discard sq_finalize_raw(db, id);
+        Err(SqlError::Misuse)
+    } else {
+        var rc = sq_step_raw(db, id);
+        while rc == 100 {
+            rc = sq_step_raw(db, id);
+        }
+        discard sq_finalize_raw(db, id);
+        if rc == 101 { Ok(sq_total_changes_raw(db) - before) } else { Err(sq_err(rc, false)) }
+    }
+}
+
+/// Binding: `i` counts from 1. An index of 0 or above the parameter count is `Range`; a stale statement id is `Misuse`. A NaN is
+/// stored by SQLite as NULL.
+// core: id=std.sqlite.sqlite_bind_int cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_bind_int(db: borrow Db, st: Int, i: Int, v: Int): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_bind_int_raw(db, st, i, v))
+}
+
+// core: id=std.sqlite.sqlite_bind_float cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_bind_float(db: borrow Db, st: Int, i: Int, v: Float): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_bind_float_raw(db, st, i, v))
+}
+
+// core: id=std.sqlite.sqlite_bind_null cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_bind_null(db: borrow Db, st: Int, i: Int): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_bind_null_raw(db, st, i))
+}
+
+// core: id=std.sqlite.sqlite_bind_text cost=On alloc=yes syscalls=0 hot=none tune=SQLite copies the text (TRANSIENT)
+pub fn sqlite_bind_text(db: borrow Db, st: Int, i: Int, v: borrow Str): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_bind_text_raw(db, st, i, v))
+}
+
+// core: id=std.sqlite.sqlite_bind_blob cost=On alloc=yes syscalls=0 hot=none tune=SQLite copies the blob (TRANSIENT)
+pub fn sqlite_bind_blob(db: borrow Db, st: Int, i: Int, v: borrow Bytes): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_bind_blob_raw(db, st, i, v))
+}
+
+/// Runs the statement one step: `Ok(true)` when a row is ready, `Ok(false)` when it is done. A step after done runs it again.
+// core: id=std.sqlite.sqlite_step cost=syscall alloc=no syscalls=0 hot=none tune=the statement runs here, on the scheduler thread; a file-backed database reads and writes pages
+pub fn sqlite_step(db: borrow Db, st: Int): Result[SqlError, Bool] with Foreign[Sqlite] {
+    let rc = sq_step_raw(db, st);
+    if rc == 100 { Ok(true) } else if rc == 101 { Ok(false) } else { Err(sq_err(rc, false)) }
+}
+
+/// Resets the statement so it can run again, and clears its bindings: every parameter reads NULL until it is bound again.
+// core: id=std.sqlite.sqlite_reset cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_reset(db: borrow Db, st: Int): Result[SqlError, Unit] with Foreign[Sqlite] {
+    sq_unit(sq_reset_raw(db, st))
+}
+
+/// The number of columns of the statement's result (0 for a statement that returns none), or a negative number for a bad id.
+// core: id=std.sqlite.sqlite_columns cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_columns(db: borrow Db, st: Int): Int with Foreign[Sqlite] {
+    sq_columns_raw(db, st)
+}
+
+/// The name of column `i` (counted from 0), copied out of the library. `Err(Utf8)` when the name is not valid UTF-8.
+// core: id=std.sqlite.sqlite_col_name cost=On alloc=yes syscalls=0 hot=none tune=one Bytes of the name length, copied out
+pub fn sqlite_col_name(db: borrow Db, st: Int, i: Int): Result[SqlError, Str] with Foreign[Sqlite] {
+    let n = sq_col_name_len_raw(db, st, i);
+    if n < 0 {
+        Err(sq_err(n, false))
+    } else {
+        var buf = bytes_new(n);
+        let got = sq_col_name_copy_raw(db, st, i, buf);
+        if got != n { Err(sq_err(got, false)) } else { sq_text(buf) }
+    }
+}
+
+/// The number of parameters of the statement, or a negative number for a bad id.
+// core: id=std.sqlite.sqlite_param_count cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_param_count(db: borrow Db, st: Int): Int with Foreign[Sqlite] {
+    sq_param_count_raw(db, st)
+}
+
+/// The first parameter index (from 1) not bound since the statement was prepared or last reset, 0 when all are bound. SQLite itself
+/// reads an unbound parameter as NULL, and `sqlite_step` keeps that behaviour: a caller that wants a refusal checks this first.
+// core: id=std.sqlite.sqlite_unbound cost=On alloc=no syscalls=0 hot=none tune=scans the bitmap of at most 1024 parameters
+pub fn sqlite_unbound(db: borrow Db, st: Int): Int with Foreign[Sqlite] {
+    sq_unbound_raw(db, st)
+}
+
+/// The storage class of column `i` of the current row: 1 integer, 2 float, 3 text, 4 blob, 5 null. A negative number: no current row,
+/// a bad column index or a stale id. Read the type of a cell before reading the cell.
+// core: id=std.sqlite.sqlite_col_type cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_col_type(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite] {
+    sq_col_type_raw(db, st, i)
+}
+
+/// An integer cell. SQLite converts other storage classes (text `abc` reads as 0); a caller that must not accept that checks
+/// `sqlite_col_type` first. 0 when there is no current row.
+// core: id=std.sqlite.sqlite_col_int cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_col_int(db: borrow Db, st: Int, i: Int): Int with Foreign[Sqlite] {
+    sq_col_int_raw(db, st, i)
+}
+
+/// A float cell, read straight from the cursor (a Float cannot be stored in a Bytes today). 0.0 when there is no current row.
+// core: id=std.sqlite.sqlite_col_float cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_col_float(db: borrow Db, st: Int, i: Int): Float with Foreign[Sqlite] {
+    sq_col_float_raw(db, st, i)
+}
+
+/// The bytes of a cell, exactly as stored (a text cell is not converted). A cell above 16,777,216 bytes is `Limit`.
+// core: id=std.sqlite.sqlite_col_blob cost=On alloc=yes syscalls=0 hot=none tune=one Bytes of the cell length, copied out
+pub fn sqlite_col_blob(db: borrow Db, st: Int, i: Int): Result[SqlError, Bytes] with Foreign[Sqlite] {
+    let n = sq_col_len_raw(db, st, i);
+    if n < 0 {
+        Err(sq_err(n, false))
+    } else {
+        var buf = bytes_new(n);
+        let got = sq_col_copy_raw(db, st, i, buf);
+        if got != n { Err(sq_err(got, false)) } else { Ok(buf) }
+    }
+}
+
+/// A text cell as a `Str`. `Err(Utf8)` when the stored bytes are not valid UTF-8 (SQLite stores any bytes); `sqlite_col_blob` still
+/// returns them.
+// core: id=std.sqlite.sqlite_col_text cost=On alloc=yes syscalls=0 hot=none tune=one Bytes of the cell length, copied out, then a UTF-8 check
+pub fn sqlite_col_text(db: borrow Db, st: Int, i: Int): Result[SqlError, Str] with Foreign[Sqlite] {
+    let n = sq_col_len_raw(db, st, i);
+    if n < 0 {
+        Err(sq_err(n, false))
+    } else {
+        var buf = bytes_new(n);
+        let got = sq_col_copy_raw(db, st, i, buf);
+        if got != n { Err(sq_err(got, false)) } else { sq_text(buf) }
+    }
+}
+
+/// Rows changed by the most recent insert, update or delete on this connection.
+// core: id=std.sqlite.sqlite_changes cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_changes(db: borrow Db): Int with Foreign[Sqlite] {
+    sq_changes_raw(db)
+}
+
+/// The rowid of the most recent insert on this connection.
+// core: id=std.sqlite.sqlite_last_rowid cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_last_rowid(db: borrow Db): Int with Foreign[Sqlite] {
+    sq_last_rowid_raw(db)
+}
+
+/// The extended result code of the connection's last failure (for example 1555 for a duplicate primary key).
+// core: id=std.sqlite.sqlite_errcode cost=O1 alloc=no syscalls=0 hot=none tune=none
+pub fn sqlite_errcode(db: borrow Db): Int with Foreign[Sqlite] {
+    sq_errcode_raw(db)
+}
+
+/// The library's message for the connection's last failure (a fixed text such as `no such table: t`).
+// core: id=std.sqlite.sqlite_errmsg cost=On alloc=yes syscalls=0 hot=none tune=one Bytes of the message length, copied out
+pub fn sqlite_errmsg(db: borrow Db): Str with Foreign[Sqlite] {
+    let n = sq_errmsg_len_raw(db);
+    var buf = bytes_new(n);
+    discard sq_errmsg_copy_raw(db, buf);
+    match str_from_bytes(buf) {
+        Ok(s) => s,
+        Err(e) => "<message is not UTF-8>",
+    }
+}
+
+/// Connections open now (0 once every `Db` is closed).
+// core: id=std.sqlite.sqlite_live cost=O1 alloc=no syscalls=0 hot=none tune=reads a counter
+pub fn sqlite_live(): Int with Foreign[Sqlite] {
+    sq_live_raw()
+}
+
+/// Connections closed so far by this process.
+// core: id=std.sqlite.sqlite_closed cost=O1 alloc=no syscalls=0 hot=none tune=reads a counter
+pub fn sqlite_closed(): Int with Foreign[Sqlite] {
+    sq_closed_raw()
+}

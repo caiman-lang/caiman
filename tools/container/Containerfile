@@ -1,0 +1,75 @@
+# caiman-vm: the Linux image of the pre-push tier (docs/plans/VERIFICATION_PLAN.md section 4; item P2, lane 802), and the recipe
+# the CI image is later built from (docs/plans/ENGINEERING_SYSTEM.md, ci-image.yml). Derived from tools/w_lane/Containerfile and
+# its overlay tools/w_lane/Containerfile.gcc; tools/container/README.md lists every difference. No secrets inside. No agent
+# tooling inside. It builds on arm64 and on x86_64. Build it with tools/container/build.sh.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG SNAPSHOT=20261128T000000Z
+ARG RUST_VERSION=1.95.0
+ARG GCC_DEB_VERSION=16.2.0-5
+ARG VALGRIND_DEB_VERSION=1:3.27.1-0.2
+ARG ZIG_VERSION=0.17.1
+ARG ZIG_SHA256_AARCH64=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+ARG ZIG_SHA256_X86_64=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+ARG SQLITE_VERSION=3.53.4
+ARG SQLITE_TARBALL=https://www.sqlite.org/2026/sqlite-autoconf-3530400.tar.gz
+ARG SQLITE_SHA256=0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c
+ARG LANE_UID=1000
+ENV DEBIAN_FRONTEND=noninteractive
+# Every Debian package comes from snapshot.debian.org at one date, so a rebuild installs the same versions. trixie is the
+# base, as on host W; forky (Debian testing on that date) is added at priority 100, as the W overlay adds testing, so only
+# what is asked from it by name, and what that needs, moves off trixie.
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
+ && printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates forky\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' "$SNAPSHOT" "$SNAPSHOT" > /etc/apt/sources.list.d/snapshot.sources \
+ && printf 'Package: *\nPin: release n=forky\nPin-Priority: 100\n' > /etc/apt/preferences.d/forky.pref \
+ && printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\n' > /etc/apt/apt.conf.d/80retries
+# The package list of tools/w_lane/Containerfile without node, Claude Code, less, the ssh client and perf, plus what the
+# tests and docs/SETUP.md section 2 name: clang, zstd, file, and the OpenSSL and zlib headers.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils git gcc g++ libc6-dev make pkg-config python3 \
+      util-linux procps jq bsdextrautils zstd file clang libssl-dev zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+# gcc 16.2 from forky, the way tools/w_lane/Containerfile.gcc takes it from testing, at an exact version; gcc, g++, cc and
+# c++ in /usr/local/bin point at it. On arm64 gcc 16 needs the assembler of forky (binutils): with trixie's 2.44 every
+# compile stops at `.aeabi_subsection`. valgrind 3.25 or later (docs/SETUP.md) is in forky only; libc6-dbg lets it start on arm64.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends -t forky "gcc-16=${GCC_DEB_VERSION}" "g++-16=${GCC_DEB_VERSION}" binutils \
+      "valgrind=${VALGRIND_DEB_VERSION}" libc6-dbg \
+ && ln -sf /usr/bin/gcc-16 /usr/local/bin/gcc && ln -sf /usr/bin/g++-16 /usr/local/bin/g++ \
+ && ln -sf /usr/bin/gcc-16 /usr/local/bin/cc && ln -sf /usr/bin/g++-16 /usr/local/bin/c++ \
+ && rm -rf /var/lib/apt/lists/*
+# SQLite at the version docs/SETUP.md pins (neither trixie nor forky has it), from the official autoconf tarball, hash
+# checked. The library goes to the multiarch folder under /usr/local, which the loader reads before Debian's own, so C
+# programs and Python's sqlite3 module both get this version; the header is also at /usr/include, where a test reads it.
+RUN mkdir /tmp/sq && cd /tmp/sq && curl -fsSL "$SQLITE_TARBALL" -o s.tar.gz \
+ && echo "$SQLITE_SHA256  s.tar.gz" | sha256sum -c - && tar -xzf s.tar.gz --strip-components=1 \
+ && ./configure --prefix=/usr/local --libdir="/usr/local/lib/$(gcc -print-multiarch)" >/dev/null \
+ && make -j"$(nproc)" >/dev/null && make install >/dev/null \
+ && ln -sf /usr/local/include/sqlite3.h /usr/include/sqlite3.h && ldconfig && cd / && rm -rf /tmp/sq
+# zig at the version docs/SETUP.md pins, from the official tarball, hash checked.
+RUN arch=$(uname -m); case "$arch" in aarch64) h=$ZIG_SHA256_AARCH64;; x86_64) h=$ZIG_SHA256_X86_64;; *) echo "bad arch $arch"; exit 1;; esac; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${arch}-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz \
+ && echo "$h  /tmp/zig.tar.xz" | sha256sum -c - && mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 \
+ && ln -sf /opt/zig/zig /usr/local/bin/zig && rm -f /tmp/zig.tar.xz
+# rust: rustup minimal profile in a shared location, as tools/w_lane/Containerfile; clippy for the load generator's step.
+ENV RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo PATH=/opt/rust/cargo/bin:$PATH
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" --no-modify-path \
+ && rustup component add clippy && chmod -R a+rwX /opt/rust
+# Checks, as tools/w_lane/Containerfile.gcc has them: the versions, the musttail probe, a sanitizer run, a TSan link, a
+# valgrind run, and SQLite as C and Python load it. A failed check fails the build.
+RUN set -e; gcc --version | head -1; cc --version | head -1; g++ --version | head -1; \
+    gcc -dumpfullversion | grep -q '^16\.2\.'; rustc --version | grep -q " ${RUST_VERSION} "; test "$(zig version)" = "${ZIG_VERSION}"; \
+    rustc --version; echo "zig $(zig version)"; valgrind --version; clang --version | head -1; python3 --version; \
+    printf 'int g(int);\nint f(int x){ __attribute__((musttail)) return g(x); }\n' | gcc -x c -c -o /dev/null - && echo "musttail probe: exit 0"; \
+    printf '#include <stdio.h>\n#include <sqlite3.h>\nint main(void){ puts(sqlite3_libversion()); puts(SQLITE_VERSION); return 0; }\n' > /tmp/h.c; \
+    gcc -fsanitize=address,undefined -o /tmp/h /tmp/h.c -lsqlite3 && ASAN_OPTIONS=detect_leaks=1 /tmp/h > /tmp/h.out && echo "sanitizer run: ok"; \
+    test "$(sed -n 1p /tmp/h.out)" = "${SQLITE_VERSION}"; test "$(sed -n 2p /tmp/h.out)" = "${SQLITE_VERSION}"; \
+    test "$(python3 -c 'import sqlite3; print(sqlite3.sqlite_version)')" = "${SQLITE_VERSION}"; echo "sqlite ${SQLITE_VERSION}: C and Python"; \
+    gcc -g -o /tmp/hv /tmp/h.c -lsqlite3 && valgrind -q --error-exitcode=9 --leak-check=full /tmp/hv >/dev/null && echo "valgrind run: ok"; \
+    printf 'int main(void){ return 0; }\n' | gcc -x c -fsanitize=thread -o /tmp/ht - && echo "tsan link: ok"; \
+    rm -f /tmp/h /tmp/h.c /tmp/h.out /tmp/hv /tmp/ht
+# A user that is not root, as on host W; git may read a checkout that another user owns (the read-only mount of run.sh).
+RUN useradd -m -u ${LANE_UID} -s /bin/bash lane && mkdir -p /work /out && chown lane:lane /work /out \
+ && git config --system --add safe.directory '*'
+USER lane
+WORKDIR /work
+CMD ["bash"]

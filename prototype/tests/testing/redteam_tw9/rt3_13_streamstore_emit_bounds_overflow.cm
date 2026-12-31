@@ -1,0 +1,157 @@
+// RT3-13: Three persistence/recovery bugs in `std/streamstore.cm` and `std/stream.cm`:
+// (1) `ss_emit` omits `ss_rec_ok(rec, 0)`, appending invalid 80-byte buffers (`bytes_new(80)`) to
+//     `sink.log`; once followed by a valid record, `ss_recover` permanently fails with `SsErr::SinkCorrupt`.
+// (2) `ss_snap_state(bytes_new(0), SsSnap { ..., state_off: 10, state_len: 10 })` omits slice bounds
+//     checks and aborts the process with `bytes index out of range`.
+// (3) Forged snapshot with ring bucket `count = 9223372036854775807` (INT64_MAX) and recomputed CRC32C
+//     passes `se_state_check` and `ss_recover` (`Ok`), then crashes with signed integer overflow on the next event.
+// Modes via arg(0):
+//   "" or "emit": sub-bug 1 (`ss_emit` bricks `sink.log` -> `SsErr::SinkCorrupt`)
+//   "bounds":     sub-bug 2 (`ss_snap_state` out-of-range abort)
+//   "overflow":   sub-bug 3 (forged snapshot passes `ss_recover`, then crashes on next event)
+import std.streamstore;
+import std.stream;
+import std.data;
+import std.io;
+
+fn cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 600000, max_ahead_ms: 3600000,
+            max_keys: 16, sweep_every: 16, vel_n: 5, out_min_events: 5, out_min_amount: 20000, out_factor: 5, cooldown_ms: 60000 }
+}
+
+fn write_file(path: Str, b: borrow Bytes) with Disk {
+    match file_create(path) {
+        Ok(f) => {
+            discard file_append(f, b, 0, bytes_len(b));
+            discard f.close();
+        },
+        Err(_) => {},
+    }
+}
+
+fn clean_ss(d: borrow SsDir, in_path: Str) with Disk {
+    discard file_unlink(d.slot0);
+    discard file_unlink(d.slot1);
+    discard file_unlink(d.sink);
+    discard file_unlink(in_path);
+}
+
+fn run_emit() with Disk {
+    let c = cfg();
+    let d = ss_dir("/tmp/tw9_w2_scratch/ss_rt3_13_emit");
+    let in_path = "/tmp/tw9_w2_scratch/ss_rt3_13_in.dat";
+    discard dir_create(d.dir);
+    clean_ss(d, in_path);
+    write_file(in_path, bytes_from_str("abc"));
+
+    var ctl = ss_ctl_new();
+    let empty_tail = bytes_new(0);
+    let bad_rec = bytes_new(80); // invalid size (0 != 72) and invalid CRC
+    var good_rec = bytes_with_cap(80);
+    let rule_d = ss_rule_digest(c);
+    ss_rec_put(good_rec, 1, 0, 10, rule_d, 7, 1000, 50, 60, 1);
+
+    var rc1 = 0 - 9;
+    var rc2 = 0 - 9;
+    var rec_err_code = 0;
+    match ss_sink_open(d) {
+        Ok(f) => {
+            rc1 = ss_emit(f, ctl, empty_tail, bad_rec);
+            rc2 = ss_emit(f, ctl, empty_tail, good_rec);
+            var st = se_new(c);
+            let cfg_d = ss_cfg_digest(st);
+            var tail = bytes_with_cap(800);
+            var ctl2 = ss_ctl_new();
+            match ss_recover(d, f, in_path, cfg_d, rule_d, st, tail, ctl2) {
+                Ok(_) => { rec_err_code = 0; },
+                Err(e) => { rec_err_code = ss_err_code(e); },
+            }
+            discard f.close();
+        },
+        Err(_) => {},
+    }
+    clean_ss(d, in_path);
+
+    // SsErr::SinkCorrupt has code 4:
+    let ok = rc1 == 1 && rc2 == 1 && rec_err_code == 4;
+    print("emit_bad_rc", rc1, "emit_good_rc", rc2, "recover_err_code", rec_err_code, "RT3_13_SUB1_CONFIRMED", ok);
+    if !ok {
+        exit(1);
+    }
+}
+
+fn run_bounds() {
+    let forged_meta = SsSnap {
+        gen: 0, partition: 0, resume: 0, input_chk: 0, cfg_digest: 0, rule_digest: 0,
+        nrec: 0, state_off: 10, state_len: 10
+    };
+    let s = ss_snap_state(bytes_new(0), forged_meta);
+    print("unexpected_bounds_survival", bytes_len(s));
+}
+
+fn run_overflow() with Disk {
+    let c = cfg();
+    let d = ss_dir("/tmp/tw9_w2_scratch/ss_rt3_13_ovf");
+    let in_path = "/tmp/tw9_w2_scratch/ss_rt3_13_ovf_in.dat";
+    discard dir_create(d.dir);
+    clean_ss(d, in_path);
+    let in_bytes = bytes_from_str("abc");
+    write_file(in_path, in_bytes);
+
+    // Build a state with 1 live row for key=7 at ts=100,000 (bucket_id = 10):
+    var st = se_new(c);
+    discard se_apply(c, st, Ev { key: 7, ts: 100000, amount: 5 }, 0);
+    let roff = se_row_off(st, 0);
+    let ring = bytes_get_be(st, 56, 8); // header slot 7 = ring_len (13 for 60s window + 60s lateness / 10s bucket)
+    // Find which ring slot holds bucket_id == 10 (`roff + 64 + 24 * k`) and set its `count` (`+ 8`) to INT64_MAX:
+    var k = 0;
+    while k < ring {
+        let boff = roff + 64 + 24 * k;
+        if bytes_get_be(st, boff, 8) == 10 {
+            bytes_put_be(st, boff + 8, 8, 9223372036854775807);
+        }
+        k = k + 1;
+    }
+    let chk_res = se_state_check(st);
+
+    // Write tampered snapshot with recomputed CRC-32C via ss_snap_encode and run ss_recover:
+    let cfg_d = ss_cfg_digest(st);
+    let rule_d = ss_rule_digest(c);
+    let chk = ss_input_check(in_bytes, bytes_len(in_bytes));
+    var frame = bytes_with_cap(bytes_len(st) + 128);
+    ss_snap_encode(frame, st, 0, 0, bytes_len(in_bytes), chk, cfg_d, rule_d, 0);
+    write_file(d.slot0, frame);
+
+    var st_rec = se_new(c);
+    var tail = bytes_with_cap(800);
+    var ctl = ss_ctl_new();
+    var recovered_ok = false;
+    match ss_sink_open(d) {
+        Ok(f) => {
+            match ss_recover(d, f, in_path, cfg_d, rule_d, st_rec, tail, ctl) {
+                Ok(r) => { recovered_ok = !r.cold && r.slot == 1; },
+                Err(_) => {},
+            }
+            discard f.close();
+        },
+        Err(_) => {},
+    }
+    // Clean up temporary files BEFORE triggering the crash so scratch stays clean!
+    clean_ss(d, in_path);
+
+    print("se_state_check", chk_res, "ss_recover_accepted_forged", recovered_ok);
+    // Next matching event on key=7 in bucket 10 (ts=100,001) overflows `oc + 1` (INT64_MAX + 1)!
+    let out = se_apply(c, st_rec, Ev { key: 7, ts: 100001, amount: 5 }, 0);
+    print("unexpected_overflow_survival", out.cls);
+}
+
+pub fn main() with Disk {
+    let mode = arg(0);
+    if mode == "bounds" {
+        run_bounds();
+    } else if mode == "overflow" {
+        run_overflow();
+    } else {
+        run_emit();
+    }
+}

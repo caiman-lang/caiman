@@ -1,0 +1,503 @@
+// Lane 333 (B-966, HTTP half): the limits of section 3 of docs/design/HTTP_REST_DESIGN.md at their edges (C3, first half),
+// bad arguments, the sticky error, bodies larger than the window, absolute offsets after http_reset, and the accessors that
+// the corpus does not read. Every limit is tried at the value that is accepted and one more.
+import std.http;
+import std.data;
+import std.io;
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+fn rep(w: var Bytes, text: Str, n: Int) {
+    var i = 0;
+    while i < n {
+        io_w_text(w, text);
+        i = i + 1;
+    }
+}
+
+fn lcg(x: Int): Int {
+    (x * 1103515245 + 12345) % 2147483648
+}
+
+fn gen_body(n: Int, seed: Int): Bytes {
+    var b = bytes_with_cap(n + 1);
+    var x = seed;
+    var i = 0;
+    while i < n {
+        x = lcg(x);
+        bytes_push_be(b, 1, (x / 65536) % 256);
+        i = i + 1;
+    }
+    b
+}
+
+// Drives one parser over msg in chunks of step (0: whole). res gets 8-byte fields: 0 error code (0 ends cleanly, 97 the stream
+// ended without MESSAGE_END, 98 no progress), 1 error offset, 2 error status, 3 number of BODY events, 4 messages ended.
+// The body bytes are appended to body.
+fn drive(kind: Int, msg: borrow Bytes, step: Int, window: Int, mh: Int, mhs: Int, mb: Int, flags: Int, res: var Bytes, body: var Bytes) {
+    var s = http_new(kind, window, mh, mhs, mb, flags);
+    let n = bytes_len(msg);
+    var pos = 0;
+    var ended = false;
+    var guard = 0;
+    var code = 97;
+    var bodies = 0;
+    var msgs = 0;
+    while guard < 3 * n + 100000 {
+        guard = guard + 1;
+        let ev = http_next(s);
+        if ev == 0 {
+            if pos < n {
+                var take = step;
+                if take == 0 || take > n - pos {
+                    take = n - pos;
+                }
+                let got = http_feed(s, msg, pos, take);
+                if got == 0 {
+                    code = 98;
+                    break;
+                }
+                pos = pos + got;
+            } else if !ended {
+                http_end(s);
+                ended = true;
+            } else {
+                break;
+            }
+        } else if ev == 4 {
+            bodies = bodies + 1;
+            discard http_body_into(s, body);
+        } else if ev == 5 {
+            msgs = msgs + 1;
+            code = 0;
+            http_reset(s);
+        } else if ev < 0 {
+            code = http_err(s);
+            bytes_put_be(res, 8, 8, http_offset(s));
+            bytes_put_be(res, 16, 8, http_err_status(s));
+            break;
+        }
+    }
+    bytes_put_be(res, 0, 8, code);
+    bytes_put_be(res, 24, 8, bodies);
+    bytes_put_be(res, 32, 8, msgs);
+}
+
+fn code_of(kind: Int, msg: borrow Bytes, step: Int, window: Int, mh: Int, mhs: Int, mb: Int, flags: Int): Int {
+    var res = bytes_new(40);
+    var body = bytes_with_cap(16);
+    drive(kind, msg, step, window, mh, mhs, mb, flags, res, body);
+    bytes_get_be(res, 0, 8)
+}
+
+fn off_of(kind: Int, msg: borrow Bytes, step: Int, window: Int, mh: Int, mhs: Int, mb: Int, flags: Int): Int {
+    var res = bytes_new(40);
+    var body = bytes_with_cap(16);
+    drive(kind, msg, step, window, mh, mhs, mb, flags, res, body);
+    bytes_get_be(res, 8, 8)
+}
+
+fn req_with_line(extra: Int): Bytes {
+    var m = bytes_with_cap(10000);
+    io_w_text(m, "GET /");
+    rep(m, "a", 8178 + extra);
+    io_w_text(m, " HTTP/1.1\r\nHost: h\r\n\r\n");
+    m
+}
+
+test "request line: 8,192 bytes accepted, 8,193 is code 3 with status 414 at offset 8,192" {
+    let ok = req_with_line(0);
+    let bad = req_with_line(1);
+    var k = 0;
+    while k < 3 {
+        let step = if k == 0 { 0 } else if k == 1 { 1000 } else { 7 };
+        check code_of(0, ok, step, 65536, 16384, 64, 1048576, 0) == 0;
+        check code_of(0, bad, step, 65536, 16384, 64, 1048576, 0) == 3;
+        check off_of(0, bad, step, 65536, 16384, 64, 1048576, 0) == 8192;
+        k = k + 1;
+    }
+    var res = bytes_new(40);
+    var body = bytes_with_cap(16);
+    drive(0, bad, 0, 65536, 16384, 64, 1048576, 0, res, body);
+    check bytes_get_be(res, 16, 8) == 414;
+}
+
+test "request line limit set by flags: 64 accepted, 65 refused, 65,536 accepted in a large window, bad values refused" {
+    var m64 = bytes_with_cap(200);
+    io_w_text(m64, "GET /");
+    rep(m64, "b", 64 - 14);
+    io_w_text(m64, " HTTP/1.1\r\nHost: h\r\n\r\n");
+    var m65 = bytes_with_cap(200);
+    io_w_text(m65, "GET /");
+    rep(m65, "b", 65 - 14);
+    io_w_text(m65, " HTTP/1.1\r\nHost: h\r\n\r\n");
+    check code_of(0, m64, 0, 1024, 16384, 64, 1000, 64) == 0;
+    check code_of(0, m65, 0, 1024, 16384, 64, 1000, 64) == 3;
+    var big = bytes_with_cap(70000);
+    io_w_text(big, "GET /");
+    rep(big, "c", 65536 - 14);
+    io_w_text(big, " HTTP/1.1\r\nHost: h\r\n\r\n");
+    check code_of(0, big, 0, 131072, 16384, 64, 1000, 65536) == 0;
+    check code_of(0, big, 0, 131072, 16384, 64, 1000, 65535) == 3;
+    check code_of(0, m64, 0, 1024, 16384, 64, 1000, 15) == 15;
+    check code_of(0, m64, 0, 1024, 16384, 64, 1000, 65537) == 15;
+}
+
+test "header fields: 64 accepted, 65 is code 6 at the start of the 65th" {
+    var ok = bytes_with_cap(2000);
+    io_w_text(ok, "GET / HTTP/1.1\r\nHost: h\r\n");
+    var i = 0;
+    while i < 63 {
+        io_w_text(ok, "X: y\r\n");
+        i = i + 1;
+    }
+    var bad = bytes_with_cap(2000);
+    io_w_bytes(bad, ok);
+    let at = bytes_len(bad);
+    io_w_text(ok, "\r\n");
+    io_w_text(bad, "X: y\r\n\r\n");
+    check code_of(0, ok, 0, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, ok, 1, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, bad, 0, 4096, 16384, 64, 1000, 0) == 6;
+    check code_of(0, bad, 1, 4096, 16384, 64, 1000, 0) == 6;
+    check off_of(0, bad, 0, 4096, 16384, 64, 1000, 0) == at;
+    check off_of(0, bad, 3, 4096, 16384, 64, 1000, 0) == at;
+    check code_of(0, ok, 0, 4096, 16384, 63, 1000, 0) == 6;
+    check code_of(0, ok, 0, 4096, 16384, 256, 1000, 0) == 0;
+}
+
+fn block_msg(extra: Int): Bytes {
+    var m = bytes_with_cap(20000);
+    io_w_text(m, "GET / HTTP/1.1\r\nHost: a\r\n");
+    var i = 0;
+    while i < 2 {
+        io_w_text(m, "X: ");
+        rep(m, "v", 8000);
+        io_w_text(m, "\r\n");
+        i = i + 1;
+    }
+    io_w_text(m, "Y: ");
+    rep(m, "w", 360 + extra);
+    io_w_text(m, "\r\n\r\n");
+    m
+}
+
+test "header block: 16,384 bytes accepted, 16,385 is code 6 at the first byte beyond" {
+    let ok = block_msg(0);
+    let bad = block_msg(1);
+    // the block starts after the request line "GET / HTTP/1.1\r\n" (16 bytes)
+    var k = 0;
+    while k < 3 {
+        let step = if k == 0 { 0 } else if k == 1 { 997 } else { 4096 };
+        check code_of(0, ok, step, 65536, 16384, 64, 1000, 0) == 0;
+        check code_of(0, bad, step, 65536, 16384, 64, 1000, 0) == 6;
+        check off_of(0, bad, step, 65536, 16384, 64, 1000, 0) == 16 + 16384;
+        k = k + 1;
+    }
+    check code_of(0, ok, 0, 65536, 16383, 64, 1000, 0) == 6;
+    check code_of(0, bad, 0, 65536, 16385, 64, 1000, 0) == 0;
+}
+
+test "field name 256 bytes and field value 8,192 bytes accepted, one more is code 6" {
+    var a = bytes_with_cap(400);
+    io_w_text(a, "GET / HTTP/1.1\r\nHost: h\r\n");
+    rep(a, "N", 256);
+    io_w_text(a, ": v\r\n\r\n");
+    var b = bytes_with_cap(400);
+    io_w_text(b, "GET / HTTP/1.1\r\nHost: h\r\n");
+    rep(b, "N", 257);
+    io_w_text(b, ": v\r\n\r\n");
+    check code_of(0, a, 0, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, b, 0, 4096, 16384, 64, 1000, 0) == 6;
+    check off_of(0, b, 0, 4096, 16384, 64, 1000, 0) == 16 + 9 + 256;
+    var c = bytes_with_cap(9000);
+    io_w_text(c, "GET / HTTP/1.1\r\nHost: h\r\nX: ");
+    rep(c, "v", 8192);
+    io_w_text(c, "\r\n\r\n");
+    var d = bytes_with_cap(9000);
+    io_w_text(d, "GET / HTTP/1.1\r\nHost: h\r\nX: ");
+    rep(d, "v", 8193);
+    io_w_text(d, "\r\n\r\n");
+    check code_of(0, c, 0, 16384, 16384, 64, 1000, 0) == 0;
+    check code_of(0, d, 0, 16384, 16384, 64, 1000, 0) == 6;
+    check off_of(0, d, 0, 16384, 16384, 64, 1000, 0) == 16 + 9 + 3 + 8192;
+}
+
+test "Content-Length: max_body accepted, one more is code 9 from the head alone" {
+    var ok = bytes_with_cap(2000);
+    io_w_text(ok, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n");
+    rep(ok, "x", 1000);
+    var head_only = bytes_with_cap(100);
+    io_w_text(head_only, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1001\r\n\r\n");
+    check code_of(0, ok, 0, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, ok, 1, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, head_only, 0, 4096, 16384, 64, 1000, 0) == 9;
+    check code_of(0, head_only, 1, 4096, 16384, 64, 1000, 0) == 9;
+    check off_of(0, head_only, 0, 4096, 16384, 64, 1000, 0) == 17 + 9 + 16;
+    var s = http_new(0, 4096, 16384, 64, 1000, 0);
+    discard http_feed(s, head_only, 0, bytes_len(head_only));
+    check http_next(s) == -1 && http_err(s) == 9 && http_err_status(s) == 413;
+    var zero = bytes_with_cap(100);
+    io_w_text(zero, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n");
+    check code_of(0, zero, 0, 4096, 16384, 64, 0, 0) == 9;
+    check code_of(0, head_only, 0, 4096, 16384, 64, 16777216, 0) == 14;
+}
+
+test "chunk-size line: 16 digits accepted, 17 refused; chunk total: max_body accepted, one more is code 9" {
+    let head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var a = bytes_with_cap(100);
+    io_w_text(a, head);
+    io_w_text(a, "0000000000000005\r\nhello\r\n0\r\n\r\n");
+    var b = bytes_with_cap(100);
+    io_w_text(b, head);
+    io_w_text(b, "00000000000000005\r\nhello\r\n0\r\n\r\n");
+    check code_of(0, a, 0, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, a, 1, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, b, 0, 4096, 16384, 64, 1000, 0) == 10;
+    check off_of(0, b, 1, 4096, 16384, 64, 1000, 0) == 56 + 16;
+    var c = bytes_with_cap(2000);
+    io_w_text(c, head);
+    io_w_text(c, "190\r\n");
+    rep(c, "x", 400);
+    io_w_text(c, "\r\n258\r\n");
+    rep(c, "y", 600);
+    io_w_text(c, "\r\n0\r\n\r\n");
+    check code_of(0, c, 0, 4096, 16384, 64, 1000, 0) == 0;
+    check code_of(0, c, 0, 4096, 16384, 64, 999, 0) == 9;
+    check code_of(0, c, 7, 4096, 16384, 64, 999, 0) == 9;
+    check off_of(0, c, 0, 4096, 16384, 64, 999, 0) == 56 + 5 + 400 + 2;
+    var d = bytes_with_cap(100);
+    io_w_text(d, head);
+    io_w_text(d, "3fffffffffffffff\r\n");
+    check code_of(0, d, 0, 4096, 16384, 64, 1000, 0) == 9;
+}
+
+test "trailers: 4,096 bytes accepted, one more is code 16" {
+    let head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    var a = bytes_with_cap(5000);
+    io_w_text(a, head);
+    io_w_text(a, "T: ");
+    rep(a, "a", 4094 - 3);
+    io_w_text(a, "\r\n\r\n");
+    var b = bytes_with_cap(5000);
+    io_w_text(b, head);
+    io_w_text(b, "T: ");
+    rep(b, "a", 4094 - 3 + 1);
+    io_w_text(b, "\r\n\r\n");
+    check code_of(0, a, 0, 65536, 16384, 64, 1000, 0) == 0;
+    check code_of(0, a, 1, 65536, 16384, 64, 1000, 0) == 0;
+    check code_of(0, a, 7, 8192, 16384, 64, 1000, 0) == 0;
+    check code_of(0, b, 0, 65536, 16384, 64, 1000, 0) == 16;
+    check code_of(0, b, 1, 65536, 16384, 64, 1000, 0) == 16;
+    check off_of(0, b, 0, 65536, 16384, 64, 1000, 0) == bytes_len(b) - 4 - 1;
+}
+
+test "bad arguments to http_new are error 15 and nothing stops" {
+    var bads = bytes_new(8);
+    var s = http_new(2, 4096, 16384, 64, 1000, 0);
+    check http_err(s) == 15 && http_err_status(s) == 500 && http_next(s) == -1;
+    var m = bytes_with_cap(40);
+    io_w_text(m, "GET / HTTP/1.1\r\n\r\n");
+    check http_feed(s, m, 0, 5) == 0;
+    check code_of(0, m, 0, 1023, 16384, 64, 1000, 0) == 15;
+    check code_of(0, m, 0, 1048577, 16384, 64, 1000, 0) == 15;
+    check code_of(0, m, 0, 4096, 0, 64, 1000, 0) == 15;
+    check code_of(0, m, 0, 4096, 65537, 64, 1000, 0) == 15;
+    check code_of(0, m, 0, 4096, 16384, 0, 1000, 0) == 15;
+    check code_of(0, m, 0, 4096, 16384, 257, 1000, 0) == 15;
+    check code_of(0, m, 0, 4096, 16384, 64, -1, 0) == 15;
+    check code_of(0, m, 0, 4096, 16384, 64, 16777217, 0) == 15;
+    check code_of(0, m, 0, 4096, 16384, 64, 1000, -1) == 15;
+    check code_of(0, m, 0, 4096, 16384, 64, 1000, 131072) == 15;
+    check code_of(0, m, 0, 4096, 16384, 64, 1000, 2097152) == 15;
+    check code_of(1, m, 0, 1024, 1, 1, 0, 0) == 1;
+    check code_of(0, m, 0, 1048576, 65536, 256, 16777216, 1048576) == 12;
+    bytes_put_be(bads, 0, 8, 1);
+}
+
+test "http_feed refuses a bad range (error 15), and an error is sticky" {
+    var m = bytes_with_cap(40);
+    io_w_text(m, "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    var s = http_new(0, 1024, 16384, 64, 1000, 0);
+    check http_feed(s, m, -1, 3) == 0 && http_err(s) == 15;
+    check http_feed(s, m, 0, 3) == 0 && http_next(s) == -1;
+    var t = http_new(0, 1024, 16384, 64, 1000, 0);
+    check http_feed(s, m, 0, 999) == 0;
+    check http_feed(t, m, 0, 999) == 0 && http_err(t) == 15;
+    var u = http_new(0, 1024, 16384, 64, 1000, 0);
+    check http_feed(u, m, 5, 0) == 0 && http_err(u) == 0;
+    check http_feed(u, m, 0, bytes_len(m)) == bytes_len(m);
+    check http_next(u) == 1 && http_next(u) == 2 && http_next(u) == 3 && http_next(u) == 5 && http_next(u) == 5;
+    check http_buffered(u) == 0;
+    var bad = bytes_with_cap(40);
+    io_w_text(bad, "GET / HTTP/1.1\nHost: a\r\n\r\n");
+    var v = http_new(0, 1024, 16384, 64, 1000, 0);
+    discard http_feed(v, bad, 0, bytes_len(bad));
+    check http_next(v) == -1 && http_err(v) == 13 && http_offset(v) == 14;
+    check http_next(v) == -1 && http_next(v) == -1;
+    check http_feed(v, m, 0, 5) == 0;
+    http_end(v);
+    check http_next(v) == -1 && http_err(v) == 13 && http_err_status(v) == 400;
+}
+
+test "a head larger than the window is code 6 at the window size" {
+    var m = bytes_with_cap(3000);
+    io_w_text(m, "GET / HTTP/1.1\r\nHost: a\r\nX: ");
+    rep(m, "v", 2000);
+    io_w_text(m, "\r\n\r\n");
+    check code_of(0, m, 0, 1024, 16384, 64, 1000, 0) == 6;
+    check off_of(0, m, 0, 1024, 16384, 64, 1000, 0) == 1024;
+    check off_of(0, m, 100, 1024, 16384, 64, 1000, 0) == 1024;
+    check code_of(0, m, 0, 4096, 16384, 64, 1000, 0) == 0;
+}
+
+test "bodies larger than the window are handed out in slices: 300,000 bytes by length and 100,000 chunked in a window of 1,024" {
+    let body = gen_body(300000, 7);
+    var m = bytes_with_cap(300200);
+    io_w_text(m, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 300000\r\n\r\n");
+    io_w_bytes(m, body);
+    var res = bytes_new(40);
+    var got = bytes_with_cap(300001);
+    drive(0, m, 0, 4096, 16384, 64, 16777216, 0, res, got);
+    check bytes_get_be(res, 0, 8) == 0 && same(got, body) && bytes_get_be(res, 24, 8) > 50;
+    var res2 = bytes_new(40);
+    var got2 = bytes_with_cap(300001);
+    drive(0, m, 1000, 1024, 16384, 64, 16777216, 0, res2, got2);
+    check bytes_get_be(res2, 0, 8) == 0 && same(got2, body);
+    let b2 = gen_body(100000, 9);
+    var c = bytes_with_cap(110000);
+    io_w_text(c, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
+    var off = 0;
+    while off < 100000 {
+        var n = 5000;
+        if n > 100000 - off {
+            n = 100000 - off;
+        }
+        discard http_w_chunk(c, b2, off, n);
+        off = off + n;
+    }
+    http_w_chunk_end(c);
+    var res3 = bytes_new(40);
+    var got3 = bytes_with_cap(100001);
+    drive(0, c, 4000, 1024, 100, 4, 16777216, 0, res3, got3);
+    check bytes_get_be(res3, 0, 8) == 0 && same(got3, b2);
+    var res4 = bytes_new(40);
+    var got4 = bytes_with_cap(100001);
+    drive(0, c, 0, 8192, 16384, 64, 16777216, 0, res4, got4);
+    check bytes_get_be(res4, 0, 8) == 0 && same(got4, b2);
+}
+
+test "responses: until-close body limit, answer to HEAD without body, interim then final" {
+    var a = bytes_with_cap(300);
+    io_w_text(a, "HTTP/1.1 200 OK\r\n\r\n");
+    rep(a, "z", 100);
+    var b = bytes_with_cap(300);
+    io_w_text(b, "HTTP/1.1 200 OK\r\n\r\n");
+    rep(b, "z", 101);
+    check code_of(1, a, 0, 4096, 16384, 64, 100, 0) == 0;
+    check code_of(1, a, 1, 4096, 16384, 64, 100, 0) == 0;
+    check code_of(1, b, 0, 4096, 16384, 64, 100, 0) == 9;
+    check code_of(1, b, 1, 4096, 16384, 64, 100, 0) == 9;
+    check off_of(1, b, 7, 4096, 16384, 64, 100, 0) == 19 + 100;
+    var h = bytes_with_cap(100);
+    io_w_text(h, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n");
+    check code_of(1, h, 0, 4096, 16384, 64, 100, 1048576) == 0;
+    check code_of(1, h, 0, 4096, 16384, 64, 100, 0) == 9;
+    var s = http_new(1, 4096, 16384, 64, 100, 1048576);
+    discard http_feed(s, h, 0, bytes_len(h));
+    check http_next(s) == 1 && http_status(s) == 200;
+    check http_next(s) == 2 && http_next(s) == 3 && http_content_length(s) == 5000 && http_next(s) == 5;
+}
+
+test "offsets are absolute across pipelined messages, and http_reset keeps the bytes that follow" {
+    var m = bytes_with_cap(200);
+    io_w_text(m, "GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+    let first = bytes_len(m);
+    io_w_text(m, "GET /b HTTP/1.1\r\nHost: h\r\nBad Name: x\r\n\r\n");
+    var k = 0;
+    while k < 3 {
+        let step = if k == 0 { 0 } else if k == 1 { 1 } else { 5 };
+        check code_of(0, m, step, 1024, 16384, 64, 1000, 0) == 5;
+        check off_of(0, m, step, 1024, 16384, 64, 1000, 0) == first + 17 + 9 + 3;
+        k = k + 1;
+    }
+    var s = http_new(0, 1024, 16384, 64, 1000, 0);
+    discard http_feed(s, m, 0, bytes_len(m));
+    check http_next(s) == 1 && http_next(s) == 2 && http_next(s) == 3 && http_next(s) == 5;
+    check http_buffered(s) == bytes_len(m) - first;
+    http_reset(s);
+    check http_buffered(s) == bytes_len(m) - first;
+    check http_method(s) == 0 && http_header_count(s) == 0 && http_content_length(s) == -1;
+    check http_next(s) == -1 && http_err(s) == 5;
+    http_reset(s);
+    check http_next(s) == -1;
+}
+
+test "accessors: method, target, version, reason, header lookup, header_at, flags" {
+    var m = bytes_with_cap(300);
+    io_w_text(m, "PUT /a/b?c=d HTTP/1.1\r\nHost: h\r\nX-A: 1\r\nx-a: 2\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok");
+    var s = http_new(0, 1024, 16384, 64, 1000, 0);
+    check http_method(s) == 0 && http_version(s) == 0 && http_status(s) == 0 && http_header_count(s) == 0;
+    discard http_feed(s, m, 0, bytes_len(m));
+    check http_next(s) == 1;
+    check http_method(s) == 4 && http_version(s) == 11 && http_status(s) == 0;
+    var mt = bytes_with_cap(8);
+    http_method_into(s, mt);
+    check same(mt, bytes_from_str("PUT"));
+    var tg = bytes_with_cap(8);
+    http_target_into(s, tg);
+    check same(tg, bytes_from_str("/a/b?c=d"));
+    check http_next(s) == 2 && http_next(s) == 2 && http_next(s) == 2 && http_next(s) == 2 && http_next(s) == 2 && http_next(s) == 3;
+    check http_header_count(s) == 5;
+    var v = bytes_with_cap(8);
+    check http_header_get(s, bytes_from_str("x-A"), v) && same(v, bytes_from_str("1"));
+    var v2 = bytes_with_cap(8);
+    check !http_header_get(s, bytes_from_str("nope"), v2) && bytes_len(v2) == 0;
+    check !http_header_get(s, bytes_from_str("X-"), v2) && !http_header_get(s, bytes_from_str(""), v2);
+    var nm = bytes_with_cap(8);
+    var vl = bytes_with_cap(8);
+    check http_header_at_into(s, 3, nm, vl) && same(nm, bytes_from_str("Expect")) && same(vl, bytes_from_str("100-continue"));
+    check !http_header_at_into(s, 5, nm, vl) && !http_header_at_into(s, -1, nm, vl);
+    check http_expect_continue(s) && http_keep_alive(s) && !http_chunked(s) && http_content_length(s) == 2;
+    check http_next(s) == 4;
+    var body = bytes_with_cap(8);
+    check http_body_into(s, body) == 2 && same(body, bytes_from_str("ok"));
+    check http_body_into(s, body) == 0;
+    check http_next(s) == 5;
+    var r = http_new(1, 1024, 16384, 64, 1000, 0);
+    var rm = bytes_with_cap(100);
+    io_w_text(rm, "HTTP/1.0 418 I'm a teapot\r\nContent-Length: 0\r\n\r\n");
+    discard http_feed(r, rm, 0, bytes_len(rm));
+    check http_next(r) == 1 && http_status(r) == 418 && http_version(r) == 10;
+    var rs = bytes_with_cap(8);
+    http_reason_into(r, rs);
+    check same(rs, bytes_from_str("I'm a teapot"));
+    check http_next(r) == 2 && http_next(r) == 3 && !http_keep_alive(r) && http_next(r) == 5;
+}
+
+test "http_room: the free space of the window, counting the consumed body, and 0 after an error or the end" {
+    var s = http_new(0, 1024, 16384, 64, 100000, 0);
+    check http_room(s) == 1024;
+    var m = bytes_with_cap(2000);
+    io_w_text(m, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1500\r\n\r\n");
+    let head = bytes_len(m);
+    rep(m, "q", 1500);
+    check http_feed(s, m, 0, bytes_len(m)) == 1024;
+    check http_room(s) == 0;
+    check http_next(s) == 1 && http_next(s) == 2 && http_next(s) == 2 && http_next(s) == 3;
+    check http_room(s) == 0;
+    check http_next(s) == 4;
+    var body = bytes_with_cap(2000);
+    check http_body_into(s, body) == 1024 - head;
+    check http_room(s) == 1024 - head;
+    check http_feed(s, m, 1024, bytes_len(m) - 1024) == bytes_len(m) - 1024;
+    check http_next(s) == 4 && http_body_into(s, body) == 1500 - (1024 - head) && bytes_len(body) == 1500;
+    check http_next(s) == 5;
+    var e = http_new(0, 1024, 16384, 64, 100000, 0);
+    http_end(e);
+    check http_room(e) == 0;
+    var bad = http_new(0, 1, 1, 1, 1, 1);
+    check http_room(bad) == 0;
+}

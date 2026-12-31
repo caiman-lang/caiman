@@ -1,0 +1,631 @@
+// std/decimal/decimal.cm: Fixed-point Decimal64 (16B) and Decimal128 (24B, Base-10^18, 36 digits, scale 0..28).
+// Opaque value types with open *Parts POD DTOs, 5 rounding modes, exact div_rem, Hamilton allocate, zero-Str writers.
+import limbs;
+
+static DEC64_MAX_SCALE: Int = 18;
+static DEC128_MAX_SCALE: Int = 28;
+static DEC128_BASE: Int = 1000000000000000000;
+static DEC_ALLOC_MAX: Int = 100000;
+
+struct Decimal64 { coeff: Int, scale: Int }
+struct Dec64Parts { coeff: Int, scale: Int }
+
+struct Decimal128 { hi: Int, lo: Int, meta: Int }
+struct Dec128Parts { neg: Bool, hi: Int, lo: Int, scale: Int }
+struct Dec128DivRem { quot: Decimal128, rem: Decimal128 }
+
+enum DecRounding { HalfEven, HalfUp, Down, Floor, Ceiling }
+
+enum DecimalError {
+    Overflow,
+    DivideByZero,
+    InvalidScale,
+    BadText,
+    CurrencyMismatch,
+    BadRate,
+    AllocationError,
+    NaNOrInfinity,
+    BadWireNumeric,
+}
+impl Error for DecimalError { code: "E_DECIMAL", retryable: false, personal: false }
+
+// ---------- internal validation & packing ----------
+
+fn _dec64_check(d: Decimal64): Result[DecimalError, Int] {
+    if d.scale < 0 || d.scale > DEC64_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if d.coeff < 0 - _I64_MAX { return Err(DecimalError::Overflow); }
+    Ok(0)
+}
+
+fn _dec128_check(d: Decimal128): Result[DecimalError, Int] {
+    if (d.meta & (0 - 512)) != 0 || (d.meta & 255) > DEC128_MAX_SCALE {
+        return Err(DecimalError::InvalidScale);
+    }
+    if d.hi < 0 || d.hi >= DEC128_BASE || d.lo < 0 || d.lo >= DEC128_BASE {
+        return Err(DecimalError::Overflow);
+    }
+    if d.hi == 0 && d.lo == 0 && ((d.meta >> 8) & 1) != 0 {
+        return Err(DecimalError::Overflow);
+    }
+    Ok(0)
+}
+
+fn _dec128_pack_l4(m: Limbs4, neg: Bool, scale: Int): Decimal128 {
+    let hi = _l4_hi(m);
+    let lo = _l4_lo(m);
+    let nbit = if neg && (hi != 0 || lo != 0) { 256 } else { 0 };
+    Decimal128 { hi: hi, lo: lo, meta: nbit | scale }
+}
+
+fn _dec_round_inc(neg: Bool, rem_nz: Bool, tie_cmp: Int, q_odd: Bool, mode: DecRounding): Int {
+    if !rem_nz { return 0; }
+    let up = match mode {
+        DecRounding::HalfEven => tie_cmp > 0 || (tie_cmp == 0 && q_odd),
+        DecRounding::HalfUp => tie_cmp >= 0,
+        DecRounding::Down => false,
+        DecRounding::Floor => neg,
+        DecRounding::Ceiling => !neg,
+    };
+    if up { 1 } else { 0 }
+}
+
+fn _dec128_round_l8(a: Limbs8, k: Int, neg: Bool, out_scale: Int, mode: DecRounding): Result[DecimalError, Decimal128] {
+    let info = _l8_shr10_info(a, k);
+    let inc = _dec_round_inc(neg, info.rem_nz, info.tie_cmp, (info.q.d0 % 2) == 1, mode);
+    let q = _l8_add_u(info.q, inc);
+    if !_l8_fits4(q) { return Err(DecimalError::Overflow); }
+    Ok(_dec128_pack_l4(_l8_to_l4(q), neg, out_scale))
+}
+
+fn _dec128_fit_d64(r: Decimal128, scale: Int): Result[DecimalError, Decimal64] {
+    if r.hi > 9 || (r.hi == 9 && r.lo > 223372036854775807) {
+        return Err(DecimalError::Overflow);
+    }
+    let mag = r.hi * DEC128_BASE + r.lo;
+    let coeff = if dec128_is_neg(r) { 0 - mag } else { mag };
+    Ok(Decimal64 { coeff: coeff, scale: scale })
+}
+
+// ---------- Decimal64 public API ----------
+
+pub fn dec64_zero(scale: Int): Result[DecimalError, Decimal64] {
+    if scale < 0 || scale > DEC64_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    Ok(Decimal64 { coeff: 0, scale: scale })
+}
+
+pub fn dec64_new(coeff: Int, scale: Int): Result[DecimalError, Decimal64] {
+    if scale < 0 || scale > DEC64_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if coeff < 0 - _I64_MAX { return Err(DecimalError::Overflow); }
+    Ok(Decimal64 { coeff: coeff, scale: scale })
+}
+
+pub fn dec64_from_int(v: Int): Result[DecimalError, Decimal64] { dec64_new(v, 0) }
+pub fn dec64_parts(d: Decimal64): Dec64Parts { Dec64Parts { coeff: d.coeff, scale: d.scale } }
+pub fn dec64_from_parts(p: Dec64Parts): Result[DecimalError, Decimal64] { dec64_new(p.coeff, p.scale) }
+
+pub fn dec64_neg(d: Decimal64): Result[DecimalError, Decimal64] {
+    discard _dec64_check(d)?;
+    Ok(Decimal64 { coeff: 0 - d.coeff, scale: d.scale })
+}
+
+pub fn dec64_abs(d: Decimal64): Result[DecimalError, Decimal64] {
+    discard _dec64_check(d)?;
+    let c = if d.coeff < 0 { 0 - d.coeff } else { d.coeff };
+    Ok(Decimal64 { coeff: c, scale: d.scale })
+}
+
+pub fn dec64_cmp(a: Decimal64, b: Decimal64): Int {
+    let sa = if a.scale >= 0 && a.scale <= DEC64_MAX_SCALE { a.scale } else { 0 };
+    let sb = if b.scale >= 0 && b.scale <= DEC64_MAX_SCALE { b.scale } else { 0 };
+    let da = match dec128_from_minor(a.coeff, sa) { Ok(x) => x, Err(_) => dec128_zero() };
+    let db = match dec128_from_minor(b.coeff, sb) { Ok(x) => x, Err(_) => dec128_zero() };
+    dec128_cmp(da, db)
+}
+
+pub fn dec64_eq(a: Decimal64, b: Decimal64): Bool { dec64_cmp(a, b) == 0 }
+
+pub fn dec64_to_dec128(d: Decimal64): Result[DecimalError, Decimal128] {
+    discard _dec64_check(d)?;
+    dec128_from_minor(d.coeff, d.scale)
+}
+
+pub fn dec128_to_dec64(d: Decimal128, scale: Int, mode: DecRounding): Result[DecimalError, Decimal64] {
+    discard _dec128_check(d)?;
+    if scale < 0 || scale > DEC64_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    let r = dec128_rescale(d, scale, mode)?;
+    _dec128_fit_d64(r, scale)
+}
+
+pub fn dec64_add(a: Decimal64, b: Decimal64): Result[DecimalError, Decimal64] {
+    let da = dec64_to_dec128(a)?;
+    let db = dec64_to_dec128(b)?;
+    let sum = dec128_add(da, db)?;
+    _dec128_fit_d64(sum, dec128_scale(sum))
+}
+
+pub fn dec64_sub(a: Decimal64, b: Decimal64): Result[DecimalError, Decimal64] {
+    let da = dec64_to_dec128(a)?;
+    let db = dec64_to_dec128(b)?;
+    let diff = dec128_sub(da, db)?;
+    _dec128_fit_d64(diff, dec128_scale(diff))
+}
+
+pub fn dec64_rescale(d: Decimal64, target_scale: Int, mode: DecRounding): Result[DecimalError, Decimal64] {
+    let d128 = dec64_to_dec128(d)?;
+    dec128_to_dec64(d128, target_scale, mode)
+}
+
+// ---------- Decimal128 constructors, predicates, comparison ----------
+
+pub fn dec128_zero(): Decimal128 { Decimal128 { hi: 0, lo: 0, meta: 0 } }
+
+pub fn dec128_zero_scaled(scale: Int): Result[DecimalError, Decimal128] {
+    if scale < 0 || scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    Ok(Decimal128 { hi: 0, lo: 0, meta: scale })
+}
+
+pub fn dec128_from_minor(minor: Int, scale: Int): Result[DecimalError, Decimal128] {
+    if scale < 0 || scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if minor < 0 - _I64_MAX {
+        return Ok(Decimal128 { hi: 9, lo: 223372036854775808, meta: 256 | scale });
+    }
+    let neg = minor < 0;
+    let mag = if neg { 0 - minor } else { minor };
+    let nbit = if neg && mag != 0 { 256 } else { 0 };
+    Ok(Decimal128 { hi: mag / DEC128_BASE, lo: mag % DEC128_BASE, meta: nbit | scale })
+}
+
+pub fn dec128_from_int(v: Int): Result[DecimalError, Decimal128] { dec128_from_minor(v, 0) }
+
+pub fn dec128_parts(d: Decimal128): Dec128Parts {
+    Dec128Parts { neg: ((d.meta >> 8) & 1) != 0, hi: d.hi, lo: d.lo, scale: d.meta & 255 }
+}
+
+pub fn dec128_from_parts(p: Dec128Parts): Result[DecimalError, Decimal128] {
+    if p.scale < 0 || p.scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if p.hi < 0 || p.hi >= DEC128_BASE || p.lo < 0 || p.lo >= DEC128_BASE {
+        return Err(DecimalError::Overflow);
+    }
+    let nbit = if p.neg && (p.hi != 0 || p.lo != 0) { 256 } else { 0 };
+    Ok(Decimal128 { hi: p.hi, lo: p.lo, meta: nbit | p.scale })
+}
+
+pub fn dec128_is_valid(d: Decimal128): Bool { _dec128_check(d) is Ok(_) }
+pub fn dec128_is_zero(d: Decimal128): Bool { d.hi == 0 && d.lo == 0 }
+pub fn dec128_is_neg(d: Decimal128): Bool { ((d.meta >> 8) & 1) != 0 && (d.hi != 0 || d.lo != 0) }
+pub fn dec128_scale(d: Decimal128): Int { d.meta & 255 }
+
+pub fn dec128_neg(d: Decimal128): Result[DecimalError, Decimal128] {
+    discard _dec128_check(d)?;
+    if dec128_is_zero(d) { return Ok(Decimal128 { hi: 0, lo: 0, meta: d.meta & 255 }); }
+    Ok(Decimal128 { hi: d.hi, lo: d.lo, meta: d.meta ^ 256 })
+}
+
+pub fn dec128_abs(d: Decimal128): Result[DecimalError, Decimal128] {
+    discard _dec128_check(d)?;
+    Ok(Decimal128 { hi: d.hi, lo: d.lo, meta: d.meta & 255 })
+}
+
+pub fn dec128_cmp(a: Decimal128, b: Decimal128): Int {
+    let za = dec128_is_zero(a);
+    let zb = dec128_is_zero(b);
+    if za && zb { return 0; }
+    let na = dec128_is_neg(a);
+    let nb = dec128_is_neg(b);
+    if na != nb { return if na { 0 - 1 } else { 1 }; }
+    let sa = dec128_scale(a);
+    let sb = dec128_scale(b);
+    let s = if sa > sb { sa } else { sb };
+    let va = _l8_shl10(_l8_from_l4(_l4_from_hl(a.hi, a.lo)), s - sa);
+    let vb = _l8_shl10(_l8_from_l4(_l4_from_hl(b.hi, b.lo)), s - sb);
+    let c = _l8_cmp(va, vb);
+    if na { 0 - c } else { c }
+}
+
+pub fn dec128_eq(a: Decimal128, b: Decimal128): Bool { dec128_cmp(a, b) == 0 }
+pub fn dec128_lt(a: Decimal128, b: Decimal128): Bool { dec128_cmp(a, b) < 0 }
+pub fn dec128_le(a: Decimal128, b: Decimal128): Bool { dec128_cmp(a, b) <= 0 }
+
+// ---------- Decimal128 normalize, rescale, add, sub, mul, div ----------
+
+pub fn dec128_normalize(d: Decimal128): Result[DecimalError, Decimal128] {
+    discard _dec128_check(d)?;
+    if dec128_is_zero(d) { return Ok(dec128_zero()); }
+    var hi = d.hi;
+    var lo = d.lo;
+    var s = dec128_scale(d);
+    let nbit = d.meta & 256;
+    while s > 0 && lo % 10 == 0 {
+        let r = hi % 10;
+        hi = hi / 10;
+        lo = r * 100000000000000000 + lo / 10;
+        s = s - 1;
+    }
+    Ok(Decimal128 { hi: hi, lo: lo, meta: nbit | s })
+}
+
+pub fn dec128_rescale(d: Decimal128, target_scale: Int, mode: DecRounding): Result[DecimalError, Decimal128] {
+    discard _dec128_check(d)?;
+    if target_scale < 0 || target_scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if dec128_is_zero(d) { return Ok(Decimal128 { hi: 0, lo: 0, meta: target_scale }); }
+    let sa = dec128_scale(d);
+    let neg = dec128_is_neg(d);
+    if target_scale == sa { return Ok(d); }
+    let v = _l8_from_l4(_l4_from_hl(d.hi, d.lo));
+    if target_scale > sa {
+        let sh = _l8_shl10(v, target_scale - sa);
+        if !_l8_fits4(sh) { return Err(DecimalError::Overflow); }
+        return Ok(_dec128_pack_l4(_l8_to_l4(sh), neg, target_scale));
+    }
+    _dec128_round_l8(v, sa - target_scale, neg, target_scale, mode)
+}
+
+pub fn dec128_add(a: Decimal128, b: Decimal128): Result[DecimalError, Decimal128] {
+    discard _dec128_check(a)?;
+    discard _dec128_check(b)?;
+    let sa = dec128_scale(a);
+    let sb = dec128_scale(b);
+    let s = if sa > sb { sa } else { sb };
+    let va = _l8_shl10(_l8_from_l4(_l4_from_hl(a.hi, a.lo)), s - sa);
+    let vb = _l8_shl10(_l8_from_l4(_l4_from_hl(b.hi, b.lo)), s - sb);
+    let na = dec128_is_neg(a);
+    let nb = dec128_is_neg(b);
+    var res = _l8_zero();
+    var rneg = na;
+    if na == nb {
+        res = _l8_add(va, vb);
+    } else {
+        let c = _l8_cmp(va, vb);
+        if c == 0 { return Ok(Decimal128 { hi: 0, lo: 0, meta: s }); }
+        if c > 0 { res = _l8_sub(va, vb); rneg = na; }
+        else { res = _l8_sub(vb, va); rneg = nb; }
+    }
+    if !_l8_fits4(res) { return Err(DecimalError::Overflow); }
+    Ok(_dec128_pack_l4(_l8_to_l4(res), rneg, s))
+}
+
+pub fn dec128_sub(a: Decimal128, b: Decimal128): Result[DecimalError, Decimal128] {
+    discard _dec128_check(a)?;
+    let nb = dec128_neg(b)?;
+    dec128_add(a, nb)
+}
+
+fn _dec_mul_drop(s_raw: Int, digs: Int): Int {
+    let k1 = if s_raw > DEC128_MAX_SCALE { s_raw - DEC128_MAX_SCALE } else { 0 };
+    let k2 = if digs > 36 { digs - 36 } else { 0 };
+    if k1 > k2 { k1 } else { k2 }
+}
+
+pub fn dec128_mul(a: Decimal128, b: Decimal128): Result[DecimalError, Decimal128] {
+    discard _dec128_check(a)?;
+    discard _dec128_check(b)?;
+    let s_raw = dec128_scale(a) + dec128_scale(b);
+    if dec128_is_zero(a) || dec128_is_zero(b) {
+        let zs = if s_raw > DEC128_MAX_SCALE { DEC128_MAX_SCALE } else { s_raw };
+        return Ok(Decimal128 { hi: 0, lo: 0, meta: zs });
+    }
+    let neg = dec128_is_neg(a) != dec128_is_neg(b);
+    let prod = _l4_mul_l8(_l4_from_hl(a.hi, a.lo), _l4_from_hl(b.hi, b.lo));
+    let k = _dec_mul_drop(s_raw, _l8_digits(prod));
+    if k > s_raw { return Err(DecimalError::Overflow); }
+    let out_s = s_raw - k;
+    match _dec128_round_l8(prod, k, neg, out_s, DecRounding::HalfEven) {
+        Ok(v) => Ok(v),
+        Err(_) => if out_s > 0 { _dec128_round_l8(prod, k + 1, neg, out_s - 1, DecRounding::HalfEven) } else { Err(DecimalError::Overflow) },
+    }
+}
+
+pub fn dec128_mul_round(a: Decimal128, b: Decimal128, target_scale: Int, mode: DecRounding): Result[DecimalError, Decimal128] {
+    discard _dec128_check(a)?;
+    discard _dec128_check(b)?;
+    if target_scale < 0 || target_scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if dec128_is_zero(a) || dec128_is_zero(b) {
+        return Ok(Decimal128 { hi: 0, lo: 0, meta: target_scale });
+    }
+    let neg = dec128_is_neg(a) != dec128_is_neg(b);
+    let prod = _l4_mul_l8(_l4_from_hl(a.hi, a.lo), _l4_from_hl(b.hi, b.lo));
+    let s_raw = dec128_scale(a) + dec128_scale(b);
+    if target_scale >= s_raw {
+        if !_l8_fits4(prod) { return Err(DecimalError::Overflow); }
+        let sh = _l8_shl10(prod, target_scale - s_raw);
+        if !_l8_fits4(sh) { return Err(DecimalError::Overflow); }
+        return Ok(_dec128_pack_l4(_l8_to_l4(sh), neg, target_scale));
+    }
+    _dec128_round_l8(prod, s_raw - target_scale, neg, target_scale, mode)
+}
+
+pub fn dec128_div_rem(a: Decimal128, b: Decimal128): Result[DecimalError, Dec128DivRem] {
+    discard _dec128_check(a)?;
+    discard _dec128_check(b)?;
+    if dec128_is_zero(b) { return Err(DecimalError::DivideByZero); }
+    let sa = dec128_scale(a);
+    let sb = dec128_scale(b);
+    let s = if sa > sb { sa } else { sb };
+    if dec128_is_zero(a) {
+        return Ok(Dec128DivRem { quot: dec128_zero(), rem: Decimal128 { hi: 0, lo: 0, meta: s } });
+    }
+    let va = _l12_shl10(_l12_from_l4(_l4_from_hl(a.hi, a.lo)), s - sa);
+    let vb = _l12_shl10(_l12_from_l4(_l4_from_hl(b.hi, b.lo)), s - sb);
+    let dr = _l12_div_rem(va, vb);
+    if !_l12_fits4(dr.q) { return Err(DecimalError::Overflow); }
+    let q = _dec128_pack_l4(_l12_to_l4(dr.q), dec128_is_neg(a) != dec128_is_neg(b), 0);
+    let r = _dec128_pack_l4(_l12_to_l4(dr.r), dec128_is_neg(a), s);
+    Ok(Dec128DivRem { quot: q, rem: r })
+}
+
+pub fn dec128_div(a: Decimal128, b: Decimal128, scale: Int, mode: DecRounding): Result[DecimalError, Decimal128] {
+    discard _dec128_check(a)?;
+    discard _dec128_check(b)?;
+    if dec128_is_zero(b) { return Err(DecimalError::DivideByZero); }
+    if scale < 0 || scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if dec128_is_zero(a) { return Ok(Decimal128 { hi: 0, lo: 0, meta: scale }); }
+    let e = scale + dec128_scale(b) - dec128_scale(a);
+    let la = _l12_from_l4(_l4_from_hl(a.hi, a.lo));
+    let lb = _l12_from_l4(_l4_from_hl(b.hi, b.lo));
+    let va = if e >= 0 { _l12_shl10(la, e) } else { la };
+    let vb = if e < 0 { _l12_shl10(lb, 0 - e) } else { lb };
+    let dr = _l12_div_rem(va, vb);
+    let rneg = dec128_is_neg(a) != dec128_is_neg(b);
+    let rem_nz = !_l12_is_zero(dr.r);
+    let tie = _l12_cmp(_l12_add(dr.r, dr.r), vb);
+    let inc = _dec_round_inc(rneg, rem_nz, tie, (dr.q.d0 % 2) == 1, mode);
+    let q = _l12_add_u(dr.q, inc);
+    if !_l12_fits4(q) { return Err(DecimalError::Overflow); }
+    Ok(_dec128_pack_l4(_l12_to_l4(q), rneg, scale))
+}
+
+// ---------- Exact allocation (equal and Hamilton weighted) ----------
+
+fn _dec128_exact_units(d: Decimal128, scale: Int): Result[DecimalError, Limbs4] {
+    let sa = dec128_scale(d);
+    let v = _l8_from_l4(_l4_from_hl(d.hi, d.lo));
+    if scale >= sa {
+        let sh = _l8_shl10(v, scale - sa);
+        if !_l8_fits4(sh) { return Err(DecimalError::Overflow); }
+        return Ok(_l8_to_l4(sh));
+    }
+    let info = _l8_shr10_info(v, sa - scale);
+    if info.rem_nz { return Err(DecimalError::AllocationError); }
+    Ok(_l8_to_l4(info.q))
+}
+
+pub fn dec128_allocate_equal(total: Decimal128, n: Int, scale: Int): Result[DecimalError, Vec[Decimal128]] {
+    discard _dec128_check(total)?;
+    if scale < 0 || scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    if n < 1 { return Err(DecimalError::AllocationError); }
+    if n > DEC_ALLOC_MAX { return Err(DecimalError::Overflow); }
+    let u = _dec128_exact_units(total, scale)?;
+    let neg = dec128_is_neg(total);
+    let dv = _l4_div_u(u, n);
+    let q0 = _dec128_pack_l4(dv.q, neg, scale);
+    let q1 = _dec128_pack_l4(_l4_add_u(dv.q, 1), neg, scale);
+    var out: Vec[Decimal128] = vec_new();
+    var i = 0;
+    while i < n {
+        vec_push(out, if i < dv.rem { q1 } else { q0 });
+        i = i + 1;
+    }
+    Ok(out)
+}
+
+fn _alloc_sum_weights(weights: borrow Vec[Int]): Result[DecimalError, Limbs4] {
+    let n = vec_len(weights);
+    if n == 0 { return Err(DecimalError::AllocationError); }
+    if n > DEC_ALLOC_MAX { return Err(DecimalError::Overflow); }
+    var wsum = _l4_zero();
+    var i = 0;
+    while i < n {
+        let wi = weights[i];
+        if wi < 0 { return Err(DecimalError::AllocationError); }
+        wsum = _l4_add(wsum, _l4_from_u64(wi));
+        i = i + 1;
+    }
+    if _l4_is_zero(wsum) { return Err(DecimalError::AllocationError); }
+    Ok(wsum)
+}
+
+fn _alloc_bump_leftover(
+    qhi: var Vec[Int], qlo: var Vec[Int],
+    rhi: borrow Vec[Int], rlo: borrow Vec[Int], leftover: Int
+) {
+    let n = vec_len(qhi);
+    var heap: Vec[Int] = vec_new();
+    var i = 0;
+    while i < n { vec_push(heap, i); i = i + 1; }
+    var k = n / 2 - 1;
+    while k >= 0 { _alloc_sift_down(heap, rhi, rlo, k, n); k = k - 1; }
+    var hsz = n;
+    var rem = leftover;
+    while rem > 0 && hsz > 0 {
+        let idx = heap[0];
+        let nv = _l4_add_u(_l4_from_hl(qhi[idx], qlo[idx]), 1);
+        qhi[idx] = _l4_hi(nv);
+        qlo[idx] = _l4_lo(nv);
+        hsz = hsz - 1;
+        heap[0] = heap[hsz];
+        if hsz > 0 { _alloc_sift_down(heap, rhi, rlo, 0, hsz); }
+        rem = rem - 1;
+    }
+}
+
+pub fn dec128_allocate_weights(total: Decimal128, weights: borrow Vec[Int], scale: Int): Result[DecimalError, Vec[Decimal128]] {
+    discard _dec128_check(total)?;
+    if scale < 0 || scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    let wsum = _alloc_sum_weights(weights)?;
+    let u = _dec128_exact_units(total, scale)?;
+    let w12 = _l12_from_l4(wsum);
+    let n = vec_len(weights);
+    var qhi: Vec[Int] = vec_new();
+    var qlo: Vec[Int] = vec_new();
+    var rhi: Vec[Int] = vec_new();
+    var rlo: Vec[Int] = vec_new();
+    var qsum = _l4_zero();
+    var i = 0;
+    while i < n {
+        let prod = _l12_from_l8(_l4_mul_l8(u, _l4_from_u64(weights[i])));
+        let dr = _l12_div_rem(prod, w12);
+        let qi = _l12_to_l4(dr.q);
+        let ri = _l12_to_l4(dr.r);
+        qsum = _l4_add(qsum, qi);
+        vec_push(qhi, _l4_hi(qi));
+        vec_push(qlo, _l4_lo(qi));
+        vec_push(rhi, _l4_hi(ri));
+        vec_push(rlo, _l4_lo(ri));
+        i = i + 1;
+    }
+    let left = _l4_sub(u, qsum).d0;
+    if left > 0 { _alloc_bump_leftover(qhi, qlo, rhi, rlo, left); }
+    let neg = dec128_is_neg(total);
+    var out: Vec[Decimal128] = vec_new();
+    i = 0;
+    while i < n {
+        let hi = qhi[i];
+        let lo = qlo[i];
+        let nbit = if neg && (hi != 0 || lo != 0) { 256 } else { 0 };
+        vec_push(out, Decimal128 { hi: hi, lo: lo, meta: nbit | scale });
+        i = i + 1;
+    }
+    Ok(out)
+}
+
+// ---------- Zero-Str writers & strict parsers ----------
+
+pub fn dec128_write(w: var Bytes, d: Decimal128): Result[DecimalError, Int] {
+    discard _dec128_check(d)?;
+    let before = bytes_len(w);
+    if dec128_is_neg(d) { bytes_push_be(w, 1, 45); }
+    _dec_w_scaled(w, d.hi, d.lo, dec128_scale(d));
+    Ok(bytes_len(w) - before)
+}
+
+pub fn dec128_write_json(w: var Bytes, d: Decimal128): Result[DecimalError, Int] {
+    discard _dec128_check(d)?;
+    bytes_push_be(w, 1, 34);
+    let n = dec128_write(w, d)?;
+    bytes_push_be(w, 1, 34);
+    Ok(n + 2)
+}
+
+pub fn dec128_show(d: Decimal128): Str {
+    var w = bytes_with_cap(48);
+    match dec128_write(w, d) {
+        Ok(_) => match str_from_bytes(w) { Ok(s) => s, Err(_) => "" },
+        Err(_) => "",
+    }
+}
+
+pub fn dec128_parse(b: borrow Bytes, off: Int, len: Int): Result[DecimalError, Decimal128] {
+    let sc = _dec_scan_text(b, off, len);
+    if !sc.ok { return Err(DecimalError::BadText); }
+    if sc.scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    var acc = _l4_zero();
+    var i = sc.start;
+    while i < sc.end {
+        let c = widen(bytes_get(b, i));
+        if c != 46 {
+            let step = _l4_mul10_add(acc, c - 48);
+            if step.rem != 0 { return Err(DecimalError::Overflow); }
+            acc = step.q;
+        }
+        i = i + 1;
+    }
+    Ok(_dec128_pack_l4(acc, sc.neg, sc.scale))
+}
+
+pub fn dec128_parse_str(s: borrow Str): Result[DecimalError, Decimal128] {
+    let b = bytes_from_str(own(s));
+    dec128_parse(b, 0, bytes_len(b))
+}
+
+pub fn dec64_write(w: var Bytes, d: Decimal64): Result[DecimalError, Int] {
+    let d128 = dec64_to_dec128(d)?;
+    dec128_write(w, d128)
+}
+
+pub fn dec64_show(d: Decimal64): Str {
+    var w = bytes_with_cap(32);
+    match dec64_write(w, d) {
+        Ok(_) => match str_from_bytes(w) { Ok(s) => s, Err(_) => "" },
+        Err(_) => "",
+    }
+}
+
+pub fn dec64_parse(b: borrow Bytes, off: Int, len: Int): Result[DecimalError, Decimal64] {
+    let d = dec128_parse(b, off, len)?;
+    let s = dec128_scale(d);
+    if s > DEC64_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    _dec128_fit_d64(d, s)
+}
+
+pub fn dec64_parse_str(s: borrow Str): Result[DecimalError, Decimal64] {
+    let b = bytes_from_str(own(s));
+    dec64_parse(b, 0, bytes_len(b))
+}
+
+test "Decimal128 carry boundaries, 8-limb cancellation, and INT64_MIN" {
+    let a = match dec128_parse_str("9223372036854775807") { Ok(x) => x, Err(_) => dec128_zero() };
+    let one = match dec128_parse_str("1") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_add(a, one) {
+        Ok(r) => { check r.hi == 9 && r.lo == 223372036854775808 && r.meta == 0; },
+        Err(_) => { check false; },
+    }
+    let big = match dec128_parse_str("10000000000000000000000000000000000") { Ok(x) => x, Err(_) => dec128_zero() };
+    let neg_near = match dec128_parse_str("-9999999999999999999999999999999999.99") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_add(big, neg_near) {
+        Ok(r) => {
+            var w = bytes_with_cap(32);
+            check dec128_write(w, r) is Ok(_);
+            check r.hi == 0 && r.lo == 1 && r.meta == 2 && bytes_eq_str(w, "0.01");
+        },
+        Err(_) => { check false; },
+    }
+    let min64 = 0 - 9223372036854775807 - 1;
+    match dec128_from_int(min64) {
+        Ok(r) => {
+            var w = bytes_with_cap(32);
+            check dec128_write(w, r) is Ok(_);
+            check bytes_eq_str(w, "-9223372036854775808");
+        },
+        Err(_) => { check false; },
+    }
+    check dec64_from_int(min64) is Err(Overflow);
+    let e18 = match dec128_parse_str("1000000000000000000") { Ok(x) => x, Err(_) => dec128_zero() };
+    check dec128_mul(e18, e18) is Err(Overflow);
+}
+
+test "Decimal128 all 5 rounding modes and -0 normalization" {
+    let n04 = match dec128_parse_str("-0.04") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_rescale(n04, 0, DecRounding::HalfEven) { Ok(r) => { check r.hi == 0 && r.lo == 0 && r.meta == 0; }, Err(_) => { check false; } }
+    match dec128_rescale(n04, 0, DecRounding::Floor) { Ok(r) => { check r.hi == 0 && r.lo == 1 && r.meta == 256; }, Err(_) => { check false; } }
+    let p04 = match dec128_parse_str("0.04") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_rescale(p04, 0, DecRounding::Ceiling) { Ok(r) => { check r.hi == 0 && r.lo == 1 && r.meta == 0; }, Err(_) => { check false; } }
+    let nhalf = match dec128_parse_str("-0.5") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_rescale(nhalf, 0, DecRounding::HalfEven) { Ok(r) => { check r.hi == 0 && r.lo == 0 && r.meta == 0; }, Err(_) => { check false; } }
+    match dec128_rescale(nhalf, 0, DecRounding::HalfUp) { Ok(r) => { check r.hi == 0 && r.lo == 1 && r.meta == 256; }, Err(_) => { check false; } }
+    let s1 = match dec128_parse_str("1.250000000000000001") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_rescale(s1, 1, DecRounding::HalfEven) { Ok(r) => { check r.lo == 13 && r.meta == 1; }, Err(_) => { check false; } }
+    let s2 = match dec128_parse_str("99.995") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_rescale(s2, 2, DecRounding::HalfEven) { Ok(r) => { check r.lo == 10000 && r.meta == 2; }, Err(_) => { check false; } }
+}
+
+test "Decimal128 div_rem, div, and Hamilton allocate_weights conservation" {
+    let a = match dec128_parse_str("-100.00") { Ok(x) => x, Err(_) => dec128_zero() };
+    let b = match dec128_parse_str("3") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_div_rem(a, b) {
+        Ok(dr) => { check dr.quot.lo == 33 && dr.quot.meta == 256 && dr.rem.lo == 100 && dr.rem.meta == 258; },
+        Err(_) => { check false; },
+    }
+    var ws: Vec[Int] = vec_new();
+    vec_push(ws, 3); vec_push(ws, 7); vec_push(ws, 13); vec_push(ws, 97);
+    let h = match dec128_parse_str("100.00") { Ok(x) => x, Err(_) => dec128_zero() };
+    match dec128_allocate_weights(h, ws, 2) {
+        Ok(ps) => {
+            check vec_len(ps) == 4;
+            check ps[0].lo == 250 && ps[1].lo == 584 && ps[2].lo == 1083 && ps[3].lo == 8083;
+        },
+        Err(_) => { check false; },
+    }
+    let bad = match dec128_parse_str("100.005") { Ok(x) => x, Err(_) => dec128_zero() };
+    check dec128_allocate_weights(bad, ws, 2) is Err(AllocationError);
+}
+

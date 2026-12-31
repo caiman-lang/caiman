@@ -1,0 +1,330 @@
+// Stream engine example (lane 346): events `key,ts,amount` go through std/stream.cm (event-time windows, a watermark
+// with a stated late-event policy, eviction by event time, one flat state with a memory ceiling) and the two fixed
+// rules of lane 301. Input: with no argument the memory mode generates events (an LCG with seed 346: out-of-order
+// jitter, late, far-future and malformed lines, churning keys) and feeds them through feed_chunk in chunks of
+// MEM_CHUNK bytes. `file PATH CHUNK [MAX_KEYS]` reads PATH with file_read_at in chunks of CHUNK bytes (C backend only:
+// the interpreter keeps files in memory) and calls the same feed_chunk. The output does not depend on the chunk size.
+// A line `t,TS` is a tick: a time the operator trusts moves the watermark after a silence (se_advance); it is part of the
+// input so that a replay reproduces it.
+// Run: caiman-proto examples/apps/stream_engine/main.cm        or      caiman-proto --run-c ... file events.txt 4096
+import std.stream;
+import std.io;
+
+static MEM_EVENTS: Int = 4000;
+static MEM_CHUNK: Int = 509;
+static MEM_KEYS: Int = 64;
+static MEM_IDLE: Int = 120000;
+static FILE_IDLE: Int = 600000;
+static FILE_KEYS: Int = 4096;
+
+fn app_cfg(max_keys: Int, idle_ms: Int): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: idle_ms, max_ahead_ms: 3600000,
+            max_keys: max_keys, sweep_every: max_keys, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+            out_factor: 5, cooldown_ms: 60000 }
+}
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// ---------- the memory source ----------
+
+fn emit(w: var Bytes, key: Int, ts: Int, amt: Int) {
+    io_w_int(w, key);
+    io_w_byte(w, 44);
+    io_w_int(w, ts);
+    io_w_byte(w, 44);
+    io_w_int(w, amt);
+    io_w_byte(w, 10);
+}
+
+// Seven malformed shapes: empty, text, two fields, negative, over-long, four fields, a time above 2^42 (parses, then BAD).
+fn emit_bad(w: var Bytes, shape: Int) {
+    if shape == 0 { io_w_byte(w, 10); }
+    if shape == 1 { io_w_text(w, "abc\n"); }
+    if shape == 2 { io_w_text(w, "1,2\n"); }
+    if shape == 3 { io_w_text(w, "-1,5,5\n"); }
+    if shape == 4 { io_w_repeat(w, 120, 300); io_w_byte(w, 10); }
+    if shape == 5 { io_w_text(w, "1,2,3,4\n"); }
+    if shape == 6 { io_w_text(w, "7,99999999999999,5\n"); }
+}
+
+// n events as text. Kinds by r2 % 100: 0 and 1 malformed, 2 to 6 late, 7 far future, 8 to 29 jitter inside the
+// lateness, 30 to 89 on time, 90 to 99 a never-seen key. Every 53rd event is followed by a burst of five more.
+fn gen_events(n: Int): Bytes {
+    var w = bytes_with_cap(n * 56 + 4096);
+    var seed = 346;
+    var base = 1000000;
+    var churn = 0;
+    var i = 0;
+    while i < n {
+        seed = lcg(seed);
+        let r1 = seed / 8;
+        seed = lcg(seed);
+        let r2 = seed / 8;
+        seed = lcg(seed);
+        let r3 = seed / 8;
+        base = base + r1 % 3000;
+        let kind = r2 % 100;
+        if kind < 2 {
+            emit_bad(w, i % 7);
+        } else {
+            var key = 1 + r3 % 60;
+            if kind >= 90 {
+                key = 100000 + churn;
+                churn = churn + 1;
+            }
+            var ts = base;
+            if kind < 7 {
+                ts = base - 60000 - r1 % 100000;
+            } else if kind == 7 {
+                ts = base + 3600000 + 5000 + r1 % 1000;
+            } else if kind < 30 {
+                ts = base - r1 % 50000;
+            }
+            var amt = 1000 + r3 % 9000;
+            if r1 % 50 == 0 {
+                amt = 20000 + r3 % 70000;
+            }
+            emit(w, key, ts, amt);
+            if i % 53 == 52 {
+                var j = 1;
+                while j <= 5 {
+                    emit(w, key, ts + 500 * j, amt);
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// ---------- the chunk feeder (shared by both sources) ----------
+
+// aux: byte 0 is the skipping flag of carry_add, bytes 8 to 31 scratch for a decimal number, bytes 32 to 52 the
+// labels of an alert line ("alert key=" 32..42, " ts=" 42..46, " score=" 46..53). An alert is written into `line`
+// with no string temporaries, so the number of allocations does not grow with the number of alerts.
+fn aux_new(): Bytes {
+    var a = bytes_with_cap(64);
+    var i = 0;
+    while i < 4 { bytes_push_be(a, 8, 0); i = i + 1; }
+    let lab = bytes_from_str("alert key= ts= score=");
+    bytes_push_copy(a, lab, 0, bytes_len(lab));
+    a
+}
+
+fn put_num(line: var Bytes, aux: var Bytes, n: Int) {
+    let used = bytes_put_text_int(aux, 8, n);
+    bytes_push_copy(line, aux, 8, used - 8);
+}
+
+fn print_alert(line: var Bytes, aux: var Bytes, key: Int, ts: Int, score: Int) {
+    bytes_clear(line);
+    bytes_push_copy(line, aux, 32, 10);
+    put_num(line, aux, key);
+    bytes_push_copy(line, aux, 42, 4);
+    put_num(line, aux, ts);
+    bytes_push_copy(line, aux, 46, 7);
+    put_num(line, aux, score);
+    raw_line(line);
+}
+
+// One complete line: parse and apply an event, or take a tick line `t,TS` (the operator's idle watermark advance, lane
+// 379: it counts neither as read nor as bad), or count it bad; print the alert of an applied event that fires.
+fn handle(cfg: borrow SeCfg, st: var Bytes, line: var Bytes, aux: var Bytes, buf: borrow Bytes, off: Int, n: Int, resume: Int) {
+    match se_line_parse(buf, off, n) {
+        Some(ev) => {
+            let o = se_apply(cfg, st, ev, resume);
+            if o.cls == 1 {
+                let score = se_decide_v1(cfg, o.feat);
+                if se_alert_ok_v1(cfg, o.feat, score) {
+                    se_mark_alert(st, ev.key, 0, ev.ts);
+                    print_alert(line, aux, ev.key, ev.ts, score);
+                }
+            }
+        },
+        None => {
+            match se_tick_parse(buf, off, n) {
+                Some(ts) => { discard se_advance(cfg, st, ts, resume); },
+                None => { se_note_bad(st, resume); },
+            }
+        },
+    }
+}
+
+// Keeps the bytes of an unfinished line in `carry`; a line that already passed 256 bytes is skipped to its line feed
+// (aux byte 0 is the skipping flag), so memory does not grow with the length of a line.
+fn carry_add(carry: var Bytes, aux: var Bytes, buf: borrow Bytes, off: Int, n: Int) {
+    if bytes_get_be(aux, 0, 1) == 0 {
+        if bytes_len(carry) + n > 256 {
+            bytes_clear(carry);
+            bytes_put_be(aux, 0, 1, 1);
+        } else {
+            bytes_push_copy(carry, buf, off, n);
+        }
+    }
+}
+
+// The line feed was found: the line is the carried bytes plus buf[off, off + n).
+fn finish_line(cfg: borrow SeCfg, st: var Bytes, carry: var Bytes, line: var Bytes, aux: var Bytes, buf: borrow Bytes, off: Int, n: Int, resume: Int) {
+    if bytes_get_be(aux, 0, 1) == 1 || bytes_len(carry) + n > 256 {
+        se_note_bad(st, resume);
+    } else if bytes_len(carry) == 0 {
+        handle(cfg, st, line, aux, buf, off, n, resume);
+    } else {
+        bytes_push_copy(carry, buf, off, n);
+        handle(cfg, st, line, aux, carry, 0, bytes_len(carry), resume);
+    }
+    bytes_clear(carry);
+    bytes_put_be(aux, 0, 1, 0);
+}
+
+// Feeds buf[from, to), whose first byte is at file position base; complete lines are processed, the rest is carried.
+fn feed_chunk(cfg: borrow SeCfg, st: var Bytes, carry: var Bytes, line: var Bytes, aux: var Bytes, buf: borrow Bytes, from: Int, to: Int, base: Int) {
+    var i = from;
+    while i < to {
+        var j = i;
+        while j < to && widen(bytes_get(buf, j)) != 10 {
+            j = j + 1;
+        }
+        if j == to {
+            carry_add(carry, aux, buf, i, to - i);
+            i = to;
+        } else {
+            finish_line(cfg, st, carry, line, aux, buf, i, j - i, base + (j - from) + 1);
+            i = j + 1;
+        }
+    }
+}
+
+fn put_stat(line: var Bytes, aux: var Bytes, label: Str, n: Int) {
+    let b = bytes_from_str(label);
+    bytes_push_copy(line, b, 0, bytes_len(b));
+    put_num(line, aux, n);
+}
+
+// The closing lines. Built in `line` with no string concatenation, so the live bytes at the end do not depend on how
+// many digits the counters have.
+fn summary(cfg: borrow SeCfg, st: borrow Bytes, line: var Bytes, aux: var Bytes) {
+    bytes_clear(line);
+    put_stat(line, aux, "counters read=", se_stat(st, 0));
+    put_stat(line, aux, " applied=", se_stat(st, 1));
+    put_stat(line, aux, " late=", se_stat(st, 2));
+    put_stat(line, aux, " future=", se_stat(st, 3));
+    put_stat(line, aux, " bad=", se_stat(st, 4));
+    put_stat(line, aux, " refused=", se_stat(st, 5));
+    put_stat(line, aux, " evicted=", se_stat(st, 6));
+    put_stat(line, aux, " sweeps=", se_stat(st, 7));
+    put_stat(line, aux, " alerts=", se_stat(st, 8));
+    put_stat(line, aux, " saturated=", se_stat(st, 10));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "resume ", se_resume(st));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "keys ", se_keys(st));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "ceiling ", se_bytes_ceiling(cfg));
+    raw_line(line);
+    bytes_clear(line);
+    put_stat(line, aux, "state crc32c=", widen(crc32c(st, 0, bytes_len(st))));
+    raw_line(line);
+}
+
+// ---------- the two sources ----------
+
+fn run_mem(n: Int, chunk: Int) {
+    let cfg = app_cfg(MEM_KEYS, MEM_IDLE);
+    var st = se_new(cfg);
+    var carry = bytes_with_cap(264);
+    var line = bytes_with_cap(256);
+    var aux = aux_new();
+    let text = gen_events(n);
+    var pos = 0;
+    while pos < bytes_len(text) {
+        var to = pos + chunk;
+        if to > bytes_len(text) { to = bytes_len(text); }
+        feed_chunk(cfg, st, carry, line, aux, text, pos, to, pos);
+        pos = to;
+    }
+    summary(cfg, st, line, aux);
+}
+
+fn run_file(path: Str, chunk: Int, max_keys: Int): Int with Disk {
+    match file_open_read(path) {
+        Err(e) => {
+            print("cannot read " + path);
+            2
+        },
+        Ok(f) => {
+            let cfg = app_cfg(max_keys, FILE_IDLE);
+            var st = se_new(cfg);
+            var carry = bytes_with_cap(264);
+            var line = bytes_with_cap(256);
+    var aux = aux_new();
+            var buf = bytes_with_cap(chunk);
+            var pos = 0;
+            var code = 0;
+            var going = true;
+            while going {
+                bytes_clear(buf);
+                match file_read_at(f, pos, buf, 0, chunk) {
+                    Ok(r) => {
+                        if r <= 0 {
+                            going = false;
+                        } else {
+                            feed_chunk(cfg, st, carry, line, aux, buf, 0, r, pos);
+                            pos = pos + r;
+                        }
+                    },
+                    Err(e) => {
+                        print("read error at " + int_str(pos));
+                        code = 3;
+                        going = false;
+                    },
+                }
+            }
+            discard f.close();
+            summary(cfg, st, line, aux);
+            code
+        },
+    }
+}
+
+// Argument i as an Int: d when it is absent, -1 when it is not a number.
+fn arg_int(i: Int, d: Int): Int {
+    if arg(i) == "" { return d; }
+    match parse_int(arg(i)) { Ok(k) => k, Err(e) => 0 - 1 }
+}
+
+fn usage() {
+    print("usage: stream_engine [mem [N [CHUNK]]]  |  stream_engine file PATH CHUNK [MAX_KEYS]  (N 1 to 4000000, CHUNK 1 to 268435456)");
+    exit(2);
+}
+
+pub fn main() with Disk {
+    if arg(0) == "file" {
+        let chunk = arg_int(2, 4096);
+        let keys = arg_int(3, FILE_KEYS);
+        if arg(1) == "" || chunk < 1 || chunk > 268435456 || keys < 1 {
+            usage();
+        }
+        let bad = se_cfg_check(app_cfg(keys, FILE_IDLE));
+        if bad != 0 {
+            print("bad configuration, code " + int_str(bad));
+            exit(2);
+        }
+        let code = run_file(arg(1), chunk, keys);
+        if code != 0 { exit(code); }
+    } else {
+        if arg(0) != "" && arg(0) != "mem" {
+            usage();
+        }
+        let n = arg_int(1, MEM_EVENTS);
+        let chunk = arg_int(2, MEM_CHUNK);
+        if n < 1 || n > 4000000 || chunk < 1 {
+            usage();
+        }
+        run_mem(n, chunk);
+    }
+}

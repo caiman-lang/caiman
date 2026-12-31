@@ -1,0 +1,167 @@
+// std/cqrs/snapshot.cm: CMSNAP01 aggregate snapshot adapter over std/streamstore and tail-replay loader.
+import std.data;
+import std.streamstore;
+import core;
+import projector;
+
+static CQRS_ACCOUNT_STATE_BYTES: Int = 48;
+
+struct CqrsSnapMeta {
+    gen: Int,
+    partition: Int,
+    resume: Int,
+    cfg_digest: Int,
+    rule_digest: Int,
+    state_len: Int,
+}
+
+pub fn cqrs_account_encode_state(state: borrow LedgerAccount, out: var Bytes) {
+    let flag_ccy = (if state.opened { 1 } else { 0 }) * 4294967296 + (state.ccy & 4294967295);
+    bytes_push_be(out, 8, state.active_epoch);
+    bytes_push_be(out, 8, state.version);
+    bytes_push_be(out, 8, state.posted_minor);
+    bytes_push_be(out, 8, state.held_minor);
+    bytes_push_be(out, 8, state.account_id);
+    bytes_push_be(out, 8, flag_ccy);
+}
+
+pub fn cqrs_account_decode_state(buf: borrow Bytes, off: Int): Result[CqrsErr, LedgerAccount] {
+    if off < 0 || bytes_len(buf) < CQRS_ACCOUNT_STATE_BYTES || off > bytes_len(buf) - CQRS_ACCOUNT_STATE_BYTES {
+        return Err(CqrsErr::CorruptSnapshot);
+    }
+    let active_epoch = widen(bytes_get_i64(buf, off));
+    let version = widen(bytes_get_i64(buf, off + 8));
+    let posted_minor = widen(bytes_get_i64(buf, off + 16));
+    let held_minor = widen(bytes_get_i64(buf, off + 24));
+    let account_id = widen(bytes_get_i64(buf, off + 32));
+    let flag_ccy = widen(bytes_get_i64(buf, off + 40));
+    let opened_bit = (flag_ccy >> 32) & 4294967295;
+    let ccy = flag_ccy & 4294967295;
+    if active_epoch < 0 || version < 0 || posted_minor < 0 || held_minor < 0 || held_minor > posted_minor {
+        return Err(CqrsErr::CorruptSnapshot);
+    }
+    if account_id < 0 || (opened_bit != 0 && opened_bit != 1) {
+        return Err(CqrsErr::CorruptSnapshot);
+    }
+    Ok(LedgerAccount {
+        account_id: account_id,
+        ccy: ccy,
+        posted_minor: posted_minor,
+        held_minor: held_minor,
+        active_epoch: active_epoch,
+        version: version,
+        opened: opened_bit == 1,
+    })
+}
+
+// allow: too_many_params reason="CMSNAP01 header fields match std/streamstore ss_snap_encode"
+pub fn cqrs_snap_encode(frame_out: var Bytes, state_bytes: borrow Bytes, partition: Int, gen: Int, resume: Int, cfg_digest: Int, rule_digest: Int) {
+    let input_chk = widen(crc32c(state_bytes, 0, bytes_len(state_bytes)));
+    ss_snap_encode(frame_out, state_bytes, partition, gen, resume, input_chk, cfg_digest, rule_digest, resume);
+}
+
+fn _cqrs_snap_cfg_mismatch(frame: borrow Bytes): Bool {
+    if bytes_len(frame) < 88 { return false; }
+    let hdr_cfg = bytes_get_be(frame, 56, 8);
+    match ss_snap_decode(frame, hdr_cfg) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn cqrs_snap_load_into(frame: borrow Bytes, cfg_digest: Int, rule_digest: Int, dst: var Bytes): Result[CqrsErr, CqrsSnapMeta] {
+    match ss_snap_decode(frame, cfg_digest) {
+        None => {
+            if _cqrs_snap_cfg_mismatch(frame) { return Err(CqrsErr::ConfigMismatch); }
+            Err(CqrsErr::CorruptSnapshot)
+        },
+        Some(s) => {
+            if s.rule_digest != rule_digest { return Err(CqrsErr::ConfigMismatch); }
+            if !ss_snap_load(frame, s, dst) { return Err(CqrsErr::BadFrame); }
+            let chk = widen(crc32c(dst, 0, s.state_len));
+            if chk != s.input_chk { return Err(CqrsErr::CorruptSnapshot); }
+            Ok(CqrsSnapMeta {
+                gen: s.gen,
+                partition: s.partition,
+                resume: s.resume,
+                cfg_digest: s.cfg_digest,
+                rule_digest: s.rule_digest,
+                state_len: s.state_len,
+            })
+        },
+    }
+}
+
+pub fn cqrs_snap_load_or_cold(frame: borrow Bytes, cfg_digest: Int, rule_digest: Int, dst: var Bytes): Int {
+    match cqrs_snap_load_into(frame, cfg_digest, rule_digest, dst) {
+        Ok(meta) => meta.resume,
+        Err(_) => {
+            bytes_clear(dst);
+            0
+        },
+    }
+}
+
+fn _cqrs_env_to_event(env: borrow EventEnvelope): Result[CqrsErr, LedgerEvent] {
+    match env.event_type {
+        1 => Ok(LedgerEvent::AccountOpened(env.arg0, env.arg1)),
+        2 => Ok(LedgerEvent::Deposited(env.arg0, env.arg1, env.arg2)),
+        3 => Ok(LedgerEvent::HoldPlaced(env.arg0, env.arg1, env.arg2, env.arg3)),
+        4 => Ok(LedgerEvent::HoldCaptured(env.arg0, env.arg1, env.arg2, env.arg3)),
+        5 => Ok(LedgerEvent::HoldReleased(env.arg0, env.arg1, env.arg2, env.arg3)),
+        6 => Ok(LedgerEvent::TransferredOut(env.arg0, env.arg1, env.arg2, env.arg3)),
+        _ => Err(CqrsErr::BadFrame),
+    }
+}
+
+pub fn cqrs_replay_tail(state: var LedgerAccount, stream_id: borrow Str, evs: borrow Vec[PodEventRec], resume_ver: Int, target_schema_ver: Int): Result[CqrsErr, Int] {
+    let n = vec_len(evs);
+    var applied = 0;
+    var i = 0;
+    while i < n {
+        let rec = evs[i];
+        if rec.version > resume_ver {
+            let env0 = pod_rec_to_envelope(stream_id, rec);
+            let env = match cqrs_upcast_to(env0, target_schema_ver) {
+                Ok(u) => u,
+                Err(_) => { return Err(CqrsErr::UpcastFailed); },
+            };
+            let ev = _cqrs_env_to_event(env)?;
+            ledger_evolve(state, ev);
+            applied = applied + 1;
+        }
+        i = i + 1;
+    }
+    Ok(applied)
+}
+
+test "cqrs snapshot CMSNAP01 vector, corruption, undersized cap, and tail replay" {
+    var st = bytes_with_cap(48);
+    bytes_push_be(st, 8, 4);
+    bytes_push_be(st, 8, 43);
+    bytes_push_be(st, 8, 100000);
+    bytes_push_be(st, 8, 25000);
+    bytes_push_be(st, 8, 50000);
+    bytes_push_be(st, 8, 150000);
+    var frame = bytes_with_cap(160);
+    let cfg = 1885667171979194497;
+    let rule = 1089357896855742840;
+    cqrs_snap_encode(frame, st, 0, 3, 42, cfg, rule);
+    check bytes_len(frame) == 136;
+    check bytes_get_be(frame, 4, 4) == 1507730870;
+    check bytes_get_be(frame, 48, 8) == 747080531;
+
+    var tiny = bytes_with_cap(16);
+    check cqrs_snap_load_into(frame, cfg, rule, tiny) is Err(BadFrame);
+    var dst = bytes_with_cap(64);
+    check cqrs_snap_load_into(frame, cfg + 1, rule, dst) is Err(ConfigMismatch);
+    check cqrs_snap_load_into(frame, cfg, rule + 1, dst) is Err(ConfigMismatch);
+    check cqrs_snap_load_or_cold(frame, cfg + 1, rule, dst) == 0;
+    let meta = match cqrs_snap_load_into(frame, cfg, rule, dst) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    check meta.gen == 3 && meta.resume == 42 && meta.state_len == 48;
+
+    bytes_put_be(frame, 88, 1, widen(bytes_get(frame, 88)) ^ 1);
+    check cqrs_snap_load_into(frame, cfg, rule, dst) is Err(CorruptSnapshot);
+    check cqrs_snap_load_or_cold(frame, cfg, rule, dst) == 0;
+    check cqrs_account_decode_state(st, 9223372036854775807) is Err(CorruptSnapshot);
+}

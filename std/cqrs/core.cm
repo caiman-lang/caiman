@@ -1,0 +1,308 @@
+// std/cqrs/core.cm: Pure DDD/CQRS core types, POD event batch codec, and reference LedgerAccount aggregate.
+import std.data;
+
+static CQRS_EV_ACCOUNT_OPENED: Int = 1;
+static CQRS_EV_DEPOSITED: Int = 2;
+static CQRS_EV_HOLD_PLACED: Int = 3;
+static CQRS_EV_HOLD_CAPTURED: Int = 4;
+static CQRS_EV_HOLD_RELEASED: Int = 5;
+static CQRS_EV_TRANSFERRED_OUT: Int = 6;
+static CQRS_BATCH_FRAME_BYTES: Int = 64;
+static CQRS_SCHEMA_V1: Int = 1;
+static CQRS_SCHEMA_V2: Int = 2;
+
+struct StreamVersion { ver: Int }
+
+struct EventEnvelope {
+    stream_id: Str,
+    version: Int,
+    event_type: Int,
+    schema_ver: Int,
+    fencing_epoch: Int,
+    arg0: Int,
+    arg1: Int,
+    arg2: Int,
+    arg3: Int,
+}
+
+struct PodEventRec {
+    version: Int,
+    event_type: Int,
+    schema_ver: Int,
+    fencing_epoch: Int,
+    arg0: Int,
+    arg1: Int,
+    arg2: Int,
+    arg3: Int,
+}
+
+enum CqrsErr {
+    StaleEpoch,
+    VersionConflict,
+    BadFrame,
+    CorruptSnapshot,
+    ConfigMismatch,
+    InvalidCommand,
+    UpcastFailed,
+    SagaFailed,
+}
+impl Error for CqrsErr { code: "E_CQRS", retryable: false, personal: false }
+
+enum LedgerCmd {
+    OpenAccount(Int, Int),
+    Deposit(Int, Int, Int),
+    PlaceHold(Int, Int, Int, Int, Int),
+    CaptureHold(Int, Int, Int, Int),
+    ReleaseHold(Int, Int, Int, Int),
+    TransferOut(Int, Int, Int, Int),
+}
+
+enum LedgerEvent {
+    AccountOpened(Int, Int),
+    Deposited(Int, Int, Int),
+    HoldPlaced(Int, Int, Int, Int),
+    HoldCaptured(Int, Int, Int, Int),
+    HoldReleased(Int, Int, Int, Int),
+    TransferredOut(Int, Int, Int, Int),
+}
+
+struct LedgerAccount {
+    account_id: Int,
+    ccy: Int,
+    posted_minor: Int,
+    held_minor: Int,
+    active_epoch: Int,
+    version: Int,
+    opened: Bool,
+}
+
+pub fn stream_version_new(ver: Int): Result[CqrsErr, StreamVersion] {
+    if ver < 0 { return Err(CqrsErr::VersionConflict); }
+    Ok(StreamVersion { ver: ver })
+}
+
+pub fn stream_version_get(v: StreamVersion): Int { v.ver }
+pub fn stream_version_next(v: StreamVersion): StreamVersion {
+    if v.ver >= 9223372036854775807 { v } else { StreamVersion { ver: v.ver + 1 } }
+}
+
+pub fn cqrs_batch_reset(buf: var Bytes) { bytes_clear(buf); }
+
+pub fn cqrs_batch_push(buf: var Bytes, rec: PodEventRec): Int {
+    bytes_push_be(buf, 8, rec.version);
+    bytes_push_be(buf, 8, rec.event_type);
+    bytes_push_be(buf, 8, rec.schema_ver);
+    bytes_push_be(buf, 8, rec.fencing_epoch);
+    bytes_push_be(buf, 8, rec.arg0);
+    bytes_push_be(buf, 8, rec.arg1);
+    bytes_push_be(buf, 8, rec.arg2);
+    bytes_push_be(buf, 8, rec.arg3);
+    bytes_len(buf) / CQRS_BATCH_FRAME_BYTES
+}
+
+pub fn cqrs_batch_count(buf: borrow Bytes): Int {
+    let n = bytes_len(buf);
+    if n % CQRS_BATCH_FRAME_BYTES != 0 { -1 } else { n / CQRS_BATCH_FRAME_BYTES }
+}
+
+pub fn cqrs_batch_read_at(buf: borrow Bytes, idx: Int): Result[CqrsErr, PodEventRec] {
+    let n = bytes_len(buf);
+    if n % CQRS_BATCH_FRAME_BYTES != 0 || idx < 0 || idx >= n / CQRS_BATCH_FRAME_BYTES {
+        return Err(CqrsErr::BadFrame);
+    }
+    let off = idx * CQRS_BATCH_FRAME_BYTES;
+    Ok(PodEventRec {
+        version: widen(bytes_get_i64(buf, off)),
+        event_type: widen(bytes_get_i64(buf, off + 8)),
+        schema_ver: widen(bytes_get_i64(buf, off + 16)),
+        fencing_epoch: widen(bytes_get_i64(buf, off + 24)),
+        arg0: widen(bytes_get_i64(buf, off + 32)),
+        arg1: widen(bytes_get_i64(buf, off + 40)),
+        arg2: widen(bytes_get_i64(buf, off + 48)),
+        arg3: widen(bytes_get_i64(buf, off + 56)),
+    })
+}
+
+pub fn ledger_account_init(): LedgerAccount {
+    LedgerAccount {
+        account_id: 0,
+        ccy: 0,
+        posted_minor: 0,
+        held_minor: 0,
+        active_epoch: 0,
+        version: 0,
+        opened: false,
+    }
+}
+
+fn _ledger_check_open_epoch(state: borrow LedgerAccount, epoch: Int): Result[CqrsErr, Int] {
+    if !state.opened { return Err(CqrsErr::InvalidCommand); }
+    if epoch < state.active_epoch { return Err(CqrsErr::StaleEpoch); }
+    Ok(0)
+}
+
+fn _ledger_decide_open(state: borrow LedgerAccount, acct_id: Int, ccy: Int): Result[CqrsErr, Option[LedgerEvent]] {
+    if acct_id <= 0 || ccy <= 0 || ccy > 4294967295 { return Err(CqrsErr::InvalidCommand); }
+    if state.opened { return Ok(None); }
+    Ok(Some(LedgerEvent::AccountOpened(acct_id, ccy)))
+}
+
+fn _ledger_decide_deposit(state: borrow LedgerAccount, amt: Int, epoch: Int, audit_seq: Int): Result[CqrsErr, Option[LedgerEvent]] {
+    discard _ledger_check_open_epoch(state, epoch)?;
+    if amt <= 0 || state.posted_minor > 9223372036854775807 - amt { return Err(CqrsErr::InvalidCommand); }
+    Ok(Some(LedgerEvent::Deposited(amt, epoch, audit_seq)))
+}
+
+fn _ledger_decide_hold(state: borrow LedgerAccount, hold_id: Int, amt: Int, ccy: Int, epoch: Int, audit_seq: Int): Result[CqrsErr, Option[LedgerEvent]] {
+    discard _ledger_check_open_epoch(state, epoch)?;
+    let avail = state.posted_minor - state.held_minor;
+    if ccy != state.ccy || amt <= 0 || amt > avail { return Err(CqrsErr::InvalidCommand); }
+    Ok(Some(LedgerEvent::HoldPlaced(hold_id, amt, epoch, audit_seq)))
+}
+
+fn _ledger_decide_held_op(state: borrow LedgerAccount, capture: Bool, hold_id: Int, amt: Int, epoch: Int, audit_seq: Int): Result[CqrsErr, Option[LedgerEvent]] {
+    discard _ledger_check_open_epoch(state, epoch)?;
+    if amt <= 0 || amt > state.held_minor { return Err(CqrsErr::InvalidCommand); }
+    if capture { Ok(Some(LedgerEvent::HoldCaptured(hold_id, amt, epoch, audit_seq))) }
+    else { Ok(Some(LedgerEvent::HoldReleased(hold_id, amt, epoch, audit_seq))) }
+}
+
+fn _ledger_decide_transfer(state: borrow LedgerAccount, dst_id: Int, amt: Int, epoch: Int, audit_seq: Int): Result[CqrsErr, Option[LedgerEvent]] {
+    discard _ledger_check_open_epoch(state, epoch)?;
+    let avail = state.posted_minor - state.held_minor;
+    if dst_id <= 0 || amt <= 0 || amt > avail { return Err(CqrsErr::InvalidCommand); }
+    Ok(Some(LedgerEvent::TransferredOut(dst_id, amt, epoch, audit_seq)))
+}
+
+fn _ledger_decide_one(state: borrow LedgerAccount, cmd: LedgerCmd): Result[CqrsErr, Option[LedgerEvent]] {
+    match cmd {
+        OpenAccount(acct_id, ccy) => _ledger_decide_open(state, acct_id, ccy),
+        Deposit(amt, epoch, audit_seq) => _ledger_decide_deposit(state, amt, epoch, audit_seq),
+        PlaceHold(hold_id, amt, ccy, epoch, audit_seq) => _ledger_decide_hold(state, hold_id, amt, ccy, epoch, audit_seq),
+        CaptureHold(hold_id, amt, epoch, audit_seq) => _ledger_decide_held_op(state, true, hold_id, amt, epoch, audit_seq),
+        ReleaseHold(hold_id, amt, epoch, audit_seq) => _ledger_decide_held_op(state, false, hold_id, amt, epoch, audit_seq),
+        TransferOut(dst_id, amt, epoch, audit_seq) => _ledger_decide_transfer(state, dst_id, amt, epoch, audit_seq),
+    }
+}
+
+pub fn ledger_decide(state: borrow LedgerAccount, cmd: LedgerCmd): Result[CqrsErr, Vec[LedgerEvent]] {
+    var out: Vec[LedgerEvent] = [];
+    match _ledger_decide_one(state, cmd)? {
+        Some(ev) => { vec_push(out, ev); Ok(out) },
+        None => Ok(out),
+    }
+}
+
+pub fn ledger_evolve(state: var LedgerAccount, ev: borrow LedgerEvent) {
+    match ev {
+        AccountOpened(acct_id, ccy) => {
+            state.account_id = acct_id;
+            state.ccy = ccy;
+            state.opened = true;
+        },
+        Deposited(amt, epoch, _audit_seq) => {
+            state.posted_minor = state.posted_minor + amt;
+            state.active_epoch = epoch;
+        },
+        HoldPlaced(_hold_id, amt, epoch, _audit_seq) => {
+            state.held_minor = state.held_minor + amt;
+            state.active_epoch = epoch;
+        },
+        HoldCaptured(_hold_id, amt, epoch, _audit_seq) => {
+            state.held_minor = state.held_minor - amt;
+            state.posted_minor = state.posted_minor - amt;
+            state.active_epoch = epoch;
+        },
+        HoldReleased(_hold_id, amt, epoch, _audit_seq) => {
+            state.held_minor = state.held_minor - amt;
+            state.active_epoch = epoch;
+        },
+        TransferredOut(_dst_id, amt, epoch, _audit_seq) => {
+            state.posted_minor = state.posted_minor - amt;
+            state.active_epoch = epoch;
+        },
+    }
+    state.version = state.version + 1;
+}
+
+pub fn ledger_event_to_pod(ev: borrow LedgerEvent, version: Int): PodEventRec {
+    match ev {
+        AccountOpened(acct_id, ccy) => PodEventRec {
+            version: version, event_type: CQRS_EV_ACCOUNT_OPENED, schema_ver: CQRS_SCHEMA_V2,
+            fencing_epoch: 0, arg0: acct_id, arg1: ccy, arg2: 0, arg3: 0,
+        },
+        Deposited(amt, epoch, audit_seq) => PodEventRec {
+            version: version, event_type: CQRS_EV_DEPOSITED, schema_ver: CQRS_SCHEMA_V2,
+            fencing_epoch: epoch, arg0: amt, arg1: epoch, arg2: audit_seq, arg3: 0,
+        },
+        HoldPlaced(hold_id, amt, epoch, audit_seq) => PodEventRec {
+            version: version, event_type: CQRS_EV_HOLD_PLACED, schema_ver: CQRS_SCHEMA_V2,
+            fencing_epoch: epoch, arg0: hold_id, arg1: amt, arg2: epoch, arg3: audit_seq,
+        },
+        HoldCaptured(hold_id, amt, epoch, audit_seq) => PodEventRec {
+            version: version, event_type: CQRS_EV_HOLD_CAPTURED, schema_ver: CQRS_SCHEMA_V2,
+            fencing_epoch: epoch, arg0: hold_id, arg1: amt, arg2: epoch, arg3: audit_seq,
+        },
+        HoldReleased(hold_id, amt, epoch, audit_seq) => PodEventRec {
+            version: version, event_type: CQRS_EV_HOLD_RELEASED, schema_ver: CQRS_SCHEMA_V2,
+            fencing_epoch: epoch, arg0: hold_id, arg1: amt, arg2: epoch, arg3: audit_seq,
+        },
+        TransferredOut(dst_id, amt, epoch, audit_seq) => PodEventRec {
+            version: version, event_type: CQRS_EV_TRANSFERRED_OUT, schema_ver: CQRS_SCHEMA_V2,
+            fencing_epoch: epoch, arg0: dst_id, arg1: amt, arg2: epoch, arg3: audit_seq,
+        },
+    }
+}
+
+pub fn ledger_decide_into(state: borrow LedgerAccount, cmd: LedgerCmd, out: var Bytes): Result[CqrsErr, Int] {
+    match _ledger_decide_one(state, cmd)? {
+        Some(ev) => {
+            discard cqrs_batch_push(out, ledger_event_to_pod(ev, state.version + 1));
+            Ok(1)
+        },
+        None => Ok(0),
+    }
+}
+
+pub fn pod_rec_to_envelope(stream_id: borrow Str, rec: PodEventRec): EventEnvelope {
+    EventEnvelope {
+        stream_id: own(stream_id),
+        version: rec.version,
+        event_type: rec.event_type,
+        schema_ver: rec.schema_ver,
+        fencing_epoch: rec.fencing_epoch,
+        arg0: rec.arg0,
+        arg1: rec.arg1,
+        arg2: rec.arg2,
+        arg3: rec.arg3,
+    }
+}
+
+test "cqrs core stream version, POD batch, decide, evolve, and decide_into" {
+    check stream_version_new(-1) is Err(VersionConflict);
+    let v0 = match stream_version_new(0) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check stream_version_get(v0) == 0;
+    check stream_version_get(stream_version_next(v0)) == 1;
+
+    var acct = ledger_account_init();
+    var batch = bytes_with_cap(256);
+    check ledger_decide_into(acct, LedgerCmd::OpenAccount(10, 840), batch) is Ok(1);
+    let ev0 = match ledger_decide(acct, LedgerCmd::OpenAccount(10, 840)) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check vec_len(ev0) == 1;
+    ledger_evolve(acct, ev0[0]);
+    check acct.opened && acct.account_id == 10 && acct.ccy == 840 && acct.version == 1;
+    check ledger_decide_into(acct, LedgerCmd::OpenAccount(10, 840), batch) is Ok(0);
+
+    let ev1 = match ledger_decide(acct, LedgerCmd::Deposit(1000, 3, 1)) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    ledger_evolve(acct, ev1[0]);
+    check ledger_decide(acct, LedgerCmd::Deposit(100, 2, 2)) is Err(StaleEpoch);
+    check ledger_decide_into(acct, LedgerCmd::PlaceHold(7, 400, 840, 3, 3), batch) is Ok(1);
+    check cqrs_batch_count(batch) == 2;
+    let rec1 = match cqrs_batch_read_at(batch, 1) { Ok(r) => r, Err(_) => { check false; return {}; } };
+    check rec1.event_type == CQRS_EV_HOLD_PLACED && rec1.arg0 == 7 && rec1.arg1 == 400;
+    check cqrs_batch_read_at(batch, 2) is Err(BadFrame);
+    check cqrs_batch_read_at(batch, 9223372036854775807) is Err(BadFrame);
+    check ledger_decide(ledger_account_init(), LedgerCmd::OpenAccount(1, 4294967296)) is Err(InvalidCommand);
+    cqrs_batch_reset(batch);
+    check cqrs_batch_count(batch) == 0;
+}

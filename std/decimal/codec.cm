@@ -1,0 +1,359 @@
+// std/decimal/codec.cm: Canonical & exact 16B/24B codecs, Eq/Hash/Encode/Decode impls, and DecBin128 (30-bit limb) binary interop.
+import std.data;
+import limbs;
+import decimal;
+
+static _M30: Int = 1073741823;
+static _M26: Int = 67108863;
+static _B30: Int = 1073741824;
+
+struct DecBin128 { hi_bits: Int, lo_bits: Int, scale: Int, neg: Bool }
+struct Bin128U { hi_bits: Int, lo_bits: Int }
+struct Bin128DivRem { quot: Bin128U, rem: Bin128U }
+struct _Bin5 { l0: Int, l1: Int, l2: Int, l3: Int, l4: Int }
+
+fn _dec64_norm(d: Decimal64): Decimal64 {
+    if d.coeff == 0 { return Decimal64 { coeff: 0, scale: 0 }; }
+    var c = d.coeff;
+    var s = d.scale;
+    while s > 0 && c % 10 == 0 {
+        c = c / 10;
+        s = s - 1;
+    }
+    Decimal64 { coeff: c, scale: s }
+}
+
+fn _dec128_norm_or(d: Decimal128): Decimal128 {
+    match dec128_normalize(d) {
+        Ok(n) => n,
+        Err(_) => d,
+    }
+}
+
+impl Eq for Decimal64 {}
+
+impl Hash for Decimal64 {
+    fn hash(borrow self): Int {
+        let n = _dec64_norm(own(self));
+        hash_mix(hash_mix(17, n.coeff), n.scale)
+    }
+}
+
+impl Encode for Decimal64 {
+    fn encode(borrow self, w: var Bytes) {
+        let n = _dec64_norm(own(self));
+        bytes_push_be(w, 8, n.coeff);
+        bytes_push_be(w, 8, n.scale);
+    }
+}
+
+impl Decode for Decimal64 {
+    fn decode(r: borrow Bytes, at: Int): Self {
+        if at < 0 || at > bytes_len(r) - 16 { return Decimal64 { coeff: 0, scale: 0 }; }
+        match dec64_new(widen(bytes_get_i64(r, at)), widen(bytes_get_i64(r, at + 8))) {
+            Ok(d) => d,
+            Err(_) => Decimal64 { coeff: 0, scale: 0 },
+        }
+    }
+}
+
+impl Eq for Decimal128 {}
+
+impl Hash for Decimal128 {
+    fn hash(borrow self): Int {
+        let n = _dec128_norm_or(own(self));
+        hash_mix(hash_mix(hash_mix(17, n.hi), n.lo), n.meta)
+    }
+}
+
+impl Encode for Decimal128 {
+    fn encode(borrow self, w: var Bytes) {
+        let n = _dec128_norm_or(own(self));
+        bytes_push_be(w, 8, n.hi);
+        bytes_push_be(w, 8, n.lo);
+        bytes_push_be(w, 8, n.meta);
+    }
+}
+
+impl Decode for Decimal128 {
+    fn decode(r: borrow Bytes, at: Int): Self {
+        match dec128_decode_exact(r, at) {
+            Ok(d) => d,
+            Err(_) => dec128_zero(),
+        }
+    }
+}
+
+pub fn dec128_encode_canon(d: Decimal128, w: var Bytes): Result[DecimalError, Int] {
+    let n = dec128_normalize(d)?;
+    bytes_push_be(w, 8, n.hi);
+    bytes_push_be(w, 8, n.lo);
+    bytes_push_be(w, 8, n.meta);
+    Ok(24)
+}
+
+pub fn dec128_encode_exact(d: Decimal128, w: var Bytes): Result[DecimalError, Int] {
+    discard _dec128_check(d)?;
+    bytes_push_be(w, 8, d.hi);
+    bytes_push_be(w, 8, d.lo);
+    bytes_push_be(w, 8, d.meta);
+    Ok(24)
+}
+
+pub fn dec128_decode_exact(r: borrow Bytes, at: Int): Result[DecimalError, Decimal128] {
+    if at < 0 || at > bytes_len(r) - 24 { return Err(DecimalError::BadText); }
+    let d = Decimal128 {
+        hi: widen(bytes_get_i64(r, at)),
+        lo: widen(bytes_get_i64(r, at + 8)),
+        meta: widen(bytes_get_i64(r, at + 16)),
+    };
+    discard _dec128_check(d)?;
+    Ok(d)
+}
+
+// ---------- 30-bit unsigned 128-bit binary limbs (Option A interop, zero __int128) ----------
+
+fn _b5_unpack(hi: Int, lo: Int): _Bin5 {
+    let l0 = lo & _M30;
+    let l1 = (lo >> 30) & _M30;
+    let l2 = ((lo >> 60) & 15) | ((hi & _M26) << 4);
+    let l3 = (hi >> 26) & _M30;
+    let l4 = (hi >> 56) & 255;
+    _Bin5 { l0: l0, l1: l1, l2: l2, l3: l3, l4: l4 }
+}
+
+fn _b5_pack(b: _Bin5): Bin128U {
+    let lo = b.l0 | (b.l1 << 30) | ((b.l2 & 15) << 60);
+    let hi = (b.l2 >> 4) | (b.l3 << 26) | (b.l4 << 56);
+    Bin128U { hi_bits: hi, lo_bits: lo }
+}
+
+fn _b5_get(b: borrow _Bin5, i: Int): Int {
+    match i { 0 => b.l0, 1 => b.l1, 2 => b.l2, 3 => b.l3, 4 => b.l4, _ => 0 }
+}
+
+fn _b5_set(b: var _Bin5, i: Int, v: Int) {
+    match i {
+        0 => { b.l0 = v; }, 1 => { b.l1 = v; }, 2 => { b.l2 = v; },
+        3 => { b.l3 = v; }, 4 => { b.l4 = v; }, _ => {},
+    }
+}
+
+fn _b5_cmp(a: _Bin5, b: _Bin5): Int {
+    var i = 4;
+    while i >= 0 {
+        let x = _b5_get(a, i);
+        let y = _b5_get(b, i);
+        if x < y { return 0 - 1; }
+        if x > y { return 1; }
+        i = i - 1;
+    }
+    0
+}
+
+fn _b5_shl1(a: _Bin5, bit: Int): _Bin5 {
+    let n0 = (a.l0 << 1) | bit;
+    let n1 = (a.l1 << 1) | (n0 >> 30);
+    let n2 = (a.l2 << 1) | (n1 >> 30);
+    let n3 = (a.l3 << 1) | (n2 >> 30);
+    let n4 = (a.l4 << 1) | (n3 >> 30);
+    _Bin5 { l0: n0 & _M30, l1: n1 & _M30, l2: n2 & _M30, l3: n3 & _M30, l4: n4 }
+}
+
+fn _b5_bit(a: _Bin5, bit_idx: Int): Int {
+    let li = bit_idx / 30;
+    let bi = bit_idx % 30;
+    (_b5_get(a, li) >> bi) & 1
+}
+
+fn _b5_sub_unchecked(a: _Bin5, b: _Bin5): _Bin5 {
+    var out = _Bin5 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 };
+    var bw = 0;
+    var i = 0;
+    while i < 5 {
+        let d = _b5_get(a, i) - _b5_get(b, i) - bw;
+        if d < 0 { _b5_set(out, i, d + _B30); bw = 1; }
+        else { _b5_set(out, i, d); bw = 0; }
+        i = i + 1;
+    }
+    out
+}
+
+pub fn bin128_uadd(a: Bin128U, b: Bin128U): Result[DecimalError, Bin128U] {
+    let x = _b5_unpack(a.hi_bits, a.lo_bits);
+    let y = _b5_unpack(b.hi_bits, b.lo_bits);
+    let s0 = x.l0 + y.l0;
+    let s1 = x.l1 + y.l1 + (s0 >> 30);
+    let s2 = x.l2 + y.l2 + (s1 >> 30);
+    let s3 = x.l3 + y.l3 + (s2 >> 30);
+    let s4 = x.l4 + y.l4 + (s3 >> 30);
+    if s4 >= 256 { return Err(DecimalError::Overflow); }
+    Ok(_b5_pack(_Bin5 { l0: s0 & _M30, l1: s1 & _M30, l2: s2 & _M30, l3: s3 & _M30, l4: s4 }))
+}
+
+pub fn bin128_usub(a: Bin128U, b: Bin128U): Result[DecimalError, Bin128U] {
+    let x = _b5_unpack(a.hi_bits, a.lo_bits);
+    let y = _b5_unpack(b.hi_bits, b.lo_bits);
+    if _b5_cmp(x, y) < 0 { return Err(DecimalError::Overflow); }
+    Ok(_b5_pack(_b5_sub_unchecked(x, y)))
+}
+
+fn _b5_mul_add(out: var _Bin5, pos: Int, prod: Int): Bool {
+    var k = pos;
+    var carry = prod;
+    while carry > 0 {
+        if k >= 5 { return false; }
+        let t = _b5_get(out, k) + carry;
+        if k < 4 { _b5_set(out, k, t & _M30); carry = t >> 30; }
+        else { if t >= 256 { return false; } _b5_set(out, 4, t); carry = 0; }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn bin128_umul(a: Bin128U, b: Bin128U): Result[DecimalError, Bin128U] {
+    let x = _b5_unpack(a.hi_bits, a.lo_bits);
+    let y = _b5_unpack(b.hi_bits, b.lo_bits);
+    var out = _Bin5 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 };
+    var i = 0;
+    while i < 5 {
+        let xi = _b5_get(x, i);
+        if xi != 0 {
+            var j = 0;
+            while j < 5 {
+                let p = xi * _b5_get(y, j);
+                if p != 0 && !_b5_mul_add(out, i + j, p) { return Err(DecimalError::Overflow); }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    Ok(_b5_pack(out))
+}
+
+pub fn bin128_udiv_rem(a: Bin128U, b: Bin128U): Result[DecimalError, Bin128DivRem] {
+    let x = _b5_unpack(a.hi_bits, a.lo_bits);
+    let y = _b5_unpack(b.hi_bits, b.lo_bits);
+    if y.l0 == 0 && y.l1 == 0 && y.l2 == 0 && y.l3 == 0 && y.l4 == 0 {
+        return Err(DecimalError::DivideByZero);
+    }
+    var q = _Bin5 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 };
+    var r = _Bin5 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 };
+    var bit = 127;
+    while bit >= 0 {
+        r = _b5_shl1(r, _b5_bit(x, bit));
+        let ge = _b5_cmp(r, y) >= 0;
+        if ge { r = _b5_sub_unchecked(r, y); }
+        q = _b5_shl1(q, if ge { 1 } else { 0 });
+        bit = bit - 1;
+    }
+    Ok(Bin128DivRem { quot: _b5_pack(q), rem: _b5_pack(r) })
+}
+
+// ---------- DecBin128 <-> Decimal128 lossless / checked conversion ----------
+
+fn _b5_mul_lbase_add(b: _Bin5, add: Int): _Bin5 {
+    let t0 = b.l0 * _LBASE + add;
+    let t1 = b.l1 * _LBASE + (t0 >> 30);
+    let t2 = b.l2 * _LBASE + (t1 >> 30);
+    let t3 = b.l3 * _LBASE + (t2 >> 30);
+    let t4 = b.l4 * _LBASE + (t3 >> 30);
+    _Bin5 { l0: t0 & _M30, l1: t1 & _M30, l2: t2 & _M30, l3: t3 & _M30, l4: t4 }
+}
+
+pub fn dec128_to_bin128(d: Decimal128): DecBin128 {
+    let l = _l4_from_hl(d.hi, d.lo);
+    var b = _Bin5 { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0 };
+    b = _b5_mul_lbase_add(b, l.d3);
+    b = _b5_mul_lbase_add(b, l.d2);
+    b = _b5_mul_lbase_add(b, l.d1);
+    b = _b5_mul_lbase_add(b, l.d0);
+    let u = _b5_pack(b);
+    DecBin128 {
+        hi_bits: u.hi_bits,
+        lo_bits: u.lo_bits,
+        scale: dec128_scale(d),
+        neg: dec128_is_neg(d),
+    }
+}
+
+fn _l4_mul_b30_add(a: Limbs4, add: Int): L4DivU {
+    let t0 = a.d0 * _B30 + add;
+    let t1 = a.d1 * _B30 + t0 / _LBASE;
+    let t2 = a.d2 * _B30 + t1 / _LBASE;
+    let t3 = a.d3 * _B30 + t2 / _LBASE;
+    L4DivU {
+        q: Limbs4 { d0: t0 % _LBASE, d1: t1 % _LBASE, d2: t2 % _LBASE, d3: t3 % _LBASE },
+        rem: t3 / _LBASE,
+    }
+}
+
+pub fn dec128_from_bin128(b: DecBin128): Result[DecimalError, Decimal128] {
+    if b.scale < 0 || b.scale > DEC128_MAX_SCALE { return Err(DecimalError::InvalidScale); }
+    let x = _b5_unpack(b.hi_bits, b.lo_bits);
+    var acc = _l4_zero();
+    var i = 4;
+    while i >= 0 {
+        let step = _l4_mul_b30_add(acc, _b5_get(x, i));
+        if step.rem != 0 { return Err(DecimalError::Overflow); }
+        acc = step.q;
+        i = i - 1;
+    }
+    Ok(_dec128_pack_l4(acc, b.neg, b.scale))
+}
+
+fn _codec_test_decode[T: Decode](r: borrow Bytes, at: Int): T { T::decode(r, at) }
+
+test "Decimal128 hk_ canonical equality, encode_canon vs encode_exact, and DecBin128 boundaries" {
+    let b1 = bytes_from_str("1.2");
+    let b2 = bytes_from_str("1.20");
+    let d1 = match dec128_parse(b1, 0, bytes_len(b1)) { Ok(x) => x, Err(_) => dec128_zero() };
+    let d2 = match dec128_parse(b2, 0, bytes_len(b2)) { Ok(x) => x, Err(_) => dec128_zero() };
+    var m = hk_new(16, 24);
+    check hk_put(m, d1, 777);
+    check hk_get(m, d2) == Some(777);
+
+    var wc1 = bytes_with_cap(24);
+    var wc2 = bytes_with_cap(24);
+    var we2 = bytes_with_cap(24);
+    check dec128_encode_canon(d1, wc1) == Ok(24);
+    check dec128_encode_canon(d2, wc2) == Ok(24);
+    check dec128_encode_exact(d2, we2) == Ok(24);
+    check bytes_eq(wc1, 0, wc2, 0, 24);
+    check !bytes_eq(wc2, 0, we2, 0, 24);
+    match dec128_decode_exact(we2, 0) {
+        Ok(back) => { check dec128_scale(back) == 2 && dec128_eq(back, d1); },
+        Err(_) => { check false; },
+    }
+
+    let one = Bin128U { hi_bits: 0, lo_bits: 1 };
+    let min64 = 0 - 9223372036854775807 - 1;
+    match bin128_uadd(Bin128U { hi_bits: 0, lo_bits: 9223372036854775807 }, one) {
+        Ok(r) => { check r.hi_bits == 0 && r.lo_bits == min64; },
+        Err(_) => { check false; },
+    }
+    match bin128_uadd(Bin128U { hi_bits: 0, lo_bits: 0 - 1 }, one) {
+        Ok(r) => { check r.hi_bits == 1 && r.lo_bits == 0; },
+        Err(_) => { check false; },
+    }
+    match bin128_uadd(Bin128U { hi_bits: 4294967295, lo_bits: 0 - 1 }, one) {
+        Ok(r) => { check r.hi_bits == 4294967296 && r.lo_bits == 0; },
+        Err(_) => { check false; },
+    }
+    check bin128_uadd(Bin128U { hi_bits: 0 - 1, lo_bits: 0 - 1 }, one) is Err(Overflow);
+    let bin = dec128_to_bin128(d2);
+    match dec128_from_bin128(bin) {
+        Ok(back) => { check back.hi == d2.hi && back.lo == d2.lo && back.meta == d2.meta; },
+        Err(_) => { check false; },
+    }
+    var bad_raw = bytes_with_cap(24);
+    bytes_push_be(bad_raw, 8, 9223372036854775807);
+    bytes_push_be(bad_raw, 8, 9223372036854775807);
+    bytes_push_be(bad_raw, 8, 255);
+    let safe128: Decimal128 = _codec_test_decode[Decimal128](bad_raw, 0);
+    check dec128_is_valid(safe128) && dec128_is_zero(safe128);
+    let safe64: Decimal64 = _codec_test_decode[Decimal64](bad_raw, 0);
+    check dec64_parts(safe64).coeff == 0 && dec64_parts(safe64).scale == 0;
+    check dec128_parse(bytes_from_str("123"), 9223372036854775807, 1) is Err(BadText);
+}
+

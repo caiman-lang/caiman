@@ -1,0 +1,221 @@
+// Algebraic types, RBAC enums, and sealed OutputSink trait for the X3 metering core.
+// Runs on both interpreter and C backends without OS, Disk, or Net syscalls.
+import std.acl;
+import std.data;
+
+enum Route {
+    Health,
+    EventsIngest,
+    EventsBatch,
+    PolicyStats(Int),
+    PolicyRotate,
+    NotFound,
+    NotAllowed(Int),
+}
+
+enum PolicyVerdict {
+    Allowed(Int),
+    Throttled(Int, Int),
+    QuotaExceeded(Int, Int),
+    Rejected(Int),
+}
+
+enum RoleId { Ingestor, Operator, Reviewer, Admin }
+
+enum PermId { Ingest, ReadStats, ProposePolicy, ApprovePolicy, ActivatePolicy, AuditReveal }
+
+impl Role for RoleId {
+    fn bit(self): Int {
+        match self {
+            RoleId::Ingestor => 0,
+            RoleId::Operator => 1,
+            RoleId::Reviewer => 2,
+            RoleId::Admin => 3,
+        }
+    }
+}
+
+impl Permission for PermId {
+    fn bit(self): Int {
+        match self {
+            PermId::Ingest => 0,
+            PermId::ReadStats => 1,
+            PermId::ProposePolicy => 2,
+            PermId::ApprovePolicy => 3,
+            PermId::ActivatePolicy => 4,
+            PermId::AuditReveal => 5,
+        }
+    }
+}
+
+enum SvcErr {
+    BadFrame,
+    BadJson,
+    Unauthorized,
+    Forbidden,
+    SameDuty,
+    QuotaOverflow,
+    SinkFull,
+}
+
+impl Error for SvcErr { code: "E_X3_SVC", retryable: false, personal: false }
+
+struct PolicySnap {
+    version: Int,
+    digest: Int,
+    rate_limit: Int,
+    quota_cap: Int,
+    velocity_n: Int,
+    outlier_min_amt: Int,
+}
+
+struct MeterEvent {
+    tenant_key: Int,
+    ts_ms: Int,
+    units: Int,
+    profile_id: Int,
+}
+
+struct ShardReply {
+    status: Int,
+    verdict: PolicyVerdict,
+    wcount: Int,
+    wsum: Int,
+    watermark_ms: Int,
+}
+
+// Sealed output sink trait: concrete implementors in this package coerce to `dyn OutputSink`.
+sealed trait OutputSink {
+    fn write_sink(borrow self, rec: borrow Bytes, store: var Bytes): Result[SvcErr, Int];
+    fn sync_sink(borrow self, store: borrow Bytes): Result[SvcErr, Int];
+    fn kind_id(borrow self): Int;
+}
+
+struct MemCaptureSink { cap_bytes: Int, crc_check: Int }
+struct NullBenchSink { max_records: Int }
+
+impl OutputSink for MemCaptureSink {
+    fn write_sink(borrow self, rec: borrow Bytes, store: var Bytes): Result[SvcErr, Int] {
+        let n = bytes_len(rec);
+        if n <= 0 || bytes_len(store) + n > self.cap_bytes {
+            return Err(SvcErr::SinkFull);
+        }
+        bytes_push_copy(store, rec, 0, n);
+        Ok(n)
+    }
+
+    fn sync_sink(borrow self, store: borrow Bytes): Result[SvcErr, Int] {
+        if self.crc_check == 0 {
+            return Ok(bytes_len(store));
+        }
+        Ok(widen(crc32c(store, 0, bytes_len(store))))
+    }
+
+    fn kind_id(borrow self): Int { 1 }
+}
+
+impl OutputSink for NullBenchSink {
+    fn write_sink(borrow self, rec: borrow Bytes, store: var Bytes): Result[SvcErr, Int] {
+        if self.max_records <= 0 {
+            return Err(SvcErr::SinkFull);
+        }
+        Ok(bytes_len(rec))
+    }
+
+    fn sync_sink(borrow self, store: borrow Bytes): Result[SvcErr, Int] {
+        Ok(0)
+    }
+
+    fn kind_id(borrow self): Int { 2 }
+}
+
+pub fn make_mem_sink(cap_bytes: Int): MemCaptureSink {
+    MemCaptureSink { cap_bytes: cap_bytes, crc_check: 1 }
+}
+
+pub fn make_null_sink(max_records: Int): NullBenchSink {
+    NullBenchSink { max_records: max_records }
+}
+
+pub fn sink_emit_dyn(sink: borrow dyn OutputSink, rec: borrow Bytes, store: var Bytes): Result[SvcErr, Int] {
+    sink.write_sink(rec, store)
+}
+
+pub fn sink_sync_dyn(sink: borrow dyn OutputSink, store: borrow Bytes): Result[SvcErr, Int] {
+    sink.sync_sink(store)
+}
+
+pub fn sink_kind_dyn(sink: borrow dyn OutputSink): Int {
+    sink.kind_id()
+}
+
+pub fn verdict_http_status(v: PolicyVerdict): Int {
+    match v {
+        PolicyVerdict::Allowed(_) => 200,
+        PolicyVerdict::Throttled(_, _) => 429,
+        PolicyVerdict::QuotaExceeded(_, _) => 402,
+        PolicyVerdict::Rejected(_) => 422,
+    }
+}
+
+pub fn verdict_tag(v: PolicyVerdict): Int {
+    match v {
+        PolicyVerdict::Allowed(_) => 1,
+        PolicyVerdict::Throttled(_, _) => 2,
+        PolicyVerdict::QuotaExceeded(_, _) => 3,
+        PolicyVerdict::Rejected(_) => 4,
+    }
+}
+
+pub fn route_name(r: Route): Str {
+    match r {
+        Route::Health => "health",
+        Route::EventsIngest => "events_ingest",
+        Route::EventsBatch => "events_batch",
+        Route::PolicyStats(_) => "policy_stats",
+        Route::PolicyRotate => "policy_rotate",
+        Route::NotFound => "not_found",
+        Route::NotAllowed(_) => "not_allowed",
+    }
+}
+
+pub fn svc_err_code(e: SvcErr): Int {
+    match e {
+        SvcErr::BadFrame => 4001,
+        SvcErr::BadJson => 4002,
+        SvcErr::Unauthorized => 4010,
+        SvcErr::Forbidden => 4030,
+        SvcErr::SameDuty => 4090,
+        SvcErr::QuotaOverflow => 4290,
+        SvcErr::SinkFull => 5070,
+    }
+}
+
+examples verdict_http_status {
+    PolicyVerdict::Allowed(10) => 200;
+    PolicyVerdict::Throttled(500, 5) => 429;
+    PolicyVerdict::QuotaExceeded(101, 100) => 402;
+    PolicyVerdict::Rejected(2) => 422;
+}
+
+examples svc_err_code {
+    SvcErr::BadFrame => 4001;
+    SvcErr::SameDuty => 4090;
+    SvcErr::SinkFull => 5070;
+}
+
+test "dyn OutputSink dispatches MemCaptureSink and NullBenchSink without allocation leaks" {
+    var store = bytes_with_cap(128);
+    let rec = bytes_from_str("rec-0001");
+    let mem: dyn OutputSink = make_mem_sink(16);
+    let nul: dyn OutputSink = make_null_sink(10);
+
+    check sink_kind_dyn(mem) == 1;
+    check sink_kind_dyn(nul) == 2;
+    check sink_emit_dyn(mem, rec, store) is Ok(8);
+    check sink_emit_dyn(mem, rec, store) is Ok(8);
+    check sink_emit_dyn(mem, rec, store) is Err(SvcErr::SinkFull);
+    check bytes_len(store) == 16;
+    check sink_emit_dyn(nul, rec, store) is Ok(8);
+    check bytes_len(store) == 16;
+}

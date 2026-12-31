@@ -1,0 +1,155 @@
+import std.num;
+import layers;
+import transformer;
+
+static SC_SCRATCH_BYTES: Int = 25600;
+static SC_OFF_WQ: Int = 0;
+static SC_OFF_WK: Int = 8192;
+static SC_OFF_WV: Int = 16384;
+static SC_OFF_X: Int = 24576;
+static SC_OFF_OUT: Int = 24704;
+
+@foreign(lib: MlnnSimd, reason: "reads big-endian int16 weights/vector at bounded offsets in buf; writes big-endian int64 outputs at out_off; keeps nothing", symbol: "cm_mlnn_matvec_i16_simd_off")
+fn _sc_matvec_i16_off_raw(buf: var Bytes, w_off: Int, x_off: Int, out_off: Int, rows: Int, cols: Int): Int with Foreign[MlnnSimd] {
+    if rows < 0 || cols < 0 || rows > 256 || cols > 256 { return -1; }
+    if w_off < 0 || x_off < 0 || out_off < 0 { return -1; }
+    let n = bytes_len(buf);
+    let nw = rows * cols * 2;
+    let nx = cols * 2;
+    let no = rows * 8;
+    if w_off > n || nw > n - w_off || x_off > n || nx > n - x_off || out_off > n || no > n - out_off { return -2; }
+    if no > 0 && ((nw > 0 && out_off < w_off + nw && w_off < out_off + no) || (nx > 0 && out_off < x_off + nx && x_off < out_off + no)) { return -3; }
+    var r = 0;
+    while r < rows {
+        var acc = 0;
+        var c = 0;
+        while c < cols {
+            let wv = widen(bytes_get_i16(buf, w_off + (r * cols + c) * 2));
+            let xv = widen(bytes_get_i16(buf, x_off + c * 2));
+            acc = acc + wv * xv;
+            c = c + 1;
+        }
+        bytes_put_be(buf, out_off + r * 8, 8, acc);
+        r = r + 1;
+    }
+    rows
+}
+
+/// Allocates a reusable SIMD scratch buffer (25600 bytes) for zero-alloc Char-CNN & MHSA inference.
+pub fn mlnn_simd_scratch_new(): Bytes {
+    bytes_new(SC_SCRATCH_BYTES)
+}
+
+/// Offset-based SIMD Int16->Int64 matvec (bit-exact stand-in in interpreter).
+pub fn mlnn_matvec_i16_simd_off(buf: var Bytes, w_off: Int, x_off: Int, out_off: Int, rows: Int, cols: Int): Int with Foreign[MlnnSimd] {
+    _sc_matvec_i16_off_raw(buf, w_off, x_off, out_off, rows, cols)
+}
+
+fn _sc_clamp(x: Int): Int {
+    if x < -32768 { return -32768; }
+    if x > 32767 { return 32767; }
+    x
+}
+
+fn _sc_pack_i16(src: borrow Vec[Int], off: Int, count: Int, dst: var Bytes, dst_off: Int) {
+    var i = 0;
+    while i < count {
+        bytes_put_be(dst, dst_off + i * 2, 2, _sc_clamp(src[off + i]) & 65535);
+        i = i + 1;
+    }
+}
+
+fn _sc_pool_bank(w_off: Int, k: Int, eff_len: Int, bias: borrow Vec[Int], ws: var MlnnWorkspace, scratch: var Bytes) with Foreign[MlnnSimd] {
+    let n_filt = if k == 3 { 22 } else { 21 };
+    let ch_off = if k == 3 { 0 } else if k == 4 { 22 } else { 43 };
+    let kw = k * 8;
+    let span = if eff_len >= k { eff_len - k + 1 } else { 1 };
+    var p = 0;
+    while p < span {
+        _sc_pack_i16(ws.char_buf, p * 8, kw, scratch, SC_OFF_X);
+        discard _sc_matvec_i16_off_raw(scratch, w_off, SC_OFF_X, SC_OFF_OUT, n_filt, kw);
+        var f = 0;
+        while f < n_filt {
+            let v = widen(bytes_get_i64(scratch, SC_OFF_OUT + f * 8)) + bias[ch_off + f];
+            if p == 0 || v > ws.conv_buf[ch_off + f] { ws.conv_buf[ch_off + f] = v; }
+            f = f + 1;
+        }
+        p = p + 1;
+    }
+}
+
+/// Zero-alloc SIMD 1D Multi-Scale Char-CNN reusing caller-owned `scratch` (from `mlnn_simd_scratch_new`).
+pub fn mlnn_char_cnn_pool_simd_scratch(tokens: borrow Bytes, weights: borrow MlnnCharCnn, ws: var MlnnWorkspace, scratch: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnSimd] {
+    if bytes_len(scratch) < SC_SCRATCH_BYTES { return Err(MlnnError::BufferTooSmall); }
+    if !mlnn_cnn_shape_ok(weights) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_cnn_bounds_ok(weights) { return Err(MlnnError::InvalidParam); }
+    let nt = mlnn_tokenize_ws(tokens, ws);
+    if nt == 0 { return Err(MlnnError::EmptyInput); }
+    _sc_pack_i16(weights.conv3_w, 0, 528, scratch, 0);
+    _sc_pack_i16(weights.conv4_w, 0, 672, scratch, 1056);
+    _sc_pack_i16(weights.conv5_w, 0, 840, scratch, 2400);
+    var t = 0;
+    while t < nt {
+        let tl = ws.tok_lens[t];
+        mlnn_fill_char_buf(t, tl, weights.char_emb, ws);
+        _sc_pool_bank(0, 3, tl, weights.conv_b, ws, scratch);
+        _sc_pool_bank(1056, 4, tl, weights.conv_b, ws, scratch);
+        _sc_pool_bank(2400, 5, tl, weights.conv_b, ws, scratch);
+        mlnn_commit_tok_emb(t, weights.use_gelu, ws);
+        t = t + 1;
+    }
+    Ok({})
+}
+
+fn _sc_mv_qkv(scratch: var Bytes, w_off: Int, qkv_off: Int, ws: var MlnnWorkspace) with Foreign[MlnnSimd] {
+    discard _sc_matvec_i16_off_raw(scratch, w_off, SC_OFF_X, SC_OFF_OUT, 64, 64);
+    var r = 0;
+    while r < 64 {
+        ws.qkv[qkv_off + r] = float(widen(bytes_get_i64(scratch, SC_OFF_OUT + r * 8))) / 8192.0;
+        r = r + 1;
+    }
+}
+
+/// Zero-alloc SIMD 1-Block MHSA encoder reusing caller-owned `scratch` (from `mlnn_simd_scratch_new`).
+pub fn mlnn_mhsa_1block_encode_simd_scratch(weights: borrow MlnnBiEncoder, ws: var MlnnWorkspace, scratch: var Bytes, out_i8x64: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnSimd] {
+    if bytes_len(scratch) < SC_SCRATCH_BYTES || bytes_len(out_i8x64) != 64 { return Err(MlnnError::BufferTooSmall); }
+    if ws.n_tokens < 1 || ws.n_tokens > 12 { return Err(MlnnError::EmptyInput); }
+    if !mlnn_tr_shape_ok(weights) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(weights) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_fin_ok(weights) { return Err(MlnnError::NonFinite); }
+    _sc_pack_i16(weights.wq, 0, 4096, scratch, SC_OFF_WQ);
+    _sc_pack_i16(weights.wk, 0, 4096, scratch, SC_OFF_WK);
+    _sc_pack_i16(weights.wv, 0, 4096, scratch, SC_OFF_WV);
+    var t = 0;
+    while t < ws.n_tokens {
+        mlnn_tr_ln_tok(false, t, weights.ln1_g, weights.ln1_b, ws);
+        mlnn_tr_quant_x(false, t * 64, 64, ws);
+        _sc_pack_i16(ws.conv_buf, 0, 64, scratch, SC_OFF_X);
+        _sc_mv_qkv(scratch, SC_OFF_WQ, t * 192, ws);
+        _sc_mv_qkv(scratch, SC_OFF_WK, t * 192 + 64, ws);
+        _sc_mv_qkv(scratch, SC_OFF_WV, t * 192 + 128, ws);
+        t = t + 1;
+    }
+    mlnn_tr_finish_encode(weights, ws, out_i8x64);
+    Ok({})
+}
+
+fn _sc_zi(n: Int, s: Int): Vec[Int] { var v: Vec[Int] = []; var i = 0; while i < n { vec_push(v, ((i % 7) - 3) * s); i = i + 1; } v }
+fn _sc_zf(n: Int, val: Float): Vec[Float] { var v: Vec[Float] = []; var i = 0; while i < n { vec_push(v, val); i = i + 1; } v }
+
+test "simd_scratch: bit-exact parity with pure and simd paths" {
+    let cnn = MlnnCharCnn { char_emb: _sc_zi(512, 16), conv3_w: _sc_zi(528, 8), conv4_w: _sc_zi(672, 6), conv5_w: _sc_zi(840, 4), conv_b: _sc_zi(64, 16), use_gelu: false };
+    let enc = MlnnBiEncoder { cnn: cnn, ln1_g: _sc_zf(64, 1.0), ln1_b: _sc_zf(64, 0.0), wq: _sc_zi(4096, 8), wk: _sc_zi(4096, 8), wv: _sc_zi(4096, 8), wo: _sc_zi(4096, 6), ln2_g: _sc_zf(64, 1.0), ln2_b: _sc_zf(64, 0.0), ffn_w1: _sc_zi(2048, 8), ffn_b1: _sc_zi(32, 16), ffn_w2: _sc_zi(2048, 6), ffn_b2: _sc_zi(64, 16), attn_pool_w: _sc_zf(64, 0.125) };
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var scratch = mlnn_simd_scratch_new();
+    let tok = bytes_from_str("alpha 500mg");
+    var out_p = bytes_new(64);
+    var out_s = bytes_new(64);
+    check mlnn_char_cnn_pool(tok, enc.cnn, ws) is Ok(_);
+    check mlnn_mhsa_1block_encode(enc, ws, out_p) is Ok(_);
+    check mlnn_char_cnn_pool_simd_scratch(tok, enc.cnn, ws, scratch) is Ok(_);
+    check mlnn_mhsa_1block_encode_simd_scratch(enc, ws, scratch, out_s) is Ok(_);
+    check bytes_eq(out_p, 0, out_s, 0, 64);
+    var small = bytes_new(64);
+    check mlnn_char_cnn_pool_simd_scratch(tok, enc.cnn, ws, small) is Err(BufferTooSmall);
+}

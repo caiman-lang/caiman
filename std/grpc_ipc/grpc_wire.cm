@@ -1,0 +1,596 @@
+// std/grpc_ipc/grpc_wire.cm: Pure-Caiman gRPC wire framing over std/h2 with grpc-timeout and max_msg_len guards.
+import std.data;
+import std.h2.frame;
+import std.h2.hpack;
+import std.h2.fsm;
+import protobuf;
+
+static GRPC_MAX_FRAME_DEFAULT: Int = 16384;
+
+enum GrpcStatus {
+    Ok, Canceled, Unknown, InvalidArgument, DeadlineExceeded, NotFound,
+    AlreadyExists, PermissionDenied, ResourceExhausted, FailedPrecondition,
+    Aborted, OutOfRange, Unimplemented, Internal, Unavailable, DataLoss, Unauthenticated,
+}
+
+impl Error for GrpcStatus { code: "E_GRPC_STATUS", retryable: false, personal: false }
+
+enum GrpcError {
+    WireTruncated, BadH2Frame, BadHeaders, BadContentType, MissingStatus,
+    MessageTooLarge, DeadlineExceeded, CompressedUnsupported, ProtocolError, BufferTooSmall,
+}
+
+impl Error for GrpcError { code: "E_GRPC", retryable: false, personal: false }
+
+struct GrpcFrame { compressed: Bool, msg_off: Int, msg_len: Int, next_pos: Int }
+
+struct GrpcCallMeta {
+    method_path: Str,
+    authority: Str,
+    traceparent: Str,
+    timeout_ns: Int,
+    max_msg_len: Int,
+}
+
+struct GrpcRespMeta {
+    http_status: Int,
+    grpc_status: GrpcStatus,
+    grpc_message: Str,
+    apm_trailer: Str,
+    msg_off: Int,
+    msg_len: Int,
+}
+
+struct GrpcReqDecoded {
+    method_path: Str,
+    authority: Str,
+    traceparent: Str,
+    timeout_ns: Int,
+    msg_off: Int,
+    msg_len: Int,
+    next_pos: Int,
+}
+
+/// Maps GrpcStatus to its standard numeric gRPC status code (0..16).
+pub fn grpc_status_code(s: GrpcStatus): Int {
+    match s {
+        GrpcStatus::Ok => 0, GrpcStatus::Canceled => 1, GrpcStatus::Unknown => 2,
+        GrpcStatus::InvalidArgument => 3, GrpcStatus::DeadlineExceeded => 4, GrpcStatus::NotFound => 5,
+        GrpcStatus::AlreadyExists => 6, GrpcStatus::PermissionDenied => 7, GrpcStatus::ResourceExhausted => 8,
+        GrpcStatus::FailedPrecondition => 9, GrpcStatus::Aborted => 10, GrpcStatus::OutOfRange => 11,
+        GrpcStatus::Unimplemented => 12, GrpcStatus::Internal => 13, GrpcStatus::Unavailable => 14,
+        GrpcStatus::DataLoss => 15, GrpcStatus::Unauthenticated => 16,
+    }
+}
+
+/// Maps a numeric gRPC status code (0..16) to GrpcStatus, defaulting to Unknown.
+pub fn grpc_status_from_code(code: Int): GrpcStatus {
+    match code {
+        0 => GrpcStatus::Ok, 1 => GrpcStatus::Canceled, 2 => GrpcStatus::Unknown,
+        3 => GrpcStatus::InvalidArgument, 4 => GrpcStatus::DeadlineExceeded, 5 => GrpcStatus::NotFound,
+        6 => GrpcStatus::AlreadyExists, 7 => GrpcStatus::PermissionDenied, 8 => GrpcStatus::ResourceExhausted,
+        9 => GrpcStatus::FailedPrecondition, 10 => GrpcStatus::Aborted, 11 => GrpcStatus::OutOfRange,
+        12 => GrpcStatus::Unimplemented, 13 => GrpcStatus::Internal, 14 => GrpcStatus::Unavailable,
+        15 => GrpcStatus::DataLoss, 16 => GrpcStatus::Unauthenticated, _ => GrpcStatus::Unknown,
+    }
+}
+
+/// Appends a 5-byte gRPC length-prefixed frame, returning ResourceExhausted (8) when > max_msg_len.
+pub fn grpc_frame_encode(out: var Bytes, compressed: Bool, payload: borrow Bytes, max_msg_len: Int): Result[GrpcStatus, Int] {
+    if max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    let n = bytes_len(payload);
+    if n > max_msg_len { return Err(GrpcStatus::ResourceExhausted); }
+    bytes_push_be(out, 1, if compressed { 1 } else { 0 });
+    bytes_push_be(out, 4, n);
+    bytes_push_copy(out, payload, 0, n);
+    Ok(5 + n)
+}
+
+/// Decodes a 5-byte gRPC length-prefixed frame at pos, returning ResourceExhausted (8) when > max_msg_len.
+pub fn grpc_frame_decode(buf: borrow Bytes, pos: Int, max_msg_len: Int): Result[GrpcStatus, GrpcFrame] {
+    grpc_frame_decode_bounded(buf, pos, bytes_len(buf), max_msg_len)
+}
+
+/// Decodes a 5-byte gRPC length-prefixed frame within [pos, end_pos).
+pub fn grpc_frame_decode_bounded(buf: borrow Bytes, pos: Int, end_pos: Int, max_msg_len: Int): Result[GrpcStatus, GrpcFrame] {
+    if max_msg_len < 0 { return Err(GrpcStatus::InvalidArgument); }
+    if pos < 0 || end_pos > bytes_len(buf) || pos + 5 > end_pos {
+        return Err(GrpcStatus::Internal);
+    }
+    let comp = widen(bytes_get(buf, pos));
+    if comp != 0 && comp != 1 { return Err(GrpcStatus::Internal); }
+    let msg_len = bytes_get_be(buf, pos + 1, 4);
+    if msg_len > max_msg_len { return Err(GrpcStatus::ResourceExhausted); }
+    if pos + 5 + msg_len > end_pos { return Err(GrpcStatus::Internal); }
+    Ok(GrpcFrame { compressed: comp == 1, msg_off: pos + 5, msg_len: msg_len, next_pos: pos + 5 + msg_len })
+}
+
+fn _unit_mult_ns(u: Int): Int {
+    if u == 72 { 3600000000000 }
+    else if u == 77 { 60000000000 }
+    else if u == 83 { 1000000000 }
+    else if u == 109 { 1000000 }
+    else if u == 117 { 1000 }
+    else if u == 110 { 1 }
+    else { -1 }
+}
+
+/// Parses a gRPC grpc-timeout header value (<1..8 digits><H|M|S|m|u|n>) into nanoseconds.
+pub fn grpc_parse_timeout_ns(header_val: Str): Result[GrpcError, Int] {
+    let b = bytes_from_str(header_val);
+    let n = bytes_len(b);
+    if n < 2 || n > 9 { return Err(GrpcError::ProtocolError); }
+    let mult = _unit_mult_ns(widen(bytes_get(b, n - 1)));
+    if mult < 0 { return Err(GrpcError::ProtocolError); }
+    var val = 0;
+    var i = 0;
+    while i < n - 1 {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 { return Err(GrpcError::ProtocolError); }
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    }
+    let cap = 9223372036854775807 / mult;
+    if val > cap { return Ok(9223372036854775807); }
+    Ok(val * mult)
+}
+
+/// Checks elapsed_ns against timeout_ns, returning DeadlineExceeded (4) when expired.
+pub fn grpc_check_deadline(timeout_ns: Int, elapsed_ns: Int): Result[GrpcStatus, Int] {
+    if timeout_ns <= 0 || elapsed_ns >= timeout_ns {
+        return Err(GrpcStatus::DeadlineExceeded);
+    }
+    Ok(timeout_ns - elapsed_ns)
+}
+
+/// Formats a non-negative nanosecond timeout into compact grpc-timeout ASCII text.
+pub fn grpc_format_timeout(ns: Int): Str {
+    if ns <= 0 { return "0n"; }
+    if ns % 1000000000 == 0 && ns / 1000000000 <= 99999999 { return int_str(ns / 1000000000) + "S"; }
+    if ns % 1000000 == 0 && ns / 1000000 <= 99999999 { return int_str(ns / 1000000) + "m"; }
+    if ns % 1000 == 0 && ns / 1000 <= 99999999 { return int_str(ns / 1000) + "u"; }
+    if ns <= 99999999 { return int_str(ns) + "n"; }
+    let ms = ns / 1000000;
+    if ms <= 99999999 { return int_str(ms) + "m"; }
+    let secs = ns / 1000000000;
+    if secs <= 99999999 { return int_str(secs) + "S"; }
+    int_str(secs / 3600) + "H"
+}
+
+fn _push_set_item(out: var Bytes, id: Int, val: Int) {
+    bytes_push_be(out, 2, id);
+    bytes_push_be(out, 4, val);
+}
+
+/// Emits the 24-byte HTTP/2 client preface followed by the initial client SETTINGS frame.
+pub fn grpc_h2_client_preface(out: var Bytes): Bool {
+    if !h2_encode_preface(out) { return false; }
+    var sp = bytes_with_cap(18);
+    _push_set_item(sp, H2_SET_ENABLE_PUSH, 0);
+    _push_set_item(sp, H2_SET_INITIAL_WINDOW_SIZE, H2_DEFAULT_INIT_WINDOW);
+    _push_set_item(sp, H2_SET_MAX_FRAME_SIZE, GRPC_MAX_FRAME_DEFAULT);
+    h2_encode_frame(out, H2_SETTINGS, 0, 0, sp)
+}
+
+/// Emits an initial HTTP/2 server SETTINGS frame.
+pub fn grpc_h2_server_preface(out: var Bytes): Bool {
+    var sp = bytes_with_cap(12);
+    _push_set_item(sp, H2_SET_INITIAL_WINDOW_SIZE, H2_DEFAULT_INIT_WINDOW);
+    _push_set_item(sp, H2_SET_MAX_FRAME_SIZE, GRPC_MAX_FRAME_DEFAULT);
+    h2_encode_frame(out, H2_SETTINGS, 0, 0, sp)
+}
+
+fn _add_hdr(names: var Bytes, vals: var Bytes, k: Str, v: Str): Bool {
+    vb_push(names, bytes_from_str(k)) && vb_push(vals, bytes_from_str(v))
+}
+
+fn _emit_h2_data_chunks(out: var Bytes, stream_id: Int, end_stream: Bool, framed: borrow Bytes): Bool {
+    let total = bytes_len(framed);
+    if total == 0 {
+        let fl = if end_stream { H2_FLAG_END_STREAM } else { 0 };
+        return h2_encode_frame(out, H2_DATA, fl, stream_id, bytes_new(0));
+    }
+    var off = 0;
+    while off < total {
+        var chunk = total - off;
+        if chunk > GRPC_MAX_FRAME_DEFAULT { chunk = GRPC_MAX_FRAME_DEFAULT; }
+        let last = off + chunk == total;
+        let fl = if last && end_stream { H2_FLAG_END_STREAM } else { 0 };
+        if !h2_frame_encode_header(out, chunk, H2_DATA, fl, stream_id) { return false; }
+        bytes_push_copy(out, framed, off, chunk);
+        off = off + chunk;
+    }
+    true
+}
+
+/// Encodes a unary gRPC request (HEADERS + 5-byte gRPC DATA) over std/h2.
+pub fn grpc_ipc_encode_unary(out: var Bytes, stream_id: Int, meta: borrow GrpcCallMeta, req_proto: borrow Bytes): Result[GrpcStatus, Int] {
+    if stream_id <= 0 || stream_id % 2 == 0 { return Err(GrpcStatus::InvalidArgument); }
+    var fsm = h2_conn_new(true, 16, H2_DEFAULT_INIT_WINDOW);
+    if h2_stream_open_local(fsm, stream_id, false) is Err(_) { return Err(GrpcStatus::Internal); }
+    var framed = bytes_with_cap(bytes_len(req_proto) + 5);
+    discard grpc_frame_encode(framed, false, req_proto, meta.max_msg_len)?;
+    var names = vb_new(512);
+    var vals = vb_new(512);
+    var ok = _add_hdr(names, vals, ":method", "POST") && _add_hdr(names, vals, ":scheme", "https");
+    ok = ok && _add_hdr(names, vals, ":authority", meta.authority) && _add_hdr(names, vals, ":path", meta.method_path);
+    ok = ok && _add_hdr(names, vals, "content-type", "application/grpc+proto") && _add_hdr(names, vals, "te", "trailers");
+    if len(meta.traceparent) > 0 { ok = ok && _add_hdr(names, vals, "traceparent", meta.traceparent); }
+    if meta.timeout_ns >= 0 { ok = ok && _add_hdr(names, vals, "grpc-timeout", grpc_format_timeout(meta.timeout_ns)); }
+    var tbl = hpack_table_new(4096, 8192);
+    var hblk = bytes_with_cap(512);
+    if !ok || !hpack_encode_headers(tbl, names, vals, hblk) { return Err(GrpcStatus::InvalidArgument); }
+    if !h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, hblk) { return Err(GrpcStatus::Internal); }
+    if !_emit_h2_data_chunks(out, stream_id, true, framed) { return Err(GrpcStatus::Internal); }
+    Ok(bytes_len(out))
+}
+
+/// Encodes gRPC HTTP/2 response HEADERS (:status 200, content-type: application/grpc+proto).
+pub fn grpc_ipc_encode_response_headers(out: var Bytes, stream_id: Int): Bool {
+    if stream_id <= 0 || stream_id % 2 == 0 { return false; }
+    var names = vb_new(128);
+    var vals = vb_new(128);
+    if !_add_hdr(names, vals, ":status", "200") || !_add_hdr(names, vals, "content-type", "application/grpc+proto") { return false; }
+    var tbl = hpack_table_new(4096, 8192);
+    var hblk = bytes_with_cap(128);
+    if !hpack_encode_headers(tbl, names, vals, hblk) { return false; }
+    h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, stream_id, hblk)
+}
+
+/// Encodes a gRPC DATA message over HTTP/2 DATA frame(s) for unary or server-streaming RPCs.
+pub fn grpc_ipc_encode_data_frame(out: var Bytes, stream_id: Int, end_stream: Bool, msg_proto: borrow Bytes, max_msg_len: Int): Result[GrpcStatus, Int] {
+    if stream_id <= 0 || stream_id % 2 == 0 { return Err(GrpcStatus::InvalidArgument); }
+    var framed = bytes_with_cap(bytes_len(msg_proto) + 5);
+    discard grpc_frame_encode(framed, false, msg_proto, max_msg_len)?;
+    if !_emit_h2_data_chunks(out, stream_id, end_stream, framed) { return Err(GrpcStatus::Internal); }
+    Ok(bytes_len(framed))
+}
+
+/// Encodes trailing HEADERS (grpc-status, optional grpc-message, optional x-caiman-apm) with END_STREAM.
+pub fn grpc_ipc_encode_trailers(out: var Bytes, stream_id: Int, status: GrpcStatus, message: Str, apm_trailer: Str): Bool {
+    if stream_id <= 0 || stream_id % 2 == 0 { return false; }
+    var names = vb_new(512);
+    var vals = vb_new(512);
+    var ok = _add_hdr(names, vals, "grpc-status", int_str(grpc_status_code(status)));
+    if len(message) > 0 { ok = ok && _add_hdr(names, vals, "grpc-message", message); }
+    if len(apm_trailer) > 0 { ok = ok && _add_hdr(names, vals, "x-caiman-apm", apm_trailer); }
+    var tbl = hpack_table_new(4096, 8192);
+    var hblk = bytes_with_cap(512);
+    if !ok || !hpack_encode_headers(tbl, names, vals, hblk) { return false; }
+    h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, hblk)
+}
+
+/// Encodes a complete unary gRPC response (HEADERS + DATA + trailers HEADERS) over std/h2.
+pub fn grpc_ipc_encode_unary_response(out: var Bytes, stream_id: Int, status: GrpcStatus, resp_proto: borrow Bytes, apm_trailer: Str, max_msg_len: Int): Result[GrpcStatus, Int] {
+    if !grpc_ipc_encode_response_headers(out, stream_id) { return Err(GrpcStatus::InvalidArgument); }
+    discard grpc_ipc_encode_data_frame(out, stream_id, false, resp_proto, max_msg_len)?;
+    if !grpc_ipc_encode_trailers(out, stream_id, status, "", apm_trailer) { return Err(GrpcStatus::Internal); }
+    Ok(bytes_len(out))
+}
+
+/// Encodes a Trailers-Only gRPC HTTP/2 response (status 200 + grpc-status + END_STREAM).
+pub fn grpc_ipc_encode_trailers_only(out: var Bytes, stream_id: Int, status: GrpcStatus, message: Str, apm_trailer: Str): Bool {
+    if stream_id <= 0 || stream_id % 2 == 0 { return false; }
+    var names = vb_new(512);
+    var vals = vb_new(512);
+    var ok = _add_hdr(names, vals, ":status", "200") && _add_hdr(names, vals, "content-type", "application/grpc+proto");
+    ok = ok && _add_hdr(names, vals, "grpc-status", int_str(grpc_status_code(status)));
+    if len(message) > 0 { ok = ok && _add_hdr(names, vals, "grpc-message", message); }
+    if len(apm_trailer) > 0 { ok = ok && _add_hdr(names, vals, "x-caiman-apm", apm_trailer); }
+    var tbl = hpack_table_new(4096, 8192);
+    var hblk = bytes_with_cap(512);
+    if !ok || !hpack_encode_headers(tbl, names, vals, hblk) { return false; }
+    h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, hblk)
+}
+
+fn _pair_str(pairs: borrow Bytes, idx: Int): Str {
+    match str_from_bytes(vb_get(pairs, idx)) { Ok(s) => s, Err(_) => "" }
+}
+
+fn _apply_req_hdr(nm: borrow Bytes, vl: borrow Bytes, idx: Int, pairs: borrow Bytes, elapsed_ns: Int, out: var GrpcReqDecoded): Result[GrpcStatus, Int] {
+    if bytes_eq_str(nm, ":method") { return Ok(if bytes_eq_str(vl, "POST") { 1 } else { 0 }); }
+    if bytes_eq_str(nm, ":path") { out.method_path = _pair_str(pairs, idx); return Ok(0); }
+    if bytes_eq_str(nm, ":authority") { out.authority = _pair_str(pairs, idx); return Ok(0); }
+    if bytes_eq_str(nm, "content-type") { return Ok(if bd_starts_with(vl, bytes_from_str("application/grpc")) { 2 } else { 0 }); }
+    if bytes_eq_str(nm, "traceparent") { out.traceparent = _pair_str(pairs, idx); return Ok(0); }
+    if bytes_eq_str(nm, "grpc-timeout") {
+        let tns = match grpc_parse_timeout_ns(_pair_str(pairs, idx)) {
+            Ok(v) => v,
+            Err(_) => { return Err(GrpcStatus::InvalidArgument); },
+        };
+        out.timeout_ns = tns;
+        discard grpc_check_deadline(tns, elapsed_ns)?;
+    }
+    Ok(0)
+}
+
+fn _parse_req_pairs(pairs: borrow Bytes, cnt: Int, elapsed_ns: Int, out: var GrpcReqDecoded): Result[GrpcStatus, Int] {
+    var i = 0;
+    var flags = 0;
+    while i < cnt {
+        let nm = vb_get(pairs, i * 2);
+        let vl = vb_get(pairs, i * 2 + 1);
+        flags = flags | _apply_req_hdr(nm, vl, i * 2 + 1, pairs, elapsed_ns, out)?;
+        i = i + 1;
+    }
+    if flags != 3 { return Err(GrpcStatus::InvalidArgument); }
+    Ok(1)
+}
+
+fn _h2_skip_control(ft: Int): Bool {
+    ft == H2_SETTINGS || ft == H2_WINDOW_UPDATE || ft == H2_PING
+}
+
+fn _decode_h2_hdr_pairs(tbl: var Bytes, wire: borrow Bytes, off: Int, len: Int, pairs: var Bytes): Result[GrpcStatus, Int] {
+    let blk = bd_sub(wire, off, len);
+    match hpack_decode_block(tbl, blk, pairs) {
+        Ok(cnt) => Ok(cnt),
+        Err(_) => Err(GrpcStatus::Internal),
+    }
+}
+
+struct _H2Meta { ftype: Int, flags: Int, pay_off: Int, len: Int, next_p: Int }
+
+fn _decode_h2_step(wire: borrow Bytes, pos: Int): Result[GrpcStatus, _H2Meta] {
+    match h2_frame_decode(wire, pos, H2_MAX_FRAME_SIZE_CAP) {
+        Ok(h) => Ok(_H2Meta { ftype: h.frame_type, flags: h.flags, pay_off: pos + 9, len: h.length, next_p: pos + 9 + h.length }),
+        Err(_) => Err(GrpcStatus::Internal),
+    }
+}
+
+fn _req_step(tbl: var Bytes, pairs: var Bytes, wire: borrow Bytes, hm: _H2Meta, elapsed_ns: Int, res: var GrpcReqDecoded): Result[GrpcStatus, Int] {
+    if hm.ftype == H2_HEADERS && res.next_pos == 0 {
+        let cnt = _decode_h2_hdr_pairs(tbl, wire, hm.pay_off, hm.len, pairs)?;
+        discard _parse_req_pairs(pairs, cnt, elapsed_ns, res)?;
+        res.next_pos = 1;
+        return Ok(if (hm.flags & H2_FLAG_END_STREAM) != 0 { 1 } else { 0 });
+    }
+    if hm.ftype == H2_DATA && res.next_pos == 1 {
+        if hm.len > 0 {
+            let gf = grpc_frame_decode_bounded(wire, hm.pay_off, hm.pay_off + hm.len, res.msg_off)?;
+            res.msg_off = gf.msg_off;
+            res.msg_len = gf.msg_len;
+        } else {
+            res.msg_off = 0;
+        }
+        return Ok(if (hm.flags & H2_FLAG_END_STREAM) != 0 { 1 } else { 0 });
+    }
+    Err(GrpcStatus::Internal)
+}
+
+/// Decodes a unary gRPC HTTP/2 request from wire, enforcing grpc-timeout and max_msg_len.
+pub fn grpc_ipc_decode_request(wire: borrow Bytes, pos: Int, max_msg_len: Int, elapsed_ns: Int): Result[GrpcStatus, GrpcReqDecoded] {
+    var p = if h2_preface_check(wire, pos) { pos + 24 } else { pos };
+    var tbl = hpack_table_new(4096, 8192);
+    var pairs = vb_new(1024);
+    var res = GrpcReqDecoded { method_path: "", authority: "", traceparent: "", timeout_ns: -1, msg_off: max_msg_len, msg_len: 0, next_pos: 0 };
+    var done = false;
+    while !done && p < bytes_len(wire) {
+        let hm = _decode_h2_step(wire, p)?;
+        p = hm.next_p;
+        if !_h2_skip_control(hm.ftype) {
+            done = _req_step(tbl, pairs, wire, hm, elapsed_ns, res)? != 0;
+        }
+    }
+    let saw_hdr = res.next_pos == 1;
+    if res.msg_len == 0 { res.msg_off = 0; }
+    res.next_pos = p;
+    if !saw_hdr { return Err(GrpcStatus::Internal); }
+    Ok(res)
+}
+
+fn _apply_resp_hdr(nm: borrow Bytes, idx: Int, pairs: borrow Bytes, out: var GrpcRespMeta): Result[GrpcStatus, Int] {
+    if bytes_eq_str(nm, ":status") {
+        let st = match parse_int(_pair_str(pairs, idx)) { Ok(v) => v, Err(_) => { return Err(GrpcStatus::Internal); } };
+        out.http_status = st;
+        return Ok(0);
+    }
+    if bytes_eq_str(nm, "grpc-status") {
+        let gs = match parse_int(_pair_str(pairs, idx)) { Ok(v) => v, Err(_) => { return Err(GrpcStatus::Internal); } };
+        out.grpc_status = grpc_status_from_code(gs);
+        return Ok(1);
+    }
+    if bytes_eq_str(nm, "grpc-message") { out.grpc_message = _pair_str(pairs, idx); }
+    else if bytes_eq_str(nm, "x-caiman-apm") { out.apm_trailer = _pair_str(pairs, idx); }
+    Ok(0)
+}
+
+fn _parse_resp_pairs(pairs: borrow Bytes, cnt: Int, out: var GrpcRespMeta): Result[GrpcStatus, Int] {
+    var i = 0;
+    var saw_status = 0;
+    while i < cnt {
+        let nm = vb_get(pairs, i * 2);
+        saw_status = saw_status | _apply_resp_hdr(nm, i * 2 + 1, pairs, out)?;
+        i = i + 1;
+    }
+    Ok(saw_status)
+}
+
+fn _resp_step(tbl: var Bytes, pairs: var Bytes, wire: borrow Bytes, hm: _H2Meta, max_msg_len: Int, out: var GrpcRespMeta): Result[GrpcStatus, Int] {
+    if hm.ftype == H2_HEADERS {
+        let cnt = _decode_h2_hdr_pairs(tbl, wire, hm.pay_off, hm.len, pairs)?;
+        let saw = _parse_resp_pairs(pairs, cnt, out)?;
+        let end_bit = if (hm.flags & H2_FLAG_END_STREAM) != 0 { 2 } else { 0 };
+        return Ok(saw | end_bit);
+    }
+    if hm.ftype == H2_DATA {
+        if hm.len > 0 {
+            let gf = grpc_frame_decode_bounded(wire, hm.pay_off, hm.pay_off + hm.len, max_msg_len)?;
+            out.msg_off = gf.msg_off;
+            out.msg_len = gf.msg_len;
+        }
+        return Ok(if (hm.flags & H2_FLAG_END_STREAM) != 0 { 2 } else { 0 });
+    }
+    Err(GrpcStatus::Internal)
+}
+
+/// Decodes a unary gRPC HTTP/2 response (HEADERS + DATA + trailers) from wire at pos.
+pub fn grpc_ipc_decode_unary(wire: borrow Bytes, pos: Int, max_msg_len: Int, elapsed_ns: Int): Result[GrpcStatus, GrpcRespMeta] {
+    if elapsed_ns < 0 { return Err(GrpcStatus::InvalidArgument); }
+    var p = pos;
+    var tbl = hpack_table_new(4096, 8192);
+    var pairs = vb_new(1024);
+    var out = GrpcRespMeta { http_status: 0, grpc_status: GrpcStatus::Unknown, grpc_message: "", apm_trailer: "", msg_off: 0, msg_len: 0 };
+    var flags = 0;
+    while (flags & 2) == 0 && p < bytes_len(wire) {
+        let hm = _decode_h2_step(wire, p)?;
+        p = hm.next_p;
+        if !_h2_skip_control(hm.ftype) {
+            flags = flags | _resp_step(tbl, pairs, wire, hm, max_msg_len, out)?;
+        }
+    }
+    if (flags & 2) == 0 || (flags & 1) == 0 || out.http_status != 200 { return Err(GrpcStatus::Internal); }
+    Ok(out)
+}
+
+/// Checks deadline first, then decodes a unary gRPC response.
+pub fn grpc_ipc_decode_unary_deadline(wire: borrow Bytes, pos: Int, max_msg_len: Int, timeout_ns: Int, elapsed_ns: Int): Result[GrpcStatus, GrpcRespMeta] {
+    discard grpc_check_deadline(timeout_ns, elapsed_ns)?;
+    grpc_ipc_decode_unary(wire, pos, max_msg_len, elapsed_ns)
+}
+
+/// Decodes one gRPC DATA message from an HTTP/2 DATA frame at pos (for server-streaming).
+pub fn grpc_ipc_decode_stream_chunk(wire: borrow Bytes, pos: Int, max_msg_len: Int): Result[GrpcStatus, GrpcFrame] {
+    let hdr = match h2_frame_decode(wire, pos, H2_MAX_FRAME_SIZE_CAP) {
+        Ok(h) => h,
+        Err(_) => { return Err(GrpcStatus::Internal); },
+    };
+    if hdr.frame_type != H2_DATA { return Err(GrpcStatus::Internal); }
+    let pay_off = pos + 9;
+    let gf = grpc_frame_decode_bounded(wire, pay_off, pay_off + hdr.length, max_msg_len)?;
+    Ok(GrpcFrame { compressed: gf.compressed, msg_off: gf.msg_off, msg_len: gf.msg_len, next_pos: pay_off + hdr.length })
+}
+
+examples grpc_status_code {
+    (GrpcStatus::Ok) => 0;
+    (GrpcStatus::DeadlineExceeded) => 4;
+    (GrpcStatus::ResourceExhausted) => 8;
+    (GrpcStatus::Internal) => 13;
+}
+
+examples grpc_parse_timeout_ns {
+    ("10m") => Ok(10000000);
+    ("2S") => Ok(2000000000);
+    ("500u") => Ok(500000);
+    ("99n") => Ok(99);
+}
+
+test "gRPC message > max_msg_len returns ResourceExhausted (status 8)" {
+    check grpc_status_code(GrpcStatus::ResourceExhausted) == 8;
+    var wire = bytes_new(10);
+    bytes_put_be(wire, 0, 1, 0);
+    bytes_put_be(wire, 1, 4, 1025);
+    check grpc_frame_decode(wire, 0, 1024) is Err(ResourceExhausted);
+    var out = bytes_with_cap(16);
+    check grpc_frame_encode(out, false, bytes_new(1025), 1024) is Err(ResourceExhausted);
+
+    var h2w = bytes_with_cap(128);
+    let meta = GrpcCallMeta {
+        method_path: "/pkg.Svc/Echo", authority: "localhost",
+        traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        timeout_ns: 500000000, max_msg_len: 16,
+    };
+    check grpc_ipc_encode_unary(h2w, 1, meta, bytes_new(17)) is Err(ResourceExhausted);
+}
+
+test "expired grpc-timeout returns DeadlineExceeded (status 4)" {
+    check grpc_status_code(GrpcStatus::DeadlineExceeded) == 4;
+    check grpc_parse_timeout_ns("10m") == Ok(10000000);
+    check grpc_parse_timeout_ns("2S") == Ok(2000000000);
+    check grpc_parse_timeout_ns("500u") == Ok(500000);
+    check grpc_parse_timeout_ns("99n") == Ok(99);
+    check grpc_parse_timeout_ns("1M") == Ok(60000000000);
+    check grpc_parse_timeout_ns("1H") == Ok(3600000000000);
+    check grpc_parse_timeout_ns("bad") is Err(ProtocolError);
+    check grpc_check_deadline(10000000, 10000001) is Err(DeadlineExceeded);
+    check grpc_check_deadline(10000000, 10000000) is Err(DeadlineExceeded);
+    check grpc_check_deadline(10000000, 9999999) == Ok(1);
+
+    var wire = bytes_with_cap(512);
+    check grpc_h2_client_preface(wire);
+    let meta = GrpcCallMeta {
+        method_path: "/pkg.Svc/Ping", authority: "localhost",
+        traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        timeout_ns: 10000000, max_msg_len: 4096,
+    };
+    check grpc_ipc_encode_unary(wire, 1, meta, bytes_from_str("ping")) is Ok(_);
+    check grpc_ipc_decode_request(wire, 0, 4096, 10000001) is Err(DeadlineExceeded);
+}
+
+test "unary and server-streaming gRPC over std/h2 roundtrip with traceparent and trailer" {
+    var req_wire = bytes_with_cap(512);
+    check grpc_h2_client_preface(req_wire);
+    let meta = GrpcCallMeta {
+        method_path: "/apm.Collector/Report", authority: "localhost",
+        traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        timeout_ns: 500000000, max_msg_len: 4096,
+    };
+    var payload = bytes_with_cap(64);
+    check proto_encode_str(payload, 1, "req-body");
+    check grpc_ipc_encode_unary(req_wire, 1, meta, payload) is Ok(_);
+
+    let dec = grpc_ipc_decode_request(req_wire, 0, 4096, 1000);
+    check dec is Ok(_);
+    match dec {
+        Ok(d) => {
+            check d.method_path == "/apm.Collector/Report";
+            check d.authority == "localhost";
+            check d.traceparent == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+            check d.timeout_ns == 500000000;
+            check proto_decode_tag(req_wire, d.msg_off) is Ok(_);
+        },
+        Err(_) => { check false; },
+    }
+
+    var resp_wire = bytes_with_cap(512);
+    check grpc_h2_server_preface(resp_wire);
+    check grpc_ipc_encode_unary_response(resp_wire, 1, GrpcStatus::Ok, bytes_from_str("ok"), "4341504d", 4096) is Ok(_);
+    let rdec = grpc_ipc_decode_unary_deadline(resp_wire, 0, 4096, 500000000, 1000);
+    check rdec is Ok(_);
+    match rdec {
+        Ok(r) => {
+            check r.http_status == 200;
+            check r.grpc_status is Ok;
+            check r.apm_trailer == "4341504d";
+            check bytes_eq_str(bd_sub(resp_wire, r.msg_off, r.msg_len), "ok");
+        },
+        Err(_) => { check false; },
+    }
+
+    // Server-streaming: headers + 2 DATA chunks + trailers
+    var stream_wire = bytes_with_cap(512);
+    check grpc_ipc_encode_response_headers(stream_wire, 3);
+    let p_hdr = bytes_len(stream_wire);
+    check grpc_ipc_encode_data_frame(stream_wire, 3, false, bytes_from_str("c1"), 4096) is Ok(_);
+    let c1 = grpc_ipc_decode_stream_chunk(stream_wire, p_hdr, 4096);
+    check c1 is Ok(_);
+    match c1 {
+        Ok(f1) => {
+            check bytes_eq_str(bd_sub(stream_wire, f1.msg_off, f1.msg_len), "c1");
+            check grpc_ipc_encode_data_frame(stream_wire, 3, false, bytes_from_str("c2"), 4096) is Ok(_);
+            let c2 = grpc_ipc_decode_stream_chunk(stream_wire, f1.next_pos, 4096);
+            match c2 {
+                Ok(f2) => { check bytes_eq_str(bd_sub(stream_wire, f2.msg_off, f2.msg_len), "c2"); },
+                Err(_) => { check false; },
+            }
+        },
+        Err(_) => { check false; },
+    }
+    check grpc_ipc_encode_trailers(stream_wire, 3, GrpcStatus::Ok, "", "4341504d");
+
+    // Trailers-Only error response (e.g., ResourceExhausted without body)
+    var to_wire = bytes_with_cap(256);
+    check grpc_ipc_encode_trailers_only(to_wire, 5, GrpcStatus::ResourceExhausted, "too big", "4341504d");
+    let to_dec = grpc_ipc_decode_unary(to_wire, 0, 4096, 0);
+    check to_dec is Ok(_);
+    match to_dec {
+        Ok(r) => {
+            check r.http_status == 200;
+            check r.grpc_status is ResourceExhausted;
+            check r.grpc_message == "too big";
+            check r.apm_trailer == "4341504d";
+            check r.msg_len == 0;
+        },
+        Err(_) => { check false; },
+    }
+}

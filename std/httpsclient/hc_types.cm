@@ -1,0 +1,353 @@
+// std/httpsclient/hc_types.cm: Shared types, URL parser, split deadlines, and response helpers (B-2419).
+import std.data;
+
+enum HttpsError {
+    InvalidUrl,
+    DnsTimeout,
+    DnsFailed,
+    ConnectTimeout,
+    ConnectFailed,
+    HandshakeTimeout,
+    VerifyFailed,
+    HandshakeFailed,
+    ResponseTimeout,
+    ProtocolError,
+    TooManyBytes,
+    RedirectDisabled,
+    Closed,
+}
+
+impl Error for HttpsError { code: "https", retryable: false, personal: false }
+
+enum HttpsProto {
+    Http11,
+    H2,
+}
+
+struct HttpsDeadlines {
+    total_ms: Int,
+    dns_ms: Int,
+    connect_ms: Int,
+    handshake_ms: Int,
+    response_ms: Int,
+}
+
+struct HttpsConfig {
+    ca_path: Str,
+    max_per_host: Int,
+    idle_ttl_ms: Int,
+    max_body_bytes: Int,
+    follow_redirects: Bool,
+    proto: HttpsProto,
+}
+
+struct HttpsUrl {
+    host: Str,
+    port: Int,
+    path: Str,
+    authority: Str,
+}
+
+unique type HttpsRequest {
+    method: Str,
+    url: Str,
+    headers: Bytes,
+    body: Bytes,
+}
+
+unique type HttpsResponse {
+    status: Int,
+    headers: Bytes,
+    body: Bytes,
+    reused: Bool,
+    proto: HttpsProto,
+}
+
+struct _HcDialSpec {
+    tls_ctx: Int,
+    host: Str,
+    ip_addr: Str,
+    port: Int,
+    t0: Int,
+    total_ms: Int,
+    connect_ms: Int,
+    handshake_ms: Int,
+    max_body_bytes: Int,
+    proto: HttpsProto,
+}
+
+unique type _HcRawResp {
+    status: Int,
+    headers: Bytes,
+    body: Bytes,
+    keep_alive: Bool,
+    proto: HttpsProto,
+}
+
+unique type _HcWorkerCmd {
+    op: Int,
+    method: Str,
+    authority: Str,
+    path: Str,
+    extra_headers: Bytes,
+    body: Bytes,
+    response_ms: Int,
+    resp_ch: Channel[Result[HttpsError, _HcRawResp]],
+    done_ch: Channel[Int],
+}
+
+struct _HcWorkerRef {
+    ch: Channel[_HcWorkerCmd],
+    kill_ch: Channel[Int],
+}
+
+enum _HcCheckout {
+    Hit(_HcWorkerRef),
+    Miss,
+}
+
+unique type _HcPoolMsg {
+    op: Int,
+    key: Str,
+    now_ms: Int,
+    worker: Option[_HcWorkerRef],
+    checkout_ch: Channel[_HcCheckout],
+    token_ch: Channel[Int],
+    ack_ch: Channel[Int],
+}
+
+unique type _HcLoopExit {
+    is_close: Bool,
+    ack_ch: Channel[Int],
+    resp_ch: Channel[Result[HttpsError, _HcRawResp]],
+    res: Result[HttpsError, _HcRawResp],
+}
+
+/// Returns true when byte `c` is a strict RFC 9110 `tchar` token character.
+pub fn hc_is_tchar(c: Int): Bool {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return true; }
+    if c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 { return true; }
+    c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+/// Returns true when `b` is a non-empty RFC 9110 token (`1..128` `tchar` bytes).
+pub fn hc_valid_token(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n <= 0 || n > 128 { return false; }
+    var i = 0;
+    while i < n {
+        if !hc_is_tchar(widen(bytes_get(b, i))) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+/// Returns true when `m` is a valid HTTP request method token (`1..32` `tchar` bytes).
+pub fn hc_valid_method(m: borrow Str): Bool {
+    let b = bytes_from_str(m);
+    bytes_len(b) <= 32 && hc_valid_token(b)
+}
+
+/// Returns true when `b` is a safe HTTP header value (no NUL/CR/LF, `<= 8192` bytes).
+pub fn hc_valid_hdr_val(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n > 8192 { return false; }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c == 0 || c == 10 || c == 13 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+/// Returns true when caller-supplied header name `raw_name` is invalid or conflicts with managed framing headers.
+pub fn hc_forbidden_req_hdr(raw_name: borrow Bytes): Bool {
+    if !hc_valid_token(raw_name) { return true; }
+    let low = tx_to_lower(raw_name);
+    if bytes_eq_str(low, "host") || bytes_eq_str(low, "content-length") { return true; }
+    if bytes_eq_str(low, "transfer-encoding") || bytes_eq_str(low, "connection") { return true; }
+    bytes_eq_str(low, "upgrade") || bytes_eq_str(low, "keep-alive") || bytes_eq_str(low, "te")
+}
+
+/// Splits `deadline_ms` across DNS (15%), TCP connect (20%), TLS handshake (25%), and response (40%).
+pub fn https_split_deadline(deadline_ms: Int): HttpsDeadlines {
+    if deadline_ms <= 0 {
+        return HttpsDeadlines { total_ms: 0, dns_ms: 0, connect_ms: 0, handshake_ms: 0, response_ms: 0 };
+    }
+    let q = deadline_ms / 100;
+    let r = deadline_ms % 100;
+    let d1 = q * 15 + (r * 15) / 100;
+    let d2 = q * 20 + (r * 20) / 100;
+    let d3 = q * 25 + (r * 25) / 100;
+    let dns = if d1 > 0 { d1 } else { 1 };
+    let conn = if d2 > 0 { d2 } else { 1 };
+    let hs = if d3 > 0 { d3 } else { 1 };
+    let rem = deadline_ms - dns - conn - hs;
+    let resp = if rem > 0 { rem } else { 1 };
+    HttpsDeadlines { total_ms: deadline_ms, dns_ms: dns, connect_ms: conn, handshake_ms: hs, response_ms: resp }
+}
+
+/// Returns a verified-TLS default configuration (`max_per_host = 8`, `idle_ttl_ms = 60000`, `follow_redirects = false`, `Http11`).
+pub fn https_config_default(ca_path: Str): HttpsConfig {
+    HttpsConfig {
+        ca_path: ca_path,
+        max_per_host: 8,
+        idle_ttl_ms: 60000,
+        max_body_bytes: 4194304,
+        follow_redirects: false,
+        proto: HttpsProto::Http11,
+    }
+}
+
+/// Builds a request with empty headers and body.
+pub fn https_req_new(method: Str, url: Str): HttpsRequest {
+    HttpsRequest { method: method, url: url, headers: vb_new(16), body: bytes_new(0) }
+}
+
+/// Builds a request with explicit `vb_` header pairs (`name`, `value`) and request body bytes.
+pub fn https_req_with_body(method: Str, url: Str, headers: Bytes, body: Bytes): HttpsRequest {
+    HttpsRequest { method: method, url: url, headers: headers, body: body }
+}
+
+/// Returns true for HTTP redirect statuses `301`, `302`, `303`, `307`, and `308`.
+pub fn https_is_redirect(status: Int): Bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Returns true when `host` is a strict dotted-quad IPv4 literal (`0..255` per octet).
+pub fn https_is_ipv4(host: borrow Str): Bool {
+    let b = bytes_from_str(host);
+    let n = bytes_len(b);
+    if n < 7 || n > 15 { return false; }
+    var parts = 0;
+    var digits = 0;
+    var val = 0;
+    var i = 0;
+    while i <= n {
+        let c = if i < n { widen(bytes_get(b, i)) } else { 46 };
+        if c == 46 {
+            if digits == 0 || val > 255 { return false; }
+            parts = parts + 1;
+            digits = 0;
+            val = 0;
+        } else if c >= 48 && c <= 57 && digits < 3 {
+            if digits == 1 && val == 0 { return false; }
+            digits = digits + 1;
+            val = val * 10 + (c - 48);
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    parts == 4
+}
+
+fn _hc_host_valid(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    if hi <= lo || hi - lo > 253 { return false; }
+    if widen(bytes_get(b, lo)) == 46 { return false; }
+    var prev_dot = false;
+    var i = lo;
+    while i < hi {
+        let c = widen(bytes_get(b, i));
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46;
+        if !ok { return false; }
+        if c == 46 && prev_dot { return false; }
+        prev_dot = c == 46;
+        i = i + 1;
+    }
+    true
+}
+
+fn _hc_path_valid(b: borrow Bytes, lo: Int, hi: Int): Bool {
+    var i = lo;
+    while i < hi {
+        let c = widen(bytes_get(b, i));
+        if c <= 32 || c == 127 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _hc_parse_port(b: borrow Bytes, lo: Int, hi: Int): Result[HttpsError, Int] {
+    if hi <= lo || hi - lo > 5 { return Err(HttpsError::InvalidUrl); }
+    match tx_parse_int(b, lo, hi - lo) {
+        Some(p) => if p >= 1 && p <= 65535 { Ok(p) } else { Err(HttpsError::InvalidUrl) },
+        None => Err(HttpsError::InvalidUrl),
+    }
+}
+
+/// Parses an `https://host[:port][/path[?query]]` URL, rejecting non-HTTPS schemes, userinfo, and malformed hosts/ports.
+pub fn https_parse_url(url: borrow Str): Result[HttpsError, HttpsUrl] {
+    let b = bytes_from_str(url);
+    let n = bytes_len(b);
+    if n < 9 || !bytes_eq(b, 0, bytes_from_str("https://"), 0, 8) {
+        return Err(HttpsError::InvalidUrl);
+    }
+    var end = n;
+    let hash = bd_find_byte(b, 8, 35);
+    if hash >= 0 { end = hash; }
+    var auth_end = end;
+    var i = 8;
+    while i < end {
+        let c = widen(bytes_get(b, i));
+        if c == 47 || c == 63 { auth_end = i; break; }
+        if c == 64 || c <= 32 || c == 127 { return Err(HttpsError::InvalidUrl); }
+        i = i + 1;
+    }
+    let colon = bd_find_byte(b, 8, 58);
+    var host_end = auth_end;
+    var port = 443;
+    if colon >= 8 && colon < auth_end {
+        host_end = colon;
+        port = _hc_parse_port(b, colon + 1, auth_end)?;
+    }
+    if !_hc_host_valid(b, 8, host_end) { return Err(HttpsError::InvalidUrl); }
+    if !_hc_path_valid(b, auth_end, end) { return Err(HttpsError::InvalidUrl); }
+    let host = match str_from_bytes(bd_sub(b, 8, host_end - 8)) { Ok(s) => s, Err(_) => { return Err(HttpsError::InvalidUrl); } };
+    let path = if auth_end >= end {
+        "/"
+    } else if widen(bytes_get(b, auth_end)) == 63 {
+        let q = match str_from_bytes(bd_sub(b, auth_end, end - auth_end)) { Ok(s) => s, Err(_) => { return Err(HttpsError::InvalidUrl); } };
+        "/" + q
+    } else {
+        match str_from_bytes(bd_sub(b, auth_end, end - auth_end)) { Ok(s) => s, Err(_) => { return Err(HttpsError::InvalidUrl); } }
+    };
+    let authority = if port == 443 { host } else { host + ":" + int_str(port) };
+    Ok(HttpsUrl { host: host, port: port, path: path, authority: authority })
+}
+
+/// Case-insensitively looks up the first response header matching `name` in `resp.headers`.
+pub fn https_resp_header(resp: borrow HttpsResponse, name: borrow Str): Option[Str] {
+    let want = tx_to_lower(bytes_from_str(name));
+    let total = vb_len(resp.headers);
+    var i = 0;
+    while i + 1 < total {
+        let k = tx_to_lower(vb_get(resp.headers, i));
+        if k == want {
+            match str_from_bytes(vb_get(resp.headers, i + 1)) {
+                Ok(v) => { return Some(v); },
+                Err(_) => { return None; },
+            }
+        }
+        i = i + 2;
+    }
+    None
+}
+
+test "httpsclient url parse split deadlines ipv4 and default config" {
+    let cfg = https_config_default("");
+    check !cfg.follow_redirects && cfg.max_per_host == 8 && cfg.idle_ttl_ms == 60000;
+    let dl = https_split_deadline(1000);
+    check dl.total_ms == 1000 && dl.dns_ms == 150 && dl.connect_ms == 200 && dl.handshake_ms == 250 && dl.response_ms == 400;
+    check https_is_ipv4("127.0.0.1") && !https_is_ipv4("localhost") && !https_is_ipv4("999.0.0.1");
+    check https_parse_url("http://example.com/") is Err(InvalidUrl);
+    check https_parse_url("https://user@example.com/") is Err(InvalidUrl);
+    match https_parse_url("https://localhost:8443/api/v1?x=1#frag") {
+        Ok(u) => {
+            check u.host == "localhost" && u.port == 8443 && u.path == "/api/v1?x=1" && u.authority == "localhost:8443";
+        },
+        Err(_) => { check false; },
+    }
+}
+

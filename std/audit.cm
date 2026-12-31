@@ -1,0 +1,884 @@
+// std/audit.cm: audit log entry codec, hash chain, segment helpers and an offline verifier core (lane 311, B-981).
+// Design: docs/design/AUDIT_LOG_DESIGN.md. Nothing here touches the disk: the verifier core takes records (or whole
+// segment images) as Bytes, so the same code runs in the interpreter and in C, and a file driver feeds it one record at
+// a time with bounded memory (examples/apps/audit_log/verify.cm).
+// Algorithm id 1 is a PLACEHOLDER hash (CRC-32C, 8 bytes): it detects accidents and is trivially forgeable, it gives no
+// tamper evidence against an attacker. It lives in one function, au_chain_hash. Algorithm id 2 is SHA-256 (32 bytes,
+// lane 383, B-1111): this module cannot call the crypto package (a separate foreign package, no interpreter stand-in), so
+// the `_w` functions split the work around the digest: the caller computes `sha256(au_digest_input(prev, body))` and hands
+// the digest back (`au_entry_seal`, `au_header_seal`, `au_feed_w`). The functions without `_w` are the W = 8 wrappers.
+// Prefixes: au_ (public), _au_ (private). Fields are big-endian; Int fields are 8 bytes.
+// allow: file_too_long reason="one flat file in package std (tools/core_map.py scans std/*.cm only, B-979); the entry codec, the header, the state and the verifier core share the layout constants and the hash width"
+import std.data;
+import std.io;
+
+// ---------- actions and errors ----------
+
+enum AuAction { Login, Read, Write, Approve, Deny, RuleChange, Call, Intent, Outcome }
+
+enum AuError { UnknownAction(Int), ShortRecord, BadKind(Int), LabelTooLong(Int) }
+impl Error for AuError { code: "E_AUDIT", retryable: false, personal: false }
+
+// One entry without its label (a struct cannot hold Bytes, E0109) and without prev and hash (the chain adds them).
+// link: for an Intent the code of the action it announces; for an Outcome the seq of its Intent; else 0.
+struct AuEntry {
+    seq: Int,
+    time_utc: Int,
+    principal: Int,
+    action: AuAction,
+    object: Int,
+    link: Int,
+    outcome: Int,
+    reason: Int,
+    input_digest: Int,
+}
+
+// core: id=std.audit.au_action_code cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_action_code(a: AuAction): Int {
+    match a {
+        AuAction::Login => 1,
+        AuAction::Read => 2,
+        AuAction::Write => 3,
+        AuAction::Approve => 4,
+        AuAction::Deny => 5,
+        AuAction::RuleChange => 6,
+        AuAction::Call => 7,
+        AuAction::Intent => 8,
+        AuAction::Outcome => 9,
+    }
+}
+
+// An unknown code is a typed error, never a stop (the verifier reports it as E_ACTION).
+// core: id=std.audit.au_action_from cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_action_from(code: Int): Result[AuError, AuAction] {
+    match code {
+        1 => Ok(AuAction::Login),
+        2 => Ok(AuAction::Read),
+        3 => Ok(AuAction::Write),
+        4 => Ok(AuAction::Approve),
+        5 => Ok(AuAction::Deny),
+        6 => Ok(AuAction::RuleChange),
+        7 => Ok(AuAction::Call),
+        8 => Ok(AuAction::Intent),
+        9 => Ok(AuAction::Outcome),
+        _ => Err(AuError::UnknownAction(code)),
+    }
+}
+
+impl Encode for AuAction {
+    fn encode(borrow self, w: var Bytes) { bytes_push_be(w, 1, au_action_code(own(self))); }
+}
+
+// ---------- layout constants (docs/design/AUDIT_LOG_DESIGN.md section 3) ----------
+
+static AU_KIND_HEADER: Int = 1;
+static AU_KIND_ENTRY: Int = 2;
+static AU_VERSION: Int = 1;
+static AU_ALGO_CRC32C: Int = 1;
+static AU_ALGO_SHA256: Int = 2;
+static AU_FRAME_HDR: Int = 8;
+static AU_MAX_BODY: Int = 512;
+static AU_MAX_LABEL: Int = 64;
+static AU_HEADER_LEN: Int = 45;
+static AU_HEADER_FIXED: Int = 29;
+static AU_ENTRY_FIXED: Int = 68;
+static AU_MAX_OPEN: Int = 1024;
+
+// core: id=std.audit.au_magic cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_magic(): Bytes {
+    bytes_from_str("CAIMAUD1")
+}
+
+// Byte width W of a stored hash for an algorithm id (8 for the placeholder, 32 for SHA-256); 0 for an id this build cannot read.
+// An entry is 68 + label + 2W bytes, a segment header 29 + 2W bytes.
+// core: id=std.audit.au_hash_width cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_hash_width(algo: Int): Int {
+    if algo == 1 { 8 } else if algo == 2 { 32 } else { 0 }
+}
+
+// ---------- the one place the algorithm lives ----------
+
+// PLACEHOLDER: CRC-32C over the 8 bytes of prev followed by n bytes of b at off. Replace this body (and widen the stored
+// hash to au_hash_width(2)) when the SHA-256 binding exists (B-982); callers and the format do not change.
+// core: id=std.audit.au_chain_hash cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_chain_hash(prev: Int, b: borrow Bytes, off: Int, n: Int): Int {
+    var w = bytes_with_cap(n + 8);
+    bytes_push_be(w, 8, prev);
+    bytes_push_copy(w, b, off, n);
+    widen(crc32c(w, 0, bytes_len(w)))
+}
+
+// ---------- entry codec ----------
+
+// The fields of an entry up to and including the label (the part of the body that is the same for every algorithm).
+fn _au_put_entry_fields(w: var Bytes, e: borrow AuEntry, label: borrow Bytes) {
+    bytes_push_be(w, 1, AU_KIND_ENTRY);
+    put(w, e.seq);
+    put(w, e.time_utc);
+    put(w, e.principal);
+    put(w, e.action);
+    put(w, e.object);
+    put(w, e.link);
+    put(w, e.outcome);
+    put(w, e.reason);
+    put(w, e.input_digest);
+    bytes_push_be(w, 2, bytes_len(label));
+    bytes_push_copy(w, label, 0, bytes_len(label));
+}
+
+// The body of an entry record: kind, seq, time, principal, action, object, link, outcome, reason, input_digest,
+// label length (2 bytes), label, prev, hash. The hash covers everything before prev, chained with prev.
+// core: id=std.audit.au_encode cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_encode(e: borrow AuEntry, label: borrow Bytes, prev: Int): Bytes {
+    var w = bytes_with_cap(AU_ENTRY_FIXED + bytes_len(label) + 16);
+    _au_put_entry_fields(w, e, label);
+    let n = bytes_len(w);
+    let h = au_chain_hash(prev, w, 0, n);
+    bytes_push_be(w, 8, prev);
+    bytes_push_be(w, 8, h);
+    w
+}
+
+// ---------- algorithm 2: the pieces around the digest (lane 383) ----------
+
+// The bytes of an entry that the hash covers besides prev: everything before prev (kind to label).
+// core: id=std.audit.au_entry_body_w cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_entry_body_w(e: borrow AuEntry, label: borrow Bytes): Bytes {
+    var w = bytes_with_cap(AU_ENTRY_FIXED + bytes_len(label) + 64);
+    _au_put_entry_fields(w, e, label);
+    w
+}
+
+// The exact input of the digest: prev followed by the covered bytes (entry: the body; header: the bytes before its hash).
+// core: id=std.audit.au_digest_input cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_digest_input(prev: borrow Bytes, body: borrow Bytes): Bytes {
+    var w = bytes_with_cap(bytes_len(prev) + bytes_len(body));
+    bytes_push_copy(w, prev, 0, bytes_len(prev));
+    bytes_push_copy(w, body, 0, bytes_len(body));
+    w
+}
+
+// The record body of an entry: the body, prev, then the digest the caller computed over au_digest_input(prev, body).
+// core: id=std.audit.au_entry_seal cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_entry_seal(body: borrow Bytes, prev: borrow Bytes, digest: borrow Bytes): Bytes {
+    var w = bytes_with_cap(bytes_len(body) + bytes_len(prev) + bytes_len(digest));
+    bytes_push_copy(w, body, 0, bytes_len(body));
+    bytes_push_copy(w, prev, 0, bytes_len(prev));
+    bytes_push_copy(w, digest, 0, bytes_len(digest));
+    w
+}
+
+// Canonical input for an operator-keyed checkpoint MAC (HMAC-SHA-256 over "CAIMAUD1-CKPT" || seq (8B BE) || hash32 (32B)).
+// Works for both algorithm 1 (zero-extended via au_hash32) and algorithm 2 (32-byte SHA-256) heads (B-1111, B-1572).
+// core: id=std.audit.au_checkpoint_tag_input cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_checkpoint_tag_input(seq: Int, hash32: borrow Bytes): Bytes {
+    var w = bytes_with_cap(21 + bytes_len(hash32));
+    io_w_text(w, "CAIMAUD1-CKPT");
+    bytes_push_be(w, 8, seq);
+    bytes_push_copy(w, hash32, 0, bytes_len(hash32));
+    w
+}
+
+// A hash of an earlier algorithm 1 segment as 32 bytes: the 8 bytes with 24 zero bytes in front (the link of the first
+// algorithm 2 segment to an old chain). A fresh chain starts at 32 zero bytes (au_hash32(0)).
+// core: id=std.audit.au_hash32 cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_hash32(h: Int): Bytes {
+    var w = bytes_with_cap(32);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, 0);
+    bytes_push_be(w, 8, h);
+    w
+}
+
+// core: id=std.audit.au_rec_kind cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_kind(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off, 1)
+}
+
+// core: id=std.audit.au_rec_seq cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_seq(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off + 1, 8)
+}
+
+// core: id=std.audit.au_rec_action_code cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_action_code(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off + 25, 1)
+}
+
+// core: id=std.audit.au_rec_link cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_link(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off + 34, 8)
+}
+
+// core: id=std.audit.au_rec_label_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_label_len(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off + 66, 2)
+}
+
+// Position of prev in an entry record of n bytes at off whose label length is lab.
+fn _au_prev_at(off: Int, lab: Int): Int {
+    off + AU_ENTRY_FIXED + lab
+}
+
+// core: id=std.audit.au_rec_prev cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_prev(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, _au_prev_at(off, au_rec_label_len(b, off)), 8)
+}
+
+// core: id=std.audit.au_rec_hash cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_rec_hash(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, _au_prev_at(off, au_rec_label_len(b, off)) + 8, 8)
+}
+
+// core: id=std.audit.au_rec_label cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_rec_label(b: borrow Bytes, off: Int): Bytes {
+    bd_sub(b, off + AU_ENTRY_FIXED, au_rec_label_len(b, off))
+}
+
+// The W bytes of prev and of the hash in an entry record of algorithm width w (8 or 32).
+// core: id=std.audit.au_rec_prev_w cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_rec_prev_w(b: borrow Bytes, off: Int, w: Int): Bytes {
+    bd_sub(b, _au_prev_at(off, au_rec_label_len(b, off)), w)
+}
+
+// core: id=std.audit.au_rec_hash_w cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_rec_hash_w(b: borrow Bytes, off: Int, w: Int): Bytes {
+    bd_sub(b, _au_prev_at(off, au_rec_label_len(b, off)) + w, w)
+}
+
+// core: id=std.audit.au_entry_size_w cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_entry_size_w(lab: Int, w: Int): Int {
+    if lab > AU_MAX_LABEL { 0 - 1 } else { AU_ENTRY_FIXED + lab + 2 * w }
+}
+
+// core: id=std.audit.au_header_len_w cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_header_len_w(w: Int): Int {
+    AU_HEADER_FIXED + 2 * w
+}
+
+// The size an entry record must have, from its label length, or -1 when the label is too long.
+// core: id=std.audit.au_entry_size cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_entry_size(lab: Int): Int {
+    if lab > AU_MAX_LABEL { 0 - 1 } else { AU_ENTRY_FIXED + lab + 16 }
+}
+
+// Decode the entry record of n bytes at off for a hash width w (8 or 32). Checks size and kind; the hash is the verifier's
+// business, not the codec's.
+// core: id=std.audit.au_decode_w cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_decode_w(b: borrow Bytes, off: Int, n: Int, w: Int): Result[AuError, AuEntry] {
+    if n < AU_ENTRY_FIXED + 2 * w {
+        return Err(AuError::ShortRecord);
+    }
+    let kind = au_rec_kind(b, off);
+    if kind != AU_KIND_ENTRY {
+        return Err(AuError::BadKind(kind));
+    }
+    let lab = au_rec_label_len(b, off);
+    if lab > AU_MAX_LABEL {
+        return Err(AuError::LabelTooLong(lab));
+    }
+    if n != au_entry_size_w(lab, w) {
+        return Err(AuError::ShortRecord);
+    }
+    let act = au_action_from(au_rec_action_code(b, off))?;
+    Ok(AuEntry {
+        seq: au_rec_seq(b, off),
+        time_utc: bytes_get_be(b, off + 9, 8),
+        principal: bytes_get_be(b, off + 17, 8),
+        action: act,
+        object: bytes_get_be(b, off + 26, 8),
+        link: au_rec_link(b, off),
+        outcome: bytes_get_be(b, off + 42, 8),
+        reason: bytes_get_be(b, off + 50, 8),
+        input_digest: bytes_get_be(b, off + 58, 8),
+    })
+}
+
+// Decode the entry record of n bytes at off (algorithm 1, W = 8).
+// core: id=std.audit.au_decode cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_decode(b: borrow Bytes, off: Int, n: Int): Result[AuError, AuEntry] {
+    au_decode_w(b, off, n, 8)
+}
+
+// ---------- header and frame ----------
+
+// Segment header body: kind, magic, version, algorithm id, segment number, last hash of the previous segment, first seq,
+// then its own hash (chained with the previous segment's last hash).
+// core: id=std.audit.au_header_body cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_header_body(algo: Int, segno: Int, prev_last: Int, first_seq: Int): Bytes {
+    var w = bytes_with_cap(AU_HEADER_LEN);
+    bytes_push_be(w, 1, AU_KIND_HEADER);
+    bytes_push_copy(w, au_magic(), 0, 8);
+    bytes_push_be(w, 2, AU_VERSION);
+    bytes_push_be(w, 2, algo);
+    bytes_push_be(w, 8, segno);
+    bytes_push_be(w, 8, prev_last);
+    bytes_push_be(w, 8, first_seq);
+    let h = au_chain_hash(prev_last, w, 0, bytes_len(w));
+    bytes_push_be(w, 8, h);
+    w
+}
+
+// The header of a segment of algorithm 2 without its own hash: the fields of au_header_body with prev_last as 32 bytes.
+// The hash is SHA-256 of au_digest_input(prev_last, this part); au_header_seal appends it.
+// core: id=std.audit.au_header_part_w cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_header_part_w(algo: Int, segno: Int, prev_last: borrow Bytes, first_seq: Int): Bytes {
+    var w = bytes_with_cap(AU_HEADER_FIXED + 2 * bytes_len(prev_last));
+    bytes_push_be(w, 1, AU_KIND_HEADER);
+    bytes_push_copy(w, au_magic(), 0, 8);
+    bytes_push_be(w, 2, AU_VERSION);
+    bytes_push_be(w, 2, algo);
+    bytes_push_be(w, 8, segno);
+    bytes_push_copy(w, prev_last, 0, bytes_len(prev_last));
+    bytes_push_be(w, 8, first_seq);
+    w
+}
+
+// core: id=std.audit.au_header_seal cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_header_seal(part: borrow Bytes, digest: borrow Bytes): Bytes {
+    var w = bytes_with_cap(bytes_len(part) + bytes_len(digest));
+    bytes_push_copy(w, part, 0, bytes_len(part));
+    bytes_push_copy(w, digest, 0, bytes_len(digest));
+    w
+}
+
+// A frame is len (4 bytes), crc32c of those 4 bytes (4 bytes), then the body. The second field lets a reader tell a
+// damaged length (corruption) from a write cut short (torn tail).
+// core: id=std.audit.au_frame cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_frame(body: borrow Bytes): Bytes {
+    let n = bytes_len(body);
+    var w = bytes_with_cap(AU_FRAME_HDR + n);
+    bytes_push_be(w, 4, n);
+    bytes_push_be(w, 4, widen(crc32c(w, 0, 4)));
+    bytes_push_copy(w, body, 0, n);
+    w
+}
+
+static AU_F_TORN: Int = -1;
+static AU_F_CORRUPT: Int = -2;
+
+// Parse the frame header at pos in the first avail bytes of b: the body length (0 to AU_MAX_BODY), AU_F_TORN when the
+// frame is cut short (fewer than 8 header bytes, or the body is incomplete), AU_F_CORRUPT when the header is complete
+// and its check or range is wrong.
+// core: id=std.audit.au_frame_len cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_frame_len(b: borrow Bytes, pos: Int, avail: Int): Int {
+    if avail - pos < AU_FRAME_HDR {
+        return AU_F_TORN;
+    }
+    let n = bytes_get_be(b, pos, 4);
+    let chk = bytes_get_be(b, pos + 4, 4);
+    if widen(crc32c(b, pos, 4)) != chk {
+        return AU_F_CORRUPT;
+    }
+    if n < 1 || n > AU_MAX_BODY {
+        return AU_F_CORRUPT;
+    }
+    if avail - pos - AU_FRAME_HDR < n {
+        return AU_F_TORN;
+    }
+    n
+}
+
+// Segment file name: dir/audit-000001.log
+// core: id=std.audit.au_seg_path cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_seg_path(dir: Str, n: Int): Str {
+    var digits = int_str(n);
+    var pad = "";
+    var k = 6 - len(digits);
+    while k > 0 {
+        pad = pad + "0";
+        k = k - 1;
+    }
+    dir + "/audit-" + pad + digits + ".log"
+}
+
+// ---------- verifier state ----------
+
+// Error codes (0 is none). first_bad_seq is the seq the verifier expected when it failed.
+static AU_OK: Int = 0;
+static AU_E_HASH: Int = 1;
+static AU_E_PREV: Int = 2;
+static AU_E_GAP: Int = 3;
+static AU_E_SEQ_BACK: Int = 4;
+static AU_E_ACTION: Int = 5;
+static AU_E_RECORD: Int = 6;
+static AU_E_FRAME: Int = 7;
+static AU_E_HEADER: Int = 8;
+static AU_E_SEGMENT: Int = 9;
+static AU_E_ALGO_PLACEHOLDER: Int = 10;
+static AU_E_ALGO_UNKNOWN: Int = 11;
+static AU_E_TORN_MID: Int = 12;
+static AU_E_DANGLING: Int = 13;
+static AU_E_LIMIT: Int = 14;
+static AU_E_TRUNCATED: Int = 15;
+static AU_E_CHECKPOINT: Int = 16;
+
+// core: id=std.audit.au_err_name cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_err_name(code: Int): Str {
+    match code {
+        0 => "ok",
+        1 => "bad_hash",
+        2 => "bad_prev",
+        3 => "gap",
+        4 => "seq_back",
+        5 => "unknown_action",
+        6 => "bad_record",
+        7 => "bad_frame",
+        8 => "bad_header",
+        9 => "bad_segment",
+        10 => "placeholder_hash_refused",
+        11 => "unknown_algorithm",
+        12 => "torn_record_inside_log",
+        13 => "outcome_without_intent",
+        14 => "in_doubt_table_full",
+        15 => "truncated_against_checkpoint",
+        16 => "checkpoint_mismatch",
+        _ => "unknown_error",
+    }
+}
+
+// Slots of the state (8 bytes each).
+static AU_S_STATUS: Int = 0;
+static AU_S_BAD_SEQ: Int = 1;
+static AU_S_EXP_SEQ: Int = 2;
+static AU_S_LAST_HASH: Int = 3;
+static AU_S_ALGO: Int = 4;
+static AU_S_SEG: Int = 5;
+static AU_S_COUNT: Int = 6;
+static AU_S_TORN: Int = 7;
+static AU_S_ALLOW: Int = 8;
+static AU_S_HAVE_HDR: Int = 9;
+static AU_S_CK_SEQ: Int = 10;
+static AU_S_CK_HASH: Int = 11;
+static AU_S_VALID_END: Int = 12;
+static AU_S_INTENTS: Int = 13;
+static AU_S_OUTCOMES: Int = 14;
+static AU_S_SEGMENTS: Int = 15;
+static AU_SLOTS: Int = 16;
+// Beyond the 16 slots (lane 383): the last hash as 32 bytes at 128 (for algorithm 1 the 8-byte hash sits in its last 8
+// bytes after 24 zero bytes, which is the zero-extension used at a migration boundary), the checkpoint hash as 32 bytes at
+// 160 (AU_S_CK_HASH is -1 when the checkpoint is a 32-byte one), the count of algorithm 1 segments in slot 24, the trim-mode
+// flag in slot 25, and the first sequence number seen in slot 26 (B-1112).
+static AU_LAST32: Int = 128;
+static AU_CK32: Int = 160;
+static AU_S_PH_SEGS: Int = 24;
+static AU_S_TRIM: Int = 25;
+static AU_S_FIRST_SEQ: Int = 26;
+static AU_STATE_LEN: Int = 216;
+
+// core: id=std.audit.au_get cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_get(st: borrow Bytes, slot: Int): Int {
+    bytes_get_be(st, slot * 8, 8)
+}
+
+// core: id=std.audit.au_set cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_set(st: var Bytes, slot: Int, v: Int) {
+    bytes_put_be(st, slot * 8, 8, v);
+}
+
+// A fresh state. allow_placeholder: accept algorithm id 1 (the CRC-32C placeholder).
+// core: id=std.audit.au_vs_new cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_vs_new(allow_placeholder: Bool): Bytes {
+    var st = bytes_new(AU_STATE_LEN);
+    au_set(st, AU_S_EXP_SEQ, 1);
+    if allow_placeholder {
+        au_set(st, AU_S_ALLOW, 1);
+    }
+    st
+}
+
+// The set of Intent seqs that have no Outcome yet (bounded: AU_MAX_OPEN entries, whatever the log length).
+// core: id=std.audit.au_open_new cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_open_new(): Bytes {
+    mi_new(AU_MAX_OPEN)
+}
+
+// A checkpoint is the pair (seq, hash) that an anchor holds outside the host (design section 8). With one set, the
+// verifier reports a log that ends before seq, or whose entry seq has another hash.
+// core: id=std.audit.au_vs_checkpoint cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_vs_checkpoint(st: var Bytes, seq: Int, hash: Int) {
+    au_set(st, AU_S_CK_SEQ, seq);
+    au_set(st, AU_S_CK_HASH, hash);
+}
+
+// A checkpoint whose hash is 32 bytes (an algorithm 2 head). With one set, the entry at seq must be of algorithm 2
+// (checkpoint_mismatch otherwise); au_vs_checkpoint sets an 8-byte one, for an algorithm 1 head.
+// core: id=std.audit.au_vs_checkpoint_w cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_vs_checkpoint_w(st: var Bytes, seq: Int, hash: borrow Bytes) {
+    au_set(st, AU_S_CK_SEQ, seq);
+    au_set(st, AU_S_CK_HASH, 0 - 1);
+    bytes_copy(st, AU_CK32, hash, 0, 32);
+}
+
+// Enables or disables trim mode (B-1112): accepts a log starting mid-chain (segno >= 1, first_seq >= 1, non-zero prev_last)
+// while verifying the first header's own hash and strict continuity thereafter.
+// core: id=std.audit.au_vs_set_trim cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_vs_set_trim(st: var Bytes, trim: Bool) {
+    au_set(st, AU_S_TRIM, if trim { 1 } else { 0 });
+}
+
+// core: id=std.audit.au_trim cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_trim(st: borrow Bytes): Bool { au_get(st, AU_S_TRIM) != 0 }
+// The first sequence number in the verified log (1 for an ordinary log, first_seq of the first trimmed segment in trim mode, 0 when empty).
+// core: id=std.audit.au_first_seq cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_first_seq(st: borrow Bytes): Int { au_get(st, AU_S_FIRST_SEQ) }
+// core: id=std.audit.au_status cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_status(st: borrow Bytes): Int { au_get(st, AU_S_STATUS) }
+// core: id=std.audit.au_first_bad_seq cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_first_bad_seq(st: borrow Bytes): Int { au_get(st, AU_S_BAD_SEQ) }
+// core: id=std.audit.au_last_seq cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_last_seq(st: borrow Bytes): Int { au_get(st, AU_S_EXP_SEQ) - 1 }
+// core: id=std.audit.au_last_hash cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_last_hash(st: borrow Bytes): Int { au_get(st, AU_S_LAST_HASH) }
+// The last hash as 32 bytes (for algorithm 1 the hash zero-extended).
+// core: id=std.audit.au_last_hash_w cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_last_hash_w(st: borrow Bytes): Bytes { bd_sub(st, AU_LAST32, 32) }
+// The algorithm id of the last segment header read (0 before the first).
+// core: id=std.audit.au_algo cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_algo(st: borrow Bytes): Int { au_get(st, AU_S_ALGO) }
+// How many segments verified so far carry the placeholder algorithm 1.
+// core: id=std.audit.au_placeholder_segments cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_placeholder_segments(st: borrow Bytes): Int { au_get(st, AU_S_PH_SEGS) }
+// core: id=std.audit.au_entries cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_entries(st: borrow Bytes): Int { au_get(st, AU_S_COUNT) }
+// core: id=std.audit.au_torn cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_torn(st: borrow Bytes): Bool { au_get(st, AU_S_TORN) != 0 }
+// core: id=std.audit.au_in_doubt cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_in_doubt(open: borrow Bytes): Int { mi_len(open) }
+// core: id=std.audit.au_in_doubt_seq cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_in_doubt_seq(open: borrow Bytes, i: Int): Int { mi_key_at(open, i) }
+
+fn _au_bump(st: var Bytes, slot: Int) {
+    let v = au_get(st, slot);
+    au_set(st, slot, v + 1);
+}
+
+fn _au_fail(st: var Bytes, code: Int): Int {
+    au_set(st, AU_S_STATUS, code);
+    let exp = au_get(st, AU_S_EXP_SEQ);
+    au_set(st, AU_S_BAD_SEQ, exp);
+    code
+}
+
+// ---------- the verifier core ----------
+
+// The last hash after an algorithm 1 entry: the Int slot and the 32-byte region (24 zero bytes, then the hash).
+fn _au_set_last_int(st: var Bytes, h: Int) {
+    au_set(st, AU_S_LAST_HASH, h);
+    bytes_put_be(st, AU_LAST32, 8, 0);
+    bytes_put_be(st, AU_LAST32 + 8, 8, 0);
+    bytes_put_be(st, AU_LAST32 + 16, 8, 0);
+    bytes_put_be(st, AU_LAST32 + 24, 8, h);
+}
+
+fn _au_header_chain_ok(st: var Bytes, b: borrow Bytes, off: Int, w: Int, digest: borrow Bytes, trim_start: Bool): Int {
+    if w == 8 {
+        let prev_last = bytes_get_be(b, off + 21, 8);
+        if au_chain_hash(prev_last, b, off, 37) != bytes_get_be(b, off + 37, 8) {
+            return _au_fail(st, AU_E_HEADER);
+        }
+        if trim_start {
+            _au_set_last_int(st, prev_last);
+            return AU_OK;
+        }
+        return if prev_last == au_get(st, AU_S_LAST_HASH) { AU_OK } else { -1 };
+    }
+    if bytes_len(digest) != 32 || !bytes_eq(b, off + 29 + w, digest, 0, 32) {
+        return _au_fail(st, AU_E_HEADER);
+    }
+    if trim_start {
+        bytes_copy(st, AU_LAST32, b, off + 21, 32);
+        au_set(st, AU_S_LAST_HASH, bytes_get_be(b, off + 21 + 24, 8));
+        return AU_OK;
+    }
+    if bytes_eq(b, off + 21, st, AU_LAST32, 32) { AU_OK } else { -1 }
+}
+
+// A segment header. wide: this call accepts algorithm 2 (au_feed_w); without it an id other than 1 is unknown_algorithm,
+// as before lane 383. digest: for algorithm 2, SHA-256 of au_digest_input(prev_last, the 61 bytes before the hash).
+fn _au_feed_header(st: var Bytes, b: borrow Bytes, off: Int, n: Int, digest: borrow Bytes, wide: Bool): Int {
+    if n < 13 {
+        return _au_fail(st, AU_E_HEADER);
+    }
+    if !bytes_eq(b, off + 1, au_magic(), 0, 8) {
+        return _au_fail(st, AU_E_HEADER);
+    }
+    if bytes_get_be(b, off + 9, 2) != AU_VERSION {
+        return _au_fail(st, AU_E_HEADER);
+    }
+    let algo = bytes_get_be(b, off + 11, 2);
+    let w = if algo == AU_ALGO_CRC32C { 8 } else if algo == AU_ALGO_SHA256 && wide { 32 } else { 0 };
+    if w == 0 {
+        if n != AU_HEADER_LEN {
+            return _au_fail(st, AU_E_HEADER);
+        }
+        return _au_fail(st, AU_E_ALGO_UNKNOWN);
+    }
+    if n != au_header_len_w(w) {
+        return _au_fail(st, AU_E_HEADER);
+    }
+    if algo == AU_ALGO_CRC32C && au_get(st, AU_S_ALGO) == AU_ALGO_SHA256 {
+        return _au_fail(st, AU_E_SEGMENT);
+    }
+    if algo == AU_ALGO_CRC32C && au_get(st, AU_S_ALLOW) == 0 {
+        return _au_fail(st, AU_E_ALGO_PLACEHOLDER);
+    }
+    let segno = bytes_get_be(b, off + 13, 8);
+    let first_seq = bytes_get_be(b, off + 21 + w, 8);
+    let trim_start = au_get(st, AU_S_TRIM) != 0 && au_get(st, AU_S_SEGMENTS) == 0;
+    let chain_rc = _au_header_chain_ok(st, b, off, w, digest, trim_start);
+    if chain_rc > 0 {
+        return chain_rc;
+    }
+    let chained = chain_rc == AU_OK;
+    if trim_start {
+        if segno < 1 || first_seq < 1 {
+            return _au_fail(st, AU_E_SEGMENT);
+        }
+        au_set(st, AU_S_SEG, segno - 1);
+        au_set(st, AU_S_EXP_SEQ, first_seq);
+        au_set(st, AU_S_FIRST_SEQ, first_seq);
+    } else if segno != au_get(st, AU_S_SEG) + 1 || first_seq != au_get(st, AU_S_EXP_SEQ) || !chained {
+        return _au_fail(st, AU_E_SEGMENT);
+    } else if au_get(st, AU_S_SEGMENTS) == 0 {
+        au_set(st, AU_S_FIRST_SEQ, first_seq);
+    }
+    au_set(st, AU_S_ALGO, algo);
+    au_set(st, AU_S_SEG, segno);
+    au_set(st, AU_S_HAVE_HDR, 1);
+    _au_bump(st, AU_S_SEGMENTS);
+    if algo == AU_ALGO_CRC32C {
+        _au_bump(st, AU_S_PH_SEGS);
+    }
+    AU_OK
+}
+
+// Action check and in-doubt bookkeeping: an Intent opens its seq, an Outcome closes the Intent it names.
+fn _au_track(st: var Bytes, open: var Bytes, b: borrow Bytes, off: Int, seq: Int): Int {
+    let code = au_rec_action_code(b, off);
+    if au_action_from(code) is Err(_) {
+        return _au_fail(st, AU_E_ACTION);
+    }
+    if code == 8 {
+        if !mi_put(open, seq, au_rec_link(b, off)) {
+            return _au_fail(st, AU_E_LIMIT);
+        }
+        _au_bump(st, AU_S_INTENTS);
+    }
+    if code == 9 {
+        let link = au_rec_link(b, off);
+        if !mi_remove(open, link) {
+            if au_get(st, AU_S_TRIM) != 0 && link >= 1 && link < au_get(st, AU_S_FIRST_SEQ) {
+                _au_bump(st, AU_S_OUTCOMES);
+                return AU_OK;
+            }
+            return _au_fail(st, AU_E_DANGLING);
+        }
+        _au_bump(st, AU_S_OUTCOMES);
+    }
+    AU_OK
+}
+
+// The hash of an entry against the digest (algorithm 2) or the CRC (algorithm 1); at is the position of prev.
+fn _au_entry_hash_ok(b: borrow Bytes, off: Int, lab: Int, w: Int, at: Int, digest: borrow Bytes): Bool {
+    if w == 8 {
+        return au_chain_hash(au_rec_prev(b, off), b, off, AU_ENTRY_FIXED + lab) == au_rec_hash(b, off);
+    }
+    bytes_len(digest) == 32 && bytes_eq(b, at + 32, digest, 0, 32)
+}
+
+fn _au_entry_prev_ok(st: borrow Bytes, b: borrow Bytes, off: Int, w: Int, at: Int): Bool {
+    if w == 8 {
+        return au_rec_prev(b, off) == au_get(st, AU_S_LAST_HASH);
+    }
+    bytes_eq(b, at, st, AU_LAST32, 32)
+}
+
+// The checkpoint test at the checkpoint's seq: the shapes (8-byte or 32-byte hash) must agree, then the hash. A shape
+// that does not agree is a mismatch here; the driver tells it from a changed hash by the algorithm of the failing segment.
+fn _au_entry_checkpoint(st: var Bytes, b: borrow Bytes, off: Int, w: Int, at: Int): Int {
+    let wide_ck = au_get(st, AU_S_CK_HASH) == 0 - 1;
+    if wide_ck != (w == 32) {
+        return _au_fail(st, AU_E_CHECKPOINT);
+    }
+    if w == 8 && au_get(st, AU_S_CK_HASH) != au_rec_hash(b, off) {
+        return _au_fail(st, AU_E_CHECKPOINT);
+    }
+    if w == 32 && !bytes_eq(b, at + 32, st, AU_CK32, 32) {
+        return _au_fail(st, AU_E_CHECKPOINT);
+    }
+    AU_OK
+}
+
+// An entry. The width comes from the segment header (state slot AU_S_ALGO). digest: for algorithm 2, SHA-256 of
+// au_digest_input(prev, the bytes before prev); unused for algorithm 1 (the CRC is computed here).
+fn _au_feed_entry(st: var Bytes, open: var Bytes, b: borrow Bytes, off: Int, n: Int, digest: borrow Bytes): Int {
+    if au_get(st, AU_S_HAVE_HDR) == 0 {
+        return _au_fail(st, AU_E_HEADER);
+    }
+    let w = au_hash_width(au_get(st, AU_S_ALGO));
+    if n < AU_ENTRY_FIXED + 2 * w {
+        return _au_fail(st, AU_E_RECORD);
+    }
+    let lab = au_rec_label_len(b, off);
+    if n != au_entry_size_w(lab, w) {
+        return _au_fail(st, AU_E_RECORD);
+    }
+    let at = _au_prev_at(off, lab);
+    if !_au_entry_hash_ok(b, off, lab, w, at, digest) {
+        return _au_fail(st, AU_E_HASH);
+    }
+    let seq = au_rec_seq(b, off);
+    let exp = au_get(st, AU_S_EXP_SEQ);
+    if seq > exp {
+        return _au_fail(st, AU_E_GAP);
+    }
+    if seq < exp {
+        return _au_fail(st, AU_E_SEQ_BACK);
+    }
+    if !_au_entry_prev_ok(st, b, off, w, at) {
+        return _au_fail(st, AU_E_PREV);
+    }
+    let t = _au_track(st, open, b, off, seq);
+    if t != 0 {
+        return t;
+    }
+    if au_get(st, AU_S_CK_SEQ) == seq {
+        let c = _au_entry_checkpoint(st, b, off, w, at);
+        if c != 0 {
+            return c;
+        }
+    }
+    au_set(st, AU_S_EXP_SEQ, seq + 1);
+    if w == 8 {
+        _au_set_last_int(st, au_rec_hash(b, off));
+    } else {
+        bytes_copy(st, AU_LAST32, b, at + 32, 32);
+        au_set(st, AU_S_LAST_HASH, bytes_get_be(b, at + 32 + 24, 8));
+    }
+    _au_bump(st, AU_S_COUNT);
+    AU_OK
+}
+
+// allow: too_many_params reason="the one dispatcher behind au_feed and au_feed_w; the digest and the wide flag are the two things that differ"
+fn _au_feed(st: var Bytes, open: var Bytes, b: borrow Bytes, off: Int, n: Int, digest: borrow Bytes, wide: Bool): Int {
+    if au_get(st, AU_S_STATUS) != 0 {
+        return au_get(st, AU_S_STATUS);
+    }
+    if n < 1 {
+        return _au_fail(st, AU_E_RECORD);
+    }
+    let kind = au_rec_kind(b, off);
+    if kind == AU_KIND_HEADER {
+        return _au_feed_header(st, b, off, n, digest, wide);
+    }
+    if kind == AU_KIND_ENTRY {
+        return _au_feed_entry(st, open, b, off, n, digest);
+    }
+    _au_fail(st, AU_E_RECORD)
+}
+
+// What the caller must hash before feeding the record at off (n bytes) to au_feed_w: au_digest_input of prev (32 bytes)
+// and the bytes the hash covers, for a header of algorithm 2 and for an entry in a segment of algorithm 2. For anything
+// else (an algorithm 1 record, a record whose shape is wrong) it is empty and the digest passed to au_feed_w is not used
+// (a wrong shape is refused by au_feed_w before any digest is compared).
+// core: id=std.audit.au_feed_input cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_feed_input(st: borrow Bytes, b: borrow Bytes, off: Int, n: Int): Bytes {
+    if n < 13 {
+        return bytes_new(0);
+    }
+    let kind = au_rec_kind(b, off);
+    if kind == AU_KIND_HEADER {
+        if bytes_get_be(b, off + 11, 2) != AU_ALGO_SHA256 || n != au_header_len_w(32) {
+            return bytes_new(0);
+        }
+        return au_digest_input(bd_sub(b, off + 21, 32), bd_sub(b, off, 61));
+    }
+    if kind == AU_KIND_ENTRY && au_get(st, AU_S_HAVE_HDR) != 0 && au_get(st, AU_S_ALGO) == AU_ALGO_SHA256 && n >= 68 {
+        let lab = au_rec_label_len(b, off);
+        if n != au_entry_size_w(lab, 32) {
+            return bytes_new(0);
+        }
+        return au_digest_input(bd_sub(b, _au_prev_at(off, lab), 32), bd_sub(b, off, AU_ENTRY_FIXED + lab));
+    }
+    bytes_new(0)
+}
+
+// Feed one record body (n bytes at off) with the digest the caller computed over au_feed_input (algorithm 2 records).
+// Algorithms 1 and 2 are both read; the segment header decides the width. Returns 0, or the error code.
+// core: id=std.audit.au_feed_w cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_feed_w(st: var Bytes, open: var Bytes, b: borrow Bytes, off: Int, n: Int, digest: borrow Bytes): Int {
+    _au_feed(st, open, b, off, n, digest, true)
+}
+
+// Feed one record body (n bytes at off). Returns 0, or the error code (the state keeps it and refuses further records).
+// Algorithm 1 only (an algorithm 2 header is unknown_algorithm here): the W = 8 wrapper of au_feed_w. The record itself
+// is passed as the unused digest.
+// core: id=std.audit.au_feed cost=O1 alloc=bounded syscalls=0 hot=none tune=none
+fn au_feed(st: var Bytes, open: var Bytes, b: borrow Bytes, off: Int, n: Int): Int {
+    _au_feed(st, open, b, off, n, b, false)
+}
+
+// A frame problem found by a driver: the damaged header (corrupt) is an error; a torn frame is one only inside the log.
+// Returns the status. last: this is the final segment, where a torn tail is the normal result of a crash.
+// core: id=std.audit.au_frame_problem cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_frame_problem(st: var Bytes, code: Int, last: Bool): Int {
+    if au_get(st, AU_S_STATUS) != 0 {
+        return au_get(st, AU_S_STATUS);
+    }
+    if code == AU_F_TORN {
+        if last {
+            au_set(st, AU_S_TORN, 1);
+            return AU_OK;
+        }
+        return _au_fail(st, AU_E_TORN_MID);
+    }
+    _au_fail(st, AU_E_FRAME)
+}
+
+// Verify the image of one whole segment (all its frames) in memory. last: it is the final segment.
+// core: id=std.audit.au_verify_image cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn au_verify_image(st: var Bytes, open: var Bytes, img: borrow Bytes, last: Bool): Int {
+    var pos = 0;
+    let end = bytes_len(img);
+    au_set(st, AU_S_VALID_END, 0);
+    au_set(st, AU_S_HAVE_HDR, 0);
+    while pos < end {
+        let n = au_frame_len(img, pos, end);
+        if n < 0 {
+            return au_frame_problem(st, n, last);
+        }
+        let r = au_feed(st, open, img, pos + AU_FRAME_HDR, n);
+        if r != 0 {
+            return r;
+        }
+        pos = pos + AU_FRAME_HDR + n;
+        au_set(st, AU_S_VALID_END, pos);
+    }
+    AU_OK
+}
+
+// After the last segment: a checkpoint that lies beyond the end of the log means the tail was cut off.
+// core: id=std.audit.au_finish cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_finish(st: var Bytes): Int {
+    if au_get(st, AU_S_STATUS) != 0 {
+        return au_get(st, AU_S_STATUS);
+    }
+    let ck = au_get(st, AU_S_CK_SEQ);
+    if ck > 0 && au_last_seq(st) < ck {
+        return _au_fail(st, AU_E_TRUNCATED);
+    }
+    AU_OK
+}
+
+// core: id=std.audit.au_valid_end cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_valid_end(st: borrow Bytes): Int { au_get(st, AU_S_VALID_END) }
+// core: id=std.audit.au_segments cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_segments(st: borrow Bytes): Int { au_get(st, AU_S_SEGMENTS) }
+// core: id=std.audit.au_segment cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_segment(st: borrow Bytes): Int { au_get(st, AU_S_SEG) }
+// core: id=std.audit.au_intents cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_intents(st: borrow Bytes): Int { au_get(st, AU_S_INTENTS) }
+// core: id=std.audit.au_outcomes cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn au_outcomes(st: borrow Bytes): Int { au_get(st, AU_S_OUTCOMES) }

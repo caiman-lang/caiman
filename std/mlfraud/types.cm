@@ -1,0 +1,290 @@
+// std/mlfraud/types.cm: Shared error/action types, configs, outputs, PRNG, -0.0-canonical float packing, and 64-byte slab headers.
+import std.num;
+
+static MF_HDR_BYTES: Int = 64;
+static MF_LIM: Int = 4611686018427387904;
+static MF_TS_LIM: Int = 4398046511104;
+static MF_MAX_SLAB: Int = 67108864;
+static CMS_MODE_4BIT: Int = 0;
+static CMS_MODE_32BIT: Int = 1;
+static CMS_MODE_64BIT: Int = 2;
+
+enum FraudErr {
+    BadConfig,
+    BadState,
+    ShapeMismatch,
+    NonFinite,
+    InvalidParam,
+    CapacityFull,
+    OutOfRange,
+    AuditRefused,
+}
+
+impl Error for FraudErr { code: "E_MLFRAUD", retryable: false, personal: false }
+
+// Action mapping: Allow = Approve (0), StepUp3ds = StepUp (1), ManualReview = AbstainReview (2), Block = Block (3).
+enum FraudAction { Allow, StepUp3ds, ManualReview, Block }
+
+struct HstCfg { n_trees: Int, depth: Int, window_size: Int, n_features: Int, seed: Int }
+struct HstOut { score: Float, mean_depth: Float, warm: Bool, epoch: Int }
+struct IForestCfg { n_trees: Int, max_depth: Int, psi: Int, n_features: Int, seed: Int }
+struct CmsCfg { depth: Int, width: Int, n_buckets: Int, bucket_ms: Int, mode: Int, seed: Int }
+struct CmsOut { estimate: Int, bucket_id: Int, saturated: Bool }
+struct HllCfg { precision_p: Int, n_buckets: Int, bucket_ms: Int, seed: Int }
+struct HllOut { cardinality: Float, raw_zero_regs: Int, used_linear_count: Bool }
+struct DriftCfg { n_features: Int, n_bins: Int, win_size: Int, ks_alpha: Float }
+struct DriftOut { max_psi: Float, max_ks: Float, worst_feature: Int, drifted: Bool }
+struct BanditCfg { n_arms: Int, d_ctx: Int, alpha_ucb: Float, lambda_reg: Float, decay: Float, seed: Int }
+struct BanditOut { arm: Int, ucb_score: Float, mean_est: Float, uncertainty: Float }
+struct RiskCtrlCfg { alpha: Float, alpha_risk: Float, eta: Float, lambda_init: Float, win_cap: Int, n_bad: Int }
+struct ConformalOut { action: FraudAction, qhat: Float, lambda_cur: Float, margin: Float, set_size: Int }
+
+struct FraudDecision {
+    action: FraudAction,
+    risk_score: Float,
+    hst_anomaly: Float,
+    cms_velocity: Int,
+    hll_cardinality: Float,
+    drift_alert: Bool,
+    bandit_arm: Int,
+    conformal_margin: Float,
+}
+
+/// Converts a FraudErr into a stable negative C-ABI error code (-1..-8).
+pub fn fraud_err_code(e: FraudErr): Int {
+    match e {
+        FraudErr::BadConfig => -1,
+        FraudErr::BadState => -2,
+        FraudErr::ShapeMismatch => -3,
+        FraudErr::NonFinite => -4,
+        FraudErr::InvalidParam => -5,
+        FraudErr::CapacityFull => -6,
+        FraudErr::OutOfRange => -7,
+        FraudErr::AuditRefused => -8,
+    }
+}
+
+/// Maps FraudAction to its C-ABI integer code: Allow=0, StepUp3ds=1, ManualReview=2, Block=3.
+pub fn fraud_action_code(a: FraudAction): Int {
+    match a {
+        FraudAction::Allow => 0,
+        FraudAction::StepUp3ds => 1,
+        FraudAction::ManualReview => 2,
+        FraudAction::Block => 3,
+    }
+}
+
+/// Decodes a C-ABI integer code (0..3) into a FraudAction.
+pub fn fraud_action_from_code(c: Int): Result[FraudErr, FraudAction] {
+    if c == 0 { return Ok(FraudAction::Allow); }
+    if c == 1 { return Ok(FraudAction::StepUp3ds); }
+    if c == 2 { return Ok(FraudAction::ManualReview); }
+    if c == 3 { return Ok(FraudAction::Block); }
+    Err(FraudErr::OutOfRange)
+}
+
+/// Returns the canonical name for a FraudAction ("Allow", "StepUp3ds", "ManualReview", "Block").
+pub fn fraud_action_name(a: FraudAction): Str {
+    match a {
+        FraudAction::Allow => "Allow",
+        FraudAction::StepUp3ds => "StepUp3ds",
+        FraudAction::ManualReview => "ManualReview",
+        FraudAction::Block => "Block",
+    }
+}
+
+/// True when the action is conformal abstention (ManualReview / AbstainReview).
+pub fn fraud_action_is_abstain(a: FraudAction): Bool {
+    match a {
+        FraudAction::ManualReview => true,
+        _ => false,
+    }
+}
+
+/// Returns the version-1 component magic (0x4D460001 + kind*256) for kinds 1..9.
+pub fn mf_magic(kind: Int): Int {
+    1296450048 + kind * 256 + 1
+}
+
+/// True when x is finite (neither NaN nor +/-Inf).
+pub fn mf_is_finite(x: Float): Bool {
+    x - x == 0.0
+}
+
+/// True when every element of v is finite.
+pub fn mf_all_finite(v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if !mf_is_finite(v[i]) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+/// True when n big-endian f64 values starting at off in b are in bounds and all finite.
+pub fn mf_all_finite_be(b: borrow Bytes, off: Int, n: Int): Bool {
+    let blen = bytes_len(b);
+    if off < 0 || n < 0 || off > blen || n > (blen - off) / 8 { return false; }
+    var i = 0;
+    while i < n {
+        let x = float_from_bits(widen(bytes_get_i64(b, off + i * 8)));
+        if !mf_is_finite(x) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+/// Canonical IEEE-754 bit encoding: maps -0.0 to +0.0 bits (0) for cross-engine state parity.
+pub fn mf_fbits(x: Float): Int {
+    if x == 0.0 { return 0; }
+    float_bits(x)
+}
+
+/// Canonical IEEE-754 bit decoding: maps -0.0 bit pattern to +0.0.
+pub fn mf_ffrom(bits: Int): Float {
+    let x = float_from_bits(bits);
+    if x == 0.0 { return 0.0; }
+    x
+}
+
+/// Reads an 8-byte big-endian signed Int from b at byte offset off.
+pub fn mf_rd_i64(b: borrow Bytes, off: Int): Int {
+    widen(bytes_get_i64(b, off))
+}
+
+/// Writes an 8-byte big-endian Int to b at byte offset off.
+pub fn mf_wr_i64(b: var Bytes, off: Int, v: Int) {
+    bytes_put_be(b, off, 8, v);
+}
+
+/// Reads a -0.0-canonicalized 8-byte big-endian Float from b at byte offset off.
+pub fn mf_rd_f64(b: borrow Bytes, off: Int): Float {
+    mf_ffrom(widen(bytes_get_i64(b, off)))
+}
+
+/// Writes a -0.0-canonicalized 8-byte big-endian Float to b at byte offset off.
+pub fn mf_wr_f64(b: var Bytes, off: Int, x: Float) {
+    bytes_put_be(b, off, 8, mf_fbits(x));
+}
+
+/// Exact 64-bit unsigned logical right shift by k bits (0 <= k <= 64).
+pub fn mf_ushr(x: Int, k: Int): Int {
+    if k <= 0 { return x; }
+    if k >= 64 { return 0; }
+    ((x >> 1) & 9223372036854775807) >> (k - 1)
+}
+
+/// Saturating non-negative integer addition capped at MF_LIM (2^62).
+pub fn mf_sat_add(a: Int, b: Int): Int {
+    let x = if a < 0 { 0 } else if a > MF_LIM { MF_LIM } else { a };
+    let y = if b < 0 { 0 } else if b > MF_LIM { MF_LIM } else { b };
+    if x > MF_LIM - y { return MF_LIM; }
+    x + y
+}
+
+/// Deterministic Xorshift64 PRNG step (bit-identical across interpreter and C).
+pub fn mf_xorshift64(s: Int): Int {
+    var x = if s == 0 { 88172645463325252 } else { s };
+    x = x ^ (x << 13);
+    x = x ^ mf_ushr(x, 7);
+    x = x ^ (x << 17);
+    if x == 0 { 88172645463325252 } else { x }
+}
+
+/// Deterministic 64-bit hash mixer (SplitMix64-style, wrapping 64-bit arithmetic).
+pub fn mf_mix64(k: Int): Int {
+    var z = wrapping_add(k, 7046029254386353131);
+    z = wrapping_mul(z ^ mf_ushr(z, 30), -4658895280553007687);
+    z = wrapping_mul(z ^ mf_ushr(z, 27), -7723592293110705685);
+    z ^ mf_ushr(z, 31)
+}
+
+/// Maps a 64-bit PRNG state to an exact uniform Float in [0.0, 1.0) using the top 53 bits.
+pub fn mf_u01(s: Int): Float {
+    float(mf_ushr(s, 11)) * 1.1102230246251565e-16
+}
+
+/// Safe float-to-int conversion: validates finiteness and [lo, hi] bounds before calling to_int.
+pub fn mf_safe_to_int(x: Float, lo: Int, hi: Int): Result[FraudErr, Int] {
+    if !mf_is_finite(x) { return Err(FraudErr::NonFinite); }
+    if lo > hi || x < -9223372036854775808.0 || x >= 9223372036854775808.0 { return Err(FraudErr::OutOfRange); }
+    if x < float(lo) || x > float(hi) { return Err(FraudErr::OutOfRange); }
+    let r = to_int(x);
+    if r < lo || r > hi { return Err(FraudErr::OutOfRange); }
+    Ok(r)
+}
+
+/// Writes the common 64-byte (8 x 8-byte BE) slab header.
+pub fn mf_hdr_init(st: var Bytes, magic: Int, seed: Int, p0: Int, p1: Int, p2: Int) {
+    mf_wr_i64(st, 0, magic);
+    mf_wr_i64(st, 8, seed);
+    mf_wr_i64(st, 16, p0);
+    mf_wr_i64(st, 24, p1);
+    mf_wr_i64(st, 32, p2);
+    mf_wr_i64(st, 40, 0);
+    mf_wr_i64(st, 48, -1);
+    mf_wr_i64(st, 56, 0);
+}
+
+/// Validates the common 64-byte slab header: size, magic, fault_flag==0, counters, watermark.
+pub fn mf_hdr_ok(st: borrow Bytes, expected_magic: Int, min_bytes: Int): Bool {
+    let n = bytes_len(st);
+    if n < MF_HDR_BYTES || n < min_bytes { return false; }
+    if mf_rd_i64(st, 0) != expected_magic { return false; }
+    if mf_rd_i64(st, 56) != 0 { return false; }
+    let cnt = mf_rd_i64(st, 40);
+    let wm = mf_rd_i64(st, 48);
+    cnt >= 0 && cnt <= MF_LIM && wm >= -1 && wm < MF_TS_LIM
+}
+
+/// Zeros count consecutive 8-byte slots starting at byte offset off.
+pub fn mf_zero_words(st: var Bytes, off: Int, count: Int) {
+    var i = 0;
+    while i < count {
+        mf_wr_i64(st, off + i * 8, 0);
+        i = i + 1;
+    }
+}
+
+test "types: actions, -0.0 canonicalization, ushr, xorshift64, safe_to_int, and slab header" {
+    check fraud_action_code(FraudAction::Allow) == 0;
+    check fraud_action_code(FraudAction::StepUp3ds) == 1;
+    check fraud_action_code(FraudAction::ManualReview) == 2;
+    check fraud_action_code(FraudAction::Block) == 3;
+    check fraud_action_from_code(2) == Ok(FraudAction::ManualReview);
+    check fraud_action_from_code(4) is Err(OutOfRange);
+    check fraud_action_is_abstain(FraudAction::ManualReview);
+    check !fraud_action_is_abstain(FraudAction::Allow);
+    check fraud_action_name(FraudAction::StepUp3ds) == "StepUp3ds";
+
+    check mf_fbits(-0.0) == 0;
+    check mf_fbits(0.0) == 0;
+    check mf_fbits(mf_ffrom(float_bits(-0.0))) == 0;
+    check !mf_is_finite(0.0 / 0.0);
+    check !mf_is_finite(1.0 / 0.0);
+    check mf_is_finite(-42.5);
+
+    check mf_ushr(-1, 1) == 9223372036854775807;
+    check mf_ushr(-1, 63) == 1;
+    check mf_ushr(-1, 64) == 0;
+    check mf_sat_add(MF_LIM, 10) == MF_LIM;
+    check mf_sat_add(-5, 7) == 7;
+
+    let s1 = mf_xorshift64(0);
+    let s2 = mf_xorshift64(s1);
+    check s1 != 0 && s2 != s1;
+    let u = mf_u01(s1);
+    check u >= 0.0 && u < 1.0;
+
+    check mf_safe_to_int(3.9, 0, 10) == Ok(3);
+    check mf_safe_to_int(0.0 / 0.0, 0, 10) is Err(NonFinite);
+    check mf_safe_to_int(1.0 / 0.0, 0, 10) is Err(NonFinite);
+    check mf_safe_to_int(11.0, 0, 10) is Err(OutOfRange);
+
+    var slab = bytes_new(64);
+    mf_hdr_init(slab, mf_magic(1), 42, 25, 8, 256);
+    check mf_hdr_ok(slab, mf_magic(1), 64);
+    check !mf_hdr_ok(slab, mf_magic(2), 64);
+    mf_wr_i64(slab, 56, 1);
+    check !mf_hdr_ok(slab, mf_magic(1), 64);
+}

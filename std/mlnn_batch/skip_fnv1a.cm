@@ -1,0 +1,491 @@
+// std/mlnn_batch/skip_fnv1a.cm (B-2489): Zero-alloc residual FNV-1a + neural bi-encoder,
+// < 64 KB (49,824 B) SHA-256 signed CMBS bundle, and mini-batch skip-gate training bridge.
+import std.num;
+import std.mlnn.layers;
+import std.mlnn.transformer;
+import std.mlnn.train_adamw;
+import std.mlnn.simd_scratch;
+import std.mlnn.export;
+import std.embed_int8.embed_int8;
+import minibatch;
+
+/// Residual FNV-1a + neural bi-encoder with pre-allocated scratch buffers for zero-alloc encoding.
+unique type MlnnSkipBiEncoder {
+    base: MlnnBiEncoder,
+    alpha: Vec[Float],
+    fnv_acc: Vec[Int],
+    fnv_norm: Vec[Float],
+}
+
+fn _sk_all_fin(v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if v[i] - v[i] != 0.0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _sk_q127(v: Float): Int {
+    if v - v != 0.0 { return 0; }
+    if v <= -127.0 { return -127; }
+    if v >= 127.0 { return 127; }
+    to_int(round(v))
+}
+
+fn _sk_embed_err(e: EmbedError): MlnnError {
+    match e {
+        EmbedError::InvalidDimension => MlnnError::InvalidShape,
+        EmbedError::InvalidCount => MlnnError::InvalidParam,
+        EmbedError::InvalidTopK => MlnnError::InvalidParam,
+        EmbedError::BufferTooSmall => MlnnError::BufferTooSmall,
+        _ => MlnnError::InvalidShape,
+    }
+}
+
+fn _sk_check_model(model: borrow MlnnSkipBiEncoder): Result[MlnnError, Unit] {
+    if vec_len(model.alpha) != 64 || vec_len(model.fnv_acc) != 64
+        || vec_len(model.fnv_norm) != 64 || !mlnn_tr_shape_ok(model.base) {
+        return Err(MlnnError::InvalidShape);
+    }
+    if !mlnn_tr_bounds_ok(model.base) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_fin_ok(model.base) || !_sk_all_fin(model.alpha) { return Err(MlnnError::NonFinite); }
+    Ok({})
+}
+
+/// Wraps a validated `MlnnBiEncoder` with cold-start residual gates (`alpha == 0.0`).
+pub fn mlnn_skip_from_base(base: MlnnBiEncoder): Result[MlnnError, MlnnSkipBiEncoder] {
+    if !mlnn_tr_shape_ok(base) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(base) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_fin_ok(base) { return Err(MlnnError::NonFinite); }
+    Ok(MlnnSkipBiEncoder {
+        base: base,
+        alpha: vec_fill(64, 0.0),
+        fnv_acc: vec_fill(64, 0),
+        fnv_norm: vec_fill(64, 0.0),
+    })
+}
+
+fn _sk_fnv1a_hash(b: borrow Bytes, start: Int, n: Int): Int {
+    var h = 2166136261;
+    var i = 0;
+    while i < n {
+        let byte = widen(bytes_get(b, start + i));
+        h = ((h ^ byte) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    h
+}
+
+fn _sk_fnv1a_add_model(b: borrow Bytes, start: Int, n: Int, model: var MlnnSkipBiEncoder) {
+    let h = _sk_fnv1a_hash(b, start, n);
+    let mix = h ^ (h >> 16);
+    let dim = mix & 63;
+    let sign = if ((mix >> 6) & 1) == 0 { 1 } else { -1 };
+    model.fnv_acc[dim] = model.fnv_acc[dim] + sign;
+}
+
+fn _sk_fnv1a_project_model(model: var MlnnSkipBiEncoder, tokens: borrow Bytes) {
+    var d = 0;
+    while d < 64 { model.fnv_acc[d] = 0; d = d + 1; }
+    let n = bytes_len(tokens);
+    if n == 0 { return {}; }
+    if n < 3 { _sk_fnv1a_add_model(tokens, 0, n, model); return {}; }
+    var gram = 3;
+    while gram <= 5 {
+        var i = 0;
+        while i + gram <= n {
+            _sk_fnv1a_add_model(tokens, i, gram, model);
+            i = i + 1;
+        }
+        gram = gram + 1;
+    }
+}
+
+fn _sk_fnv1a_norm_model(model: var MlnnSkipBiEncoder, tokens: borrow Bytes) {
+    _sk_fnv1a_project_model(model, tokens);
+    var n2 = 1e-12;
+    var d = 0;
+    while d < 64 {
+        let fv = float(model.fnv_acc[d]);
+        n2 = n2 + fv * fv;
+        d = d + 1;
+    }
+    let norm = sqrt(n2);
+    d = 0;
+    while d < 64 {
+        model.fnv_norm[d] = float(model.fnv_acc[d]) / norm;
+        d = d + 1;
+    }
+}
+
+/// Zero-alloc FNV-1a 3-5-gram projection + symmetric int8x64 quantization matching `embed_encode_int8x64`.
+pub fn mlnn_skip_fnv1a_quantize_into(model: var MlnnSkipBiEncoder, tokens: borrow Bytes, out_i8x64: var Bytes): Result[MlnnError, Unit] {
+    if bytes_len(out_i8x64) != 64 { return Err(MlnnError::BufferTooSmall); }
+    if vec_len(model.fnv_acc) != 64 { return Err(MlnnError::InvalidShape); }
+    _sk_fnv1a_project_model(model, tokens);
+    match embed_quantize_int8x64_into(model.fnv_acc, out_i8x64) {
+        Ok(_) => Ok({}),
+        Err(e) => Err(_sk_embed_err(e)),
+    }
+}
+
+/// Zero-alloc FNV-1a 3-5-gram L2-normalized int8x64 encoding (`round(127 * v_fnv_norm)` into `[-127, 127]`).
+pub fn mlnn_fnv1a_l2_encode_i8x64_into(model: var MlnnSkipBiEncoder, tokens: borrow Bytes, out_i8x64: var Bytes): Result[MlnnError, Unit] {
+    if bytes_len(out_i8x64) != 64 { return Err(MlnnError::BufferTooSmall); }
+    if vec_len(model.fnv_acc) != 64 || vec_len(model.fnv_norm) != 64 { return Err(MlnnError::InvalidShape); }
+    _sk_fnv1a_norm_model(model, tokens);
+    var d = 0;
+    while d < 64 {
+        let q = _sk_q127(127.0 * model.fnv_norm[d]);
+        bytes_put_be(out_i8x64, d, 1, q & 255);
+        d = d + 1;
+    }
+    Ok({})
+}
+
+fn _sk_combine_and_quantize(model: var MlnnSkipBiEncoder, tokens: borrow Bytes, ws: borrow MlnnWorkspace, out_i8x64: var Bytes): Bool {
+    _sk_fnv1a_norm_model(model, tokens);
+    var nn2 = 1e-12;
+    var d = 0;
+    while d < 64 {
+        let pv = ws.pooled[d];
+        nn2 = nn2 + pv * pv;
+        d = d + 1;
+    }
+    let n_norm = sqrt(nn2);
+    var u2 = 1e-12;
+    d = 0;
+    while d < 64 {
+        let u = model.fnv_norm[d] + model.alpha[d] * (ws.pooled[d] / n_norm);
+        model.fnv_norm[d] = u;
+        u2 = u2 + u * u;
+        d = d + 1;
+    }
+    if u2 - u2 != 0.0 { return false; }
+    let u_norm = sqrt(u2);
+    d = 0;
+    while d < 64 {
+        let q = _sk_q127(127.0 * (model.fnv_norm[d] / u_norm));
+        bytes_put_be(out_i8x64, d, 1, q & 255);
+        d = d + 1;
+    }
+    true
+}
+
+/// Zero-alloc pure-Caiman hybrid residual encode: `L2Norm(v_fnv_norm + alpha * v_neural_norm)` -> `int8x64`.
+pub fn mlnn_skip_encode_i8x64_into(model: var MlnnSkipBiEncoder, tokens: borrow Bytes, ws: var MlnnWorkspace, out_i8x64: var Bytes): Result[MlnnError, Unit] {
+    if bytes_len(out_i8x64) != 64 { return Err(MlnnError::BufferTooSmall); }
+    match _sk_check_model(model) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    match mlnn_char_cnn_pool(tokens, model.base.cnn, ws) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    match mlnn_mhsa_1block_encode(model.base, ws, out_i8x64) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    if !_sk_combine_and_quantize(model, tokens, ws, out_i8x64) { return Err(MlnnError::NonFinite); }
+    Ok({})
+}
+
+/// Zero-alloc SIMD hybrid residual encode reusing caller `scratch` (`mlnn_simd_scratch_new`).
+pub fn mlnn_skip_encode_i8x64_simd_into(model: var MlnnSkipBiEncoder, tokens: borrow Bytes, ws: var MlnnWorkspace, scratch: var Bytes, out_i8x64: var Bytes): Result[MlnnError, Unit] with Foreign[MlnnSimd] {
+    if bytes_len(out_i8x64) != 64 || bytes_len(scratch) < 25600 { return Err(MlnnError::BufferTooSmall); }
+    match _sk_check_model(model) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    match mlnn_char_cnn_pool_simd_scratch(tokens, model.base.cnn, ws, scratch) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    match mlnn_mhsa_1block_encode_simd_scratch(model.base, ws, scratch, out_i8x64) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    if !_sk_combine_and_quantize(model, tokens, ws, out_i8x64) { return Err(MlnnError::NonFinite); }
+    Ok({})
+}
+
+/// Zero-alloc Top-K search bridge delegating directly to `std/embed_int8::embed_topk_simd_into`.
+pub fn mlnn_skip_topk_simd_into(query_i8x64: borrow Bytes, corpus_i8x64: borrow Bytes, n_docs: Int, k: Int, out_idx: var Bytes, out_scores: var Bytes): Result[MlnnError, Int] with Foreign[EmbedSimd] {
+    match embed_topk_simd_into(query_i8x64, corpus_i8x64, n_docs, k, out_idx, out_scores) {
+        Ok(cnt) => Ok(cnt),
+        Err(e) => Err(_sk_embed_err(e)),
+    }
+}
+
+fn _sk_push_i16v(dst: var Bytes, v: borrow Vec[Int]) {
+    var i = 0;
+    while i < vec_len(v) {
+        var x = v[i];
+        if x < -32768 { x = -32768; }
+        if x > 32767 { x = 32767; }
+        bytes_push_be(dst, 2, x & 65535);
+        i = i + 1;
+    }
+}
+
+fn _sk_push_i32v(dst: var Bytes, v: borrow Vec[Int]) {
+    var i = 0;
+    while i < vec_len(v) { bytes_push_be(dst, 4, v[i] & 4294967295); i = i + 1; }
+}
+
+fn _sk_push_fv(dst: var Bytes, v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) {
+        if v[i] - v[i] != 0.0 { return false; }
+        bytes_push_be(dst, 8, float_bits(v[i]));
+        i = i + 1;
+    }
+    true
+}
+
+fn _sk_read_i16v(src: borrow Bytes, off: Int, len: Int): Vec[Int] {
+    var v = vec_fill(len, 0); var i = 0;
+    while i < len { v[i] = widen(bytes_get_i16(src, off + i * 2)); i = i + 1; }
+    v
+}
+fn _sk_read_i32v(src: borrow Bytes, off: Int, len: Int): Vec[Int] {
+    var v = vec_fill(len, 0); var i = 0;
+    while i < len { v[i] = widen(bytes_get_i32(src, off + i * 4)); i = i + 1; }
+    v
+}
+fn _sk_read_fv(src: borrow Bytes, off: Int, len: Int): Option[Vec[Float]] {
+    var v = vec_fill(len, 0.0); var i = 0;
+    while i < len {
+        let f = float_from_bits(bytes_get_be(src, off + i * 8, 8));
+        if f - f != 0.0 { return None; }
+        v[i] = f; i = i + 1;
+    }
+    Some(v)
+}
+
+/// Serializes `MlnnSkipBiEncoder` into a 49,824-byte (< 64 KB, 0 DAE bytes) SHA-256 signed `CMBS` bundle.
+pub fn mlnn_skip_export_bundle(model: borrow MlnnSkipBiEncoder): Result[MlnnError, Bytes] {
+    if vec_len(model.alpha) != 64 || !mlnn_tr_shape_ok(model.base) { return Err(MlnnError::InvalidShape); }
+    if !mlnn_tr_bounds_ok(model.base) { return Err(MlnnError::InvalidParam); }
+    if !mlnn_tr_fin_ok(model.base) || !_sk_all_fin(model.alpha) { return Err(MlnnError::NonFinite); }
+    var out = bytes_with_cap(49824);
+    bytes_push_copy(out, bytes_from_str("CMBS"), 0, 4);
+    bytes_push_be(out, 4, 1);
+    bytes_push_be(out, 4, 64);
+    bytes_push_be(out, 4, if model.base.cnn.use_gelu { 1 } else { 0 });
+    _sk_push_i16v(out, model.base.cnn.char_emb); _sk_push_i16v(out, model.base.cnn.conv3_w);
+    _sk_push_i16v(out, model.base.cnn.conv4_w); _sk_push_i16v(out, model.base.cnn.conv5_w);
+    _sk_push_i32v(out, model.base.cnn.conv_b);
+    _sk_push_i16v(out, model.base.wq); _sk_push_i16v(out, model.base.wk);
+    _sk_push_i16v(out, model.base.wv); _sk_push_i16v(out, model.base.wo);
+    _sk_push_i16v(out, model.base.ffn_w1); _sk_push_i32v(out, model.base.ffn_b1);
+    _sk_push_i16v(out, model.base.ffn_w2); _sk_push_i32v(out, model.base.ffn_b2);
+    let ok_f = _sk_push_fv(out, model.base.ln1_g) && _sk_push_fv(out, model.base.ln1_b)
+        && _sk_push_fv(out, model.base.ln2_g) && _sk_push_fv(out, model.base.ln2_b)
+        && _sk_push_fv(out, model.base.attn_pool_w) && _sk_push_fv(out, model.alpha);
+    if !ok_f { return Err(MlnnError::NonFinite); }
+    let digest = mlnn_sha256(out);
+    bytes_push_copy(out, digest, 0, 32);
+    Ok(out)
+}
+
+fn _sk_load_enc(body: borrow Bytes, use_gelu: Bool): Result[MlnnError, MlnnBiEncoder] {
+    let ln1_g = match _sk_read_fv(body, 46720, 64) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    let ln1_b = match _sk_read_fv(body, 47232, 64) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    let ln2_g = match _sk_read_fv(body, 47744, 64) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    let ln2_b = match _sk_read_fv(body, 48256, 64) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    let apool = match _sk_read_fv(body, 48768, 64) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    let cnn = MlnnCharCnn {
+        char_emb: _sk_read_i16v(body, 16, 512), conv3_w: _sk_read_i16v(body, 1040, 528),
+        conv4_w: _sk_read_i16v(body, 2096, 672), conv5_w: _sk_read_i16v(body, 3440, 840),
+        conv_b: _sk_read_i32v(body, 5120, 64), use_gelu: use_gelu,
+    };
+    Ok(MlnnBiEncoder {
+        cnn: cnn, ln1_g: ln1_g, ln1_b: ln1_b,
+        wq: _sk_read_i16v(body, 5376, 4096), wk: _sk_read_i16v(body, 13568, 4096),
+        wv: _sk_read_i16v(body, 21760, 4096), wo: _sk_read_i16v(body, 29952, 4096),
+        ln2_g: ln2_g, ln2_b: ln2_b,
+        ffn_w1: _sk_read_i16v(body, 38144, 2048), ffn_b1: _sk_read_i32v(body, 42240, 32),
+        ffn_w2: _sk_read_i16v(body, 42368, 2048), ffn_b2: _sk_read_i32v(body, 46464, 64),
+        attn_pool_w: apool,
+    })
+}
+
+/// Verifies `CMBS` size (49,824 B), SHA-256 digest (`BadHash` on tamper), header, and float finiteness.
+pub fn mlnn_skip_load_bundle(blob: borrow Bytes): Result[MlnnError, MlnnSkipBiEncoder] {
+    if bytes_len(blob) != 49824 { return Err(MlnnError::InvalidShape); }
+    var body = bytes_new(49792);
+    bytes_copy(body, 0, blob, 0, 49792);
+    let want = mlnn_sha256(body);
+    if !bytes_eq(blob, 49792, want, 0, 32) { return Err(MlnnError::BadHash); }
+    if !bytes_eq(body, 0, bytes_from_str("CMBS"), 0, 4) { return Err(MlnnError::InvalidShape); }
+    let ver = bytes_get_be(body, 4, 4);
+    let alpha_dim = bytes_get_be(body, 8, 4);
+    let gelu_u32 = bytes_get_be(body, 12, 4);
+    if ver != 1 || alpha_dim != 64 || (gelu_u32 != 0 && gelu_u32 != 1) {
+        return Err(MlnnError::InvalidShape);
+    }
+    let base = match _sk_load_enc(body, gelu_u32 == 1) { Ok(e) => e, Err(e) => { return Err(e); } };
+    let alpha = match _sk_read_fv(body, 49280, 64) { Some(v) => v, None => { return Err(MlnnError::NonFinite); } };
+    Ok(MlnnSkipBiEncoder {
+        base: base,
+        alpha: alpha,
+        fnv_acc: vec_fill(64, 0),
+        fnv_norm: vec_fill(64, 0.0),
+    })
+}
+
+fn _sk_fnv1a_add_vec(b: borrow Bytes, start: Int, n: Int, acc: var Vec[Int]) {
+    let h = _sk_fnv1a_hash(b, start, n);
+    let mix = h ^ (h >> 16);
+    let dim = mix & 63;
+    let sign = if ((mix >> 6) & 1) == 0 { 1 } else { -1 };
+    acc[dim] = acc[dim] + sign;
+}
+
+fn _sk_fnv1a_fill_norm(s: borrow Str, acc: var Vec[Int], out: var Vec[Float], out_off: Int) {
+    var d = 0;
+    while d < 64 { acc[d] = 0; d = d + 1; }
+    let b = bytes_from_str(s);
+    let n = bytes_len(b);
+    if n > 0 && n < 3 {
+        _sk_fnv1a_add_vec(b, 0, n, acc);
+    } else if n >= 3 {
+        var gram = 3;
+        while gram <= 5 {
+            var i = 0;
+            while i + gram <= n { _sk_fnv1a_add_vec(b, i, gram, acc); i = i + 1; }
+            gram = gram + 1;
+        }
+    }
+    var n2 = 1e-12;
+    d = 0;
+    while d < 64 { let fv = float(acc[d]); n2 = n2 + fv * fv; d = d + 1; }
+    let norm = sqrt(n2);
+    d = 0;
+    while d < 64 { out[out_off + d] = float(acc[d]) / norm; d = d + 1; }
+}
+
+/// Computes mini-batch skip-gate InfoNCE loss and analytical gradient for `th_skip` (23,576 floats).
+pub fn mlnn_skip_batch_loss_grad(th_skip: borrow Vec[Float], pairs: borrow MlnnPairBatch, cfg: MlnnBatchTrainCfg, slab: var Bytes, grad: var Vec[Float]): Result[MlnnError, Float] with Foreign[MlnnBatchSimd] {
+    match mlnn_batch_cfg_check(cfg) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    let b = vec_len(pairs.anchors);
+    if b < 1 || b > MB_MAX_BATCH || vec_len(pairs.positives) != b || vec_len(pairs.hard_negs) != b || vec_len(pairs.is_cal) != b {
+        return Err(MlnnError::InvalidShape);
+    }
+    var fnv_triplets = vec_fill(3 * b * 64, 0.0);
+    var acc = vec_fill(64, 0);
+    var bi = 0;
+    while bi < b {
+        _sk_fnv1a_fill_norm(pairs.anchors[bi], acc, fnv_triplets, bi * 64);
+        _sk_fnv1a_fill_norm(pairs.positives[bi], acc, fnv_triplets, (b + bi) * 64);
+        _sk_fnv1a_fill_norm(pairs.hard_negs[bi], acc, fnv_triplets, (2 * b + bi) * 64);
+        bi = bi + 1;
+    }
+    mlnn_batch_loss_grad_core(th_skip, pairs, fnv_triplets, cfg, slab, grad)
+}
+
+/// Trains a residual `MlnnSkipBiEncoder` reusing caller `ws` and `slab` via mini-batch AdamW.
+pub fn mlnn_batch_train_skip_biencoder_adamw_ws(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, seed: Int, ws: var MlnnBatchWorkspace, slab: var Bytes): Result[MlnnError, MlnnSkipBiEncoder] with Foreign[MlnnBatchSimd] {
+    match mlnn_batch_cfg_check(cfg) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    let n = vec_len(pairs.anchors);
+    if n < 1 || vec_len(pairs.positives) != n || vec_len(pairs.hard_negs) != n || vec_len(pairs.is_cal) != n {
+        return Err(MlnnError::InvalidShape);
+    }
+    var fnv_all = vec_fill(n * 192, 0.0);
+    var acc = vec_fill(64, 0);
+    var i = 0;
+    while i < n {
+        _sk_fnv1a_fill_norm(pairs.anchors[i], acc, fnv_all, i * 192);
+        _sk_fnv1a_fill_norm(pairs.positives[i], acc, fnv_all, i * 192 + 64);
+        _sk_fnv1a_fill_norm(pairs.hard_negs[i], acc, fnv_all, i * 192 + 128);
+        i = i + 1;
+    }
+    match mlnn_batch_train_core_ws(cfg, pairs, fnv_all, seed, ws, slab) {
+        Ok(_) => {},
+        Err(e) => { return Err(e); },
+    }
+    if vec_len(ws.best_th) < MB_THETA_SKIP { return Err(MlnnError::InvalidShape); }
+    let base = match mlnn_batch_pack_biencoder(ws.best_th) { Ok(b) => b, Err(e) => { return Err(e); } };
+    var alpha = vec_fill(64, 0.0);
+    var d = 0;
+    while d < 64 {
+        let a = ws.best_th[MB_OFF_ALPHA + d];
+        if a - a != 0.0 { return Err(MlnnError::NonFinite); }
+        alpha[d] = a;
+        d = d + 1;
+    }
+    Ok(MlnnSkipBiEncoder { base: base, alpha: alpha, fnv_acc: vec_fill(64, 0), fnv_norm: vec_fill(64, 0.0) })
+}
+
+/// Convenience wrapper allocating workspace + slab and training a residual `MlnnSkipBiEncoder`.
+pub fn mlnn_batch_train_skip_biencoder_adamw(cfg: MlnnBatchTrainCfg, pairs: borrow MlnnPairBatch, seed: Int): Result[MlnnError, MlnnSkipBiEncoder] with Foreign[MlnnBatchSimd] {
+    match mlnn_batch_cfg_check(cfg) { Ok(_) => {}, Err(e) => { return Err(e); } }
+    let n = vec_len(pairs.anchors);
+    if n < 1 || vec_len(pairs.positives) != n || vec_len(pairs.hard_negs) != n || vec_len(pairs.is_cal) != n {
+        return Err(MlnnError::InvalidShape);
+    }
+    var ws = match mlnn_batch_workspace_new(cfg.batch_size, n) { Ok(w) => w, Err(e) => { return Err(e); } };
+    var slab = match mlnn_batch_slab_new(cfg.batch_size) { Ok(s) => s, Err(e) => { return Err(e); } };
+    mlnn_batch_train_skip_biencoder_adamw_ws(cfg, pairs, seed, ws, slab)
+}
+
+fn _sk_test_base(): MlnnBiEncoder {
+    var th = vec_fill(MB_THETA_BASE, 0.0);
+    mlnn_batch_init_theta(7, false, th);
+    match mlnn_batch_pack_biencoder(th) {
+        Ok(b) => b,
+        Err(_) => MlnnBiEncoder {
+            cnn: MlnnCharCnn { char_emb: [], conv3_w: [], conv4_w: [], conv5_w: [], conv_b: [], use_gelu: true },
+            ln1_g: [], ln1_b: [], wq: [], wk: [], wv: [], wo: [], ln2_g: [], ln2_b: [],
+            ffn_w1: [], ffn_b1: [], ffn_w2: [], ffn_b2: [], attn_pool_w: [],
+        },
+    }
+}
+
+test "skip_fnv1a: epoch-0 FNV-1a parity, SIMD parity, and Top-K bridge" {
+    var model = match mlnn_skip_from_base(_sk_test_base()) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    var sc = mlnn_simd_scratch_new();
+    let txt = bytes_from_str("HAR PAN MAIZ BCO 1K");
+    var q_emb = bytes_new(64);
+    check mlnn_skip_fnv1a_quantize_into(model, txt, q_emb) is Ok(_);
+    check bytes_eq(q_emb, 0, embed_encode_int8x64(txt), 0, 64);
+    var q_short = bytes_new(64);
+    check mlnn_skip_fnv1a_quantize_into(model, bytes_from_str("ab"), q_short) is Ok(_);
+    check bytes_eq(q_short, 0, embed_encode_int8x64(bytes_from_str("ab")), 0, 64);
+    var out_l2 = bytes_new(64);
+    var out_p = bytes_new(64);
+    var out_s = bytes_new(64);
+    check mlnn_fnv1a_l2_encode_i8x64_into(model, txt, out_l2) is Ok(_);
+    check mlnn_skip_encode_i8x64_into(model, txt, ws, out_p) is Ok(_);
+    check mlnn_skip_encode_i8x64_simd_into(model, txt, ws, sc, out_s) is Ok(_);
+    check bytes_eq(out_p, 0, out_l2, 0, 64);
+    check bytes_eq(out_p, 0, out_s, 0, 64);
+    var corpus = bytes_new(128);
+    bytes_copy(corpus, 0, out_s, 0, 64);
+    bytes_copy(corpus, 64, q_short, 0, 64);
+    var idx = bytes_new(16);
+    var scores = bytes_new(8);
+    check mlnn_skip_topk_simd_into(out_s, corpus, 2, 2, idx, scores) == Ok(2);
+    check widen(bytes_get_i64(idx, 0)) == 0;
+}
+
+test "skip_fnv1a: <64KB CMBS bundle tamper, validation errors, and skip loss/train" {
+    var model = match mlnn_skip_from_base(_sk_test_base()) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    model.alpha[0] = 0.25;
+    model.alpha[63] = -0.15;
+    let blob = match mlnn_skip_export_bundle(model) { Ok(b) => b, Err(_) => { check false; return {}; } };
+    check bytes_len(blob) == 49824 && bytes_len(blob) < 65536;
+    var loaded = match mlnn_skip_load_bundle(blob) { Ok(m) => m, Err(_) => { check false; return {}; } };
+    var ws = match mlnn_workspace_new(4) { Ok(w) => w, Err(_) => { check false; return {}; } };
+    let tok = bytes_from_str("ACETAMINOFEN 500MG");
+    var o1 = bytes_new(64);
+    var o2 = bytes_new(64);
+    check mlnn_skip_encode_i8x64_into(model, tok, ws, o1) is Ok(_);
+    check mlnn_skip_encode_i8x64_into(loaded, tok, ws, o2) is Ok(_);
+    check bytes_eq(o1, 0, o2, 0, 64);
+    var bad_hdr = bytes_new(49824);
+    bytes_copy(bad_hdr, 0, blob, 0, 49824);
+    bytes_put_be(bad_hdr, 0, 1, (widen(bytes_get(bad_hdr, 0)) ^ 1) & 255);
+    check mlnn_skip_load_bundle(bad_hdr) is Err(BadHash);
+    check mlnn_skip_load_bundle(bytes_new(100)) is Err(InvalidShape);
+    check mlnn_skip_encode_i8x64_into(model, bytes_from_str("  \t "), ws, o1) is Err(EmptyInput);
+    var tiny = bytes_new(16);
+    check mlnn_skip_encode_i8x64_into(model, tok, ws, tiny) is Err(BufferTooSmall);
+    model.alpha[1] = 0.0 / 0.0;
+    check mlnn_skip_export_bundle(model) is Err(NonFinite);
+    check mlnn_skip_encode_i8x64_into(model, tok, ws, o1) is Err(NonFinite);
+    let cfg = MlnnBatchTrainCfg { batch_size: 16, epochs: 1, warmup_steps: 0, lr: 0.01, weight_decay: 0.0, grad_clip: 1.0, tau: 0.2, hard_neg_weight: 0.5, margin: 0.2, patience: 1 };
+    let pairs = MlnnPairBatch { anchors: ["HAR PAN 1K"], positives: ["HARINA PAN 1000G"], hard_negs: ["ACEITE 1L"], is_cal: [0] };
+    var th = vec_fill(MB_THETA_SKIP, 0.0);
+    mlnn_batch_init_theta(11, true, th);
+    var grad = vec_fill(MB_THETA_SKIP, 0.0);
+    var slab = match mlnn_batch_slab_new(16) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    check mlnn_skip_batch_loss_grad(th, pairs, cfg, slab, grad) is Ok(_);
+    check mlnn_batch_train_skip_biencoder_adamw(cfg, pairs, 11) is Ok(_);
+}

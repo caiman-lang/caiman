@@ -1,0 +1,75 @@
+// Streaming fraud detection, three riverflows joined by bounded channels:
+//   generate --Channel[Event] (64)--> engine --Channel[Out] (16)--> sink
+// The engine owns all per-account state (rules.cm) and has only `Suspend`: it cannot touch a disk or a network.
+// Run: caiman-proto examples/apps/fraud_detect/main.cm [N]   (N normal events, at least 1000, default 2000)
+import std.data;
+import events;
+import rules;
+
+enum Out { Alert(Int, Int, Int, Bool, Bool), Summary(Int, Int, Int, Int) }
+
+fn engine(input: Channel[Event], out: Channel[Out]) with Suspend {
+    var slots = new_state();
+    var idx = mi_new(MAX_ACCOUNTS);
+    var seen = 0;
+    var alerts = 0;
+    var dropped = 0;
+    var running = true;
+    while running {
+        let ev = recv(input);
+        if ev.account == END_OF_STREAM {
+            running = false;
+        } else {
+            seen = seen + 1;
+            match step(slots, idx, ev) {
+                Verdict::Dropped => { dropped = dropped + 1; },
+                Verdict::Quiet => {},
+                Verdict::Alert(score, v, o) => {
+                    alerts = alerts + 1;
+                    discard send(out, Out::Alert(ev.account, ev.ts, score, v, o));
+                },
+            }
+        }
+    }
+    discard send(out, Out::Summary(seen, mi_len(idx), alerts, dropped));
+}
+
+fn rules_text(v: Bool, o: Bool): Str { (if v { "V" } else { "" }) + (if o { "A" } else { "" }) }
+
+fn sink(input: Channel[Out], done: Channel[Int]) with Suspend {
+    var running = true;
+    while running {
+        match recv(input) {
+            Out::Alert(acct, ts, score, v, o) => {
+                let sev = if score >= 100 { "high" } else { "medium" };
+                print("alert acct=" + int_str(acct) + " ts=" + int_str(ts) + " score=" + int_str(score) + " sev=" + sev + " rules=" + rules_text(v, o));
+            },
+            Out::Summary(seen, accounts, alerts, dropped) => {
+                print("events", seen, "(" + int_str(SCRIPTED_COUNT) + " scripted)");
+                print("accounts", accounts);
+                print("alerts", alerts);
+                print("dropped", dropped);
+                running = false;
+            },
+        }
+    }
+    discard send(done, 1);
+}
+
+pub fn main() with Spawn, Suspend {
+    var n = 2000;
+    if arg(0) != "" {
+        n = match parse_int(arg(0)) { Ok(k) => k, Err(e) => 0 };
+    }
+    if n < 1000 {
+        print("usage: fraud_detect [N], N is the number of normal events and at least 1000");
+        exit(2);
+    }
+    let events_ch = channel(64, Block);
+    let alerts_ch = channel(16, Block);
+    let done = channel(1, Block);
+    spawn generate(events_ch.clone(), n);
+    spawn engine(events_ch, alerts_ch.clone());
+    spawn sink(alerts_ch, done.clone());
+    discard recv(done);
+}

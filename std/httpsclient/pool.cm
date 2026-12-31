@@ -1,0 +1,168 @@
+// std/httpsclient/pool.cm: Keep-alive connection pool coordinator riverflow for std/httpsclient (B-2419).
+import hc_types;
+
+fn _hc_close_worker(w: _HcWorkerRef) with Suspend {
+    let ack = channel(1, Block);
+    let rch = channel(1, Block);
+    let cmd = _HcWorkerCmd {
+        op: 0, method: "", authority: "", path: "",
+        extra_headers: bytes_new(0), body: bytes_new(0),
+        response_ms: 0, resp_ch: rch, done_ch: ack,
+    };
+    discard send(w.ch, cmd);
+    discard recv(ack);
+}
+
+struct _HcCheckoutReq {
+    idle_n: Int,
+    idle_ttl_ms: Int,
+    key: Str,
+    now_ms: Int,
+    checkout_ch: Channel[_HcCheckout],
+}
+
+fn _hc_pool_checkout(
+    chs: Channel[_HcWorkerRef],
+    keys: Channel[Str],
+    times: Channel[Int],
+    req: _HcCheckoutReq
+): Int with Suspend {
+    var kept = 0;
+    var found = false;
+    var i = 0;
+    while i < req.idle_n {
+        let w = recv(chs);
+        let k = recv(keys);
+        let t = recv(times);
+        if req.now_ms - t >= req.idle_ttl_ms {
+            _hc_close_worker(w);
+        } else if !found && k == req.key {
+            found = true;
+            discard send(req.checkout_ch, _HcCheckout::Hit(w));
+        } else {
+            discard send(chs, w);
+            discard send(keys, k);
+            discard send(times, t);
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    if !found { discard send(req.checkout_ch, _HcCheckout::Miss); }
+    kept
+}
+
+fn _hc_pool_sweep(
+    chs: Channel[_HcWorkerRef],
+    keys: Channel[Str],
+    times: Channel[Int],
+    idle_n: Int,
+    idle_ttl_ms: Int,
+    now_ms: Int
+): Int with Suspend {
+    var kept = 0;
+    var i = 0;
+    while i < idle_n {
+        let w = recv(chs);
+        let k = recv(keys);
+        let t = recv(times);
+        if now_ms - t >= idle_ttl_ms {
+            _hc_close_worker(w);
+        } else {
+            discard send(chs, w);
+            discard send(keys, k);
+            discard send(times, t);
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    kept
+}
+
+fn _hc_pool_evict_host(
+    chs: Channel[_HcWorkerRef],
+    keys: Channel[Str],
+    times: Channel[Int],
+    idle_n: Int,
+    target_key: borrow Str,
+    max_per_host: Int
+): Int with Suspend {
+    var host_cnt = 0;
+    var i = 0;
+    while i < idle_n {
+        let w = recv(chs); let k = recv(keys); let t = recv(times);
+        if k == target_key { host_cnt = host_cnt + 1; }
+        discard send(chs, w); discard send(keys, k); discard send(times, t);
+        i = i + 1;
+    }
+    var to_drop = host_cnt - (max_per_host - 1);
+    if to_drop < 0 { to_drop = 0; }
+    var kept = 0;
+    var j = 0;
+    while j < idle_n {
+        let w = recv(chs); let k = recv(keys); let t = recv(times);
+        if to_drop > 0 && k == target_key {
+            _hc_close_worker(w);
+            to_drop = to_drop - 1;
+        } else {
+            discard send(chs, w); discard send(keys, k); discard send(times, t);
+            kept = kept + 1;
+        }
+        j = j + 1;
+    }
+    kept
+}
+
+/// Runs the pool coordinator riverflow enforcing `max_per_host` and `idle_ttl_ms` eviction.
+pub fn hc_pool_loop(max_per_host: Int, idle_ttl_ms: Int, req_ch: Channel[_HcPoolMsg], done_ch: Channel[Int]) with Suspend {
+    let chs = channel(64, Block);
+    let keys = channel(64, Block);
+    let times = channel(64, Block);
+    var idle_n = 0;
+    var running = true;
+    while running {
+        let _HcPoolMsg { op, key, now_ms, worker, checkout_ch, token_ch, ack_ch } = recv(req_ch);
+        if op == 0 {
+            var i = 0;
+            while i < idle_n {
+                let w = recv(chs); discard recv(keys); discard recv(times);
+                _hc_close_worker(w);
+                i = i + 1;
+            }
+            idle_n = 0;
+            discard send(ack_ch, 1);
+            running = false;
+        } else if op == 1 {
+            idle_n = _hc_pool_sweep(chs, keys, times, idle_n, idle_ttl_ms, now_ms);
+            match try_recv(token_ch) {
+                Some(_) => {
+                    let creq = _HcCheckoutReq { idle_n: idle_n, idle_ttl_ms: idle_ttl_ms, key: key, now_ms: now_ms, checkout_ch: checkout_ch };
+                    idle_n = _hc_pool_checkout(chs, keys, times, creq);
+                },
+                None => {},
+            }
+        } else if op == 2 {
+            idle_n = _hc_pool_sweep(chs, keys, times, idle_n, idle_ttl_ms, now_ms);
+            match worker {
+                Some(w) => {
+                    if max_per_host <= 0 || idle_n >= 64 {
+                        _hc_close_worker(w);
+                    } else {
+                        idle_n = _hc_pool_evict_host(chs, keys, times, idle_n, key, max_per_host);
+                        discard send(chs, w);
+                        discard send(keys, key);
+                        discard send(times, now_ms);
+                        idle_n = idle_n + 1;
+                    }
+                },
+                None => {},
+            }
+            discard send(ack_ch, idle_n);
+        } else if op == 3 {
+            idle_n = _hc_pool_sweep(chs, keys, times, idle_n, idle_ttl_ms, now_ms);
+            discard send(ack_ch, idle_n);
+        } else if op == 4 {
+            discard send(ack_ch, idle_n);
+        }
+    }
+    discard send(done_ch, 1);
+}

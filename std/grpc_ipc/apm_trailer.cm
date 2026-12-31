@@ -1,0 +1,292 @@
+// std/grpc_ipc/apm_trailer.cm: Pure-Caiman structured binary/hex/JSON APM span trailer codec.
+import std.data;
+import protobuf;
+
+static _APM_MAGIC: Int = 1128353869; // "CAPM"
+static _APM_VER: Int = 1;
+static _APM_SPAN_BYTES: Int = 80;
+static _APM_MAX_SPANS: Int = 256;
+
+enum ApmTrailerError {
+    Truncated,
+    InvalidMagic,
+    InvalidFormat,
+    CountLimit,
+    BufferTooSmall,
+}
+
+impl Error for ApmTrailerError { code: "E_APM_TRAILER", retryable: false, personal: false }
+
+struct GrpcApmSpan {
+    span_id: Int,
+    parent_span_id: Int,
+    trace_id_hi: Int,
+    trace_id_lo: Int,
+    duration_ns: Int,
+    cpu_user_ns: Int,
+    allocs_delta: Int,
+    bytes_new_delta: Int,
+    live_delta: Int,
+    flags: Int,
+}
+
+fn _aget(b: borrow Bytes, off: Int): Int { widen(bytes_get_i64(b, off)) }
+fn _aput(b: var Bytes, off: Int, v: Int) { bytes_put_be(b, off, 8, v); }
+
+/// Allocates a fixed-capacity span list buffer holding up to cap_spans (1..256) GrpcApmSpan records.
+pub fn grpc_apm_spans_new(cap_spans: Int): Bytes {
+    let cap = cv_clamp(cap_spans, 1, _APM_MAX_SPANS);
+    var b = bytes_new(16 + cap * _APM_SPAN_BYTES);
+    _aput(b, 0, 0);
+    _aput(b, 8, cap);
+    b
+}
+
+/// Returns the number of spans currently stored in list.
+pub fn grpc_apm_spans_len(list: borrow Bytes): Int {
+    if bytes_len(list) < 16 { return 0; }
+    _aget(list, 0)
+}
+
+fn _write_span_at(buf: var Bytes, off: Int, span: borrow GrpcApmSpan) {
+    _aput(buf, off, span.span_id);
+    _aput(buf, off + 8, span.parent_span_id);
+    _aput(buf, off + 16, span.trace_id_hi);
+    _aput(buf, off + 24, span.trace_id_lo);
+    _aput(buf, off + 32, span.duration_ns);
+    _aput(buf, off + 40, span.cpu_user_ns);
+    _aput(buf, off + 48, span.allocs_delta);
+    _aput(buf, off + 56, span.bytes_new_delta);
+    _aput(buf, off + 64, span.live_delta);
+    _aput(buf, off + 72, span.flags);
+}
+
+fn _read_span_at(buf: borrow Bytes, off: Int): GrpcApmSpan {
+    GrpcApmSpan {
+        span_id: _aget(buf, off),
+        parent_span_id: _aget(buf, off + 8),
+        trace_id_hi: _aget(buf, off + 16),
+        trace_id_lo: _aget(buf, off + 24),
+        duration_ns: _aget(buf, off + 32),
+        cpu_user_ns: _aget(buf, off + 40),
+        allocs_delta: _aget(buf, off + 48),
+        bytes_new_delta: _aget(buf, off + 56),
+        live_delta: _aget(buf, off + 64),
+        flags: _aget(buf, off + 72),
+    }
+}
+
+/// Appends span to list, returning false when list is full or invalid.
+pub fn grpc_apm_spans_push(list: var Bytes, span: borrow GrpcApmSpan): Bool {
+    if bytes_len(list) < 16 { return false; }
+    let cnt = _aget(list, 0);
+    let cap = _aget(list, 8);
+    if cnt < 0 || cnt >= cap || 16 + (cnt + 1) * _APM_SPAN_BYTES > bytes_len(list) { return false; }
+    _write_span_at(list, 16 + cnt * _APM_SPAN_BYTES, span);
+    _aput(list, 0, cnt + 1);
+    true
+}
+
+/// Reads span idx from list.
+pub fn grpc_apm_spans_get(list: borrow Bytes, idx: Int): Result[ApmTrailerError, GrpcApmSpan] {
+    if bytes_len(list) < 16 { return Err(ApmTrailerError::Truncated); }
+    let cnt = _aget(list, 0);
+    if idx < 0 || idx >= cnt || 16 + (idx + 1) * _APM_SPAN_BYTES > bytes_len(list) {
+        return Err(ApmTrailerError::Truncated);
+    }
+    Ok(_read_span_at(list, 16 + idx * _APM_SPAN_BYTES))
+}
+
+/// Sums live_delta across all spans in list.
+pub fn grpc_apm_sum_live_delta(list: borrow Bytes): Int {
+    let cnt = grpc_apm_spans_len(list);
+    var sum = 0;
+    var i = 0;
+    while i < cnt {
+        if grpc_apm_spans_get(list, i) is Ok(sp) { sum = sum + sp.live_delta; }
+        i = i + 1;
+    }
+    sum
+}
+
+/// Encodes list into compact binary APM trailer payload ("CAPM" + v1 + count + spans) in out.
+pub fn grpc_apm_pack_spans(list: borrow Bytes, out: var Bytes): Result[ApmTrailerError, Int] {
+    if bytes_len(list) < 16 { return Err(ApmTrailerError::Truncated); }
+    let cnt = _aget(list, 0);
+    if cnt < 0 || cnt > _APM_MAX_SPANS { return Err(ApmTrailerError::CountLimit); }
+    if 16 + cnt * _APM_SPAN_BYTES > bytes_len(list) { return Err(ApmTrailerError::Truncated); }
+    let need = 8 + cnt * _APM_SPAN_BYTES;
+    if bytes_len(out) + need > bytes_cap(out) { return Err(ApmTrailerError::BufferTooSmall); }
+    bytes_push_be(out, 4, _APM_MAGIC);
+    bytes_push_be(out, 1, _APM_VER);
+    bytes_push_be(out, 1, 0);
+    bytes_push_be(out, 2, cnt);
+    bytes_push_copy(out, list, 16, cnt * _APM_SPAN_BYTES);
+    Ok(need)
+}
+
+/// Decodes a binary APM trailer payload from wire[off..off+len] into out_list, returning span count.
+pub fn grpc_apm_unpack_spans(wire: borrow Bytes, off: Int, len: Int, out_list: var Bytes): Result[ApmTrailerError, Int] {
+    if off < 0 || len < 8 || off + len > bytes_len(wire) { return Err(ApmTrailerError::Truncated); }
+    if bytes_get_be(wire, off, 4) != _APM_MAGIC { return Err(ApmTrailerError::InvalidMagic); }
+    if widen(bytes_get(wire, off + 4)) != _APM_VER { return Err(ApmTrailerError::InvalidFormat); }
+    let cnt = bytes_get_be(wire, off + 6, 2);
+    if cnt < 0 || cnt > _APM_MAX_SPANS { return Err(ApmTrailerError::CountLimit); }
+    if len != 8 + cnt * _APM_SPAN_BYTES { return Err(ApmTrailerError::Truncated); }
+    if bytes_len(out_list) < 16 + cnt * _APM_SPAN_BYTES || cnt > _aget(out_list, 8) {
+        return Err(ApmTrailerError::BufferTooSmall);
+    }
+    _aput(out_list, 0, cnt);
+    bytes_copy(out_list, 16, wire, off + 8, cnt * _APM_SPAN_BYTES);
+    Ok(cnt)
+}
+
+/// Packs list into lowercase ASCII hex string for the x-caiman-apm gRPC trailer.
+pub fn grpc_apm_pack_hex(list: borrow Bytes): Result[ApmTrailerError, Str] {
+    let cnt = grpc_apm_spans_len(list);
+    var bin = bytes_with_cap(8 + cnt * _APM_SPAN_BYTES);
+    discard grpc_apm_pack_spans(list, bin)?;
+    var hex = bytes_with_cap(bytes_len(bin) * 2);
+    tx_hex_put(hex, bin, 0, bytes_len(bin));
+    match str_from_bytes(hex) { Ok(s) => Ok(s), Err(_) => Err(ApmTrailerError::InvalidFormat) }
+}
+
+/// Unpacks an ASCII hex x-caiman-apm gRPC trailer back into out_list.
+pub fn grpc_apm_unpack_hex(hex_str: Str, out_list: var Bytes): Result[ApmTrailerError, Int] {
+    let hb = bytes_from_str(hex_str);
+    if !tx_is_hex(hb) { return Err(ApmTrailerError::InvalidFormat); }
+    let bin = tx_hex_decode(hb);
+    grpc_apm_unpack_spans(bin, 0, bytes_len(bin), out_list)
+}
+
+fn _span_json(sp: borrow GrpcApmSpan): Str {
+    "{\"span_id\":" + int_str(sp.span_id)
+    + ",\"parent_span_id\":" + int_str(sp.parent_span_id)
+    + ",\"trace_id_hi\":" + int_str(sp.trace_id_hi)
+    + ",\"trace_id_lo\":" + int_str(sp.trace_id_lo)
+    + ",\"duration_ns\":" + int_str(sp.duration_ns)
+    + ",\"cpu_user_ns\":" + int_str(sp.cpu_user_ns)
+    + ",\"allocs_delta\":" + int_str(sp.allocs_delta)
+    + ",\"bytes_new_delta\":" + int_str(sp.bytes_new_delta)
+    + ",\"live_delta\":" + int_str(sp.live_delta)
+    + ",\"flags\":" + int_str(sp.flags) + "}"
+}
+
+/// Formats list as a compact single-line JSON array of APM span telemetry objects.
+pub fn grpc_apm_pack_json(list: borrow Bytes): Result[ApmTrailerError, Str] {
+    let cnt = grpc_apm_spans_len(list);
+    var out = "[";
+    var i = 0;
+    while i < cnt {
+        let sp = grpc_apm_spans_get(list, i)?;
+        if i > 0 { out = out + ","; }
+        out = out + _span_json(sp);
+        i = i + 1;
+    }
+    Ok(out + "]")
+}
+
+fn _find_key_int(b: borrow Bytes, lo: Int, hi: Int, key: Str): Result[ApmTrailerError, Int] {
+    let pat = bytes_from_str("\"" + key + "\":");
+    let idx = bd_find(b, pat, lo);
+    if idx < 0 || idx >= hi { return Err(ApmTrailerError::InvalidFormat); }
+    let vs = idx + bytes_len(pat);
+    var ve = vs;
+    if ve < hi && widen(bytes_get(b, ve)) == 45 { ve = ve + 1; }
+    while ve < hi && tx_is_digit(widen(bytes_get(b, ve))) { ve = ve + 1; }
+    match tx_parse_int(b, vs, ve - vs) {
+        Some(v) => Ok(v),
+        None => Err(ApmTrailerError::InvalidFormat),
+    }
+}
+
+fn _parse_json_span(b: borrow Bytes, lo: Int, hi: Int): Result[ApmTrailerError, GrpcApmSpan] {
+    Ok(GrpcApmSpan {
+        span_id: _find_key_int(b, lo, hi, "span_id")?,
+        parent_span_id: _find_key_int(b, lo, hi, "parent_span_id")?,
+        trace_id_hi: _find_key_int(b, lo, hi, "trace_id_hi")?,
+        trace_id_lo: _find_key_int(b, lo, hi, "trace_id_lo")?,
+        duration_ns: _find_key_int(b, lo, hi, "duration_ns")?,
+        cpu_user_ns: _find_key_int(b, lo, hi, "cpu_user_ns")?,
+        allocs_delta: _find_key_int(b, lo, hi, "allocs_delta")?,
+        bytes_new_delta: _find_key_int(b, lo, hi, "bytes_new_delta")?,
+        live_delta: _find_key_int(b, lo, hi, "live_delta")?,
+        flags: _find_key_int(b, lo, hi, "flags")?,
+    })
+}
+
+/// Parses a compact JSON array of APM span telemetry objects into out_list.
+pub fn grpc_apm_unpack_json(json_str: Str, out_list: var Bytes): Result[ApmTrailerError, Int] {
+    let b = bytes_from_str(json_str);
+    let n = bytes_len(b);
+    if n < 2 || widen(bytes_get(b, 0)) != 91 || widen(bytes_get(b, n - 1)) != 93 {
+        return Err(ApmTrailerError::InvalidFormat);
+    }
+    if bytes_len(out_list) < 16 { return Err(ApmTrailerError::BufferTooSmall); }
+    _aput(out_list, 0, 0);
+    var p = 1;
+    while p < n - 1 {
+        let obj_s = bd_find_byte(b, p, 123);
+        if obj_s < 0 || obj_s >= n - 1 { break; }
+        let obj_e = bd_find_byte(b, obj_s + 1, 125);
+        if obj_e < 0 || obj_e >= n - 1 { return Err(ApmTrailerError::InvalidFormat); }
+        let sp = _parse_json_span(b, obj_s, obj_e + 1)?;
+        if !grpc_apm_spans_push(out_list, sp) { return Err(ApmTrailerError::BufferTooSmall); }
+        p = obj_e + 1;
+    }
+    Ok(grpc_apm_spans_len(out_list))
+}
+
+examples grpc_apm_spans_len {
+    (grpc_apm_spans_new(4)) => 0;
+}
+
+test "APM span binary hex and JSON roundtrip" {
+    var list = grpc_apm_spans_new(4);
+    let s1 = GrpcApmSpan {
+        span_id: 1, parent_span_id: 0, trace_id_hi: 100, trace_id_lo: 200,
+        duration_ns: 5000, cpu_user_ns: 3000, allocs_delta: 2, bytes_new_delta: 128,
+        live_delta: 0, flags: 1,
+    };
+    let s2 = GrpcApmSpan {
+        span_id: 2, parent_span_id: 1, trace_id_hi: 100, trace_id_lo: 200,
+        duration_ns: 1200, cpu_user_ns: 900, allocs_delta: 0, bytes_new_delta: 0,
+        live_delta: -2, flags: 1,
+    };
+    check grpc_apm_spans_push(list, s1);
+    check grpc_apm_spans_push(list, s2);
+    check grpc_apm_sum_live_delta(list) == -2;
+
+    var wire = bytes_with_cap(256);
+    check grpc_apm_pack_spans(list, wire) == Ok(168);
+    var out = grpc_apm_spans_new(4);
+    check grpc_apm_unpack_spans(wire, 0, bytes_len(wire), out) == Ok(2);
+    check grpc_apm_spans_get(out, 0) == Ok(s1);
+    check grpc_apm_spans_get(out, 1) == Ok(s2);
+
+    let hx = grpc_apm_pack_hex(list);
+    check hx is Ok(_);
+    var out_hex = grpc_apm_spans_new(4);
+    match hx {
+        Ok(s) => {
+            check grpc_apm_unpack_hex(s, out_hex) == Ok(2);
+            check grpc_apm_spans_get(out_hex, 1) == Ok(s2);
+        },
+        Err(_) => { check false; },
+    }
+
+    let js = grpc_apm_pack_json(list);
+    check js is Ok(_);
+    var out_js = grpc_apm_spans_new(4);
+    match js {
+        Ok(s) => {
+            check grpc_apm_unpack_json(s, out_js) == Ok(2);
+            check grpc_apm_spans_get(out_js, 0) == Ok(s1);
+            check grpc_apm_spans_get(out_js, 1) == Ok(s2);
+        },
+        Err(_) => { check false; },
+    }
+
+    check grpc_apm_unpack_spans(bytes_from_str("BAD!1234"), 0, 8, out) is Err(InvalidMagic);
+    check grpc_apm_unpack_hex("zz", out) is Err(InvalidFormat);
+}

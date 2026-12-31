@@ -1,0 +1,416 @@
+// Lane 480 (B-1191): the authorizer of std/sqlite. SQL text cannot change a connection's settings or attach a database.
+//   caiman-proto --run-c main.cm <scratch directory>
+// Every denied text answers Err(Misuse) from the prepare and has no effect; the effects line after each one reads the settings and
+// tries a row that the CHECK must refuse. The allowed forms and the controls answer as they did before the lane.
+import std.sqlite.sqlite;
+
+fn code_of(e: SqlError): Str {
+    match e {
+        SqlError::Busy => "Busy",
+        SqlError::Locked => "Locked",
+        SqlError::Constraint => "Constraint",
+        SqlError::Syntax => "Syntax",
+        SqlError::Misuse => "Misuse",
+        SqlError::Range => "Range",
+        SqlError::Io => "Io",
+        SqlError::Full => "Full",
+        SqlError::Corrupt => "Corrupt",
+        SqlError::Limit => "Limit",
+        SqlError::Utf8 => "Utf8",
+        SqlError::ReadOnly => "ReadOnly",
+        _ => "Other",
+    }
+}
+
+fn show(r: Result[SqlError, Int]): Str {
+    match r {
+        Ok(n) => "Ok(" + int_str(n) + ")",
+        Err(e) => "Err(" + code_of(e) + ")",
+    }
+}
+
+fn show_unit(r: Result[SqlError, Unit]): Str {
+    match r {
+        Ok(u) => "Ok",
+        Err(e) => "Err(" + code_of(e) + ")",
+    }
+}
+
+// The first column of the first row as text ("<none>" when there is no row, "<prepare Err(..)>" and "<step Err(..)>" on a failure).
+fn text_of(db: borrow Db, sql: Str): Str with Foreign[Sqlite] {
+    var out = "<none>";
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            match sqlite_step(db, st) {
+                Ok(row) => {
+                    if row {
+                        match sqlite_col_text(db, st, 0) {
+                            Ok(s) => { out = s; },
+                            Err(e) => { out = "<error>"; },
+                        }
+                    }
+                },
+                Err(e) => { out = "<step Err(" + code_of(e) + ")>"; },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { out = "<prepare Err(" + code_of(e) + ")>"; },
+    }
+    out
+}
+
+// "rows N" for a statement stepped to its end, or the status that stopped it.
+fn nrows(db: borrow Db, sql: Str): Str with Foreign[Sqlite] {
+    var out = "";
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            var n = 0;
+            var go = true;
+            while go {
+                match sqlite_step(db, st) {
+                    Ok(row) => {
+                        if row { n = n + 1; } else { go = false; }
+                    },
+                    Err(e) => { out = "step Err(" + code_of(e) + ")"; go = false; },
+                }
+            }
+            if out == "" { out = "rows " + int_str(n); }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { out = "prepare Err(" + code_of(e) + ")"; },
+    }
+    out
+}
+
+fn exists(path: Str): Bool with Disk {
+    match file_open_read(path) {
+        Ok(f) => { discard f.close(); true },
+        Err(e) => false,
+    }
+}
+
+// A table whose CHECK must refuse a negative number, the target of every effects line.
+fn setup(db: borrow Db, fk_on: Bool) with Foreign[Sqlite] {
+    discard sqlite_exec(db, "CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER CHECK (n > 0))");
+    if fk_on { discard sqlite_exec(db, "PRAGMA foreign_keys = ON"); }
+}
+
+// What a denied text must not have changed: the CHECK still refuses, trusted_schema and busy_timeout read 0, foreign_keys reads what
+// it read before, and the attached file does not exist.
+fn effects(db: borrow Db, dir: Str): Str with Foreign[Sqlite], Disk {
+    "check " + show(sqlite_exec(db, "INSERT INTO c (n) VALUES (-1)")) + " trusted_schema " + text_of(db, "PRAGMA trusted_schema") + " busy_timeout " + text_of(db, "PRAGMA busy_timeout") + " foreign_keys " + text_of(db, "PRAGMA foreign_keys") + " att.db exists " + (if exists(dir + "/att.db") { "true" } else { "false" })
+}
+
+fn denied_prepare(dir: Str, label: Str, sql: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            setup(db, false);
+            let r = sqlite_prepare(db, sql);
+            match r {
+                Ok(st) => { discard sqlite_finalize(db, st); },
+                Err(e) => { },
+            }
+            print("denied prepare", label, show_unit(unit_of(r)), "|", effects(db, dir));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+fn unit_of(r: Result[SqlError, Int]): Result[SqlError, Unit] {
+    match r {
+        Ok(n) => Ok({}),
+        Err(e) => Err(e),
+    }
+}
+
+// Runs the text with exec (prepare, then step to the end): a denied text answers Err(Misuse) and has no effect.
+fn denied(dir: Str, label: Str, sql: Str, fk_on: Bool) with Foreign[Sqlite], Disk {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            setup(db, fk_on);
+            let r = sqlite_exec(db, sql);
+            print("denied", label, show(r), "|", effects(db, dir));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+// Lane 489 (lane 480a FINDING 4): the function fts3_tokenizer answers a pointer-sized blob (an address of the process), so it is denied by name
+// wherever the text is compiled. The text runs after the setup statements (they may make a view or a trigger); a denied text shows no row
+// and no change (the rows of c are counted, the trigger would add one).
+fn rows_status(db: borrow Db, sql: Str): Result[SqlError, Int] with Foreign[Sqlite] {
+    var out: Result[SqlError, Int] = Ok(0);
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            var n = 0;
+            var go = true;
+            while go {
+                match sqlite_step(db, st) {
+                    Ok(row) => {
+                        if row { n = n + 1; } else { go = false; }
+                    },
+                    Err(e) => { out = Err(e); go = false; },
+                }
+            }
+            match out {
+                Ok(z) => { out = Ok(n); },
+                Err(e) => { },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { out = Err(e); },
+    }
+    out
+}
+
+// One text with one text value bound to parameter 1, stepped to its end: the prepare or the step answers the status.
+fn bound_status(db: borrow Db, sql: Str, v: Str): Result[SqlError, Int] with Foreign[Sqlite] {
+    var out: Result[SqlError, Int] = Ok(0);
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            discard sqlite_bind_text(db, st, 1, v);
+            var n = 0;
+            var go = true;
+            while go {
+                match sqlite_step(db, st) {
+                    Ok(row) => {
+                        if row { n = n + 1; } else { go = false; }
+                    },
+                    Err(e) => { out = Err(e); go = false; },
+                }
+            }
+            match out {
+                Ok(z) => { out = Ok(n); },
+                Err(e) => { },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { out = Err(e); },
+    }
+    out
+}
+
+// One eight-byte blob bound to parameter 1, stepped to its end: the prepare or the step answers the status.
+fn bound_blob_status(db: borrow Db, sql: Str): Result[SqlError, Int] with Foreign[Sqlite] {
+    var out: Result[SqlError, Int] = Ok(0);
+    match sqlite_prepare(db, sql) {
+        Ok(st) => {
+            discard sqlite_bind_blob(db, st, 1, bytes_new(8));
+            var n = 0;
+            var go = true;
+            while go {
+                match sqlite_step(db, st) {
+                    Ok(row) => {
+                        if row { n = n + 1; } else { go = false; }
+                    },
+                    Err(e) => { out = Err(e); go = false; },
+                }
+            }
+            match out {
+                Ok(z) => { out = Ok(n); },
+                Err(e) => { },
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => { out = Err(e); },
+    }
+    out
+}
+
+// The function name given as a bound parameter: libsqlite3 3.53.4 answers an 8-byte address for it even with the tokenizer switch off.
+fn denied_bound(dir: Str, label: Str, sql: Str, v: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            setup(db, false);
+            print("denied", label, show(bound_status(db, sql, v)), "| c rows", nrows(db, "SELECT * FROM c"), "|", effects(db, dir));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+// The two-argument form with an 8-byte blob bound to the second parameter: the library check for the form passes on 3.53.4 with the
+// tokenizer switch off (lane 489a FINDING 2), so only the name deny stops it. The blob is eight zero bytes (never an address).
+fn denied_bound_blob(dir: Str, label: Str, sql: Str): Unit with Foreign[Sqlite], Disk {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            setup(db, false);
+            print("denied", label, show(bound_blob_status(db, sql)), "| c rows", nrows(db, "SELECT * FROM c"), "|", effects(db, dir));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+fn denied_text(dir: Str, label: Str, setup1: Str, setup2: Str, sql: Str) with Foreign[Sqlite], Disk {
+    match sqlite_open(":memory:", false) {
+        Ok(db) => {
+            setup(db, false);
+            if setup1 != "" { discard sqlite_exec(db, setup1); }
+            if setup2 != "" { discard sqlite_exec(db, setup2); }
+            let r = rows_status(db, sql);
+            print("denied", label, show(r), "| c rows", nrows(db, "SELECT * FROM c"), "|", effects(db, dir));
+            discard db.close();
+        },
+        Err(e) => print("FAIL open"),
+    }
+}
+
+fn fts3_cases(dir: Str) with Foreign[Sqlite], Disk {
+    denied_text(dir, "fts3_tokenizer", "", "", "SELECT length(fts3_tokenizer('simple'))");
+    denied_text(dir, "FTS3_TOKENIZER upper case", "", "", "SELECT length(FTS3_TOKENIZER('simple'))");
+    denied_text(dir, "fts3_tokenizer with a second argument", "", "", "SELECT fts3_tokenizer('simple', x'00')");
+    denied_text(dir, "fts3_tokenizer in a CTE", "", "", "WITH x AS (SELECT length(fts3_tokenizer('simple')) AS n) SELECT n FROM x");
+    denied_text(dir, "fts3_tokenizer in a scalar subquery", "", "", "SELECT (SELECT length(fts3_tokenizer('simple')))");
+    denied_bound(dir, "fts3_tokenizer with a bound name", "SELECT length(fts3_tokenizer(?1))", "simple");
+    denied_bound_blob(dir, "fts3_tokenizer with a name and a bound blob", "SELECT length(fts3_tokenizer('mine', ?1))");
+    denied_bound(dir, "fts3_tokenizer with a bound name cast to text", "SELECT length(fts3_tokenizer(CAST(?1 AS TEXT)))", "simple");
+    denied_text(dir, "fts3_tokenizer in a temp view", "CREATE TEMP VIEW fv AS SELECT length(fts3_tokenizer('simple')) AS n", "", "SELECT * FROM fv");
+    denied_text(dir, "fts3_tokenizer in a temp trigger", "CREATE TEMP TABLE ft (a INTEGER)", "CREATE TEMP TRIGGER ftt AFTER INSERT ON ft BEGIN INSERT INTO c (n) SELECT length(fts3_tokenizer('simple')); END", "INSERT INTO ft VALUES (1)");
+}
+
+fn denied_cases(dir: Str) with Foreign[Sqlite], Disk {
+    let att = "ATTACH DATABASE '" + dir + "/att.db' AS b";
+    denied(dir, "trusted_schema = 1", "PRAGMA trusted_schema = 1", false);
+    denied(dir, "ignore_check_constraints = 1", "PRAGMA ignore_check_constraints = 1", false);
+    denied(dir, "ignore_check_constraints=1 then a PRAGMA, no semicolon", "PRAGMA ignore_check_constraints=1 PRAGMA foreign_keys=1", false);
+    denied(dir, "busy_timeout = 700", "PRAGMA busy_timeout = 700", false);
+    denied(dir, "writable_schema = ON", "PRAGMA writable_schema = ON", false);
+    denied(dir, "journal_mode = OFF", "PRAGMA journal_mode = OFF", false);
+    denied(dir, "synchronous = OFF", "PRAGMA synchronous = OFF", false);
+    denied(dir, "mixed case", "pRaGmA Trusted_Schema=1", false);
+    denied(dir, "schema prefix", "PRAGMA main.ignore_check_constraints=1", false);
+    denied(dir, "ATTACH", att, false);
+    denied(dir, "DETACH", "DETACH DATABASE b", false);
+    denied(dir, "pragma function function_list", "SELECT * FROM pragma_function_list", false);
+    denied(dir, "unknown name", "PRAGMA zz_unknown = 1", false);
+    denied(dir, "foreign_keys = OFF", "PRAGMA foreign_keys = OFF", true);
+    // the F1 text of lane 336a: a syntax error after the flag PRAGMA
+    denied(dir, "ignore_check_constraints=1 then a closing parenthesis", "PRAGMA ignore_check_constraints=1 )", false);
+    // spellings of the same texts
+    denied(dir, "comment inside", "PRAGMA/**/trusted_schema=1", false);
+    denied(dir, "quoted name", "PRAGMA \"trusted_schema\"=1", false);
+    denied(dir, "temp schema prefix", "PRAGMA temp.foreign_keys=OFF", true);
+    denied(dir, "parenthesis form", "PRAGMA foreign_keys(OFF)", true);
+    denied(dir, "write form of a read-only name", "PRAGMA user_version = 7", false);
+    denied(dir, "write through a pragma function", "SELECT * FROM pragma_busy_timeout(700)", false);
+    denied(dir, "wal_checkpoint", "PRAGMA wal_checkpoint", false);
+    denied(dir, "optimize", "PRAGMA optimize", false);
+    denied(dir, "recursive_triggers = 1", "PRAGMA recursive_triggers = 1", false);
+    denied(dir, "foreign_keys = 0", "PRAGMA foreign_keys = 0", true);
+    denied(dir, "read of synchronous", "PRAGMA synchronous", false);
+    denied(dir, "read of integrity_check", "PRAGMA integrity_check", false);
+    denied(dir, "pragma function synchronous", "SELECT * FROM pragma_synchronous", false);
+    // wal_checkpoint has no table-valued function, so there is nothing to deny: the answer is the one a missing table gets
+    denied(dir, "no pragma function wal_checkpoint", "SELECT * FROM pragma_wal_checkpoint", false);
+    denied_prepare(dir, "trusted_schema = 1", "PRAGMA trusted_schema = 1");
+    denied_prepare(dir, "ATTACH", att);
+    denied_prepare(dir, "ATTACH through a bound parameter", "ATTACH DATABASE ?1 AS b");
+    denied(dir, "EXPLAIN PRAGMA", "EXPLAIN PRAGMA ignore_check_constraints = 1", false);
+    // VACUUM INTO a file would write a file; plain VACUUM works again (lane 489, fixture vacuum)
+    denied(dir, "VACUUM INTO a file", "VACUUM INTO '" + dir + "/att.db'", false);
+    fts3_cases(dir);
+}
+
+fn allowed_cases(db: borrow Db) with Foreign[Sqlite] {
+    discard sqlite_exec(db, "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)");
+    discard sqlite_exec(db, "CREATE INDEX ti ON t (b)");
+    discard sqlite_exec(db, "CREATE TABLE p (x INTEGER PRIMARY KEY)");
+    discard sqlite_exec(db, "CREATE TABLE ch (y INTEGER REFERENCES p (x))");
+    print("allowed table_info(t)", nrows(db, "PRAGMA table_info(t)"));
+    print("allowed table_xinfo(t)", nrows(db, "PRAGMA table_xinfo(t)"));
+    print("allowed table_list is empty", nrows(db, "PRAGMA table_list") == "rows 0");
+    print("allowed index_list(t)", nrows(db, "PRAGMA index_list(t)"));
+    print("allowed index_info(ti)", nrows(db, "PRAGMA index_info(ti)"));
+    print("allowed index_xinfo(ti)", nrows(db, "PRAGMA index_xinfo(ti)"));
+    print("allowed foreign_key_list(ch)", nrows(db, "PRAGMA foreign_key_list(ch)"));
+    print("allowed database_list", nrows(db, "PRAGMA database_list"));
+    print("allowed collation_list is empty", nrows(db, "PRAGMA collation_list") == "rows 0");
+    print("allowed pragma_table_info('t')", nrows(db, "SELECT name FROM pragma_table_info('t')"));
+    print("allowed pragma_index_list('t')", nrows(db, "SELECT name FROM pragma_index_list('t')"));
+    print("allowed pragma_foreign_key_list('ch')", nrows(db, "SELECT \"table\" FROM pragma_foreign_key_list('ch')"));
+    print("allowed table_info(t) with a schema", nrows(db, "PRAGMA main.table_info(t)"));
+    print("read user_version", text_of(db, "PRAGMA user_version"));
+    print("read schema_version has a row", nrows(db, "PRAGMA schema_version"));
+    print("read application_id", text_of(db, "PRAGMA application_id"));
+    print("read foreign_keys", text_of(db, "PRAGMA foreign_keys"));
+    print("read trusted_schema", text_of(db, "PRAGMA trusted_schema"));
+    print("read journal_mode", text_of(db, "PRAGMA journal_mode"));
+    print("read encoding", text_of(db, "PRAGMA encoding"));
+    print("read page_count has a row", nrows(db, "PRAGMA page_count"));
+    print("read page_size", text_of(db, "PRAGMA page_size"));
+    print("read freelist_count", text_of(db, "PRAGMA freelist_count"));
+    print("read data_version has a row", nrows(db, "PRAGMA data_version"));
+    print("read busy_timeout", text_of(db, "PRAGMA busy_timeout"));
+    print("read through pragma_user_version", text_of(db, "SELECT user_version FROM pragma_user_version"));
+    print("read with a schema name", text_of(db, "PRAGMA main.user_version"));
+}
+
+fn fk_forms() with Foreign[Sqlite] {
+    let forms = ["PRAGMA foreign_keys = ON", "PRAGMA foreign_keys = 1", "PRAGMA foreign_keys = true", "PRAGMA foreign_keys = Yes", "PRAGMA foreign_keys=1"];
+    var i = 0;
+    while i < 5 {
+        match sqlite_open(":memory:", false) {
+            Ok(db) => {
+                print("allowed", forms[i], show(sqlite_exec(db, forms[i])), "then reads", text_of(db, "PRAGMA foreign_keys"));
+                discard db.close();
+            },
+            Err(e) => print("FAIL open"),
+        }
+        i = i + 1;
+    }
+}
+
+// Texts that do not mention a pragma or ATTACH answer as they did before the lane.
+fn controls(db: borrow Db) with Foreign[Sqlite] {
+    print("control create", show(sqlite_exec(db, "CREATE TABLE ctl (a INTEGER PRIMARY KEY, b TEXT)")));
+    print("control insert", show(sqlite_exec(db, "INSERT INTO ctl VALUES (1, 'one'), (2, 'two'), (3, 'three')")));
+    match sqlite_prepare(db, "SELECT a, b FROM ctl WHERE a > ?1 AND b <> ?2 ORDER BY a") {
+        Ok(st) => {
+            print("control bind", show_unit(sqlite_bind_int(db, st, 1, 1)), show_unit(sqlite_bind_text(db, st, 2, "three")));
+            var go = true;
+            while go {
+                match sqlite_step(db, st) {
+                    Ok(row) => {
+                        if row { print("control row", sqlite_col_int(db, st, 0), text_of(db, "SELECT 'x'")); } else { go = false; }
+                    },
+                    Err(e) => { print("control step Err(" + code_of(e) + ")"); go = false; },
+                }
+            }
+            discard sqlite_finalize(db, st);
+        },
+        Err(e) => print("control prepare Err(" + code_of(e) + ")"),
+    }
+    print("control table for the trigger", show(sqlite_exec(db, "CREATE TABLE lg (m TEXT)")));
+    print("control trigger", show(sqlite_exec(db, "CREATE TRIGGER ctl_t AFTER INSERT ON ctl BEGIN INSERT INTO lg VALUES (new.b); END")));
+    print("control insert fires it", show(sqlite_exec(db, "INSERT INTO ctl VALUES (4, 'four')")), "log rows", nrows(db, "SELECT * FROM lg"));
+    print("control view", show(sqlite_exec(db, "CREATE VIEW ctl_v AS SELECT a FROM ctl WHERE a > 1")), nrows(db, "SELECT * FROM ctl_v"));
+    print("control index", show(sqlite_exec(db, "CREATE INDEX ctl_i ON ctl (b)")), nrows(db, "SELECT * FROM ctl WHERE b = 'two'"));
+    print("control explain is empty", nrows(db, "EXPLAIN SELECT 1") == "rows 0");
+    print("control explain query plan is empty", nrows(db, "EXPLAIN QUERY PLAN SELECT * FROM ctl WHERE b = 'two'") == "rows 0");
+    // lane 489: the functions and modules next to fts3_tokenizer still work
+    print("control fts5 create", show(sqlite_exec(db, "CREATE VIRTUAL TABLE ft5 USING fts5(body)")));
+    print("control fts5 insert", show(sqlite_exec(db, "INSERT INTO ft5 VALUES ('the quick brown fox'), ('a lazy dog')")));
+    print("control fts5 match", nrows(db, "SELECT body FROM ft5 WHERE ft5 MATCH 'quick'"), text_of(db, "SELECT body FROM ft5 WHERE ft5 MATCH 'lazy'"));
+    print("control json_each", nrows(db, "SELECT value FROM json_each('[1,2,3]')"), text_of(db, "SELECT sum(value) FROM json_each('[1,2,3]')"));
+    print("control substr and lower", text_of(db, "SELECT lower(substr('ABCDEF', 2, 3))"));
+    // a column default is not a function call the authorizer sees; on a temp table it runs; the tokenizer switch is off, so it answers NULL
+    print("control temp default", show(sqlite_exec(db, "CREATE TEMP TABLE td (a INTEGER, b DEFAULT (fts3_tokenizer('simple')))")), show(sqlite_exec(db, "INSERT INTO td (a) VALUES (1)")), text_of(db, "SELECT typeof(b) FROM td"));
+}
+
+pub fn main() with Foreign[Sqlite], Disk {
+    let dir = arg(0);
+    denied_cases(dir);
+    match sqlite_open(":memory:", false) {
+        Ok(db) => { allowed_cases(db); discard db.close(); },
+        Err(e) => print("FAIL open"),
+    }
+    fk_forms();
+    match sqlite_open(":memory:", false) {
+        Ok(db) => { controls(db); discard db.close(); },
+        Err(e) => print("FAIL open"),
+    }
+    print("live", sqlite_live());
+}

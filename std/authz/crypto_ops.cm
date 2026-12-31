@@ -1,0 +1,141 @@
+// std/authz/crypto_ops.cm: internal Foreign[Crypto] digest, HMAC verification, and CAIMAUD1 SHA-256 disk I/O helpers.
+import std.data;
+import std.audit;
+import std.crypto.crypto;
+import codec;
+
+fn _az_sha256_raw(inp: borrow Bytes): Option[Bytes] with Foreign[Crypto] {
+    match sha256(inp) {
+        Ok(d) => Some(d),
+        Err(_) => None,
+    }
+}
+
+fn _az_sha256_str(prefix: Str, value: Str): Option[Bytes] with Foreign[Crypto] {
+    _az_sha256_raw(bytes_from_str(prefix + value))
+}
+
+fn _az_spiffe_dig(uri: Str): Option[Bytes] with Foreign[Crypto] {
+    if len(uri) == 0 { return Some(bytes_new(32)); }
+    _az_sha256_str("caiman:spiffe:v1:", uri)
+}
+
+fn _az_pol_hash(policy_id: Int, epoch: Int, rbac: borrow Bytes, abac: borrow Bytes): Option[Bytes] with Foreign[Crypto] {
+    let pfx = bytes_from_str("caiman:policy_dig:v1:");
+    var w = bytes_with_cap(bytes_len(pfx) + 16 + bytes_len(rbac) + bytes_len(abac));
+    bytes_push_copy(w, pfx, 0, bytes_len(pfx));
+    bytes_push_be(w, 8, policy_id);
+    bytes_push_be(w, 8, epoch);
+    bytes_push_copy(w, rbac, 0, bytes_len(rbac));
+    bytes_push_copy(w, abac, 0, bytes_len(abac));
+    _az_sha256_raw(w)
+}
+
+fn _az_reg_hash(reg_id: Int, epoch: Int, recs: borrow Bytes): Option[Bytes] with Foreign[Crypto] {
+    let pfx = bytes_from_str("caiman:reg_dig:v1:");
+    var w = bytes_with_cap(bytes_len(pfx) + 16 + bytes_len(recs));
+    bytes_push_copy(w, pfx, 0, bytes_len(pfx));
+    bytes_push_be(w, 8, reg_id);
+    bytes_push_be(w, 8, epoch);
+    if bytes_len(recs) > 0 { bytes_push_copy(w, recs, 0, bytes_len(recs)); }
+    _az_sha256_raw(w)
+}
+
+// Returns 0 on valid MAC, 1 on BadPolicy (empty key), 2 on InvalidBundleMac, 3 on CryptoFailed.
+fn _az_verify_mac(prefix: Str, bundle: borrow Bytes, mac: borrow Bytes, key: borrow Bytes): Int with Foreign[Crypto] {
+    if bytes_len(key) < 1 { return 1; }
+    if bytes_len(mac) != 32 { return 2; }
+    let pfx = bytes_from_str(prefix);
+    var msg = bytes_with_cap(bytes_len(pfx) + bytes_len(bundle));
+    bytes_push_copy(msg, pfx, 0, bytes_len(pfx));
+    if bytes_len(bundle) > 0 { bytes_push_copy(msg, bundle, 0, bytes_len(bundle)); }
+    let expected = match hmac_sha256(key, msg) {
+        Ok(m) => m,
+        Err(_) => { return 3; },
+    };
+    if ct_equal(expected, mac) { 0 } else { 2 }
+}
+
+fn _az_reg_find_ct_buf(recs: borrow Bytes, count: Int, sub_dig: borrow Bytes): Int with Foreign[Crypto] {
+    if bytes_len(sub_dig) != 32 { return -1; }
+    var i = 0;
+    while i < count {
+        if ct_equal(_az_slice32(recs, i * _AUTHZ_REG_REC_LEN), sub_dig) { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _az_validate_reg_ct_buf(recs: borrow Bytes, count: Int): Bool with Foreign[Crypto] {
+    var i = 0;
+    while i < count {
+        let off = i * _AUTHZ_REG_REC_LEN;
+        let roles = bytes_get_be(recs, off + 96, 8);
+        let clr = bytes_get_be(recs, off + 104, 8);
+        if !_az_roles_ok(roles) || clr < 0 { return false; }
+        let sub_i = _az_slice32(recs, off);
+        var j = 0;
+        while j < i {
+            if ct_equal(sub_i, _az_slice32(recs, j * _AUTHZ_REG_REC_LEN)) { return false; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _az_open_seg_file(dir: Str, segno: Int, head: borrow Bytes, first_seq: Int): Option[File] with Disk, Foreign[Crypto] {
+    let f = match file_create(au_seg_path(dir, segno)) {
+        Ok(v) => v,
+        Err(_) => { return None; },
+    };
+    let part = au_header_part_w(AU_ALGO_SHA256, segno, head, first_seq);
+    let dig = match _az_sha256_raw(au_digest_input(head, part)) {
+        Some(d) => d,
+        None => { discard f.close(); return None; },
+    };
+    let fr = au_frame(au_header_seal(part, dig));
+    if file_append(f, fr, 0, bytes_len(fr)) is Err(_) {
+        discard f.close();
+        return None;
+    }
+    if file_sync(f) is Err(_) {
+        discard f.close();
+        return None;
+    }
+    Some(f)
+}
+
+// Returns seq >= 1 on durable file_sync, -2 on bad draft, -1 on I/O or crypto failure.
+fn _az_write_entry_raw(f: borrow File, draft: borrow Bytes, state: var Bytes, head: var Bytes): Int with Disk, Foreign[Crypto] {
+    let e = match au_decode(draft, 0, bytes_len(draft)) {
+        Ok(v) => v,
+        Err(_) => { return -2; },
+    };
+    let seq = bytes_get_be(state, 0, 8);
+    let lab = au_rec_label(draft, 0);
+    let e2 = AuEntry {
+        seq: seq,
+        time_utc: e.time_utc,
+        principal: e.principal,
+        action: e.action,
+        object: e.object,
+        link: 0,
+        outcome: e.outcome,
+        reason: e.reason,
+        input_digest: e.input_digest,
+    };
+    let body0 = au_entry_body_w(e2, lab);
+    let dig = match _az_sha256_raw(au_digest_input(head, body0)) {
+        Some(d) => d,
+        None => { return -1; },
+    };
+    let fr = au_frame(au_entry_seal(body0, head, dig));
+    if file_append(f, fr, 0, bytes_len(fr)) is Err(_) { return -1; }
+    if file_sync(f) is Err(_) { return -1; }
+    bytes_copy(head, 0, dig, 0, 32);
+    bytes_put_be(state, 0, 8, seq + 1);
+    let sz = bytes_get_be(state, 8, 8) + bytes_len(fr);
+    bytes_put_be(state, 8, 8, sz);
+    seq
+}

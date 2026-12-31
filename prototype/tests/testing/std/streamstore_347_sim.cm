@@ -1,0 +1,899 @@
+// Lane 347 (B-987 second part), check C2: recovery equality by simulation. The engine of lane 346 (std/stream.cm) runs over a
+// generated input with ss_snapshot and the sink (std/streamstore.cm); the "crash" drops the engine at a chosen line (no final
+// snapshot, no sync beyond the last one), a tear is applied to the files, a second run recovers and finishes the input, and the
+// result must equal a run that never crashed: the sink bytes, the final state, the resume point, the counts. The interpreter
+// uses its in-memory files, C real files under /tmp/ss347_*. The engine glue (eng_loop) is the one of examples/apps/stream_recover.
+import std.streamstore;
+import std.stream;
+import std.data;
+import std.io;
+static ROOT: Int = 0;
+static N_EVENTS: Int = 200; // Full C2 value 3000 (the input size). Every crash point and snapshot interval below is a fraction of it. The default is small so the debug runner, the index refresh and the mir_diff walk can afford the file; prototype/tests/stream_347_sim.rs runs a copy with the full values, sharded (DECISIONS 117.68, as 117.54).
+static CASES: Int = 1; // Full C2 value 25 (seeded cases per test, 8 tests, 200 cases). Test u runs the cases u * CASES to u * CASES + CASES - 1, so one case per test still gives every tear mode (case % 5) in the 8 tests: the default runs cases 0 to 7.
+static N_CONFLICT: Int = 600; // Full C2 value 3000. Input size of the one-threshold conflict test only: its pending tail must hold an alert that depends on out_min_amount (the first one is at line 478), so the input must be longer than N_EVENTS.
+fn app_cfg(): SeCfg {
+    SeCfg { window_ms: 60000, bucket_ms: 10000, lateness_ms: 60000, idle_ms: 120000, max_ahead_ms: 3600000,
+            max_keys: 64, sweep_every: 64, vel_n: 5, out_min_events: 5, out_min_amount: 20000,
+            out_factor: 5, cooldown_ms: 60000 }
+}
+
+fn lcg(s: Int): Int { (s * 1103515245 + 12345) % 2147483648 }
+
+// ---------- the input (the generator of examples/apps/stream_engine, seed 346) ----------
+
+fn emit(w: var Bytes, key: Int, ts: Int, amt: Int) {
+    io_w_int(w, key);
+    io_w_byte(w, 44);
+    io_w_int(w, ts);
+    io_w_byte(w, 44);
+    io_w_int(w, amt);
+    io_w_byte(w, 10);
+}
+
+fn emit_bad(w: var Bytes, shape: Int) {
+    if shape == 0 { io_w_byte(w, 10); }
+    if shape == 1 { io_w_text(w, "abc\n"); }
+    if shape == 2 { io_w_text(w, "1,2\n"); }
+    if shape == 3 { io_w_text(w, "-1,5,5\n"); }
+    if shape == 4 { io_w_repeat(w, 120, 300); io_w_byte(w, 10); }
+    if shape == 5 { io_w_text(w, "1,2,3,4\n"); }
+    if shape == 6 { io_w_text(w, "7,99999999999999,5\n"); }
+}
+
+fn gen_events(n: Int): Bytes {
+    var w = bytes_with_cap(n * 56 + 4096);
+    var seed = 346;
+    var base = 1000000;
+    var churn = 0;
+    var i = 0;
+    while i < n {
+        seed = lcg(seed);
+        let r1 = seed / 8;
+        seed = lcg(seed);
+        let r2 = seed / 8;
+        seed = lcg(seed);
+        let r3 = seed / 8;
+        base = base + r1 % 3000;
+        let kind = r2 % 100;
+        if kind < 2 {
+            emit_bad(w, i % 7);
+        } else {
+            var key = 1 + r3 % 60;
+            if kind >= 90 {
+                key = 100000 + churn;
+                churn = churn + 1;
+            }
+            var ts = base;
+            if kind < 7 {
+                ts = base - 60000 - r1 % 100000;
+            } else if kind == 7 {
+                ts = base + 3600000 + 5000 + r1 % 1000;
+            } else if kind < 30 {
+                ts = base - r1 % 50000;
+            }
+            var amt = 1000 + r3 % 9000;
+            if r1 % 50 == 0 {
+                amt = 20000 + r3 % 70000;
+            }
+            emit(w, key, ts, amt);
+            if i % 53 == 52 {
+                var j = 1;
+                while j <= 5 {
+                    emit(w, key, ts + 500 * j, amt);
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// ---------- file helpers ----------
+
+fn put_file(path: Str, b: borrow Bytes) with Disk {
+    match file_create(path) {
+        Ok(f) => {
+            discard file_append(f, b, 0, bytes_len(b));
+            discard f.close();
+        },
+        Err(_) => print("put_file failed"),
+    }
+}
+
+fn get_file(path: Str): Bytes with Disk {
+    match io_file_size_path(path) {
+        Ok(n) => {
+            if n == 0 {
+                return bytes_new(0);
+            }
+            match io_file_read_path(path, n) {
+                Ok(b) => b,
+                Err(_) => bytes_new(0),
+            }
+        },
+        Err(_) => bytes_new(0),
+    }
+}
+
+fn fsize(path: Str): Int with Disk {
+    match io_file_size_path(path) {
+        Ok(n) => n,
+        Err(_) => 0 - 1,
+    }
+}
+
+fn truncate_to(path: Str, n: Int) with Disk {
+    match file_open_append(path) {
+        Ok(f) => {
+            discard file_truncate(f, n);
+            discard f.close();
+        },
+        Err(_) => print("truncate_to failed"),
+    }
+}
+
+// A copy of the file with one byte xor 1.
+fn flip_at(path: Str, pos: Int) with Disk {
+    let b = get_file(path);
+    if pos >= 0 && pos < bytes_len(b) {
+        var c = bytes_with_cap(bytes_len(b) + 1);
+        bytes_push_copy(c, b, 0, bytes_len(b));
+        bytes_put_be(c, pos, 1, widen(bytes_get(b, pos)) ^ 1);
+        put_file(path, c);
+    }
+}
+
+fn reset(d: borrow SsDir) with Disk {
+    discard dir_create(d.dir);
+    discard file_unlink(d.slot0);
+    discard file_unlink(d.slot1);
+    // no `<slot>.tmp` unlink: a Str built here by `+` is never freed in C (B-700, DECISIONS 117.47 admits only Str values made by
+    // std code), and file_replace truncates and reuses a leftover temporary (R-IO-10)
+    discard file_unlink(d.sink);
+}
+
+// ---------- the engine glue ----------
+
+// Snapshot at resume: the input check from the input file, then ss_snapshot. 0 on success, 4 on failure.
+fn snap_now(d: borrow SsDir, f: borrow File, in_path: Str, ctl: var Bytes, frame: var Bytes, scr: var Bytes, st: borrow Bytes, part: Int, resume: Int, cfgd: Int, rule: Int): Int with Disk {
+    match ss_input_check_file(in_path, resume, scr) {
+        Ok(chk) => {
+            match ss_snapshot(d, f, ctl, frame, st, part, resume, chk, cfgd, rule) {
+                Ok(_) => 0,
+                Err(_) => 4,
+            }
+        },
+        Err(_) => 4,
+    }
+}
+
+// Reads the input from `start`, applies every complete line, writes one sink record per line that is not a plain applied event
+// (kind 1 alert, 2 late, 3 refused, 4 rejected), snapshots every snap_every lines and, when final is true, at the end.
+// Answers 0 at the end of the input, 1 when `limit` lines were processed (the simulated crash), 2 on a conflict with the
+// pending records, 3 on a sink write failure, 4 on a snapshot failure, 5 on an input read failure.
+fn eng_loop(cfg: borrow SeCfg, d: borrow SsDir, f: borrow File, inf: borrow File, in_path: Str, st: var Bytes, tail: borrow Bytes, ctl: var Bytes, frame: var Bytes, rec: var Bytes, rb: var Bytes, scr: var Bytes, start: Int, limit: Int, snap_every: Int, final: Bool, part: Int, cfgd: Int, rule: Int, out: var Bytes): Int with Disk {
+    var fpos = start;
+    var lpos = 0;
+    var skipping = false;
+    let rcap = bytes_cap(rb);
+    var atend = false;
+    var lines = 0;
+    var since = 0;
+    var snaps = 0;
+    var code = 0;
+    var going = true;
+    bytes_clear(rb);
+    while going {
+        let e = bd_find_byte(rb, lpos, 10);
+        if e >= 0 {
+            if limit >= 0 && lines >= limit {
+                code = 1;
+                going = false;
+            } else {
+                let n = e - lpos;
+                let resume = fpos + e + 1;
+                let off = se_resume(st);
+                var kind = 0;
+                var key = 0;
+                var ts = 0;
+                var amt = 0;
+                var score = 0;
+                var mask = 0;
+                if skipping || n > 256 {
+                    se_note_bad(st, resume);
+                    kind = 4;
+                    score = 9;
+                } else {
+                    match se_line_parse(rb, lpos, n) {
+                        Some(ev) => {
+                            key = ev.key;
+                            ts = ev.ts;
+                            amt = ev.amount;
+                            let o = se_apply(cfg, st, ev, resume);
+                            if o.cls == 1 {
+                                let s = se_decide_v1(cfg, o.feat);
+                                if se_alert_ok_v1(cfg, o.feat, s) {
+                                    se_mark_alert(st, ev.key, 0, ev.ts);
+                                    kind = 1;
+                                    score = s;
+                                    mask = 1;
+                                }
+                            } else if o.cls == 2 {
+                                kind = 2;
+                                score = o.behind_ms;
+                            } else if o.cls == 5 {
+                                kind = 3;
+                                score = 5;
+                            } else {
+                                kind = 4;
+                                score = o.cls;
+                            }
+                        },
+                        None => {
+                            // a tick line `t,TS` (lane 558, B-1437): the operator's time moves the watermark; no sink record, kind stays 0
+                            match se_tick_parse(rb, lpos, n) {
+                                Some(tts) => { discard se_advance(cfg, st, tts, resume); },
+                                None => {
+                                    se_note_bad(st, resume);
+                                    kind = 4;
+                                    score = 9;
+                                },
+                            }
+                        },
+                    }
+                }
+                skipping = false;
+                if kind != 0 {
+                    bytes_clear(rec);
+                    ss_rec_put(rec, kind, part, off, rule, key, ts, amt, score, mask);
+                    let r = ss_emit(f, ctl, tail, rec);
+                    if r == 0 - 1 {
+                        code = 2;
+                        going = false;
+                    } else if r < 0 {
+                        code = 3;
+                        going = false;
+                    }
+                }
+                lpos = e + 1;
+                lines = lines + 1;
+                since = since + 1;
+                if going && snap_every > 0 && since >= snap_every {
+                    since = 0;
+                    let c = snap_now(d, f, in_path, ctl, frame, scr, st, part, resume, cfgd, rule);
+                    if c != 0 {
+                        code = c;
+                        going = false;
+                    } else {
+                        snaps = snaps + 1;
+                    }
+                }
+            }
+        } else if atend {
+            going = false;
+        } else {
+            if bytes_len(rb) - lpos > 256 {
+                skipping = true;
+                lpos = bytes_len(rb);
+            }
+            fpos = fpos + lpos;
+            lpos = 0;
+            bytes_clear(rb);
+            match file_read_at(inf, fpos, rb, 0, rcap) {
+                Ok(r) => {
+                    if r < rcap {
+                        atend = true;
+                    }
+                },
+                Err(_) => {
+                    code = 5;
+                    going = false;
+                },
+            }
+        }
+    }
+    if code == 0 && final {
+        let c = snap_now(d, f, in_path, ctl, frame, scr, st, part, se_resume(st), cfgd, rule);
+        if c != 0 {
+            code = c;
+        } else {
+            snaps = snaps + 1;
+        }
+    }
+    bytes_put_be(out, 0, 8, widen(crc32c(st, 0, bytes_len(st))));
+    bytes_put_be(out, 8, 8, se_resume(st));
+    bytes_put_be(out, 16, 8, ss_ctl_get(ctl, 4));
+    bytes_put_be(out, 24, 8, ss_ctl_get(ctl, 3));
+    bytes_put_be(out, 56, 8, snaps);
+    code
+}
+
+// One process: open the sink, recover, run the loop. out slots: 0 state crc, 1 resume, 2 skipped, 3 appended, 4 snapshot base,
+// 5 valid sink records at recovery, 6 pending at recovery, 7 snapshots written. Codes: those of eng_loop, or 100 plus the
+// SsErr code when recovery or the open failed.
+fn session(d: borrow SsDir, inp: Str, cfg: borrow SeCfg, limit: Int, snap_every: Int, final: Bool, tail_records: Int, out: var Bytes): Int with Disk {
+    session_with(d, inp, cfg, ss_rule_digest(cfg), limit, snap_every, final, tail_records, out)
+}
+
+fn session_with(d: borrow SsDir, inp: Str, cfg: borrow SeCfg, rule: Int, limit: Int, snap_every: Int, final: Bool, tail_records: Int, out: var Bytes): Int with Disk {
+    match ss_sink_open(d) {
+        Err(e) => 100 + ss_err_code(e),
+        Ok(f) => {
+            let code = session_open(d, f, inp, cfg, rule, limit, snap_every, final, tail_records, out);
+            discard f.close();
+            code
+        },
+    }
+}
+
+fn session_open(d: borrow SsDir, f: borrow File, inp: Str, cfg: borrow SeCfg, rule: Int, limit: Int, snap_every: Int, final: Bool, tail_records: Int, out: var Bytes): Int with Disk {
+    var st = se_new(cfg);
+    var cap = tail_records * 80;
+    if cap < 1 {
+        cap = 1;
+    }
+    var tail = bytes_with_cap(cap);
+    var ctl = ss_ctl_new();
+    var frame = bytes_with_cap(bytes_len(st) + 96);
+    var rec = bytes_with_cap(80);
+    var rb = bytes_with_cap(509);
+    var scr = bytes_with_cap(256);
+    let cfgd = ss_cfg_digest(st);
+    match ss_recover(d, f, inp, cfgd, rule, st, tail, ctl) {
+        Err(e) => 100 + ss_err_code(e),
+        Ok(r) => {
+            bytes_put_be(out, 32, 8, ss_ctl_get(ctl, 0));
+            bytes_put_be(out, 40, 8, r.nsink);
+            bytes_put_be(out, 48, 8, r.npend);
+            match file_open_read(inp) {
+                Err(_) => 5,
+                Ok(inf) => {
+                    let code = eng_loop(cfg, d, f, inf, inp, st, tail, ctl, frame, rec, rb, scr, r.resume, limit, snap_every, final, 1, cfgd, rule, out);
+                    discard inf.close();
+                    code
+                },
+            }
+        },
+    }
+}
+
+// ---------- the reference run and the cases ----------
+
+fn setup_input(tin: Str) with Disk {
+    put_file(tin, gen_events(N_EVENTS));
+}
+
+fn gen_of_file(path: Str, cfgd: Int): Int with Disk {
+    match ss_snap_decode(get_file(path), cfgd) {
+        Some(s) => s.gen,
+        None => 0 - 1,
+    }
+}
+
+// 0 when no slot decodes, else 1 or 2: the slot with the larger generation.
+fn newest(d: borrow SsDir, cfgd: Int): Int with Disk {
+    let a = gen_of_file(d.slot0, cfgd);
+    let b = gen_of_file(d.slot1, cfgd);
+    if a < 0 && b < 0 {
+        return 0;
+    }
+    if b > a {
+        return 2;
+    }
+    1
+}
+
+fn slot_path(d: borrow SsDir, which: Int): Str {
+    if which == 2 { d.slot1 } else { d.slot0 }
+}
+
+// Tear modes: 0 none, 1 sink cut inside its last 3 records, 2 newest slot deleted, 3 newest slot corrupted, 4 both corrupted.
+fn tear(d: borrow SsDir, mode: Int, r: Int, cfgd: Int) with Disk {
+    if mode == 1 {
+        let size = fsize(d.sink);
+        var ns = size - (1 + r % 239);
+        if ns < 0 {
+            ns = 0;
+        }
+        truncate_to(d.sink, ns);
+    }
+    let nw = newest(d, cfgd);
+    if mode == 2 && nw != 0 {
+        discard file_unlink(slot_path(d, nw));
+    }
+    if mode == 3 && nw != 0 {
+        flip_at(slot_path(d, nw), r % fsize(slot_path(d, nw)));
+    }
+    if mode == 4 {
+        if fsize(d.slot0) > 0 {
+            flip_at(d.slot0, r % fsize(d.slot0));
+        }
+        if fsize(d.slot1) > 0 {
+            flip_at(d.slot1, (r / 7) % fsize(d.slot1));
+        }
+    }
+}
+
+// True when the offsets (slot 2) of the records are strictly increasing, so no (partition, offset, digest) key repeats.
+fn keys_unique(b: borrow Bytes): Bool {
+    var pos = 0;
+    var prev = 0 - 1;
+    while pos + 80 <= bytes_len(b) {
+        let off = ss_rec_field(b, pos, 2);
+        if off <= prev {
+            return false;
+        }
+        prev = off;
+        pos = pos + 80;
+    }
+    true
+}
+
+// The reference: one run that is never killed. Answers the sink bytes; out gets the state crc and the resume point.
+fn reference(tref: Str, tin: Str, cfg: borrow SeCfg, out: var Bytes): Bytes with Disk {
+    let d = ss_dir(tref);
+    reset(d);
+    discard session(d, tin, cfg, 0 - 1, 100, true, 4096, out);
+    get_file(d.sink)
+}
+
+// One case. Returns 1 when every requirement holds, else 0 (and prints why).
+fn one_case(d: borrow SsDir, tin: Str, k: Int, cfg: borrow SeCfg, ref_sink: borrow Bytes, ref_out: borrow Bytes): Int with Disk {
+    let s1 = lcg(lcg(347 + k * 7919));
+    let s2 = lcg(s1);
+    let s3 = lcg(s2);
+    let crash = (s1 / 8) % (N_EVENTS * 11 / 10);
+    let every = 1 + (s2 / 8) % (N_EVENTS * 2 / 15);
+    let mode = k % 5;
+    reset(d);
+    var out_a = bytes_new(64);
+    var out_b = bytes_new(64);
+    let ca = session(d, tin, cfg, crash, every, false, 4096, out_a);
+    var cfgd = ss_cfg_digest(se_new(cfg));
+    tear(d, mode, s3 / 8, cfgd);
+    let cb = session(d, tin, cfg, 0 - 1, every, true, 4096, out_b);
+    let sink = get_file(d.sink);
+    let refn = bytes_len(ref_sink) / 80;
+    let base = bytes_get_be(out_b, 32, 8);
+    let nsink = bytes_get_be(out_b, 40, 8);
+    let npend = bytes_get_be(out_b, 48, 8);
+    let ded = bytes_get_be(out_b, 16, 8);
+    let app = bytes_get_be(out_b, 24, 8);
+    var ok = true;
+    if ca != 0 && ca != 1 { ok = false; }
+    if cb != 0 { ok = false; }
+    if sink != ref_sink { ok = false; }
+    if !keys_unique(sink) { ok = false; }
+    if ss_rec_scan(sink).status != 0 { ok = false; }
+    if bytes_get_be(out_b, 0, 8) != bytes_get_be(ref_out, 0, 8) { ok = false; }
+    if bytes_get_be(out_b, 8, 8) != bytes_get_be(ref_out, 8, 8) { ok = false; }
+    if ded != npend { ok = false; }
+    if app != refn - nsink { ok = false; }
+    if ded + app != refn - base { ok = false; }
+    if !ok {
+        print("case " + int_str(k) + " FAILED mode " + int_str(mode) + " crash " + int_str(crash) + " every " + int_str(every)
+              + " ca " + int_str(ca) + " cb " + int_str(cb) + " sink " + int_str(bytes_len(sink)) + " ref " + int_str(bytes_len(ref_sink))
+              + " base " + int_str(base) + " nsink " + int_str(nsink) + " npend " + int_str(npend) + " ded " + int_str(ded) + " app " + int_str(app));
+        return 0;
+    }
+    var r = 1;
+    if ded > 0 { r = r + 2; }
+    if base == 0 { r = r + 4; }
+    if app > 0 { r = r + 8; }
+    r
+}
+
+fn run_cases(tref: Str, tcase: Str, tin: Str, from: Int, n: Int): Int with Disk {
+    run_cases_in(tref, tcase, tin, from, n, false)
+}
+
+// ticked true: the input is gen_ticked (lane 558), else gen_events.
+fn run_cases_in(tref: Str, tcase: Str, tin: Str, from: Int, n: Int, ticked: Bool): Int with Disk {
+    if ticked {
+        put_file(tin, gen_ticked(N_EVENTS));
+    } else {
+        setup_input(tin);
+    }
+    let cfg = app_cfg();
+    var ref_out = bytes_new(64);
+    let ref_sink = reference(tref, tin, cfg, ref_out);
+    let d = ss_dir(tcase);
+    var ok = 0;
+    var skipped = 0;
+    var cold = 0;
+    var appended = 0;
+    var k = from;
+    while k < from + n {
+        let r = one_case(d, tin, k, cfg, ref_sink, ref_out);
+        if r % 2 == 1 {
+            ok = ok + 1;
+            if (r / 2) % 2 == 1 { skipped = skipped + 1; }
+            if (r / 4) % 2 == 1 { cold = cold + 1; }
+            if (r / 8) % 2 == 1 { appended = appended + 1; }
+        }
+        k = k + 1;
+    }
+    print((if ticked { "ticked input, " } else { "" }) + "cases " + int_str(from) + " to " + int_str(from + n - 1) + ": " + int_str(ok) + " of " + int_str(n) + " ok (tear modes 0 to 4, "
+          + int_str(n / 5) + " each); records skipped by the cursor in " + int_str(skipped) + ", appended after recovery in " + int_str(appended)
+          + ", no snapshot used in " + int_str(cold) + "; reference sink " + int_str(bytes_len(ref_sink) / 80) + " records");
+    ok
+}
+
+test "the reference run is deterministic, its keys are unique and its sink is clean" {
+    setup_input("/tmp/ss347_r.in");
+    let cfg = app_cfg();
+    var o1 = bytes_new(64);
+    var o2 = bytes_new(64);
+    let s1 = reference("/tmp/ss347_r_ref", "/tmp/ss347_r.in", cfg, o1);
+    let s2 = reference("/tmp/ss347_r_ref", "/tmp/ss347_r.in", cfg, o2);
+    check bytes_len(s1) > 800;
+    check s1 == s2;
+    check o1 == o2;
+    check keys_unique(s1);
+    check ss_rec_scan(s1).status == 0;
+    check ss_rec_scan(s1).count == bytes_len(s1) / 80;
+}
+
+test "200 seeded crash cases, cases 0 to 24, equal the run that was never killed" { check run_cases("/tmp/ss347_s0_ref", "/tmp/ss347_s0_case", "/tmp/ss347_s0.in", 0, CASES) == CASES; }
+test "200 seeded crash cases, cases 25 to 49, equal the run that was never killed" { check run_cases("/tmp/ss347_s1_ref", "/tmp/ss347_s1_case", "/tmp/ss347_s1.in", 1 * CASES, CASES) == CASES; }
+test "200 seeded crash cases, cases 50 to 74, equal the run that was never killed" { check run_cases("/tmp/ss347_s2_ref", "/tmp/ss347_s2_case", "/tmp/ss347_s2.in", 2 * CASES, CASES) == CASES; }
+test "200 seeded crash cases, cases 75 to 99, equal the run that was never killed" { check run_cases("/tmp/ss347_s3_ref", "/tmp/ss347_s3_case", "/tmp/ss347_s3.in", 3 * CASES, CASES) == CASES; }
+test "200 seeded crash cases, cases 100 to 124, equal the run that was never killed" { check run_cases("/tmp/ss347_s4_ref", "/tmp/ss347_s4_case", "/tmp/ss347_s4.in", 4 * CASES, CASES) == CASES; }
+test "200 seeded crash cases, cases 125 to 149, equal the run that was never killed" { check run_cases("/tmp/ss347_s5_ref", "/tmp/ss347_s5_case", "/tmp/ss347_s5.in", 5 * CASES, CASES) == CASES; }
+test "200 seeded crash cases, cases 150 to 174, equal the run that was never killed" { check run_cases("/tmp/ss347_s6_ref", "/tmp/ss347_s6_case", "/tmp/ss347_s6.in", 6 * CASES, CASES) == CASES; }
+test "200 seeded crash cases, cases 175 to 199, equal the run that was never killed" { check run_cases("/tmp/ss347_s7_ref", "/tmp/ss347_s7_case", "/tmp/ss347_s7.in", 7 * CASES, CASES) == CASES; }
+
+// ---------- refusals ----------
+
+// Runs a first process that crashes at `crash` lines with a snapshot every `every` lines, then returns the directory.
+fn crashed(dir: Str, tin: Str, cfg: borrow SeCfg, crash: Int, every: Int): SsDir with Disk {
+    put_file(tin, gen_events(crash * 5 / 4)); // the input is as long as the crash point says: N_EVENTS (crash at 4/5 of it) or N_CONFLICT
+    let d = ss_dir(dir);
+    reset(d);
+    var out = bytes_new(64);
+    discard session(d, tin, cfg, crash, every, false, 4096, out);
+    d
+}
+
+test "one threshold changed under the same digest ends in a conflict" {
+    let cfg = app_cfg();
+    let d = crashed("/tmp/ss347_ta_x", "/tmp/ss347_ta.in", cfg, N_CONFLICT * 4 / 5, N_CONFLICT / 3);
+    check ss_rec_scan(get_file(d.sink)).count > 3;
+    // out_min_amount 20000 -> 9999999: the alert records the first run made are not made again. The rule-set digest is the
+    // one of the first run (passed by the caller), so the records are compared and differ.
+    var other = app_cfg();
+    other.out_min_amount = 9999999;
+    var out = bytes_new(64);
+    let d0 = ss_cfg_digest(se_new(cfg));
+    check d0 == ss_cfg_digest(se_new(other));
+    let code = session_with(d, "/tmp/ss347_ta.in", other, ss_rule_digest(cfg), 0 - 1, N_CONFLICT / 3, true, 4096, out);
+    check code == 2;
+}
+
+test "an input byte edited inside the window before the resume point ends in input changed (exit code 6)" {
+    let cfg = app_cfg();
+    let d = crashed("/tmp/ss347_tb_x", "/tmp/ss347_tb.in", cfg, N_EVENTS * 4 / 5, N_EVENTS / 6);
+    let cfgd = ss_cfg_digest(se_new(cfg));
+    let nw = newest(d, cfgd);
+    check nw != 0;
+    match ss_snap_decode(get_file(slot_path(d, nw)), cfgd) {
+        Some(s) => {
+            check s.resume > 300;
+            flip_at("/tmp/ss347_tb.in", s.resume - 100);
+            var out = bytes_new(64);
+            check session(d, "/tmp/ss347_tb.in", cfg, 0 - 1, N_EVENTS / 6, true, 4096, out) == 100 + 6;
+            check ss_err_code(SsErr::InputChanged) == 6;
+        },
+        None => { check false; },
+    }
+}
+
+test "an input byte edited before the 256 byte window is not seen (the check is a window, not a hash of the input)" {
+    let cfg = app_cfg();
+    let d = crashed("/tmp/ss347_tc_x", "/tmp/ss347_tc.in", cfg, N_EVENTS * 4 / 5, N_EVENTS / 6);
+    let cfgd = ss_cfg_digest(se_new(cfg));
+    match ss_snap_decode(get_file(slot_path(d, newest(d, cfgd))), cfgd) {
+        Some(s) => {
+            flip_at("/tmp/ss347_tc.in", s.resume - 300);
+            var out = bytes_new(64);
+            check session(d, "/tmp/ss347_tc.in", cfg, 0 - 1, N_EVENTS / 6, true, 4096, out) != 100 + 6;
+        },
+        None => { check false; },
+    }
+}
+
+test "a sink with a bad record inside ends in corruption (exit code 4) and the file is left byte-identical" {
+    let cfg = app_cfg();
+    let d = crashed("/tmp/ss347_td_x", "/tmp/ss347_td.in", cfg, N_EVENTS * 4 / 5, N_EVENTS / 6);
+    let n = fsize(d.sink);
+    check n > 800;
+    flip_at(d.sink, 80 * 3 + 20);
+    let before = get_file(d.sink);
+    var out = bytes_new(64);
+    check session(d, "/tmp/ss347_td.in", cfg, 0 - 1, N_EVENTS / 6, true, 4096, out) == 100 + 4;
+    check get_file(d.sink) == before;
+    check fsize(d.sink) == n;
+    check ss_err_code(SsErr::SinkCorrupt) == 4;
+}
+
+test "a pending tail above the bound ends in tail too large (exit code 3) and loses nothing" {
+    let cfg = app_cfg();
+    let d = crashed("/tmp/ss347_te_x", "/tmp/ss347_te.in", cfg, N_EVENTS * 4 / 5, N_EVENTS / 2);
+    let before = get_file(d.sink);
+    var out = bytes_new(64);
+    check session(d, "/tmp/ss347_te.in", cfg, 0 - 1, N_EVENTS / 2, true, 1, out) == 100 + 3;
+    check get_file(d.sink) == before;
+    check session(d, "/tmp/ss347_te.in", cfg, 0 - 1, N_EVENTS / 2, true, 4096, out) == 0;
+    check ss_err_code(SsErr::TailTooLarge) == 3;
+}
+
+test "a torn tail is truncated at recovery and recovery can be repeated" {
+    let cfg = app_cfg();
+    let d = crashed("/tmp/ss347_tf_x", "/tmp/ss347_tf.in", cfg, N_EVENTS * 4 / 5, N_EVENTS / 2);
+    let n = fsize(d.sink);
+    truncate_to(d.sink, n - 33);
+    var out = bytes_new(64);
+    var tmp = reference("/tmp/ss347_tf_ref", "/tmp/ss347_tf.in", cfg, out);
+    // two recoveries in a row (the first one only recovers: limit 0 lines) leave the same file
+    check session(d, "/tmp/ss347_tf.in", cfg, 0, N_EVENTS / 2, false, 4096, out) == 1;
+    let once = get_file(d.sink);
+    check bytes_len(once) % 80 == 0;
+    check session(d, "/tmp/ss347_tf.in", cfg, 0, N_EVENTS / 2, false, 4096, out) == 1;
+    check get_file(d.sink) == once;
+    check session(d, "/tmp/ss347_tf.in", cfg, 0 - 1, N_EVENTS / 2, true, 4096, out) == 0;
+    check get_file(d.sink) == tmp;
+}
+
+test "the bad configuration code is 2, the I/O code is 7, and the codes are distinct" {
+    check ss_err_code(SsErr::BadConfig) == 2;
+    check ss_err_code(SsErr::Io) == 7;
+    check ss_err_code(SsErr::Conflict) == 5;
+}
+
+// ---------- tick lines (lane 558, B-1437) ----------
+
+static TICK_CASES: Int = 5; // one case per tear mode (case % 5); the full-size twin (prototype/tests/stream_347_sim.rs) does not run the ticked cases.
+
+fn emit_tick(w: var Bytes, ts: Int) {
+    io_w_text(w, "t,");
+    io_w_int(w, ts);
+    io_w_byte(w, 10);
+}
+
+// The lines of gen_events (same seed, same draws) with one tick line `t,<base>` after every 25th item (the time of the
+// generator, so the tick comes from the operator's side and not from an event field) and one silence of 7,200,000 ms at item
+// n / 2, whose first following line is a tick with the new time. gen_events itself is unchanged.
+fn gen_ticked(n: Int): Bytes {
+    var w = bytes_with_cap(n * 56 + 4096);
+    var seed = 346;
+    var base = 1000000;
+    var churn = 0;
+    var i = 0;
+    while i < n {
+        if i == n / 2 {
+            base = base + 7200000;
+            emit_tick(w, base);
+        }
+        seed = lcg(seed);
+        let r1 = seed / 8;
+        seed = lcg(seed);
+        let r2 = seed / 8;
+        seed = lcg(seed);
+        let r3 = seed / 8;
+        base = base + r1 % 3000;
+        let kind = r2 % 100;
+        if kind < 2 {
+            emit_bad(w, i % 7);
+        } else {
+            var key = 1 + r3 % 60;
+            if kind >= 90 {
+                key = 100000 + churn;
+                churn = churn + 1;
+            }
+            var ts = base;
+            if kind < 7 {
+                ts = base - 60000 - r1 % 100000;
+            } else if kind == 7 {
+                ts = base + 3600000 + 5000 + r1 % 1000;
+            } else if kind < 30 {
+                ts = base - r1 % 50000;
+            }
+            var amt = 1000 + r3 % 9000;
+            if r1 % 50 == 0 {
+                amt = 20000 + r3 % 70000;
+            }
+            emit(w, key, ts, amt);
+            if i % 53 == 52 {
+                var j = 1;
+                while j <= 5 {
+                    emit(w, key, ts + 500 * j, amt);
+                    j = j + 1;
+                }
+            }
+        }
+        if i % 25 == 24 {
+            emit_tick(w, base);
+        }
+        i = i + 1;
+    }
+    w
+}
+
+// The oracle (D4 of lane 558): a direct in-memory loop over the lines of b, no snapshot and no sink, with the `handle` of
+// examples/apps/stream_engine (a tick line moves the watermark). Answers the number of lines that write a sink record
+// (late, refused, rejected, bad, alert). out slots: 0 state crc, 8 resume, 16 evicted, 24 future, 32 bad, 40 applied, 48 read, 56 alerts.
+fn oracle(cfg: borrow SeCfg, b: borrow Bytes, out: var Bytes): Int {
+    var st = se_new(cfg);
+    var pos = 0;
+    var recs = 0;
+    while pos < bytes_len(b) {
+        let e = bd_find_byte(b, pos, 10);
+        if e < 0 {
+            pos = bytes_len(b);
+        } else {
+            let n = e - pos;
+            let resume = e + 1;
+            if n > 256 {
+                se_note_bad(st, resume);
+                recs = recs + 1;
+            } else {
+                match se_line_parse(b, pos, n) {
+                    Some(ev) => {
+                        let o = se_apply(cfg, st, ev, resume);
+                        if o.cls == 1 {
+                            let s = se_decide_v1(cfg, o.feat);
+                            if se_alert_ok_v1(cfg, o.feat, s) {
+                                se_mark_alert(st, ev.key, 0, ev.ts);
+                                recs = recs + 1;
+                            }
+                        } else {
+                            recs = recs + 1;
+                        }
+                    },
+                    None => {
+                        match se_tick_parse(b, pos, n) {
+                            Some(ts) => { discard se_advance(cfg, st, ts, resume); },
+                            None => {
+                                se_note_bad(st, resume);
+                                recs = recs + 1;
+                            },
+                        }
+                    },
+                }
+            }
+            pos = e + 1;
+        }
+    }
+    bytes_put_be(out, 0, 8, widen(crc32c(st, 0, bytes_len(st))));
+    bytes_put_be(out, 8, 8, se_resume(st));
+    bytes_put_be(out, 16, 8, se_stat(st, 6));
+    bytes_put_be(out, 24, 8, se_stat(st, 3));
+    bytes_put_be(out, 32, 8, se_stat(st, 4));
+    bytes_put_be(out, 40, 8, se_stat(st, 1));
+    bytes_put_be(out, 48, 8, se_stat(st, 0));
+    bytes_put_be(out, 56, 8, se_stat(st, 8));
+    recs
+}
+
+// The hand-made file of prototype/tests/stream_379.rs: five events, the tick t,8204000, six events (12 lines, 175 bytes).
+fn hand_file(): Bytes {
+    var w = bytes_with_cap(256);
+    io_w_text(w, "1,1000000,5000\n2,1001000,5000\n1,1002000,5000\n2,1003000,5000\n1,1004000,5000\n");
+    io_w_text(w, "t,8204000\n");
+    io_w_text(w, "1,8204000,5000\n2,8205000,5000\n1,8206000,5000\n2,8207000,5000\n1,8208000,5000\n2,8209000,5000\n");
+    w
+}
+
+test "ticked input: the engine loop gives the state, the resume point and the sink count of a direct loop that reads ticks" {
+    let tin = "/tmp/ss558_a.in";
+    put_file(tin, gen_ticked(N_EVENTS));
+    let cfg = app_cfg();
+    var ro = bytes_new(64);
+    let ref_sink = reference("/tmp/ss558_a_ref", tin, cfg, ro);
+    var oo = bytes_new(64);
+    let want = oracle(cfg, get_file(tin), oo);
+    print("ticked reference: sink " + int_str(bytes_len(ref_sink) / 80) + " records, oracle " + int_str(want) + " records, evicted " + int_str(bytes_get_be(oo, 16, 8))
+          + ", future " + int_str(bytes_get_be(oo, 24, 8)) + ", bad " + int_str(bytes_get_be(oo, 32, 8)) + ", resume " + int_str(bytes_get_be(oo, 8, 8)));
+    check bytes_get_be(oo, 16, 8) > 0;
+    check ss_rec_scan(ref_sink).status == 0;
+    check bytes_get_be(ro, 8, 8) == bytes_get_be(oo, 8, 8);
+    check bytes_get_be(ro, 0, 8) == bytes_get_be(oo, 0, 8);
+    check bytes_len(ref_sink) / 80 == want;
+}
+
+test "ticked input: the hand-made file of lane 379 gives read 11, applied 11, future 0, bad 0, evicted 2, resume 175 and no sink record" {
+    let tin = "/tmp/ss558_b.in";
+    put_file(tin, hand_file());
+    check bytes_len(hand_file()) == 175;
+    let cfg = app_cfg();
+    var oo = bytes_new(64);
+    check oracle(cfg, hand_file(), oo) == 0;
+    check bytes_get_be(oo, 48, 8) == 11;
+    check bytes_get_be(oo, 40, 8) == 11;
+    check bytes_get_be(oo, 24, 8) == 0;
+    check bytes_get_be(oo, 32, 8) == 0;
+    check bytes_get_be(oo, 16, 8) == 2;
+    check bytes_get_be(oo, 56, 8) == 0;
+    check bytes_get_be(oo, 8, 8) == 175;
+    let d = ss_dir("/tmp/ss558_b_ref");
+    reset(d);
+    var out = bytes_new(64);
+    check session(d, tin, cfg, 0 - 1, 100, true, 4096, out) == 0;
+    print("hand-made file: resume " + int_str(bytes_get_be(out, 8, 8)) + ", sink " + int_str(fsize(d.sink)) + " bytes, crc equal to the oracle: " + (if bytes_get_be(out, 0, 8) == bytes_get_be(oo, 0, 8) { "yes" } else { "NO" }));
+    check bytes_get_be(out, 8, 8) == 175;
+    check bytes_get_be(out, 0, 8) == bytes_get_be(oo, 0, 8);
+    check fsize(d.sink) <= 0;
+}
+
+// The index (lines before it) of the first tick with a time above 8,000,000: the line after the silence of gen_ticked.
+fn silence_line(b: borrow Bytes): Int {
+    var pos = 0;
+    var idx = 0;
+    var found = 0 - 1;
+    while found < 0 && pos < bytes_len(b) {
+        let e = bd_find_byte(b, pos, 10);
+        if e < 0 {
+            pos = bytes_len(b);
+        } else {
+            match se_tick_parse(b, pos, e - pos) {
+                Some(ts) => {
+                    if ts > 8000000 {
+                        found = idx;
+                    }
+                },
+                None => {},
+            }
+            pos = e + 1;
+            idx = idx + 1;
+        }
+    }
+    found
+}
+
+// One crash after `crash` lines with a snapshot every `every` lines and tear `mode`, then a recovery: 1 when the first run was
+// killed, the second ended well and the sink, the state and the resume point equal the reference's, else 0 (and prints why).
+fn crash_at(d: borrow SsDir, tin: Str, cfg: borrow SeCfg, ref_sink: borrow Bytes, ref_out: borrow Bytes, crash: Int, every: Int, mode: Int): Int with Disk {
+    reset(d);
+    var oa = bytes_new(64);
+    var ob = bytes_new(64);
+    let ca = session(d, tin, cfg, crash, every, false, 4096, oa);
+    tear(d, mode, 12345, ss_cfg_digest(se_new(cfg)));
+    let cb = session(d, tin, cfg, 0 - 1, every, true, 4096, ob);
+    let sink = get_file(d.sink);
+    if ca == 1 && cb == 0 && sink == ref_sink && bytes_get_be(ob, 0, 8) == bytes_get_be(ref_out, 0, 8) && bytes_get_be(ob, 8, 8) == bytes_get_be(ref_out, 8, 8) {
+        return 1;
+    }
+    print("crash_at FAILED crash " + int_str(crash) + " every " + int_str(every) + " mode " + int_str(mode) + " ca " + int_str(ca) + " cb " + int_str(cb)
+          + " sink " + int_str(bytes_len(sink)) + " ref " + int_str(bytes_len(ref_sink)));
+    0
+}
+
+// Two crashes at the silence tick: just before it (it is the first line not read) with a snapshot at every line, so the snapshot
+// boundary is on the tick, and just after it (it is the last line read) with no snapshot, so the tick is replayed from a cold
+// start over a sink cut inside its last records.
+fn tick_crashes(tref: Str, tcase: Str, tin: Str): Int with Disk {
+    put_file(tin, gen_ticked(N_EVENTS));
+    let cfg = app_cfg();
+    var ref_out = bytes_new(64);
+    let ref_sink = reference(tref, tin, cfg, ref_out);
+    let at = silence_line(get_file(tin));
+    print("silence tick at line " + int_str(at) + " of the ticked input");
+    if at < 1 {
+        return 0;
+    }
+    let d = ss_dir(tcase);
+    crash_at(d, tin, cfg, ref_sink, ref_out, at, 1, 0) + crash_at(d, tin, cfg, ref_sink, ref_out, at + 1, 100000, 1)
+}
+
+test "ticked input: tear modes 0 to 2 equal the run that was never killed" {
+    check run_cases_in("/tmp/ss558_c_ref", "/tmp/ss558_c_case", "/tmp/ss558_c.in", 0, 3, true) == 3;
+}
+
+test "ticked input: tear modes 3 to 4 equal the run that was never killed" {
+    check run_cases_in("/tmp/ss558_c2_ref", "/tmp/ss558_c2_case", "/tmp/ss558_c2.in", 3, TICK_CASES - 3, true) == TICK_CASES - 3;
+}
+
+test "ticked input: two crashes at the silence tick equal the run that was never killed" {
+    check tick_crashes("/tmp/ss558_d_ref", "/tmp/ss558_d_case", "/tmp/ss558_d.in") == 2;
+}

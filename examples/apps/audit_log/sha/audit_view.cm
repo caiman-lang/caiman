@@ -1,0 +1,358 @@
+// Viewer and CSV export of an audit log directory (lane 383, B-1112; pass-2 hash re-verification B-1573). C only (real files, SHA-256).
+//   caiman-proto --run-c examples/apps/audit_log/sha/audit_view.cm DIR [--allow-placeholder] [--allow-empty] [--from SEQ]
+//                                                                    [--count N] [--csv OUT]
+// It runs the verifier's scan first (constant memory) and refuses with the verifier's verdict and exit code when the log is not
+// OK: nothing is printed and no CSV is created for a log that does not verify. Then a second pass re-verifies every frame,
+// hash, and chain link via au_feed_sha before printing or writing CSV, so any file modified mid-run is detected (B-1573).
+// from SEQ for N entries (default all):
+//   seq=.. time=.. principal=.. action=Intent object=.. link=.. outcome=.. reason=.. label=..
+// (a label byte outside 32 to 126 is shown as `.`) and, with --csv OUT, writes OUT: a header line, then per entry
+//   seq,time_utc,principal,action,object,link,outcome,reason,input_digest,label_hex,hash
+// with the action as its code (1 to 9), the label in hex and the hash in decimal for algorithm 1 and 64 hex characters for
+// algorithm 2; LF line ends, no quoting (every field is a number or hex). OUT is created (or emptied), written, synced and
+// closed. Memory: the verifier's buffers, two frame buffers and two line buffers; it does not grow with the log.
+import std.data;
+import std.io;
+import std.audit;
+import audit_sha;
+import audit_files;
+
+fn act_name(code: Int): Str {
+    match code {
+        1 => "Login",
+        2 => "Read",
+        3 => "Write",
+        4 => "Approve",
+        5 => "Deny",
+        6 => "RuleChange",
+        7 => "Call",
+        8 => "Intent",
+        _ => "Outcome",
+    }
+}
+
+fn put_label_text(w: var Bytes, lab: borrow Bytes) {
+    var i = 0;
+    while i < bytes_len(lab) {
+        let c = widen(bytes_get(lab, i));
+        bytes_push_be(w, 1, if c >= 32 && c <= 126 { c } else { 46 });
+        i = i + 1;
+    }
+}
+
+fn put_kv(w: var Bytes, key: Str, v: Int) {
+    io_w_text(w, key);
+    io_w_int(w, v);
+    io_w_text(w, " ");
+}
+
+// The screen line of an entry.
+fn text_line(w: var Bytes, e: borrow AuEntry, lab: borrow Bytes) {
+    bytes_clear(w);
+    put_kv(w, "seq=", e.seq);
+    put_kv(w, "time=", e.time_utc);
+    put_kv(w, "principal=", e.principal);
+    io_w_text(w, "action=");
+    io_w_text(w, act_name(au_action_code(e.action)));
+    io_w_text(w, " ");
+    put_kv(w, "object=", e.object);
+    put_kv(w, "link=", e.link);
+    put_kv(w, "outcome=", e.outcome);
+    put_kv(w, "reason=", e.reason);
+    io_w_text(w, "label=");
+    put_label_text(w, lab);
+}
+
+fn put_comma_int(w: var Bytes, v: Int) {
+    io_w_int(w, v);
+    io_w_text(w, ",");
+}
+
+// The CSV row of an entry appended to w (no newline reset: the caller batches rows).
+fn csv_row(w: var Bytes, e: borrow AuEntry, lab: borrow Bytes, algo: Int, hash: borrow Bytes) {
+    put_comma_int(w, e.seq);
+    put_comma_int(w, e.time_utc);
+    put_comma_int(w, e.principal);
+    put_comma_int(w, au_action_code(e.action));
+    put_comma_int(w, e.object);
+    put_comma_int(w, e.link);
+    put_comma_int(w, e.outcome);
+    put_comma_int(w, e.reason);
+    put_comma_int(w, e.input_digest);
+    au_hex_push(w, lab, 0, bytes_len(lab));
+    io_w_text(w, ",");
+    au_hash_text(w, algo, hash);
+    io_w_text(w, "\n");
+}
+
+fn print_line(line: var Bytes) {
+    raw_line(line);
+}
+
+fn csv_flush(csvf: borrow File, cbuf: var Bytes, have_csv: Bool) with Disk {
+    if have_csv && bytes_len(cbuf) > 0 {
+        match file_append(csvf, cbuf, 0, bytes_len(cbuf)) {
+            Ok(_) => {},
+            Err(_) => {
+                print("cannot write the CSV file");
+                exit(2);
+            },
+        }
+    }
+    bytes_clear(cbuf);
+}
+
+// vs slots: 0 entries shown, 1 done flag, 2 algorithm of the current segment.
+fn view_entry(vs: var Bytes, body: borrow Bytes, n: Int, line: var Bytes, cbuf: var Bytes, csvf: borrow File, from: Int, count: Int, have_csv: Bool) with Disk {
+    let algo = au_get(vs, 2);
+    let w = au_hash_width(algo);
+    match au_decode_w(body, 0, n, w) {
+        Ok(e) => {
+            if e.seq >= from {
+                if count >= 0 && au_get(vs, 0) >= count {
+                    au_set(vs, 1, 1);
+                } else {
+                    let lab = au_rec_label(body, 0);
+                    text_line(line, e, lab);
+                    print_line(line);
+                    if have_csv {
+                        csv_row(cbuf, e, lab, algo, au_head_of(algo, body));
+                        if bytes_len(cbuf) > 3000 {
+                            csv_flush(csvf, cbuf, have_csv);
+                        }
+                    }
+                    let shown = au_get(vs, 0);
+                    au_set(vs, 0, shown + 1);
+                }
+            }
+        },
+        Err(_) => {
+            print("cannot decode an entry (the log changed since it was verified)");
+            exit(2);
+        },
+    }
+}
+
+// One segment file: frames are re-verified via au_feed_sha before decoding/printing; the file is closed once at the end.
+// Returns 0 on OK, -1 on I/O error, or > 0 (audit error code) when verification fails.
+fn view_open(f: File, st2: var Bytes, open2: var Bytes, vs: var Bytes, line: var Bytes, cbuf: var Bytes, csvf: borrow File, from: Int, count: Int, have_csv: Bool, last: Bool): Int with Disk, Foreign[Crypto] {
+    let size = match file_size(f) {
+        Ok(v) => v,
+        Err(_) => 0 - 1,
+    };
+    var hb = bytes_new(8);
+    var body = bytes_new(AU_MAX_BODY);
+    au_set(st2, AU_S_VALID_END, 0);
+    au_set(st2, AU_S_HAVE_HDR, 0);
+    var pos = 0;
+    var r = 0;
+    var running = size >= 0;
+    if size < 0 {
+        r = 0 - 1;
+    }
+    while running && pos < size && au_get(vs, 1) == 0 {
+        let rem = size - pos;
+        if rem >= 8 && !read_exact(f, pos, hb, 8) {
+            r = 0 - 1;
+            running = false;
+        }
+        if running {
+            let n = au_frame_len(hb, 0, rem);
+            if n < 0 {
+                r = au_frame_problem(st2, n, last);
+                running = false;
+            } else if !read_exact(f, pos + 8, body, n) {
+                r = 0 - 1;
+                running = false;
+            } else {
+                r = au_feed_sha(st2, open2, body, 0, n);
+                if r != 0 {
+                    running = false;
+                } else {
+                    if au_rec_kind(body, 0) == AU_KIND_HEADER {
+                        au_set(vs, 2, bytes_get_be(body, 11, 2));
+                    } else {
+                        view_entry(vs, body, n, line, cbuf, csvf, from, count, have_csv);
+                    }
+                    pos = pos + 8 + n;
+                    au_set(st2, AU_S_VALID_END, pos);
+                }
+            }
+        }
+    }
+    discard f.close();
+    r
+}
+
+fn view_fail_status(r: Int, st2: borrow Bytes, cbuf: var Bytes, csvf: borrow File, have_csv: Bool) with Disk {
+    if r < 0 {
+        print("result UNUSABLE io_error");
+        exit(2);
+    }
+    csv_flush(csvf, cbuf, have_csv);
+    print("result BAD", au_err_name(r), "first_bad_seq=" + int_str(au_first_bad_seq(st2)));
+    exit(1);
+}
+
+fn view_dir_finish(dir: Str, n0: Int, st2: var Bytes, exp_st: borrow Bytes, cbuf: var Bytes, csvf: borrow File, have_csv: Bool) with Disk {
+    var k = n0 + 1;
+    while k <= n0 + 8 {
+        let ahead = seg_probe(au_seg_path(dir, k));
+        if ahead == SegProbe::Denied || ahead == SegProbe::Unreadable {
+            print("result UNUSABLE io_error");
+            exit(2);
+        }
+        if ahead == SegProbe::Present {
+            csv_flush(csvf, cbuf, have_csv);
+            print("result BAD bad_segment", "first_bad_seq=" + int_str(au_get(st2, AU_S_EXP_SEQ)));
+            exit(1);
+        }
+        k = k + 1;
+    }
+    let fin = au_finish(st2);
+    if fin != 0 {
+        view_fail_status(fin, st2, cbuf, csvf, have_csv);
+    }
+    if au_entries(st2) != au_entries(exp_st) || au_segments(st2) != au_segments(exp_st) || !bytes_eq(au_last_hash_w(st2), 0, au_last_hash_w(exp_st), 0, 32) {
+        csv_flush(csvf, cbuf, have_csv);
+        print("result BAD log_changed_during_view", "first_bad_seq=" + int_str(au_last_seq(st2) + 1));
+        exit(1);
+    }
+}
+
+fn view_dir(dir: Str, st2: var Bytes, open2: var Bytes, exp_st: borrow Bytes, vs: var Bytes, line: var Bytes, cbuf: var Bytes, csvf: borrow File, from: Int, count: Int, have_csv: Bool) with Disk, Foreign[Crypto] {
+    var n = 1;
+    var path = au_seg_path(dir, 1);
+    var here = seg_probe(path);
+    while here != SegProbe::Missing && au_get(vs, 1) == 0 {
+        if here == SegProbe::Denied || here == SegProbe::Unreadable {
+            print("cannot read", path);
+            exit(2);
+        }
+        let next_path = au_seg_path(dir, n + 1);
+        let there = seg_probe(next_path);
+        match file_open_read(path) {
+            Ok(f) => {
+                let r = view_open(f, st2, open2, vs, line, cbuf, csvf, from, count, have_csv, there == SegProbe::Missing);
+                if r != 0 {
+                    view_fail_status(r, st2, cbuf, csvf, have_csv);
+                }
+            },
+            Err(_) => {
+                print("cannot read", path);
+                exit(2);
+            },
+        }
+        n = n + 1;
+        path = next_path;
+        here = there;
+    }
+    if au_get(vs, 1) == 0 {
+        view_dir_finish(dir, n, st2, exp_st, cbuf, csvf, have_csv);
+    }
+}
+
+// The verifier's verdict for the first pass; exits when the log is not OK (same lines and codes as verify.cm).
+fn refuse_unless_ok(st: borrow Bytes, scan: DirScan, allow_empty: Bool) {
+    if scan.status < 0 {
+        print("result UNUSABLE io_error");
+        exit(2);
+    }
+    if scan.status == AU_E_ALGO_PLACEHOLDER {
+        print("result REFUSED", au_err_name(scan.status), "(pass --allow-placeholder to accept a forgeable hash)");
+        exit(2);
+    }
+    if scan.status != 0 {
+        print("result BAD", au_err_name(scan.status), "first_bad_seq=" + int_str(au_first_bad_seq(st)));
+        exit(1);
+    }
+    if au_entries(st) == 0 && !allow_empty {
+        print("result REFUSED empty_log", "(no entry was verified: the directory is missing, empty, or its segments hold none; pass --allow-empty to accept an empty log)");
+        exit(2);
+    }
+}
+
+pub fn main() with Disk, Foreign[Crypto] {
+    let dir = arg(0);
+    if dir == "" {
+        print("usage: audit_view DIR [--allow-placeholder] [--allow-empty] [--from SEQ] [--count N] [--csv OUT]");
+        exit(2);
+    }
+    var allow = false;
+    var allow_empty = false;
+    var from = 0;
+    var count = 0 - 1;
+    var csv_path = "";
+    var i = 1;
+    while arg(i) != "" {
+        let a = arg(i);
+        if a == "--allow-placeholder" {
+            allow = true;
+        } else if a == "--allow-empty" {
+            allow_empty = true;
+        } else if a == "--from" {
+            from = match parse_int(arg(i + 1)) { Ok(v) => v, Err(_) => 0 - 1 };
+            i = i + 1;
+            if from < 0 {
+                print("--from needs a seq (a number), got", arg(i));
+                exit(2);
+            }
+        } else if a == "--count" {
+            count = match parse_int(arg(i + 1)) { Ok(v) => v, Err(_) => 0 - 2 };
+            i = i + 1;
+            if count < 0 {
+                print("--count needs a number of entries, got", arg(i));
+                exit(2);
+            }
+        } else if a == "--csv" {
+            csv_path = arg(i + 1);
+            i = i + 1;
+            if csv_path == "" {
+                print("--csv needs a file name");
+                exit(2);
+            }
+        } else {
+            print("unknown argument", a);
+            exit(2);
+        }
+        i = i + 1;
+    }
+    var st = au_vs_new(allow);
+    var open = au_open_new();
+    var fx = mi_new(1);
+    let scan = verify_dir(dir, st, open, fx);
+    refuse_unless_ok(st, scan, allow_empty);
+    let have_csv = csv_path != "";
+    match (if have_csv { file_create(csv_path) } else { file_open_append("/dev/null") }) {
+        Ok(csvf) => view_all(dir, csvf, from, count, have_csv, allow, st),
+        Err(_) => {
+            print("cannot create the CSV file", csv_path);
+            exit(2);
+        },
+    }
+}
+
+// The second pass: re-verifies every frame via au_feed_sha before printing screen lines and CSV rows (csvf is /dev/null, never synced, when there is no CSV).
+fn view_all(dir: Str, csvf: File, from: Int, count: Int, have_csv: Bool, allow: Bool, exp_st: borrow Bytes) with Disk, Foreign[Crypto] {
+    var st2 = au_vs_new(allow);
+    var open2 = au_open_new();
+    var vs = bytes_new(32);
+    var line = bytes_with_cap(1024);
+    var cbuf = bytes_with_cap(4096);
+    if have_csv {
+        io_w_text(cbuf, "seq,time_utc,principal,action,object,link,outcome,reason,input_digest,label_hex,hash\n");
+    }
+    view_dir(dir, st2, open2, exp_st, vs, line, cbuf, csvf, from, count, have_csv);
+    csv_flush(csvf, cbuf, have_csv);
+    if have_csv {
+        match file_sync(csvf) {
+            Ok(_) => {},
+            Err(_) => {
+                print("cannot sync the CSV file");
+                exit(2);
+            },
+        }
+    }
+    discard csvf.close();
+    print("result OK", "viewed=" + int_str(au_get(vs, 0)));
+}

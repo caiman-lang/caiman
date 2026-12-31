@@ -1,0 +1,1212 @@
+// bench/etl_1brc/caiman_etl_1brc.cm: B-2373 ETL / 1BRC / Out-of-core benchmark driver.
+//
+// Modes (CSPARK_PROTOCOL_AND_ENGINE_SPEC.md section 9.3 & SPEC.md section 4.3/4.3b):
+//   (a) raw           : Raw Caiman byte scanner + std.data.hk_upsert_slice/hk_upsert_int + columnar accumulators
+//   (b) cspark-local  : Local single-node std.cspark DAG via cspark_run_local(plan) / out-of-core spill
+//   (c) cspark-worker : Distributed std.cspark worker/voter via cspark_run_worker(...)
+//
+// Targets W1 (1BRC weather), W2 (skewed/dirty taxi CSV/NDJSON), and W3 (TPC-H-shaped lineitem JOIN orders).
+
+import std.data;
+import std.io;
+import std.cspark.plan_proto;
+import std.cspark.column_batch;
+import std.cspark.shuffle_spill;
+import std.cspark.lease;
+import std.cspark.lease_rpc;
+import std.cspark.ops;
+import std.cspark.metrics;
+import std.sync;
+import std.obs;
+
+// ---------- Integer formatting & parsing helpers (exact parity with oracle_digests.json) ----------
+
+fn mean_tenths_exact(sum_t: Int, count: Int): Int {
+    if sum_t >= 0 {
+        (sum_t * 2 + count) / (2 * count)
+    } else {
+        -((-sum_t * 2 + count) / (2 * count))
+    }
+}
+
+fn push_tenths(w: var Bytes, t: Int) {
+    if t == 0 {
+        io_w_text(w, "0.0");
+    } else {
+        var v = t;
+        if v < 0 {
+            bytes_push_be(w, 1, 45);
+            v = -v;
+        }
+        io_w_int(w, v / 10);
+        bytes_push_be(w, 1, 46);
+        io_w_int(w, v % 10);
+    }
+}
+
+fn parse_tenths_range(buf: borrow Bytes, start: Int, end: Int, out_val: var Vec[Int]): Bool {
+    if start >= end { return false; }
+    var p = start;
+    var neg = false;
+    if widen(bytes_get(buf, p)) == 45 {
+        neg = true;
+        p = p + 1;
+    }
+    var whole = 0;
+    var saw_digit = false;
+    while p < end {
+        let ch = widen(bytes_get(buf, p));
+        if ch == 46 { break; }
+        if ch < 48 || ch > 57 { return false; }
+        whole = whole * 10 + (ch - 48);
+        saw_digit = true;
+        p = p + 1;
+    }
+    if !saw_digit || p + 2 != end || widen(bytes_get(buf, p)) != 46 { return false; }
+    let frac = widen(bytes_get(buf, p + 1)) - 48;
+    if frac < 0 || frac > 9 { return false; }
+    var val = whole * 10 + frac;
+    if neg { val = -val; }
+    out_val[0] = val;
+    true
+}
+
+fn parse_1brc_line(buf: borrow Bytes, start: Int, end: Int, out_temp: var Vec[Int]): Int {
+    var semi = -1;
+    var i = start;
+    while i < end {
+        if widen(bytes_get(buf, i)) == 59 {
+            semi = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if semi <= start || semi + 3 > end { return -1; }
+    if !parse_tenths_range(buf, semi + 1, end, out_temp) { return -1; }
+    semi
+}
+
+fn parse_i64_range(buf: borrow Bytes, start: Int, end: Int, out_val: var Vec[Int]): Bool {
+    if start >= end { return false; }
+    var p = start;
+    var neg = false;
+    if widen(bytes_get(buf, p)) == 45 {
+        neg = true;
+        p = p + 1;
+    }
+    if p >= end { return false; }
+    var v = 0;
+    while p < end {
+        let c = widen(bytes_get(buf, p));
+        if c < 48 || c > 57 { return false; }
+        v = v * 10 + (c - 48);
+        p = p + 1;
+    }
+    out_val[0] = if neg { -v } else { v };
+    true
+}
+
+fn bytes_lt(a: borrow Bytes, b: borrow Bytes): Bool {
+    let la = bytes_len(a);
+    let lb = bytes_len(b);
+    var n = la;
+    if lb < n { n = lb; }
+    var i = 0;
+    while i < n {
+        let ca = widen(bytes_get(a, i));
+        let cb = widen(bytes_get(b, i));
+        if ca != cb { return ca < cb; }
+        i = i + 1;
+    }
+    la < lb
+}
+
+fn qsort_keys_i64(keys: borrow Vec[Int], order: var Vec[Int]) {
+    let n = vec_len(order);
+    if n > 1 {
+        var slo: Vec[Int] = [0];
+        var shi: Vec[Int] = [n - 1];
+        while vec_len(slo) > 0 {
+            let top = vec_len(slo) - 1;
+            let lo = slo[top];
+            let hi = shi[top];
+            discard vec_pop(slo);
+            discard vec_pop(shi);
+            if lo < hi {
+                let piv = keys[order[(lo + hi) / 2]];
+                var i = lo;
+                var j = hi;
+                while i <= j {
+                    while keys[order[i]] < piv { i = i + 1; }
+                    while keys[order[j]] > piv { j = j - 1; }
+                    if i <= j {
+                        let tmp = order[i];
+                        order[i] = order[j];
+                        order[j] = tmp;
+                        i = i + 1;
+                        j = j - 1;
+                    }
+                }
+                if lo < j { vec_push(slo, lo); vec_push(shi, j); }
+                if i < hi { vec_push(slo, i); vec_push(shi, hi); }
+            }
+        }
+    }
+}
+
+fn write_all_file(path: Str, data: borrow Bytes): Result[IoErr, Int] with Disk {
+    let f = file_create(path)?;
+    let r = io_file_append_all(f, data);
+    discard f.close();
+    r
+}
+
+fn shift_carry(buf: var Bytes, line_start: Int, carry: Int) {
+    if carry > 0 && line_start > 0 {
+        var tmp = bytes_new(carry);
+        bytes_copy(tmp, 0, buf, line_start, carry);
+        bytes_copy(buf, 0, tmp, 0, carry);
+    }
+}
+
+// ---------- W1 Mode (a): Raw Caiman 1BRC (hk_upsert_slice + 4 columnar accumulators) ----------
+
+fn run_raw_1brc(input_path: Str, out_path: Str, max_stations: Int): Result[IoErr, Int] with Disk {
+    let f = file_open_read(input_path)?;
+    let chunk_cap = 8388608;
+    var buf = bytes_new(chunk_cap);
+    var groups = hk_new(max_stations, 0);
+
+    var acc_min: Vec[Int] = [];
+    var acc_max: Vec[Int] = [];
+    var acc_sum: Vec[Int] = [];
+    var acc_cnt: Vec[Int] = [];
+    var i = 0;
+    while i < max_stations {
+        vec_push(acc_min, 0);
+        vec_push(acc_max, 0);
+        vec_push(acc_sum, 0);
+        vec_push(acc_cnt, 0);
+        i = i + 1;
+    }
+
+    var temp_box: Vec[Int] = [0];
+    var file_off = 0;
+    var carry = 0;
+    var total_rows = 0;
+    var eof = false;
+    var read_err = false;
+
+    while !eof {
+        let avail = chunk_cap - carry;
+        let nread = match file_read_at(f, file_off, buf, carry, avail) {
+            Ok(n) => n,
+            Err(_) => { read_err = true; break; },
+        };
+        if nread == 0 { eof = true; } else { file_off = file_off + nread; }
+        let valid_len = carry + nread;
+        var pos = 0;
+        var line_start = 0;
+        while pos < valid_len {
+            if widen(bytes_get(buf, pos)) == 10 {
+                if pos > line_start {
+                    let semi = parse_1brc_line(buf, line_start, pos, temp_box);
+                    if semi > line_start {
+                        let t = temp_box[0];
+                        let prev_n = hk_len(groups);
+                        let e = hk_upsert_slice(groups, buf, line_start, semi - line_start, 0);
+                        if e >= 0 {
+                            total_rows = total_rows + 1;
+                            if e == prev_n {
+                                acc_min[e] = t; acc_max[e] = t; acc_sum[e] = t; acc_cnt[e] = 1;
+                            } else {
+                                if t < acc_min[e] { acc_min[e] = t; }
+                                if t > acc_max[e] { acc_max[e] = t; }
+                                acc_sum[e] = acc_sum[e] + t;
+                                acc_cnt[e] = acc_cnt[e] + 1;
+                            }
+                        }
+                    }
+                }
+                line_start = pos + 1;
+            }
+            pos = pos + 1;
+        }
+        if eof && line_start < valid_len {
+            let semi = parse_1brc_line(buf, line_start, valid_len, temp_box);
+            if semi > line_start {
+                let t = temp_box[0];
+                let prev_n = hk_len(groups);
+                let e = hk_upsert_slice(groups, buf, line_start, semi - line_start, 0);
+                if e >= 0 {
+                    total_rows = total_rows + 1;
+                    if e == prev_n {
+                        acc_min[e] = t; acc_max[e] = t; acc_sum[e] = t; acc_cnt[e] = 1;
+                    } else {
+                        if t < acc_min[e] { acc_min[e] = t; }
+                        if t > acc_max[e] { acc_max[e] = t; }
+                        acc_sum[e] = acc_sum[e] + t;
+                        acc_cnt[e] = acc_cnt[e] + 1;
+                    }
+                }
+            }
+            line_start = valid_len;
+        }
+        carry = valid_len - line_start;
+        shift_carry(buf, line_start, carry);
+    }
+    discard f.close();
+    if read_err { return Err(IoErr::Failed); }
+
+    let n_st = hk_len(groups);
+    var order: Vec[Int] = [];
+    var idx = 0;
+    while idx < n_st { vec_push(order, idx); idx = idx + 1; }
+    var a = 0;
+    while a < n_st {
+        var b = a + 1;
+        while b < n_st {
+            if bytes_lt(hk_key_at(groups, order[b]), hk_key_at(groups, order[a])) {
+                let tmp = order[a]; order[a] = order[b]; order[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+
+    var out_w = io_w_new(65536);
+    var k = 0;
+    while k < n_st {
+        let e = order[k];
+        io_w_bytes(out_w, hk_key_at(groups, e));
+        bytes_push_be(out_w, 1, 61);
+        push_tenths(out_w, acc_min[e]);
+        bytes_push_be(out_w, 1, 47);
+        push_tenths(out_w, mean_tenths_exact(acc_sum[e], acc_cnt[e]));
+        bytes_push_be(out_w, 1, 47);
+        push_tenths(out_w, acc_max[e]);
+        bytes_push_be(out_w, 1, 10);
+        k = k + 1;
+    }
+    discard write_all_file(out_path, out_w)?;
+    print("raw_1brc rows", total_rows, "stations", n_st);
+    Ok(total_rows)
+}
+
+// ---------- W1 Mode (b) & (c): std.cspark DAG + exact oracle formatting ----------
+
+fn build_w1_cspark_plan(in_path: Str, tmp_out: Str, mem_bytes: Int): CsparkPlan {
+    var p = csp_plan_new(bytes_from_str("w1_1brc_v0"), PlanBudget {
+        memory_bytes: mem_bytes, batch_rows: 4096, fanout_bits: 4, chunk_bytes: 67108864,
+    }, 60000);
+    let s_st = csp_plan_str(p, "station");
+    let s_tp = csp_plan_str(p, "temp");
+    let s_in = csp_plan_str(p, in_path);
+    let s_out = csp_plan_str(p, tmp_out);
+    let f0 = vec_len(p.fields);
+    vec_push(p.fields, FieldSpec { name_idx: s_st, col_type: ColType::UTF8, nullable: false, scale: 0 });
+    vec_push(p.fields, FieldSpec { name_idx: s_tp, col_type: ColType::DECIMAL64, nullable: false, scale: 1 });
+    vec_push(p.nodes, Node::Scan(ScanNode {
+        source: SourceKind::LocalPath(s_in), schema_ver: 1, field_off: f0, field_len: 2,
+        format: DataFormat::CSV, csv: CsvOptions { delimiter: 59, header: false, max_field: 128 },
+    }));
+    let gk = vec_len(p.int_pool); vec_push(p.int_pool, 0);
+    let ag = vec_len(p.agg_pool);
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::MIN, column: 1 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::MAX, column: 1 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::SUM, column: 1 });
+    vec_push(p.agg_pool, AggSpec { agg_fn: AggFn::COUNT, column: 1 });
+    vec_push(p.nodes, Node::Aggregate(AggNode { input: 0, key_off: gk, key_len: 1, agg_off: ag, agg_len: 4, phase: AggPhase::SINGLE }));
+    vec_push(p.nodes, Node::Sink(SinkNode { input: 1, target: SinkTarget::LocalPath(s_out), format: DataFormat::CSV }));
+    p.root = 2;
+    p
+}
+
+fn find_comma(b: borrow Bytes, start: Int, end: Int): Int {
+    var i = start;
+    while i < end {
+        if widen(bytes_get(b, i)) == 44 { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn qsort_keys_vb(keys: borrow Bytes, order: var Vec[Int]) {
+    let n = vec_len(order);
+    if n > 1 {
+        var slo: Vec[Int] = [0];
+        var shi: Vec[Int] = [n - 1];
+        while vec_len(slo) > 0 {
+            let top = vec_len(slo) - 1;
+            let lo = slo[top];
+            let hi = shi[top];
+            discard vec_pop(slo);
+            discard vec_pop(shi);
+            if lo < hi {
+                let piv = vb_get(keys, order[(lo + hi) / 2]);
+                var i = lo;
+                var j = hi;
+                while i <= j {
+                    while bytes_lt(vb_get(keys, order[i]), piv) { i = i + 1; }
+                    while bytes_lt(piv, vb_get(keys, order[j])) { j = j - 1; }
+                    if i <= j {
+                        let tmp = order[i];
+                        order[i] = order[j];
+                        order[j] = tmp;
+                        i = i + 1;
+                        j = j - 1;
+                    }
+                }
+                if lo < j { vec_push(slo, lo); vec_push(shi, j); }
+                if i < hi { vec_push(slo, i); vec_push(shi, hi); }
+            }
+        }
+    }
+}
+
+fn format_w1_cspark_output(tmp_csv: Str, out_path: Str): Int with Disk {
+    let raw = match io_file_read_path(tmp_csv, 16777216) { Ok(b) => b, Err(_) => { return 1; } };
+    var keys = vb_new(65536);
+    var mins: Vec[Int] = [];
+    var maxs: Vec[Int] = [];
+    var sums: Vec[Int] = [];
+    var cnts: Vec[Int] = [];
+    var v_box: Vec[Int] = [0];
+    var pos = 0;
+    let n = bytes_len(raw);
+    while pos < n {
+        let nl = io_line_end(raw, pos);
+        if nl < 0 { break; }
+        if nl > pos {
+            let c1 = find_comma(raw, pos, nl);
+            let c2 = if c1 >= 0 { find_comma(raw, c1 + 1, nl) } else { -1 };
+            let c3 = if c2 >= 0 { find_comma(raw, c2 + 1, nl) } else { -1 };
+            let c4 = if c3 >= 0 { find_comma(raw, c3 + 1, nl) } else { -1 };
+            if c1 > pos && c2 > c1 && c3 > c2 && c4 > c3 {
+                discard vb_push(keys, bd_sub(raw, pos, c1 - pos));
+                discard parse_tenths_range(raw, c1 + 1, c2, v_box); vec_push(mins, v_box[0]);
+                discard parse_tenths_range(raw, c2 + 1, c3, v_box); vec_push(maxs, v_box[0]);
+                discard parse_tenths_range(raw, c3 + 1, c4, v_box); vec_push(sums, v_box[0]);
+                discard parse_i64_range(raw, c4 + 1, nl, v_box); vec_push(cnts, v_box[0]);
+            }
+        }
+        pos = nl + 1;
+    }
+    let m = vec_len(cnts);
+    var order: Vec[Int] = [];
+    var i = 0;
+    while i < m { vec_push(order, i); i = i + 1; }
+    qsort_keys_vb(keys, order);
+    var w = io_w_new(65536);
+    i = 0;
+    while i < m {
+        let e = order[i];
+        io_w_bytes(w, vb_get(keys, e));
+        bytes_push_be(w, 1, 61);
+        push_tenths(w, mins[e]);
+        bytes_push_be(w, 1, 47);
+        push_tenths(w, mean_tenths_exact(sums[e], cnts[e]));
+        bytes_push_be(w, 1, 47);
+        push_tenths(w, maxs[e]);
+        bytes_push_be(w, 1, 10);
+        i = i + 1;
+    }
+    match write_all_file(out_path, w) { Ok(_) => 0, Err(_) => 1 }
+}
+
+// ---------- W2: Skewed & dirty Taxi CSV/NDJSON + DLQ ----------
+
+fn parse_w2_csv_row(buf: borrow Bytes, start: Int, end: Int, out5: var Vec[Int]): Bool {
+    let c1 = find_comma(buf, start, end);
+    let c2 = if c1 >= 0 { find_comma(buf, c1 + 1, end) } else { -1 };
+    let c3 = if c2 >= 0 { find_comma(buf, c2 + 1, end) } else { -1 };
+    let c4 = if c3 >= 0 { find_comma(buf, c3 + 1, end) } else { -1 };
+    if c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0 || find_comma(buf, c4 + 1, end) >= 0 { return false; }
+    var bx: Vec[Int] = [0];
+    if !parse_i64_range(buf, start, c1, bx) { return false; } let v = bx[0];
+    if !parse_i64_range(buf, c1 + 1, c2, bx) { return false; } let z = bx[0];
+    if !parse_i64_range(buf, c2 + 1, c3, bx) { return false; } let f = bx[0];
+    if !parse_i64_range(buf, c3 + 1, c4, bx) { return false; } let t = bx[0];
+    if !parse_i64_range(buf, c4 + 1, end, bx) { return false; } let d = bx[0];
+    if v < 1 || v > 4 || z < 1 || z > 256 || f < 0 || t < 0 || d < 0 { return false; }
+    out5[0] = z; out5[1] = f; out5[2] = t;
+    true
+}
+
+fn json_skip_ws(buf: borrow Bytes, p0: Int, hi: Int): Int {
+    var p = p0;
+    while p < hi {
+        let c = widen(bytes_get(buf, p));
+        if c != 32 && c != 9 && c != 13 && c != 10 { break; }
+        p = p + 1;
+    }
+    p
+}
+
+fn json_parse_key(buf: borrow Bytes, p0: Int, hi: Int, out_span: var Vec[Int]): Int {
+    if p0 >= hi || widen(bytes_get(buf, p0)) != 34 { return -1; }
+    var p = p0 + 1;
+    while p < hi {
+        let c = widen(bytes_get(buf, p));
+        if c == 92 { p = p + 2; }
+        else if c == 34 { out_span[0] = p0 + 1; out_span[1] = p; return p + 1; }
+        else if c < 32 { return -1; }
+        else { p = p + 1; }
+    }
+    -1
+}
+
+fn json_match_w2_key(buf: borrow Bytes, lo: Int, hi: Int): Int {
+    let klen = hi - lo;
+    if klen == 9 && bytes_eq(buf, lo, bytes_from_str("vendor_id"), 0, 9) { return 0; }
+    if klen == 7 && bytes_eq(buf, lo, bytes_from_str("zone_id"), 0, 7) { return 1; }
+    if klen == 10 && bytes_eq(buf, lo, bytes_from_str("fare_cents"), 0, 10) { return 2; }
+    if klen == 9 && bytes_eq(buf, lo, bytes_from_str("tip_cents"), 0, 9) { return 3; }
+    if klen == 10 && bytes_eq(buf, lo, bytes_from_str("distance_m"), 0, 10) { return 4; }
+    5
+}
+
+fn json_parse_strict_int(buf: borrow Bytes, p0: Int, hi: Int, out_val: var Vec[Int]): Int {
+    var p = p0; if p >= hi { return -1; }
+    var neg = false;
+    if widen(bytes_get(buf, p)) == 45 { neg = true; p = p + 1; }
+    if p >= hi { return -1; }
+    let d0 = widen(bytes_get(buf, p));
+    if d0 < 48 || d0 > 57 { return -1; }
+    var v = d0 - 48; p = p + 1;
+    if d0 == 48 && p < hi {
+        let nx = widen(bytes_get(buf, p));
+        if nx >= 48 && nx <= 57 { return -1; }
+    }
+    while p < hi {
+        let c = widen(bytes_get(buf, p));
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48); p = p + 1; }
+        else if c == 46 || c == 101 || c == 69 { return -1; }
+        else { break; }
+    }
+    out_val[0] = if neg { -v } else { v };
+    p
+}
+
+fn json_skip_val(buf: borrow Bytes, p0: Int, hi: Int): Int {
+    if p0 >= hi { return -1; }
+    let c0 = widen(bytes_get(buf, p0));
+    if c0 == 34 {
+        var sp: Vec[Int] = [0, 0];
+        return json_parse_key(buf, p0, hi, sp);
+    }
+    var p = p0;
+    while p < hi {
+        let c = widen(bytes_get(buf, p));
+        if c == 44 || c == 125 || c <= 32 { break; }
+        if c == 123 || c == 91 { return -1; }
+        p = p + 1;
+    }
+    if p > p0 { p } else { -1 }
+}
+
+fn parse_w2_ndjson_row(buf: borrow Bytes, start: Int, end: Int, out3: var Vec[Int]): Bool {
+    var lo = json_skip_ws(buf, start, end);
+    var hi = end;
+    while hi > lo && widen(bytes_get(buf, hi - 1)) <= 32 { hi = hi - 1; }
+    if hi - lo < 2 || widen(bytes_get(buf, lo)) != 123 || widen(bytes_get(buf, hi - 1)) != 125 { return false; }
+    var p = json_skip_ws(buf, lo + 1, hi - 1);
+    var vals: Vec[Int] = [0, 0, 0, 0, 0];
+    var seen = 0;
+    var kspan: Vec[Int] = [0, 0];
+    var vbox: Vec[Int] = [0];
+    while p < hi - 1 {
+        let p_after_k = json_parse_key(buf, p, hi - 1, kspan);
+        if p_after_k < 0 { return false; }
+        p = json_skip_ws(buf, p_after_k, hi - 1);
+        if p >= hi - 1 || widen(bytes_get(buf, p)) != 58 { return false; }
+        p = json_skip_ws(buf, p + 1, hi - 1);
+        let kid = json_match_w2_key(buf, kspan[0], kspan[1]);
+        if kid < 5 {
+            p = json_parse_strict_int(buf, p, hi - 1, vbox);
+            if p < 0 { return false; }
+            vals[kid] = vbox[0];
+            seen = seen | (1 << kid);
+        } else {
+            p = json_skip_val(buf, p, hi - 1);
+            if p < 0 { return false; }
+        }
+        p = json_skip_ws(buf, p, hi - 1);
+        if p < hi - 1 {
+            if widen(bytes_get(buf, p)) != 44 { return false; }
+            p = json_skip_ws(buf, p + 1, hi - 1);
+            if p >= hi - 1 { return false; }
+        }
+    }
+    if seen != 31 { return false; }
+    let v = vals[0]; let z = vals[1]; let f = vals[2]; let t = vals[3]; let d = vals[4];
+    if v < 1 || v > 4 || z < 1 || z > 256 || f < 0 || t < 0 || d < 0 { return false; }
+    out3[0] = z; out3[1] = f; out3[2] = t;
+    true
+}
+
+fn run_w2_stream(in_path: Str, agg_out: Str, dlq_out: Str, is_ndjson: Bool): Result[IoErr, Int] with Disk {
+    let f = file_open_read(in_path)?;
+    let df = match file_create(dlq_out) { Ok(fh) => fh, Err(_) => { discard f.close(); return Err(IoErr::Failed); } };
+    let chunk_cap = 8388608;
+    var buf = bytes_new(chunk_cap);
+    var cnt: Vec[Int] = []; var sf: Vec[Int] = []; var st: Vec[Int] = []; var mn: Vec[Int] = []; var mx: Vec[Int] = [];
+    var z = 0;
+    while z <= 256 { vec_push(cnt, 0); vec_push(sf, 0); vec_push(st, 0); vec_push(mn, 0); vec_push(mx, 0); z = z + 1; }
+    var dlq_w = io_w_new(65536);
+    var out3: Vec[Int] = [0, 0, 0];
+    var file_off = 0; var carry = 0; var lno = 0; var valid_rows = 0; var dlq_rows = 0; var eof = false; var io_err = false;
+    while !eof {
+        let nread = match file_read_at(f, file_off, buf, carry, chunk_cap - carry) {
+            Ok(n) => n,
+            Err(_) => { io_err = true; break; },
+        };
+        if nread == 0 { eof = true; } else { file_off = file_off + nread; }
+        let valid_len = carry + nread;
+        var pos = 0; var line_start = 0;
+        while pos < valid_len {
+            if widen(bytes_get(buf, pos)) == 10 {
+                lno = lno + 1;
+                if is_ndjson || lno > 1 {
+                    let ok_row = if is_ndjson { parse_w2_ndjson_row(buf, line_start, pos, out3) } else { parse_w2_csv_row(buf, line_start, pos, out3) };
+                    if ok_row {
+                        let zz = out3[0]; let ff = out3[1]; let tt = out3[2];
+                        valid_rows = valid_rows + 1;
+                        if cnt[zz] == 0 { mn[zz] = ff; mx[zz] = ff; } else { if ff < mn[zz] { mn[zz] = ff; } if ff > mx[zz] { mx[zz] = ff; } }
+                        cnt[zz] = cnt[zz] + 1; sf[zz] = sf[zz] + ff; st[zz] = st[zz] + tt;
+                    } else {
+                        dlq_rows = dlq_rows + 1;
+                        io_w_int(dlq_w, lno); bytes_push_be(dlq_w, 1, 124);
+                        if pos > line_start { bytes_push_copy(dlq_w, buf, line_start, pos - line_start); }
+                        bytes_push_be(dlq_w, 1, 10);
+                        if bytes_len(dlq_w) >= 32768 { discard io_flush_to_file(dlq_w, df); }
+                    }
+                }
+                line_start = pos + 1;
+            }
+            pos = pos + 1;
+        }
+        carry = valid_len - line_start;
+        shift_carry(buf, line_start, carry);
+    }
+    if carry > 0 {
+        lno = lno + 1;
+        if is_ndjson || lno > 1 {
+            let ok_row = if is_ndjson { parse_w2_ndjson_row(buf, 0, carry, out3) } else { parse_w2_csv_row(buf, 0, carry, out3) };
+            if ok_row {
+                let zz = out3[0]; let ff = out3[1]; let tt = out3[2]; valid_rows = valid_rows + 1;
+                if cnt[zz] == 0 { mn[zz] = ff; mx[zz] = ff; } else { if ff < mn[zz] { mn[zz] = ff; } if ff > mx[zz] { mx[zz] = ff; } }
+                cnt[zz] = cnt[zz] + 1; sf[zz] = sf[zz] + ff; st[zz] = st[zz] + tt;
+            } else {
+                dlq_rows = dlq_rows + 1; io_w_int(dlq_w, lno); bytes_push_be(dlq_w, 1, 124);
+                bytes_push_copy(dlq_w, buf, 0, carry); bytes_push_be(dlq_w, 1, 10);
+            }
+        }
+    }
+    if bytes_len(dlq_w) > 0 { discard io_flush_to_file(dlq_w, df); }
+    discard f.close();
+    discard df.close();
+    if io_err { return Err(IoErr::Failed); }
+    var aw = io_w_new(16384);
+    z = 1;
+    while z <= 256 {
+        if cnt[z] > 0 {
+            io_w_int(aw, z); bytes_push_be(aw, 1, 44);
+            io_w_int(aw, cnt[z]); bytes_push_be(aw, 1, 44);
+            io_w_int(aw, sf[z]); bytes_push_be(aw, 1, 44);
+            io_w_int(aw, st[z]); bytes_push_be(aw, 1, 44);
+            io_w_int(aw, mn[z]); bytes_push_be(aw, 1, 44);
+            io_w_int(aw, mx[z]); bytes_push_be(aw, 1, 10);
+        }
+        z = z + 1;
+    }
+    discard write_all_file(agg_out, aw)?;
+    print(if is_ndjson { "w2_ndjson valid" } else { "w2_csv valid" }, valid_rows, "dlq", dlq_rows);
+    Ok(valid_rows)
+}
+
+// ---------- W3: Out-of-core Grace hash-partitioned join & rollup ----------
+
+fn w3_part_idx(k: Int, bits: Int): Int {
+    var tmp = bytes_new(8);
+    bytes_put_be(tmp, 0, 8, k);
+    hash_partition(bytes_hash64(tmp, 0, 8), bits, 0)
+}
+
+fn w3_flush_part(path: Str, pbufs: borrow Bytes, p: Int, bsz: Int, plen: Int): Result[IoErr, Int] with Disk {
+    if plen <= 0 { return Ok(0); }
+    let f = file_open_append(path)?;
+    let r = file_append(f, pbufs, p * bsz, plen);
+    discard f.close();
+    match r { Ok(n) => Ok(n), Err(_) => Err(IoErr::Failed) }
+}
+
+fn w3_spill_orders(orders_path: Str, spill_dir: Str, bits: Int): Result[IoErr, Int] with Disk {
+    let npart = 1 << bits;
+    let bsz = 32768;
+    var pbufs = bytes_new(npart * bsz);
+    var plens: Vec[Int] = [];
+    var p = 0;
+    while p < npart {
+        let pf = file_create(spill_dir + "/ord_" + int_str(p) + ".bin")?;
+        discard pf.close();
+        vec_push(plens, 0);
+        p = p + 1;
+    }
+    let f = file_open_read(orders_path)?;
+    let chunk_cap = 1048576;
+    var buf = bytes_new(chunk_cap);
+    var bx: Vec[Int] = [0];
+    var file_off = 0; var carry = 0; var lno = 0; var eof = false; var total = 0; var io_err = false;
+    while !eof {
+        let nread = match file_read_at(f, file_off, buf, carry, chunk_cap - carry) {
+            Ok(n) => n,
+            Err(_) => { io_err = true; break; },
+        };
+        if nread == 0 { eof = true; } else { file_off = file_off + nread; }
+        let valid_len = carry + nread;
+        var pos = 0; var line_start = 0;
+        while pos < valid_len {
+            if widen(bytes_get(buf, pos)) == 10 {
+                lno = lno + 1;
+                if lno > 1 && pos > line_start {
+                    let c1 = find_comma(buf, line_start, pos);
+                    let c2 = if c1 >= 0 { find_comma(buf, c1 + 1, pos) } else { -1 };
+                    let c3 = if c2 >= 0 { find_comma(buf, c2 + 1, pos) } else { -1 };
+                    if c1 > line_start && c2 > c1 && c3 > c2 + 1 && parse_i64_range(buf, line_start, c1, bx) {
+                        let ok_key = bx[0];
+                        let st_byte = widen(bytes_get(buf, c2 + 1));
+                        let pt = w3_part_idx(ok_key, bits);
+                        let off = pt * bsz + plens[pt];
+                        bytes_put_be(pbufs, off, 8, ok_key);
+                        bytes_put_be(pbufs, off + 8, 1, st_byte);
+                        plens[pt] = plens[pt] + 9;
+                        total = total + 1;
+                        if plens[pt] + 9 > bsz {
+                            match w3_flush_part(spill_dir + "/ord_" + int_str(pt) + ".bin", pbufs, pt, bsz, plens[pt]) {
+                                Ok(_) => { plens[pt] = 0; },
+                                Err(_) => { io_err = true; break; },
+                            }
+                        }
+                    }
+                }
+                line_start = pos + 1;
+            }
+            pos = pos + 1;
+        }
+        if io_err { break; }
+        carry = valid_len - line_start;
+        shift_carry(buf, line_start, carry);
+    }
+    discard f.close();
+    if io_err { return Err(IoErr::Failed); }
+    p = 0;
+    while p < npart {
+        if plens[p] > 0 { discard w3_flush_part(spill_dir + "/ord_" + int_str(p) + ".bin", pbufs, p, bsz, plens[p])?; }
+        p = p + 1;
+    }
+    Ok(total)
+}
+
+fn w3_spill_lineitem(li_path: Str, spill_dir: Str, bits: Int): Result[IoErr, Int] with Disk {
+    let npart = 1 << bits;
+    let bsz = 32768;
+    var pbufs = bytes_new(npart * bsz);
+    var plens: Vec[Int] = [];
+    var p = 0;
+    while p < npart {
+        let pf = file_create(spill_dir + "/li_" + int_str(p) + ".bin")?;
+        discard pf.close();
+        vec_push(plens, 0);
+        p = p + 1;
+    }
+    let f = file_open_read(li_path)?;
+    let chunk_cap = 1048576;
+    var buf = bytes_new(chunk_cap);
+    var bx: Vec[Int] = [0];
+    var file_off = 0; var carry = 0; var lno = 0; var eof = false; var total = 0; var io_err = false;
+    while !eof {
+        let nread = match file_read_at(f, file_off, buf, carry, chunk_cap - carry) {
+            Ok(n) => n,
+            Err(_) => { io_err = true; break; },
+        };
+        if nread == 0 { eof = true; } else { file_off = file_off + nread; }
+        let valid_len = carry + nread;
+        var pos = 0; var line_start = 0;
+        while pos < valid_len {
+            if widen(bytes_get(buf, pos)) == 10 {
+                lno = lno + 1;
+                if lno > 1 && pos > line_start {
+                    let c1 = find_comma(buf, line_start, pos);
+                    let c2 = if c1 >= 0 { find_comma(buf, c1 + 1, pos) } else { -1 };
+                    let c3 = if c2 >= 0 { find_comma(buf, c2 + 1, pos) } else { -1 };
+                    let c4 = if c3 >= 0 { find_comma(buf, c3 + 1, pos) } else { -1 };
+                    let c5 = if c4 >= 0 { find_comma(buf, c4 + 1, pos) } else { -1 };
+                    let c6 = if c5 >= 0 { find_comma(buf, c5 + 1, pos) } else { -1 };
+                    if c1 > line_start && c5 > 0 && c6 > c5 && parse_i64_range(buf, line_start, c1, bx) {
+                        let ok_key = bx[0];
+                        if parse_i64_range(buf, c5 + 1, c6, bx) {
+                            let price = bx[0];
+                            let pt = w3_part_idx(ok_key, bits);
+                            let off = pt * bsz + plens[pt];
+                            bytes_put_be(pbufs, off, 8, ok_key);
+                            bytes_put_be(pbufs, off + 8, 8, price);
+                            plens[pt] = plens[pt] + 16;
+                            total = total + 1;
+                            if plens[pt] + 16 > bsz {
+                                match w3_flush_part(spill_dir + "/li_" + int_str(pt) + ".bin", pbufs, pt, bsz, plens[pt]) {
+                                    Ok(_) => { plens[pt] = 0; },
+                                    Err(_) => { io_err = true; break; },
+                                }
+                            }
+                        }
+                    }
+                }
+                line_start = pos + 1;
+            }
+            pos = pos + 1;
+        }
+        if io_err { break; }
+        carry = valid_len - line_start;
+        shift_carry(buf, line_start, carry);
+    }
+    discard f.close();
+    if io_err { return Err(IoErr::Failed); }
+    p = 0;
+    while p < npart {
+        if plens[p] > 0 { discard w3_flush_part(spill_dir + "/li_" + int_str(p) + ".bin", pbufs, p, bsz, plens[p])?; }
+        p = p + 1;
+    }
+    Ok(total)
+}
+
+fn w3_run_partition(spill_dir: Str, part: Int): Result[IoErr, Int] with Disk {
+    let ord_p = spill_dir + "/ord_" + int_str(part) + ".bin";
+    let li_p = spill_dir + "/li_" + int_str(part) + ".bin";
+    let run_p = spill_dir + "/run_" + int_str(part) + ".bin";
+    let ord_sz = io_file_size_path(ord_p)?;
+    let est_n = (ord_sz / 9) + 16;
+    var tbl = hk_new(est_n, 8);
+    var keys: Vec[Int] = []; var stats: Vec[Int] = []; var cnts: Vec[Int] = []; var sums: Vec[Int] = []; var mins: Vec[Int] = []; var maxs: Vec[Int] = [];
+
+    let fo = file_open_read(ord_p)?;
+    var rbuf = bytes_new(65536);
+    var foff = 0; var carry = 0; var eof = false; var io_err = false;
+    while !eof {
+        let nr = match file_read_at(fo, foff, rbuf, carry, 65536 - carry) {
+            Ok(n) => n,
+            Err(_) => { io_err = true; break; },
+        };
+        if nr == 0 { eof = true; } else { foff = foff + nr; }
+        let vlen = carry + nr;
+        var pos = 0;
+        while pos + 9 <= vlen {
+            let k = widen(bytes_get_i64(rbuf, pos));
+            let st = widen(bytes_get(rbuf, pos + 8));
+            let prev = hk_len(tbl);
+            let e = hk_upsert_int(tbl, k, 0);
+            if e == prev {
+                vec_push(keys, k); vec_push(stats, st); vec_push(cnts, 0); vec_push(sums, 0); vec_push(mins, 0); vec_push(maxs, 0);
+            }
+            pos = pos + 9;
+        }
+        carry = vlen - pos;
+        shift_carry(rbuf, pos, carry);
+    }
+    discard fo.close();
+    if io_err { return Err(IoErr::Failed); }
+
+    let fl = file_open_read(li_p)?;
+    foff = 0; carry = 0; eof = false;
+    while !eof {
+        let nr = match file_read_at(fl, foff, rbuf, carry, 65536 - carry) {
+            Ok(n) => n,
+            Err(_) => { io_err = true; break; },
+        };
+        if nr == 0 { eof = true; } else { foff = foff + nr; }
+        let vlen = carry + nr;
+        var pos = 0;
+        while pos + 16 <= vlen {
+            let k = widen(bytes_get_i64(rbuf, pos));
+            let price = widen(bytes_get_i64(rbuf, pos + 8));
+            let e = hk_find_int(tbl, k);
+            if e >= 0 {
+                let oc = cnts[e];
+                if oc == 0 { mins[e] = price; maxs[e] = price; } else { if price < mins[e] { mins[e] = price; } if price > maxs[e] { maxs[e] = price; } }
+                cnts[e] = oc + 1;
+                sums[e] = sums[e] + price;
+            }
+            pos = pos + 16;
+        }
+        carry = vlen - pos;
+        shift_carry(rbuf, pos, carry);
+    }
+    discard fl.close();
+    if io_err { return Err(IoErr::Failed); }
+    discard file_unlink(ord_p);
+    discard file_unlink(li_p);
+
+    var order: Vec[Int] = [];
+    var idx = 0;
+    let m = vec_len(keys);
+    while idx < m {
+        if cnts[idx] > 0 { vec_push(order, idx); }
+        idx = idx + 1;
+    }
+    qsort_keys_i64(keys, order);
+
+    let fr = file_create(run_p)?;
+    var rw = io_w_new(65536);
+    var i = 0;
+    let n_out = vec_len(order);
+    while i < n_out {
+        let e = order[i];
+        bytes_push_be(rw, 8, keys[e]);
+        bytes_push_be(rw, 1, stats[e]);
+        bytes_push_be(rw, 8, cnts[e]);
+        bytes_push_be(rw, 8, sums[e]);
+        bytes_push_be(rw, 8, mins[e]);
+        bytes_push_be(rw, 8, maxs[e]);
+        if bytes_len(rw) >= 32768 { discard io_flush_to_file(rw, fr); }
+        i = i + 1;
+    }
+    if bytes_len(rw) > 0 { discard io_flush_to_file(rw, fr); }
+    discard fr.close();
+    Ok(n_out)
+}
+
+fn w3_refill_reader(rp: Str, rbufs: var Bytes, p: Int, bsz: Int, foffs: var Vec[Int], rpos: var Vec[Int], rlen: var Vec[Int], reof: var Vec[Bool]) with Disk {
+    let base = p * bsz;
+    let rem = rlen[p] - rpos[p];
+    if rem > 0 && rpos[p] > 0 {
+        var k = 0;
+        while k < rem {
+            let bv = widen(bytes_get(rbufs, base + rpos[p] + k));
+            bytes_put_be(rbufs, base + k, 1, bv);
+            k = k + 1;
+        }
+    }
+    let nr = match file_open_read(rp) {
+        Ok(rf) => {
+            let n = match file_read_at(rf, foffs[p], rbufs, base + rem, bsz - rem) { Ok(v) => v, Err(_) => 0 };
+            discard rf.close();
+            n
+        },
+        Err(_) => 0,
+    };
+    if nr == 0 { reof[p] = true; } else { foffs[p] = foffs[p] + nr; }
+    rpos[p] = 0;
+    rlen[p] = rem + nr;
+}
+
+fn w3_merge_runs(spill_dir: Str, npart: Int, out_path: Str): Result[IoErr, Int] with Disk {
+    let bsz = 8192;
+    var rbufs = bytes_new(npart * bsz);
+    var rpos: Vec[Int] = [];
+    var rlen: Vec[Int] = [];
+    var foffs: Vec[Int] = [];
+    var reof: Vec[Bool] = [];
+    var p = 0;
+    while p < npart {
+        vec_push(rpos, 0);
+        vec_push(rlen, 0);
+        vec_push(foffs, 0);
+        vec_push(reof, false);
+        p = p + 1;
+    }
+
+    let out_f = file_create(out_path)?;
+    var ow = io_w_new(65536);
+    var total_out = 0;
+
+    while true {
+        var best_p = -1;
+        var best_k = 0;
+        p = 0;
+        while p < npart {
+            if rlen[p] - rpos[p] < 41 && !reof[p] {
+                w3_refill_reader(spill_dir + "/run_" + int_str(p) + ".bin", rbufs, p, bsz, foffs, rpos, rlen, reof);
+            }
+            if rlen[p] - rpos[p] >= 41 {
+                let k = widen(bytes_get_i64(rbufs, p * bsz + rpos[p]));
+                if best_p < 0 || k < best_k {
+                    best_p = p;
+                    best_k = k;
+                }
+            }
+            p = p + 1;
+        }
+        if best_p < 0 { break; }
+        let at = best_p * bsz + rpos[best_p];
+        let st_b = widen(bytes_get(rbufs, at + 8));
+        let cnt = widen(bytes_get_i64(rbufs, at + 9));
+        let sum = widen(bytes_get_i64(rbufs, at + 17));
+        let mn = widen(bytes_get_i64(rbufs, at + 25));
+        let mx = widen(bytes_get_i64(rbufs, at + 33));
+        rpos[best_p] = rpos[best_p] + 41;
+        io_w_int(ow, best_k); bytes_push_be(ow, 1, 44);
+        bytes_push_be(ow, 1, st_b); bytes_push_be(ow, 1, 44);
+        io_w_int(ow, cnt); bytes_push_be(ow, 1, 44);
+        io_w_int(ow, sum); bytes_push_be(ow, 1, 44);
+        io_w_int(ow, mn); bytes_push_be(ow, 1, 44);
+        io_w_int(ow, mx); bytes_push_be(ow, 1, 10);
+        total_out = total_out + 1;
+        if bytes_len(ow) >= 32768 { discard io_flush_to_file(ow, out_f); }
+    }
+    if bytes_len(ow) > 0 { discard io_flush_to_file(ow, out_f); }
+    discard out_f.close();
+    p = 0;
+    while p < npart {
+        discard file_unlink(spill_dir + "/run_" + int_str(p) + ".bin");
+        p = p + 1;
+    }
+    Ok(total_out)
+}
+
+fn run_w3_ooc(orders_path: Str, lineitem_path: Str, out_path: Str, spill_dir: Str): Result[IoErr, Int] with Disk {
+    discard dir_create(spill_dir);
+    let bits = 5; // 32 partitions
+    let npart = 1 << bits;
+    let n_ord = w3_spill_orders(orders_path, spill_dir, bits)?;
+    let n_li = w3_spill_lineitem(lineitem_path, spill_dir, bits)?;
+    var p = 0;
+    while p < npart {
+        discard w3_run_partition(spill_dir, p)?;
+        p = p + 1;
+    }
+    let n_out = w3_merge_runs(spill_dir, npart, out_path)?;
+    print("w3 orders", n_ord, "lineitems", n_li, "groups", n_out);
+    Ok(n_out)
+}
+
+// ---------- Mode (b) & (c): std.cspark plan runners ----------
+
+fn run_cspark_local_plan(plan_path: Str): Int with Disk, Clock {
+    match io_file_read_path(plan_path, 16777216) {
+        Ok(raw) => match csp_plan_decode(raw) {
+            Ok(plan) => match cspark_run_local(plan) {
+                Ok(st) => {
+                    print("cspark_local rows_in", st.rows_in, "rows_out", st.rows_out, "spill_bytes", st.spill_bytes, "fenced", st.fenced_count, "skew_fallbacks", st.skew_fallbacks);
+                    0
+                },
+                Err(_) => { print("cspark_run_local failed"); 1 },
+            },
+            Err(_) => { print("csp_plan_decode failed"); 2 },
+        },
+        Err(_) => { print("plan file read failed"); 2 },
+    }
+}
+
+fn run_cspark_worker_plan(plan_path: Str, worker_id: Int, num_workers: Int, voter_addrs: borrow Bytes, data_port: Int, metrics_port: Int): Int with Net, Disk, Clock, Suspend, Spawn {
+    discard cspark_metrics_new();
+    match io_file_read_path(plan_path, 16777216) {
+        Ok(raw) => match csp_plan_decode(raw) {
+            Ok(plan) => match cspark_run_worker(plan, worker_id, num_workers, voter_addrs, data_port, metrics_port) {
+                Ok(st) => {
+                    print("cspark_worker id", worker_id, "rows_in", st.rows_in, "rows_out", st.rows_out, "spill_bytes", st.spill_bytes, "fenced", st.fenced_count, "skew_fallbacks", st.skew_fallbacks);
+                    0
+                },
+                Err(_) => { print("cspark_run_worker failed"); 1 },
+            },
+            Err(_) => { print("csp_plan_decode failed"); 2 },
+        },
+        Err(_) => { print("plan file read failed"); 2 },
+    }
+}
+
+fn parse_int_arg(s: Str, fallback: Int): Int {
+    match parse_int(s) { Ok(v) => v, Err(_) => fallback }
+}
+
+fn _sleep_yield(ms: Int) with Clock, Suspend {
+    let end = monotonic_ms() + ms;
+    while monotonic_ms() < end { yield(); }
+}
+
+fn _file_exists(path: Str): Bool with Disk {
+    match file_open_read(path) { Ok(f) => { discard f.close(); true }, Err(_) => false }
+}
+
+fn _worker_coord_enter(worker_id: Int, num_workers: Int, voters: Str, data_port: Int, metrics_port: Int, stop_v: Channel[Int], done_v: Channel[Int], drain_flag: Channel[Int], out_ep_vu: var Vec[Int]): Int with Net, Clock, Suspend, Spawn {
+    out_ep_vu[0] = 0; out_ep_vu[1] = 0;
+    let reg = cspark_metrics_new(); let upd = ch_int_try_new(64); let reply = ch_bytes_new(1);
+    discard spawn obs_serve(upd.clone(), reply.clone(), reg);
+    if metrics_port > 0 { discard spawn cspark_serve_http_live(metrics_port, upd.clone(), reply, drain_flag.clone()); }
+    var hosts: Vec[Str] = []; var ports: Vec[Int] = []; lease_parse_voters(bytes_from_str(voters), hosts, ports);
+    if num_workers > 1 && worker_id < (if num_workers >= 3 { 3 } else { num_workers }) && data_port > 0 {
+        let bh = if worker_id < vec_len(hosts) && hosts[worker_id] == "127.0.0.1" { "127.0.0.1" } else { "0.0.0.0" };
+        discard spawn lease_voter_serve_port(bh, data_port, 1, stop_v.clone(), done_v.clone());
+    }
+    if num_workers <= 1 { out_ep_vu[0] = 1; out_ep_vu[1] = monotonic_ms() + 60000; return 1; }
+    if vec_len(hosts) == 0 { vec_push(hosts, "127.0.0.1"); vec_push(ports, data_port); }
+    let t_boot = monotonic_ms() + 3000;
+    while monotonic_ms() < t_boot { if lease_probe_chunk(hosts, ports, 0, 150) >= 0 { break; } _sleep_yield(30); }
+    let drained = match try_recv(drain_flag) { Some(_) => true, None => false };
+    if drained { return 0; }
+    var ep_vu: Vec[Int] = [0, 0];
+    let acq = lease_acquire_chunk(hosts, ports, 0, worker_id + 1, 10000, ep_vu);
+    if acq == 1 { out_ep_vu[0] = ep_vu[0]; out_ep_vu[1] = ep_vu[1]; return ep_vu[0]; }
+    0
+}
+
+fn _worker_coord_finish(worker_id: Int, num_workers: Int, voters: Str, ep_vu: borrow Vec[Int], done_path: Str, stop_v: Channel[Int], done_v: Channel[Int], drain_flag: Channel[Int]) with Net, Disk, Clock, Suspend {
+    if num_workers > 1 {
+        var hosts: Vec[Str] = []; var ports: Vec[Int] = []; lease_parse_voters(bytes_from_str(voters), hosts, ports);
+        let drained = match try_recv(drain_flag) { Some(_) => true, None => false };
+        let ep = ep_vu[0]; let valid_until = ep_vu[1];
+        if ep > 0 && vec_len(hosts) > 0 {
+            if drained || !lease_client_is_valid(monotonic_ms(), valid_until) {
+                lease_release_chunk(hosts, ports, 0, ep, worker_id + 1);
+            } else if lease_commit_chunk(hosts, ports, 0, ep, 1, valid_until) == 1 {
+                match file_create(done_path) { Ok(df) => { discard df.close(); }, Err(_) => {} }
+            } else {
+                lease_release_chunk(hosts, ports, 0, ep, worker_id + 1);
+            }
+        } else {
+            let t_end = monotonic_ms() + 30000;
+            while monotonic_ms() < t_end && !_file_exists(done_path) {
+                match try_recv(drain_flag) { Some(_) => { break; }, None => _sleep_yield(25) }
+            }
+        }
+        discard done_v;
+        discard send(stop_v, 1);
+    }
+}
+
+fn _print_plan_err(prefix: Str, e: PlanError) {
+    match e {
+        PlanError::Malformed(off) => print(prefix, "Malformed", off),
+        PlanError::Unsupported(n, code) => print(prefix, "Unsupported", n, code),
+        PlanError::UnknownFunction(id) => print(prefix, "UnknownFunction", id),
+        PlanError::TypeMismatch(n) => print(prefix, "TypeMismatch", n),
+        PlanError::Cycle => print(prefix, "Cycle"),
+        PlanError::Budget => print(prefix, "Budget"),
+    }
+}
+
+pub fn main() with Net, Disk, Clock, Suspend, Spawn {
+    var mode = "raw";
+    var workload = "w1";
+    var fmt = "";
+    var input_path = "w1_weather.txt";
+    var out_path = "w1_out.txt";
+    var orders_path = "";
+    var lineitem_path = "";
+    var spill_dir = "cspark_spill_tmp";
+    var work_dir = "";
+    var plan_path = "";
+    var voters = "127.0.0.1:9000";
+    var worker_id = 0;
+    var num_workers = 1;
+    var data_port = 9000;
+    var metrics_port = 0;
+    var max_stations = 2048;
+    var mem_bytes = 67108864;
+
+    var i = 0;
+    while i < 64 {
+        let k = arg(i);
+        if bytes_len(bytes_from_str(k)) == 0 { break; }
+        let v = arg(i + 1);
+        if k == "--mode" { mode = v; i = i + 2; }
+        else if k == "--workload" { workload = v; i = i + 2; }
+        else if k == "--format" { fmt = v; i = i + 2; }
+        else if k == "--input" || k == "--csv" { input_path = v; i = i + 2; }
+        else if k == "--out" { out_path = v; i = i + 2; }
+        else if k == "--orders" { orders_path = v; i = i + 2; }
+        else if k == "--lineitem" { lineitem_path = v; i = i + 2; }
+        else if k == "--spill-dir" { spill_dir = v; i = i + 2; }
+        else if k == "--work-dir" { work_dir = v; i = i + 2; }
+        else if k == "--plan" { plan_path = v; i = i + 2; }
+        else if k == "--voters" { voters = v; i = i + 2; }
+        else if k == "--worker-id" { worker_id = parse_int_arg(v, 0); i = i + 2; }
+        else if k == "--num-workers" { num_workers = parse_int_arg(v, 1); i = i + 2; }
+        else if k == "--data-port" { data_port = parse_int_arg(v, 9000); i = i + 2; }
+        else if k == "--metrics-port" { metrics_port = parse_int_arg(v, 0); i = i + 2; }
+        else if k == "--max-stations" { max_stations = parse_int_arg(v, 2048); i = i + 2; }
+        else if k == "--memory-bytes" { mem_bytes = parse_int_arg(v, 67108864); i = i + 2; }
+        else { i = i + 1; }
+    }
+    if bytes_len(bytes_from_str(work_dir)) > 0 && spill_dir == "cspark_spill_tmp" { spill_dir = work_dir; }
+
+    if bytes_len(bytes_from_str(plan_path)) > 0 {
+        if mode == "cspark-local" { exit(run_cspark_local_plan(plan_path)); }
+        else if mode == "cspark-worker" { exit(run_cspark_worker_plan(plan_path, worker_id, num_workers, bytes_from_str(voters), data_port, metrics_port)); }
+    }
+
+    if workload == "w1" {
+        if mode == "raw" {
+            match run_raw_1brc(input_path, out_path, max_stations) {
+                Ok(_) => exit(0),
+                Err(_) => { print("raw_1brc error"); exit(1); },
+            }
+        } else if mode == "cspark-local" {
+            let tmp_agg = out_path + ".agg_tmp";
+            let plan = build_w1_cspark_plan(input_path, tmp_agg, mem_bytes);
+            match cspark_run_local(plan) {
+                Ok(st) => {
+                    let rc = format_w1_cspark_output(tmp_agg, out_path);
+                    discard file_unlink(tmp_agg);
+                    print("cspark_local rows_in", st.rows_in, "rows_out", st.rows_out, "spill_bytes", st.spill_bytes);
+                    exit(rc);
+                },
+                Err(e) => { discard file_unlink(tmp_agg); _print_plan_err("cspark_run_local failed", e); exit(1); },
+            }
+        } else if mode == "cspark-worker" {
+            let tmp_agg = out_path + ".agg_tmp";
+            let plan = build_w1_cspark_plan(input_path, tmp_agg, mem_bytes);
+            match cspark_run_worker(plan, worker_id, num_workers, bytes_from_str(voters), data_port, metrics_port) {
+                Ok(st) => {
+                    var rc = 0;
+                    if worker_id == 0 {
+                        rc = format_w1_cspark_output(tmp_agg, out_path);
+                        if rc != 0 { print("format_w1_cspark_output failed", tmp_agg); }
+                        discard file_unlink(tmp_agg);
+                    }
+                    print("cspark_worker id", worker_id, "rows_in", st.rows_in, "rows_out", st.rows_out, "spill_bytes", st.spill_bytes, "fenced", st.fenced_count);
+                    exit(rc);
+                },
+                Err(e) => { discard file_unlink(tmp_agg); _print_plan_err("cspark_run_worker failed id " + int_str(worker_id), e); exit(1); },
+            }
+        } else { print("unknown mode", mode); exit(2); }
+    } else if workload == "w2" || workload == "w2-ndjson" {
+        let is_nd = workload == "w2-ndjson" || fmt == "ndjson";
+        let dlq_out = out_path + ".dlq";
+        if mode == "cspark-worker" {
+            let stop_v = channel(2, Block); let done_v = channel(2, Block); let drain_flag = channel(4, Block);
+            var ep_vu: Vec[Int] = [0, 0];
+            let ep = _worker_coord_enter(worker_id, num_workers, voters, data_port, metrics_port, stop_v, done_v, drain_flag.clone(), ep_vu);
+            var rc = 0;
+            if ep > 0 || num_workers <= 1 {
+                rc = match run_w2_stream(input_path, out_path, dlq_out, is_nd) { Ok(_) => 0, Err(_) => 1 };
+            }
+            _worker_coord_finish(worker_id, num_workers, voters, ep_vu, out_path + ".done", stop_v, done_v, drain_flag);
+            exit(rc);
+        }
+        match run_w2_stream(input_path, out_path, dlq_out, is_nd) {
+            Ok(_) => exit(0),
+            Err(_) => { print("w2 error"); exit(1); },
+        }
+    } else if workload == "w3" {
+        let ord_in = if bytes_len(bytes_from_str(orders_path)) > 0 { orders_path } else { input_path };
+        let li_in = if bytes_len(bytes_from_str(lineitem_path)) > 0 { lineitem_path } else { "w3_lineitem.csv" };
+        if mode == "cspark-worker" {
+            let stop_v = channel(2, Block); let done_v = channel(2, Block); let drain_flag = channel(4, Block);
+            var ep_vu: Vec[Int] = [0, 0];
+            let ep = _worker_coord_enter(worker_id, num_workers, voters, data_port, metrics_port, stop_v, done_v, drain_flag.clone(), ep_vu);
+            var rc = 0;
+            if ep > 0 || num_workers <= 1 {
+                rc = match run_w3_ooc(ord_in, li_in, out_path, spill_dir) { Ok(_) => 0, Err(_) => 1 };
+            }
+            _worker_coord_finish(worker_id, num_workers, voters, ep_vu, out_path + ".done", stop_v, done_v, drain_flag);
+            exit(rc);
+        }
+        match run_w3_ooc(ord_in, li_in, out_path, spill_dir) {
+            Ok(_) => exit(0),
+            Err(_) => { print("w3_ooc error"); exit(1); },
+        }
+    } else {
+        print("unknown workload", workload);
+        exit(2);
+    }
+}

@@ -1,0 +1,166 @@
+// std/cqrs/saga.cm: Compile-time idempotent (R-SND-8) Saga / Process Manager monotone lattice and LIFO compensation.
+
+static SAGA_PENDING: Int = 0;
+static SAGA_HELD: Int = 1;
+static SAGA_SETTLING: Int = 2;
+static SAGA_SETTLED: Int = 3;
+static SAGA_DECLINED: Int = 4;
+static SAGA_VOIDED: Int = 5;
+static SAGA_REFUNDED: Int = 6;
+
+enum SagaStep {
+    Noop,
+    HoldSource,
+    CallAcquirer,
+    PostSettlement,
+    ReleaseSource,
+    ReverseSettlement,
+}
+
+struct SagaPlan {
+    next_state: Int,
+    step: SagaStep,
+    idem_key: Int,
+    deadline_ms: Int,
+    has_action: Bool,
+    comp_count: Int,
+}
+
+enum SagaErr {
+    InvalidTransition,
+    TransientTransport,
+    CompensationExhausted,
+}
+impl Error for SagaErr { code: "E_SAGA", retryable: true, personal: false }
+
+idempotent fn _saga_noop(state: Int, idem_key: Int): SagaPlan {
+    SagaPlan {
+        next_state: state,
+        step: SagaStep::Noop,
+        idem_key: idem_key,
+        deadline_ms: 0,
+        has_action: false,
+        comp_count: 0,
+    }
+}
+
+idempotent fn _saga_action(next_state: Int, step: SagaStep, idem_key: Int, deadline_ms: Int, comp_count: Int): SagaPlan {
+    SagaPlan {
+        next_state: next_state,
+        step: step,
+        idem_key: idem_key,
+        deadline_ms: deadline_ms,
+        has_action: true,
+        comp_count: comp_count,
+    }
+}
+
+idempotent fn _saga_from_pending(outcome_code: Int, idem_key: Int, now_ms: Int): Result[SagaErr, SagaPlan] {
+    if outcome_code == SAGA_HELD {
+        return Ok(_saga_action(SAGA_HELD, SagaStep::CallAcquirer, idem_key, now_ms + 5000, 0));
+    }
+    if outcome_code == SAGA_DECLINED || outcome_code == SAGA_VOIDED || outcome_code == SAGA_REFUNDED {
+        return Ok(_saga_noop(outcome_code, idem_key));
+    }
+    Err(SagaErr::InvalidTransition)
+}
+
+idempotent fn _saga_from_active(cur_state: Int, outcome_code: Int, idem_key: Int, now_ms: Int): Result[SagaErr, SagaPlan] {
+    if outcome_code == SAGA_SETTLING {
+        return Ok(_saga_action(SAGA_SETTLING, SagaStep::PostSettlement, idem_key, now_ms + 5000, 0));
+    }
+    if outcome_code == SAGA_SETTLED {
+        if cur_state == SAGA_HELD {
+            return Ok(_saga_action(SAGA_SETTLED, SagaStep::PostSettlement, idem_key, now_ms + 5000, 0));
+        }
+        return Ok(_saga_noop(SAGA_SETTLED, idem_key));
+    }
+    let comps = if cur_state == SAGA_SETTLING && outcome_code != SAGA_REFUNDED { 2 } else { 1 };
+    Ok(_saga_action(outcome_code, SagaStep::ReleaseSource, idem_key + 1000000, now_ms + 5000, comps))
+}
+
+pub idempotent fn saga_advance(cur_state: Int, outcome_code: Int, idem_key: Int, now_ms: Int): Result[SagaErr, SagaPlan] {
+    if cur_state < 0 || cur_state > SAGA_REFUNDED || outcome_code < 0 || outcome_code > SAGA_REFUNDED {
+        return Err(SagaErr::InvalidTransition);
+    }
+    if now_ms < 0 || now_ms > 9223372036854770807 || idem_key > 9223372036852775807 {
+        return Err(SagaErr::InvalidTransition);
+    }
+    if cur_state == outcome_code || cur_state >= SAGA_DECLINED || outcome_code < cur_state {
+        return Ok(_saga_noop(cur_state, idem_key));
+    }
+    if cur_state == SAGA_PENDING {
+        return _saga_from_pending(outcome_code, idem_key, now_ms);
+    }
+    if cur_state == SAGA_SETTLED {
+        if outcome_code == SAGA_REFUNDED {
+            return Ok(_saga_action(SAGA_REFUNDED, SagaStep::ReverseSettlement, idem_key + 2000000, now_ms + 5000, 1));
+        }
+        return Ok(_saga_noop(SAGA_SETTLED, idem_key));
+    }
+    _saga_from_active(cur_state, outcome_code, idem_key, now_ms)
+}
+
+idempotent fn _saga_comp_step_for(idx: Int): SagaStep {
+    if idx == 0 { SagaStep::ReleaseSource } else { SagaStep::ReverseSettlement }
+}
+
+idempotent fn _saga_comp_state_for(idx: Int): Int {
+    if idx == 0 { SAGA_VOIDED } else { SAGA_REFUNDED }
+}
+
+pub idempotent fn saga_compensate(failed_step_idx: Int, saga_id: Int, attempt: Int, now_ms: Int): Result[SagaErr, Vec[SagaPlan]] {
+    if failed_step_idx < 0 || failed_step_idx > 3 || saga_id < 0 || attempt < 0 || now_ms < 0 {
+        return Err(SagaErr::InvalidTransition);
+    }
+    if saga_id > 9223372036854774 || now_ms > 9223372036854762807 {
+        return Err(SagaErr::InvalidTransition);
+    }
+    if attempt >= 8 { return Err(SagaErr::CompensationExhausted); }
+    var plan: Vec[SagaPlan] = [];
+    var idx = failed_step_idx - 1;
+    while idx >= 0 {
+        let key = saga_id * 1000 + 900 + idx;
+        let step = _saga_comp_step_for(idx);
+        let st = _saga_comp_state_for(idx);
+        vec_push(plan, _saga_action(st, step, key, now_ms + 5000 + attempt * 1000, failed_step_idx));
+        idx = idx - 1;
+    }
+    Ok(plan)
+}
+
+pub fn saga_run_with_retries(cur_state: Int, outcome_code: Int, idem_key: Int, now_ms: Int, max_tries: Int): Result[SagaErr, SagaPlan] {
+    if max_tries <= 0 { return Err(SagaErr::InvalidTransition); }
+    var attempt = 0;
+    while attempt < max_tries {
+        match saga_advance(cur_state, outcome_code, idem_key, now_ms) {
+            Ok(plan) => { return Ok(plan); },
+            Err(SagaErr::TransientTransport) => { attempt = attempt + 1; },
+            Err(other) => { return Err(other); },
+        }
+    }
+    Err(SagaErr::CompensationExhausted)
+}
+
+test "cqrs saga idempotent lattice, out-of-order Refunded, and LIFO compensation" {
+    let p1 = match saga_advance(SAGA_PENDING, SAGA_HELD, 77, 1000) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check p1.next_state == SAGA_HELD && p1.has_action && p1.deadline_ms == 6000;
+    let dup = match saga_advance(SAGA_HELD, SAGA_HELD, 77, 1000) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check dup.next_state == SAGA_HELD && !dup.has_action;
+    let ooo = match saga_advance(SAGA_HELD, SAGA_REFUNDED, 77, 1100) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check ooo.next_state == SAGA_REFUNDED && ooo.has_action;
+    let late = match saga_advance(SAGA_REFUNDED, SAGA_SETTLED, 77, 1200) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    check late.next_state == SAGA_REFUNDED && !late.has_action;
+    let comp = match saga_compensate(3, 50, 0, 1000) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check vec_len(comp) == 3 && comp[0].idem_key == 50902 && comp[1].idem_key == 50901 && comp[2].idem_key == 50900;
+    let comp_retry = match saga_compensate(3, 50, 2, 2000) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check comp_retry[0].idem_key == comp[0].idem_key && comp_retry[2].idem_key == comp[2].idem_key;
+    check saga_compensate(2, 50, 8, 1000) is Err(CompensationExhausted);
+    check saga_run_with_retries(SAGA_PENDING, SAGA_HELD, 77, 1000, 3) is Ok(_);
+    check saga_advance(SAGA_PENDING, SAGA_SETTLED, 77, 1000) is Err(InvalidTransition);
+    check saga_advance(SAGA_PENDING, SAGA_HELD, 1, 9223372036854775807) is Err(InvalidTransition);
+    check saga_advance(SAGA_HELD, SAGA_DECLINED, 9223372036854775807, 1000) is Err(InvalidTransition);
+    check saga_advance(SAGA_SETTLED, SAGA_REFUNDED, 9223372036854775807, 1000) is Err(InvalidTransition);
+    check saga_compensate(3, 9223372036854775807, 0, 1000) is Err(InvalidTransition);
+    check saga_compensate(3, 50, 0, 9223372036854775807) is Err(InvalidTransition);
+}

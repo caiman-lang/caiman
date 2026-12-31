@@ -1,0 +1,118 @@
+// Per-account state and the two rules. The state of all accounts is one Vec[Int]: slot s starts at s * 8 and holds
+// [events seen, sum of amounts, ts of the last alert, then a ring of the last 5 timestamps]. An Int-to-Int map (mi_)
+// turns an account id into its slot. Both have a fixed size, so the memory of the engine has a known ceiling.
+import std.data;
+import events;
+
+static VELOCITY_EVENTS: Int = 5;
+static VELOCITY_WINDOW: Int = 60;
+static OUTLIER_MIN_EVENTS: Int = 5;
+static OUTLIER_MIN_AMOUNT: Int = 20000;
+static OUTLIER_FACTOR: Int = 5;
+static ALERT_COOLDOWN: Int = 60;
+static STRIDE: Int = 8;
+static MAX_ACCOUNTS: Int = 64;
+static NEVER_ALERTED: Int = -1000000;
+
+enum Verdict { Dropped, Quiet, Alert(Int, Bool, Bool) }
+
+/// n events seen so far, counting this one; oldest is the timestamp of the 5th newest. Hit: 5 events inside 60 seconds.
+fn velocity_hit(n: Int, oldest: Int, ts: Int): Bool { n >= VELOCITY_EVENTS && ts - oldest <= VELOCITY_WINDOW }
+
+/// count and sum describe the earlier events. Hit: enough history, a large amount, and amount above 5 times the mean.
+fn outlier_hit(count: Int, sum: Int, amount: Int): Bool {
+    count >= OUTLIER_MIN_EVENTS && amount >= OUTLIER_MIN_AMOUNT && amount * count > OUTLIER_FACTOR * sum
+}
+
+/// 60 for a velocity hit plus 50 for an outlier hit.
+fn score_of(velocity: Bool, outlier: Bool): Int { (if velocity { 60 } else { 0 }) + (if outlier { 50 } else { 0 }) }
+
+/// An alert needs a score of 50 and a quiet account: at least 60 seconds since the last alert.
+fn may_alert(score: Int, ts: Int, last_alert: Int): Bool { score >= 50 && ts - last_alert >= ALERT_COOLDOWN }
+
+/// The slot of an account, or -1 when the table is full and the account is new.
+fn claim_slot(idx: var Bytes, account: Int): Int {
+    match mi_get(idx, account) {
+        Some(s) => s,
+        None => { let s = mi_len(idx); if mi_put(idx, account, s) { s } else { -1 } },
+    }
+}
+
+fn new_state(): Vec[Int] { vec_fill(MAX_ACCOUNTS * STRIDE, 0) }
+
+/// Apply one event to the state of its account and decide. Pure apart from the two tables it is given.
+fn step(slots: var Vec[Int], idx: var Bytes, ev: Event): Verdict {
+    let known = mi_has(idx, ev.account);
+    let slot = claim_slot(idx, ev.account);
+    if slot < 0 { return Verdict::Dropped; }
+    let b = slot * STRIDE;
+    if !known { slots[b + 2] = NEVER_ALERTED; }
+    let n = slots[b];
+    let outlier = outlier_hit(n, slots[b + 1], ev.amount);
+    slots[b + 3 + n % VELOCITY_EVENTS] = ev.ts;
+    let velocity = velocity_hit(n + 1, slots[b + 3 + (n + 1) % VELOCITY_EVENTS], ev.ts);
+    slots[b] = n + 1;
+    slots[b + 1] = slots[b + 1] + ev.amount;
+    let score = score_of(velocity, outlier);
+    if may_alert(score, ev.ts, slots[b + 2]) {
+        slots[b + 2] = ev.ts;
+        Verdict::Alert(score, velocity, outlier)
+    } else {
+        Verdict::Quiet
+    }
+}
+
+examples velocity_hit {
+    (5, 100, 160) => true;   // exactly 5 events inside 60 seconds
+    (5, 100, 161) => false;  // the oldest is one second outside the window
+    (4, 100, 110) => false;  // only 4 events so far
+}
+
+examples outlier_hit {
+    (4, 1000, 90000) => false;    // M - 1 earlier events: not enough history
+    (5, 1000, 20000) => true;     // amount exactly at the minimum
+    (5, 1000, 19999) => false;    // one cent below the minimum
+    (5, 20000, 20000) => false;   // amount * count == 5 * sum: the boundary is no hit
+    (5, 19999, 20000) => true;    // one cent of sum less: a hit
+}
+
+examples may_alert {
+    (60, 1059, 1000) => false;   // 59 seconds after the last alert: still cooling down
+    (60, 1060, 1000) => true;    // 60 seconds after: yes
+    (49, 5000, 1000) => false;   // score below 50
+    (50, 5, -1000000) => true;   // never alerted before
+}
+
+fn feed(slots: var Vec[Int], idx: var Bytes, account: Int, ts: Int, amount: Int): Verdict {
+    step(slots, idx, Event { account: account, ts: ts, amount: amount })
+}
+
+test "five events in a minute raise one velocity alert; the cooldown holds for 59 seconds" {
+    var slots = new_state();
+    var idx = mi_new(MAX_ACCOUNTS);
+    var t = 0;
+    while t < 4 { check feed(slots, idx, 7, t, 5000) is Verdict::Quiet; t = t + 1; }
+    check feed(slots, idx, 7, 4, 5000) is Verdict::Alert(60, true, false);
+    t = 5;
+    while t < 64 { check feed(slots, idx, 7, t, 5000) is Verdict::Quiet; t = t + 1; }  // every one of these is a hit
+    check feed(slots, idx, 7, 64, 5000) is Verdict::Alert(60, true, false);        // 60 seconds after the alert
+}
+
+test "an outlier needs five earlier events" {
+    var slots = new_state();
+    var idx = mi_new(MAX_ACCOUNTS);
+    var t = 0;
+    while t < 5 { check feed(slots, idx, 8, t * 100, 4000) is Verdict::Quiet; t = t + 1; }
+    check feed(slots, idx, 8, 500, 90000) is Verdict::Alert(50, false, true);
+    check feed(slots, idx, 9, 0, 90000) is Verdict::Quiet;   // a new account has no history
+}
+
+test "a full table counts a new account as dropped and keeps scoring the known ones" {
+    var slots = new_state();
+    var idx = mi_new(2);
+    check feed(slots, idx, 1, 0, 100) is Verdict::Quiet;
+    check feed(slots, idx, 2, 0, 100) is Verdict::Quiet;
+    check feed(slots, idx, 3, 0, 100) is Verdict::Dropped;
+    check feed(slots, idx, 1, 10, 100) is Verdict::Quiet;
+    check mi_len(idx) == 2;
+}

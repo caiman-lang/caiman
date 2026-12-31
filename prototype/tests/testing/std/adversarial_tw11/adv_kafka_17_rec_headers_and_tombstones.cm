@@ -1,0 +1,68 @@
+// Adversarial test for std/kafka.cm: tombstone null value, 2 record headers skipped, corrupt header count.
+import std.data;
+import std.kafka;
+
+// Builds a magic-2 batch header around raw record bytes and writes length + CRC32C.
+fn build_raw_batch(base_off: Int, base_ts: Int, attrs: Int, last_delta: Int, cnt: Int, recs: borrow Bytes): Bytes {
+    var b = bytes_with_cap(61 + bytes_len(recs));
+    bytes_push_be(b, 8, base_off);
+    bytes_push_be(b, 4, 49 + bytes_len(recs));
+    bytes_push_be(b, 4, -1); // partition leader epoch
+    bytes_push_be(b, 1, 2);  // magic 2
+    bytes_push_be(b, 4, 0);  // crc placeholder
+    bytes_push_be(b, 2, attrs);
+    bytes_push_be(b, 4, last_delta);
+    bytes_push_be(b, 8, base_ts);
+    bytes_push_be(b, 8, base_ts);
+    bytes_push_be(b, 8, -1);
+    bytes_push_be(b, 2, -1);
+    bytes_push_be(b, 4, -1);
+    bytes_push_be(b, 4, cnt);
+    bytes_push_copy(b, recs, 0, bytes_len(recs));
+    let n = bytes_len(b);
+    bytes_put_be(b, 17, 4, widen(crc32c(b, 21, n - 21)));
+    b
+}
+
+test "tombstone null value and record headers parsed; corrupt header count fails with err 4" {
+    // Record: attr=0, td=0, od=0, key="a" (len 1 -> zz 2), val=null (-1 -> zz 1), hc=2, h1("x",null), h2("y","z")
+    var body = bytes_new(0);
+    bytes_push_be(body, 1, 0); // attr
+    bytes_push_be(body, 1, 0); // td
+    bytes_push_be(body, 1, 0); // od
+    bytes_push_be(body, 1, 2); // klen=1 (zz 2)
+    bytes_push_be(body, 1, 97); // 'a'
+    bytes_push_be(body, 1, 1); // vlen=-1 (zz 1)
+    bytes_push_be(body, 1, 4); // hc=2 (zz 4)
+    bytes_push_be(body, 1, 2); bytes_push_be(body, 1, 120); bytes_push_be(body, 1, 1); // h1: "x", null
+    bytes_push_be(body, 1, 2); bytes_push_be(body, 1, 121); bytes_push_be(body, 1, 2); bytes_push_be(body, 1, 122); // h2: "y", "z"
+
+    var rec = bytes_new(0);
+    discard vr_put_signed(rec, bytes_len(body));
+    bytes_push_copy(rec, body, 0, bytes_len(body));
+    let b = build_raw_batch(10, 500, 0, 0, 1, rec);
+    var s = kf_rec_new(b, 0, bytes_len(b), true);
+    check kf_rec_next(s) == 1;
+    check kf_rec_offset(s) == 10 && kf_rec_timestamp(s) == 500;
+    check kf_rec_has_key(s) && !kf_rec_has_value(s);
+    check kf_rec_header_count(s) == 2;
+    var out = bytes_from_str("stale");
+    check kf_rec_value_into(s, out) == -1 && bytes_len(out) == 0;
+    check kf_rec_key_into(s, out) == 1 && out == bytes_from_str("a");
+    check kf_rec_next(s) == 0;
+
+    // Corrupt header count hc = 99 > remaining bytes -> err 4
+    var bad_body = bytes_new(0);
+    bytes_push_be(bad_body, 1, 0);
+    bytes_push_be(bad_body, 1, 0);
+    bytes_push_be(bad_body, 1, 0);
+    bytes_push_be(bad_body, 1, 1); // klen=-1
+    bytes_push_be(bad_body, 1, 1); // vlen=-1
+    discard vr_put_signed(bad_body, 99);
+    var bad_rec = bytes_new(0);
+    discard vr_put_signed(bad_rec, bytes_len(bad_body));
+    bytes_push_copy(bad_rec, bad_body, 0, bytes_len(bad_body));
+    let bb = build_raw_batch(0, 0, 0, 0, 1, bad_rec);
+    var sb = kf_rec_new(bb, 0, bytes_len(bb), true);
+    check kf_rec_next(sb) == -1 && kf_rec_err(sb) == 4;
+}

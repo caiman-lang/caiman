@@ -1,0 +1,312 @@
+// Pure-Caiman HPACK (RFC 7541) codec: 61-entry static table, bounded FIFO dynamic table,
+// integer prefix encode/decode, indexed (1xxxxxxx), literal incremental (01xxxxxx), and literal without indexing (0000xxxx).
+import std.data;
+
+enum HpackErr { Truncated, IntOverflow, BadIndex, BadPrefix, HuffmanUnsupported, TableSizeExceeded, DynFull }
+impl Error for HpackErr { code: "E_HPACK", retryable: false, personal: false }
+struct HpackIntRes { val: Int, next_pos: Int }
+
+// RFC 7541 Appendix A static table header names (indices 1..61).
+pub fn hpack_static_name(idx: Int): Str {
+    match idx {
+        1 => ":authority", 2 => ":method", 3 => ":method", 4 => ":path", 5 => ":path",
+        6 => ":scheme", 7 => ":scheme", 8 => ":status", 9 => ":status", 10 => ":status",
+        11 => ":status", 12 => ":status", 13 => ":status", 14 => ":status",
+        15 => "accept-charset", 16 => "accept-encoding", 17 => "accept-language",
+        18 => "accept-ranges", 19 => "accept", 20 => "access-control-allow-origin",
+        21 => "age", 22 => "allow", 23 => "authorization", 24 => "cache-control",
+        25 => "content-disposition", 26 => "content-encoding", 27 => "content-language",
+        28 => "content-length", 29 => "content-location", 30 => "content-range",
+        31 => "content-type", 32 => "cookie", 33 => "date", 34 => "etag", 35 => "expect",
+        36 => "expires", 37 => "from", 38 => "host", 39 => "if-match",
+        40 => "if-modified-since", 41 => "if-none-match", 42 => "if-range",
+        43 => "if-unmodified-since", 44 => "last-modified", 45 => "link", 46 => "location",
+        47 => "max-forwards", 48 => "proxy-authenticate", 49 => "proxy-authorization",
+        50 => "range", 51 => "referer", 52 => "refresh", 53 => "retry-after",
+        54 => "server", 55 => "set-cookie", 56 => "strict-transport-security",
+        57 => "transfer-encoding", 58 => "user-agent", 59 => "vary", 60 => "via",
+        61 => "www-authenticate", _ => "",
+    }
+}
+
+pub fn hpack_static_val(idx: Int): Str {
+    match idx {
+        2 => "GET", 3 => "POST", 4 => "/", 5 => "/index.html", 6 => "http", 7 => "https",
+        8 => "200", 9 => "204", 10 => "206", 11 => "304", 12 => "400", 13 => "404",
+        14 => "500", 16 => "gzip, deflate", _ => "",
+    }
+}
+
+// Bounded FIFO dynamic table stored in a single Bytes buffer.
+// Header [0..32): max_size, cur_size, count, evicted_count (8-byte BE each).
+// Entries [32..): oldest first; each entry is [name_len: u32][val_len: u32][name][val].
+pub fn hpack_dyn_new(max_size: Int): Bytes {
+    var dt = bytes_with_cap(512);
+    bytes_push_be(dt, 8, if max_size < 0 { 0 } else { max_size });
+    bytes_push_be(dt, 8, 0);
+    bytes_push_be(dt, 8, 0);
+    bytes_push_be(dt, 8, 0);
+    dt
+}
+
+pub fn hpack_dyn_max_size(dt: borrow Bytes): Int { bytes_get_be(dt, 0, 8) }
+pub fn hpack_dyn_cur_size(dt: borrow Bytes): Int { bytes_get_be(dt, 8, 8) }
+pub fn hpack_dyn_len(dt: borrow Bytes): Int { bytes_get_be(dt, 16, 8) }
+pub fn hpack_dyn_evicted(dt: borrow Bytes): Int { bytes_get_be(dt, 24, 8) }
+
+fn _dyn_evict_one(dt: var Bytes): Bool {
+    let count = bytes_get_be(dt, 16, 8);
+    if count <= 0 {
+        return false;
+    }
+    let nlen = bytes_get_be(dt, 32, 4);
+    let vlen = bytes_get_be(dt, 36, 4);
+    let rec_bytes = 8 + nlen + vlen;
+    let total = bytes_len(dt);
+    let tail = total - (32 + rec_bytes);
+    var i = 0;
+    while i < tail {
+        bytes_set(dt, 32 + i, bytes_get(dt, 32 + rec_bytes + i));
+        i = i + 1;
+    }
+    bytes_truncate(dt, total - rec_bytes);
+    let cur = bytes_get_be(dt, 8, 8) - (nlen + vlen + 32);
+    bytes_put_be(dt, 8, 8, if cur < 0 { 0 } else { cur });
+    bytes_put_be(dt, 16, 8, count - 1);
+    bytes_put_be(dt, 24, 8, bytes_get_be(dt, 24, 8) + 1);
+    true
+}
+
+pub fn hpack_dyn_set_max_size(dt: var Bytes, new_max: Int) {
+    let m = if new_max < 0 { 0 } else { new_max };
+    bytes_put_be(dt, 0, 8, m);
+    while bytes_get_be(dt, 8, 8) > m && bytes_get_be(dt, 16, 8) > 0 {
+        discard _dyn_evict_one(dt);
+    }
+}
+
+pub fn hpack_dyn_insert(dt: var Bytes, name: borrow Bytes, val: borrow Bytes): Bool {
+    let max_sz = bytes_get_be(dt, 0, 8);
+    let entry_sz = bytes_len(name) + bytes_len(val) + 32;
+    if entry_sz > max_sz {
+        while bytes_get_be(dt, 16, 8) > 0 {
+            discard _dyn_evict_one(dt);
+        }
+        return false;
+    }
+    while bytes_get_be(dt, 8, 8) + entry_sz > max_sz && bytes_get_be(dt, 16, 8) > 0 {
+        discard _dyn_evict_one(dt);
+    }
+    bytes_push_be(dt, 4, bytes_len(name));
+    bytes_push_be(dt, 4, bytes_len(val));
+    bytes_push_copy(dt, name, 0, bytes_len(name));
+    bytes_push_copy(dt, val, 0, bytes_len(val));
+    bytes_put_be(dt, 8, 8, bytes_get_be(dt, 8, 8) + entry_sz);
+    bytes_put_be(dt, 16, 8, bytes_get_be(dt, 16, 8) + 1);
+    true
+}
+
+// Reads dynamic table entry at HPACK index >= 62 (62 is newest).
+pub fn hpack_dyn_get(dt: borrow Bytes, idx: Int, out_name: var Bytes, out_val: var Bytes): Bool {
+    let count = bytes_get_be(dt, 16, 8);
+    let dyn_pos = idx - 62;
+    if dyn_pos < 0 || dyn_pos >= count {
+        return false;
+    }
+    let target = count - 1 - dyn_pos;
+    var off = 32;
+    var k = 0;
+    while k < target {
+        let nl = bytes_get_be(dt, off, 4);
+        let vl = bytes_get_be(dt, off + 4, 4);
+        off = off + 8 + nl + vl;
+        k = k + 1;
+    }
+    let nl = bytes_get_be(dt, off, 4);
+    let vl = bytes_get_be(dt, off + 4, 4);
+    bytes_clear(out_name);
+    bytes_clear(out_val);
+    bytes_push_copy(out_name, dt, off + 8, nl);
+    bytes_push_copy(out_val, dt, off + 8 + nl, vl);
+    true
+}
+
+// RFC 7541 §5.1 integer prefix encode/decode.
+pub fn hpack_encode_int(out: var Bytes, prefix_bits: Int, prefix_mask: Int, val: Int): Bool {
+    if val < 0 || prefix_bits < 1 || prefix_bits > 8 {
+        return false;
+    }
+    let max_p = (1 << prefix_bits) - 1;
+    if val < max_p {
+        bytes_push_be(out, 1, prefix_mask | val);
+        return true;
+    }
+    bytes_push_be(out, 1, prefix_mask | max_p);
+    var v = val - max_p;
+    while v >= 128 {
+        bytes_push_be(out, 1, (v & 127) | 128);
+        v = v >> 7;
+    }
+    bytes_push_be(out, 1, v);
+    true
+}
+
+pub fn hpack_decode_int(buf: borrow Bytes, pos: Int, prefix_bits: Int): Result[HpackErr, HpackIntRes] {
+    if pos < 0 || pos >= bytes_len(buf) {
+        return Err(HpackErr::Truncated);
+    }
+    if prefix_bits < 1 || prefix_bits > 8 {
+        return Err(HpackErr::BadPrefix);
+    }
+    let max_p = (1 << prefix_bits) - 1;
+    let first = bd_u8(buf, pos) & max_p;
+    if first < max_p {
+        return Ok(HpackIntRes { val: first, next_pos: pos + 1 });
+    }
+    var val = max_p;
+    var shift = 0;
+    var p = pos + 1;
+    let n = bytes_len(buf);
+    while p < n {
+        if shift > 56 {
+            return Err(HpackErr::IntOverflow);
+        }
+        let b = bd_u8(buf, p);
+        p = p + 1;
+        val = val + ((b & 127) << shift);
+        shift = shift + 7;
+        if (b & 128) == 0 {
+            return Ok(HpackIntRes { val: val, next_pos: p });
+        }
+    }
+    Err(HpackErr::Truncated)
+}
+
+pub fn hpack_encode_str(out: var Bytes, s: borrow Bytes): Bool {
+    if !hpack_encode_int(out, 7, 0, bytes_len(s)) {
+        return false;
+    }
+    bytes_push_copy(out, s, 0, bytes_len(s));
+    true
+}
+
+pub fn hpack_decode_str(buf: borrow Bytes, pos: Int, out_str: var Bytes): Result[HpackErr, Int] {
+    if pos < 0 || pos >= bytes_len(buf) {
+        return Err(HpackErr::Truncated);
+    }
+    if (bd_u8(buf, pos) & 128) != 0 {
+        return Err(HpackErr::HuffmanUnsupported);
+    }
+    let lr = hpack_decode_int(buf, pos, 7)?;
+    if lr.next_pos + lr.val > bytes_len(buf) {
+        return Err(HpackErr::Truncated);
+    }
+    bytes_clear(out_str);
+    bytes_push_copy(out_str, buf, lr.next_pos, lr.val);
+    Ok(lr.next_pos + lr.val)
+}
+
+pub fn hpack_encode_indexed(out: var Bytes, idx: Int): Bool {
+    if idx < 1 {
+        return false;
+    }
+    hpack_encode_int(out, 7, 128, idx)
+}
+
+pub fn hpack_encode_literal_inc(out: var Bytes, dt: var Bytes, name_idx: Int, name: borrow Bytes, val: borrow Bytes): Bool {
+    if !hpack_encode_int(out, 6, 64, name_idx) {
+        return false;
+    }
+    var nm = bytes_with_cap(32);
+    if name_idx == 0 {
+        bytes_push_copy(nm, name, 0, bytes_len(name));
+        discard hpack_encode_str(out, nm);
+    } else if name_idx <= 61 {
+        let sn = bytes_from_str(hpack_static_name(name_idx));
+        bytes_push_copy(nm, sn, 0, bytes_len(sn));
+    } else {
+        var dummy = bytes_with_cap(8);
+        if !hpack_dyn_get(dt, name_idx, nm, dummy) {
+            return false;
+        }
+    }
+    discard hpack_encode_str(out, val);
+    discard hpack_dyn_insert(dt, nm, val);
+    true
+}
+
+pub fn hpack_encode_literal_no_idx(out: var Bytes, name_idx: Int, name: borrow Bytes, val: borrow Bytes): Bool {
+    if !hpack_encode_int(out, 4, 0, name_idx) {
+        return false;
+    }
+    if name_idx == 0 {
+        discard hpack_encode_str(out, name);
+    }
+    hpack_encode_str(out, val)
+}
+
+fn _resolve_idx(dt: borrow Bytes, idx: Int, nm: var Bytes, vl: var Bytes): Result[HpackErr, Int] {
+    if idx <= 0 {
+        return Err(HpackErr::BadIndex);
+    }
+    if idx <= 61 {
+        let sn = bytes_from_str(hpack_static_name(idx));
+        let sv = bytes_from_str(hpack_static_val(idx));
+        bytes_clear(nm);
+        bytes_clear(vl);
+        bytes_push_copy(nm, sn, 0, bytes_len(sn));
+        bytes_push_copy(vl, sv, 0, bytes_len(sv));
+        return Ok(1);
+    }
+    if !hpack_dyn_get(dt, idx, nm, vl) {
+        return Err(HpackErr::BadIndex);
+    }
+    Ok(1)
+}
+
+fn _decode_lit(buf: borrow Bytes, pos: Int, pbits: Int, dt: borrow Bytes, nm: var Bytes, vl: var Bytes): Result[HpackErr, Int] {
+    let ir = hpack_decode_int(buf, pos, pbits)?;
+    var p = ir.next_pos;
+    if ir.val == 0 {
+        p = hpack_decode_str(buf, p, nm)?;
+    } else {
+        var unused_v = bytes_with_cap(8);
+        discard _resolve_idx(dt, ir.val, nm, unused_v)?;
+    }
+    hpack_decode_str(buf, p, vl)
+}
+
+// Decodes an HPACK header block into vb_ pairs [name0, val0, name1, val1, ...], returning pair count.
+pub fn hpack_decode_block(buf: borrow Bytes, dt: var Bytes, out_pairs: var Bytes, max_table_limit: Int): Result[HpackErr, Int] {
+    var pos = 0;
+    let total = bytes_len(buf);
+    var nm = bytes_with_cap(64);
+    var vl = bytes_with_cap(64);
+    while pos < total {
+        let b = bd_u8(buf, pos);
+        if (b & 128) != 0 {
+            let ir = hpack_decode_int(buf, pos, 7)?;
+            discard _resolve_idx(dt, ir.val, nm, vl)?;
+            pos = ir.next_pos;
+            discard vb_push(out_pairs, nm);
+            discard vb_push(out_pairs, vl);
+        } else if (b & 192) == 64 {
+            pos = _decode_lit(buf, pos, 6, dt, nm, vl)?;
+            discard hpack_dyn_insert(dt, nm, vl);
+            discard vb_push(out_pairs, nm);
+            discard vb_push(out_pairs, vl);
+        } else if (b & 224) == 32 {
+            let ir = hpack_decode_int(buf, pos, 5)?;
+            if ir.val > max_table_limit {
+                return Err(HpackErr::TableSizeExceeded);
+            }
+            hpack_dyn_set_max_size(dt, ir.val);
+            pos = ir.next_pos;
+        } else {
+            pos = _decode_lit(buf, pos, 4, dt, nm, vl)?;
+            discard vb_push(out_pairs, nm);
+            discard vb_push(out_pairs, vl);
+        }
+    }
+    Ok(vb_len(out_pairs) / 2)
+}

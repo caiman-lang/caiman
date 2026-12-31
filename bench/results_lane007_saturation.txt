@@ -1,0 +1,87 @@
+LANE 007: is Produce server-bound on host W? Diagnosis matrix, 2026-10-12. Status: PARTIAL (host W went offline mid-lane).
+
+PROVENANCE (DECISIONS 73.1; labels: "C via gcc -O2", no claim of being faster than Rust)
+- Build B3 as in lane 001: images caiman-fenced-any-b3, tuned-fenced-any-b3, loadgen2-fenced-b3, nullserver-fenced-b3 on host W
+  (source commit da06188, broker.cm sha256 3db59378..., gcc -O2 -static -Wall, no rebuild). Broker = Caiman B (C via gcc -O2) or
+  tuned Rust twin C; policy none, --window-ms 5, data dir inside the container (/var/tmp/cbench-data, no volume).
+- Host W: Windows 11, i7-13700HX, wslc 3.0.1.0, kernel 6.18.40.1-1, WSL VM shows 24 CPUs, steal 0.000 in every sample, power plan
+  Balanced (read-only), .wslconfig untouched. Another tenant (external-ml-workload gate image/network) exists on W; no container of it ran.
+- Tool: bench/wslc/sat_matrix.py (this lane). Per point: fresh broker container, one timed closed-loop loadgen2 run (8 s window,
+  2 s warm-up unless stated), broker CPU from cgroup cpu.stat + per-task schedstat sampled before and after the run (cores = CPU per
+  request x achieved rate, the lane-001 estimate), loadgen fraction from loadgen2, loadgen cgroup user/system split.
+  Raw records: bench/results_lane007/W_*.jsonl (134 points) and laptop_*.jsonl.
+- Laptop (native, no WSLC): bench/local_sat.py, binaries from scratch/b3bin (B3 source commit da06188, same broker.cm sha 3db59378);
+  broker CPU of the exact window from loadgen2 --cpu-pid. Laptop load average was 5 to 9 during the matrix and 7 to 27 (mostly 13 to 27) during the
+  tmpfs sweep: a shared, loaded host, so laptop numbers are indicative only.
+- Host W unreachable from about 06:25 local (tailscale: offline, last seen 14 to 22 min earlier, still offline at the last of 5
+  attempts). The candidate evaluation that was running on W (H1/H2/H3, pipeline 1/2/4, 15 s windows, 72 points; started 05:55,
+  sat_cand.jsonl in <win-repo> was not retrieved.
+
+1. WHAT THE BASELINE LOOKS LIKE ON W (C1 evidence; broker "cores" = window utilisation of the single-threaded broker, 1.0 = full)
+ Baseline = the v2 series configuration: H1, 64 connections, loadgen 4 threads, loadgen --cpus 4, pipeline 1, broker --cpus 4, bridge.
+ Both brokers are single-threaded epoll loops, so 1.0 core is the ceiling; broker --cpus 1, 2 and 4 behave the same.
+ key = (broker, conns, threads, lg cpus, pipeline, broker cpus, network, spinners): n runs, median cores, runs with >= 0.90, min..max, median req/s
+ ('B',  64,4,4,1,4,bridge,0)  19  0.92  10/19  0.75..0.98  40150
+ ('C',  64,4,4,1,4,bridge,0)  19  0.87   7/19  0.27..1.00  45688
+ ('null',64,4,4,1,4,bridge,0)  8  1.01   8/8    0.99..1.02  129722   (null server, same loadgen: the loadgen and the network path CAN drive a core)
+ one-factor variations, 3 runs each (B | C median cores):
+   conns 256: 0.71 | 0.80   conns 512: 0.96 | 0.92   conns 1024: 0.96 | 0.88
+   threads 2: 0.89 | 0.51   threads 8: 0.93 | 0.86
+   loadgen cpus 2: 0.84 | 0.85   loadgen cpus 8: 0.92 | 0.81
+   pipeline 2: 0.90 | 0.92   pipeline 4: 0.93 | 0.87
+   broker cpus 1: 0.78 | 0.95   broker cpus 2: 0.91 | 0.87
+   shared network namespace (loadgen joined with --network container:): 0.75 | 0.80
+   2 busy-loop spinner containers (idle-vCPU wake-up test), 8 runs each: B 0.89 (4/8 >= 0.9) | C 0.90 (4/8)
+ The same configuration gave 13.8k to 57k req/s and 0.27 to 1.00 cores within one session. Run-to-run variance exceeds every factor effect,
+ so no single setting dominates (a 3-run median cannot rank settings that differ by 0.05).
+ Per-request CPU is stable for the central mass of runs (10th to 90th percentile at baseline: Caiman 21.7 to 24.9 us, twin 17.1 to 23.5 us in the container; single runs reach 16 to 49 us), so the broker is not slower in
+ the dips: it waits. Loadgen fraction was 0.05 to 0.37 of its allotment in every point (valid by 72.2), no loadgen throttling (nr_throttled
+ 0), run-queue wait of the broker near 0, VM steal 0 (steal was recorded from the second matrix on: 108 of 134 points).
+
+2. THE BOTTLENECK (C1)
+ Ruled out on W by data: loadgen threads and CPU (fraction 0.05 to 0.37, more threads or cpus change nothing), loadgen quota throttling (0),
+ broker CPU quota (1, 2, 4 cpus equal), container networking (shared namespace is not better), idle-vCPU wake-up latency (spinners no
+ change), the network path as such (the null server reaches 1.0 core at 130k req/s through it), VM steal (0).
+ Named, with the evidence that exists:
+ (a) Not CPU-bound but intermittently stalled: when broker cores are below 0.9 the broker is waiting, per-request CPU unchanged.
+ (b) Laptop, native Linux, disk data dir, thread-state sampling of the broker during the window (laptop_states_disk_vs_shm.jsonl,
+     load 6 to 9): the broker is in D state 15 to 35 percent of the window, wchan balance_dirty_pages (and wait_transaction_locked): the
+     kernel's dirty-page throttle holds the writer (a Produce appends about 10 KB per request, 0.4 GB/s). With the data dir on tmpfs
+     (/dev/shm) D state is 0 to 0.003 percent and throughput doubles (B 35.2k, 37.8k -> 69.7k, 73.6k req/s; twin 39.3k, 39.3k -> 78.5k,
+     69.9k req/s); broker cores rise from 0.44 to 0.54 to 0.76 to 0.81.
+ The mechanism on W is the HYPOTHESIS that the same dirty-page / writeback throttle (in the VM, in a memory-limited cgroup) produces the
+ dips: UNVERIFIED on W, because the sampler (sat_matrix.py states=1, data=tmpfs) was written after W went offline. Predictions L007-a and
+ L007-b are registered as pending in bench/primitives/predictions.json.
+ (c) Even on tmpfs the laptop broker reached only 0.76 to 0.81 core while its thread was runnable 100 percent of the time: laptop load
+     (8 to 27) makes it wait for a CPU, so the laptop is not a valid server-bound host either.
+
+3. STEP 2 (C2): configuration where the broker uses >= 0.9 (H1, H2) and >= 0.8 (H3), both brokers, loadgen < 0.70
+ NOT FOUND, with the data above. On W no setting reaches the bar on a median for both brokers except 512 connections on H1 (B 0.96, C
+ 0.92, n = 3 each, same 3-run caveat; H2 and H3 not run at that setting). The baseline gives B 0.92 / C 0.87 medians and only 10/19 and
+ 7/19 individual runs at or above 0.90, which matches lane 001 (10 of 27 H1 runs valid). The H2 (256 connection) points in this matrix
+ (B 0.71, C 0.80) were worse than lane 001's (23 of 27 valid), another sign of the time-varying stalls. The laptop: no (load above 8
+ almost throughout, broker 0.5 to 0.8). The H2/H3 candidate evaluation on W is lost with the host.
+ First action when W returns: stop PID 54956 if still alive, remove cbench-* containers and cbench-net, retrieve sat_cand.jsonl, then run
+ sat_matrix.py with states=1 and data=tmpfs (window 5 s, bmem 8G is enough for about 4 GB of log) on H1 against the baseline.
+
+4. RE-RUN OF THE v2 SERIES (C3): NOT RUN. Reason: C2 found no configuration, and W became unreachable. bench/results_v2_B3_W_saturated.txt
+ was not written (a file without a series would be a false provenance). The harness is ready: run_wslc3.py --v2 with the chosen
+ connection count (H1 64 -> 512 is the only candidate) is a one-constant change.
+
+5. TIER ROWS H1 to H3 (C4), Caiman / twin, from lane 001's v2 data (bench/results_v2_B3_W.txt), nothing new measured:
+ H1  undecided: throughput not valid (not server-bound); CPU per request 1.095 [1.038, 1.131]; efficiency about 0.91 [0.88, 0.96] contains 0.90.
+ H2  undecided: throughput 0.954 [0.813, 1.171] (n = 6) contains 0.90; drift-normalised 0.915 [0.690, 0.938] (n = 3); p99 0.952 [0.623, 1.151].
+ H3  undecided: not server-bound; CPU per request 0.971 [0.699, 1.082].
+ This lane's baseline data show about half of the H1 runs are server-bound (>= 0.9), so H1 and H2 throughput rows become decidable by
+ per-run validity filtering with more rounds (the harness already drops invalid runs), not by a new configuration; H3 is not tested here.
+
+6. CHECK STATUS (blocking, written by the lane before work)
+ C1 diagnosis matrix with named bottleneck and evidence: PARTIAL. Matrix and exclusions on W are complete; the named cause (dirty-page
+    throttle) has laptop evidence only and is unverified on W.
+ C2 configuration found or reason documented: reason documented with data (section 3); no configuration found.
+ C3 re-run with provenance, or skipped with reason: skipped, reason from C2 plus host W offline.
+ C4 tier rows: stated, all three undecided with intervals (section 5).
+ C5 no product code changed: true (bench/ and docs only; run_wslc3.py gained an optional Broker(extra=) argument). Host W left clean:
+    UNVERIFIED (offline); the last run there was a detached sat_matrix.py, which removes its containers and network on exit.
+ Note: while testing --network container: the first test tried to pull alpine:latest on W (the image was not in the local store); the
+ pull did not land (not in `wslc images`); every later run used --pull never and the local *-b3 images only.

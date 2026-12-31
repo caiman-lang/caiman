@@ -1,0 +1,479 @@
+// std/mlfraud/drift.cm: Online Feature Drift Detector (10-bin Streaming PSI, O(1) 5-marker P2 Quantile, Bounded-Ring Two-Sample KS).
+import std.num;
+import types;
+
+fn _dr_feat_stride(n_bins: Int, win_size: Int): Int {
+    160 + (n_bins - 1 + n_bins + n_bins) * 8 + win_size * 16
+}
+
+/// Returns the required slab size in bytes for an Online Feature Drift Detector.
+pub fn drift_slab_bytes(cfg: borrow DriftCfg): Result[FraudErr, Int] {
+    if cfg.n_features < 1 || cfg.n_features > 32 || cfg.n_bins < 2 || cfg.n_bins > 16 { return Err(FraudErr::BadConfig); }
+    if cfg.win_size < 8 || cfg.win_size > 128 { return Err(FraudErr::BadConfig); }
+    if !mf_is_finite(cfg.ks_alpha) || cfg.ks_alpha <= 0.0 || cfg.ks_alpha >= 1.0 { return Err(FraudErr::BadConfig); }
+    let stride = _dr_feat_stride(cfg.n_bins, cfg.win_size);
+    let total = 96 + cfg.n_features * stride + cfg.win_size * 8;
+    if total > MF_MAX_SLAB { return Err(FraudErr::BadConfig); }
+    Ok(total)
+}
+
+/// Initializes an Online Feature Drift Detector in-place inside a caller-allocated slab.
+pub fn drift_init_in(st: var Bytes, cfg: borrow DriftCfg): Result[FraudErr, Int] {
+    let need = drift_slab_bytes(cfg)?;
+    if bytes_len(st) < need { return Err(FraudErr::BadState); }
+    let stride = _dr_feat_stride(cfg.n_bins, cfg.win_size);
+    let sc_off = 96 + cfg.n_features * stride;
+    mf_zero_words(st, 0, need / 8);
+    mf_hdr_init(st, mf_magic(5), 0, cfg.n_features, cfg.n_bins, cfg.win_size);
+    mf_wr_f64(st, 64, cfg.ks_alpha);
+    mf_wr_i64(st, 72, stride);
+    mf_wr_i64(st, 80, sc_off);
+    mf_wr_i64(st, 88, 0);
+    var f = 0;
+    while f < cfg.n_features {
+        mf_wr_f64(st, 96 + f * stride + 152, 0.5);
+        f = f + 1;
+    }
+    Ok(need)
+}
+
+/// Allocates and initializes a single-slab Online Feature Drift Detector.
+pub fn drift_new(cfg: borrow DriftCfg): Result[FraudErr, Bytes] {
+    let need = drift_slab_bytes(cfg)?;
+    var st = bytes_new(need);
+    discard drift_init_in(st, cfg)?;
+    Ok(st)
+}
+
+fn _dr_slab_ok(st: borrow Bytes): Bool {
+    if !mf_hdr_ok(st, mf_magic(5), 96) { return false; }
+    let nf = mf_rd_i64(st, 16);
+    let nb = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let alpha = mf_rd_f64(st, 64);
+    let stride = mf_rd_i64(st, 72);
+    let sc_off = mf_rd_i64(st, 80);
+    if nf < 1 || nf > 32 || nb < 2 || nb > 16 || ws < 8 || ws > 128 { return false; }
+    if !mf_is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 { return false; }
+    if stride != _dr_feat_stride(nb, ws) || sc_off != 96 + nf * stride { return false; }
+    bytes_len(st) >= sc_off + ws * 8
+}
+
+// In-place iterative bottom-up heapsort of n f64s starting at byte offset base (zero allocs, O(n log n)).
+fn _dr_sift_down(st: var Bytes, base: Int, start: Int, n: Int) {
+    var root = start;
+    while 2 * root + 1 < n {
+        let lc = 2 * root + 1;
+        var swap_i = root;
+        if mf_rd_f64(st, base + swap_i * 8) < mf_rd_f64(st, base + lc * 8) { swap_i = lc; }
+        if lc + 1 < n && mf_rd_f64(st, base + swap_i * 8) < mf_rd_f64(st, base + (lc + 1) * 8) { swap_i = lc + 1; }
+        if swap_i == root { return {}; }
+        let a = mf_rd_f64(st, base + root * 8);
+        let b = mf_rd_f64(st, base + swap_i * 8);
+        mf_wr_f64(st, base + root * 8, b);
+        mf_wr_f64(st, base + swap_i * 8, a);
+        root = swap_i;
+    }
+}
+
+fn _dr_heapsort(st: var Bytes, base: Int, n: Int) {
+    if n < 2 { return {}; }
+    var i = n / 2 - 1;
+    while i >= 0 {
+        _dr_sift_down(st, base, i, n);
+        i = i - 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let top = mf_rd_f64(st, base);
+        let last = mf_rd_f64(st, base + end * 8);
+        mf_wr_f64(st, base, last);
+        mf_wr_f64(st, base + end * 8, top);
+        _dr_sift_down(st, base, 0, end);
+        end = end - 1;
+    }
+}
+
+// Exact O(1) Jain-Chlamtac 5-marker P2 quantile update.
+fn _dr_p2_init5(st: var Bytes, f_off: Int) {
+    _dr_heapsort(st, f_off + 32, 5);
+    let p = mf_rd_f64(st, f_off + 152);
+    var i = 0;
+    while i < 5 { mf_wr_i64(st, f_off + 72 + i * 8, i + 1); i = i + 1; }
+    mf_wr_f64(st, f_off + 112, 1.0);
+    mf_wr_f64(st, f_off + 120, 1.0 + 2.0 * p);
+    mf_wr_f64(st, f_off + 128, 1.0 + 4.0 * p);
+    mf_wr_f64(st, f_off + 136, 3.0 + 2.0 * p);
+    mf_wr_f64(st, f_off + 144, 5.0);
+}
+
+fn _dr_p2_adjust_one(st: var Bytes, f_off: Int, i: Int) {
+    let ni = mf_rd_i64(st, f_off + 72 + i * 8);
+    let n_prev = mf_rd_i64(st, f_off + 72 + (i - 1) * 8);
+    let n_next = mf_rd_i64(st, f_off + 72 + (i + 1) * 8);
+    let d = mf_rd_f64(st, f_off + 112 + i * 8) - float(ni);
+    if !((d >= 1.0 && n_next - ni > 1) || (d <= -1.0 && n_prev - ni < -1)) { return {}; }
+    let di = if d >= 0.0 { 1 } else { -1 };
+    let fd = float(di);
+    let qi = mf_rd_f64(st, f_off + 32 + i * 8);
+    let qp = mf_rd_f64(st, f_off + 32 + (i - 1) * 8);
+    let qn = mf_rd_f64(st, f_off + 32 + (i + 1) * 8);
+    let t1 = float(ni - n_prev + di) * (qn - qi) / float(n_next - ni);
+    let t2 = float(n_next - ni - di) * (qi - qp) / float(ni - n_prev);
+    let q_par = qi + (fd / float(n_next - n_prev)) * (t1 + t2);
+    var q_new = q_par;
+    if !(qp < q_par && q_par < qn) {
+        let q_adj = mf_rd_f64(st, f_off + 32 + (i + di) * 8);
+        let n_adj = mf_rd_i64(st, f_off + 72 + (i + di) * 8);
+        q_new = qi + fd * (q_adj - qi) / float(n_adj - ni);
+    }
+    mf_wr_f64(st, f_off + 32 + i * 8, q_new);
+    mf_wr_i64(st, f_off + 72 + i * 8, ni + di);
+}
+
+fn _dr_p2_update(st: var Bytes, f_off: Int, x: Float) {
+    let cnt_raw = mf_rd_i64(st, f_off + 24);
+    let cnt = if cnt_raw < 0 { 0 } else { cnt_raw };
+    if cnt < 5 {
+        mf_wr_f64(st, f_off + 32 + cnt * 8, x);
+        mf_wr_i64(st, f_off + 24, cnt + 1);
+        if cnt == 4 { _dr_p2_init5(st, f_off); }
+        return {};
+    }
+    var k = 0;
+    let q0 = mf_rd_f64(st, f_off + 32);
+    let q4 = mf_rd_f64(st, f_off + 64);
+    if x < q0 { mf_wr_f64(st, f_off + 32, x); k = 0; }
+    else if x < mf_rd_f64(st, f_off + 40) { k = 0; }
+    else if x < mf_rd_f64(st, f_off + 48) { k = 1; }
+    else if x < mf_rd_f64(st, f_off + 56) { k = 2; }
+    else if x <= q4 { k = 3; }
+    else { mf_wr_f64(st, f_off + 64, x); k = 3; }
+    var i = k + 1;
+    while i < 5 {
+        let nv = mf_rd_i64(st, f_off + 72 + i * 8) + 1;
+        mf_wr_i64(st, f_off + 72 + i * 8, nv);
+        i = i + 1;
+    }
+    let p = mf_rd_f64(st, f_off + 152);
+    let np1 = mf_rd_f64(st, f_off + 120) + p * 0.5;
+    let np2 = mf_rd_f64(st, f_off + 128) + p;
+    let np3 = mf_rd_f64(st, f_off + 136) + (1.0 + p) * 0.5;
+    let np4 = mf_rd_f64(st, f_off + 144) + 1.0;
+    mf_wr_f64(st, f_off + 120, np1);
+    mf_wr_f64(st, f_off + 128, np2);
+    mf_wr_f64(st, f_off + 136, np3);
+    mf_wr_f64(st, f_off + 144, np4);
+    _dr_p2_adjust_one(st, f_off, 1);
+    _dr_p2_adjust_one(st, f_off, 2);
+    _dr_p2_adjust_one(st, f_off, 3);
+    mf_wr_i64(st, f_off + 24, mf_sat_add(cnt, 1));
+}
+
+fn _dr_bin_search(st: borrow Bytes, edges_off: Int, n_edges: Int, x: Float): Int {
+    var lo = 0;
+    var hi = n_edges;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if x < mf_rd_f64(st, edges_off + mid * 8) { hi = mid; } else { lo = mid + 1; }
+    }
+    lo
+}
+
+fn _dr_freeze_baseline(st: var Bytes, nf: Int, nb: Int, ws: Int, stride: Int) {
+    let prob = 1.0 / float(nb);
+    var f = 0;
+    while f < nf {
+        let f_off = 96 + f * stride;
+        let edges_off = f_off + 160;
+        let rprob_off = edges_off + (nb - 1) * 8;
+        let ref_off = rprob_off + nb * 16;
+        _dr_heapsort(st, ref_off, ws);
+        var k = 0;
+        while k < nb - 1 {
+            let idx = ((k + 1) * ws) / nb;
+            let ev_val = mf_rd_f64(st, ref_off + idx * 8);
+            mf_wr_f64(st, edges_off + k * 8, ev_val);
+            k = k + 1;
+        }
+        var b = 0;
+        while b < nb {
+            mf_wr_f64(st, rprob_off + b * 8, prob);
+            b = b + 1;
+        }
+        f = f + 1;
+    }
+    mf_wr_i64(st, 88, 1);
+}
+
+fn _dr_observe_one(st: var Bytes, f_off: Int, nb: Int, ws: Int, ready: Int, x: Float) {
+    _dr_p2_update(st, f_off, x);
+    let edges_off = f_off + 160;
+    let ccnt_off = edges_off + (nb - 1 + nb) * 8;
+    let ref_off = ccnt_off + nb * 8;
+    let cur_off = ref_off + ws * 8;
+    if ready == 0 {
+        let pos_raw = mf_rd_i64(st, f_off + 8);
+        let pos = if pos_raw < 0 { 0 } else { pos_raw };
+        if pos < ws {
+            mf_wr_f64(st, ref_off + pos * 8, x);
+            mf_wr_i64(st, f_off + 8, pos + 1);
+        }
+        return {};
+    }
+    let bin = _dr_bin_search(st, edges_off, nb - 1, x);
+    let bc = mf_sat_add(mf_rd_i64(st, ccnt_off + bin * 8), 1);
+    mf_wr_i64(st, ccnt_off + bin * 8, bc);
+    let oc = mf_sat_add(mf_rd_i64(st, f_off), 1);
+    mf_wr_i64(st, f_off, oc);
+    let rpos_raw = mf_rd_i64(st, f_off + 8);
+    let rpos = if rpos_raw < 0 { 0 } else { rpos_raw % ws };
+    mf_wr_f64(st, cur_off + rpos * 8, x);
+    mf_wr_i64(st, f_off + 8, (rpos + 1) % ws);
+    let fill = mf_rd_i64(st, f_off + 16);
+    if fill >= 0 && fill < ws { mf_wr_i64(st, f_off + 16, fill + 1); }
+}
+
+fn _dr_check_base(edges: borrow Vec[Float], ref_probs: borrow Vec[Float], ref_samples: borrow Vec[Float], nb: Int, ws: Int): Result[FraudErr, Unit] {
+    if vec_len(edges) != nb - 1 || vec_len(ref_probs) != nb || vec_len(ref_samples) != ws { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite(edges) || !mf_all_finite(ref_probs) || !mf_all_finite(ref_samples) { return Err(FraudErr::NonFinite); }
+    var i = 1;
+    while i < nb - 1 {
+        if edges[i] < edges[i - 1] { return Err(FraudErr::InvalidParam); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < nb {
+        if ref_probs[i] < 0.0 { return Err(FraudErr::InvalidParam); }
+        i = i + 1;
+    }
+    Ok({})
+}
+
+/// Sets an explicit sorted baseline (edges, ref_probs, ref_samples) for feature feat and enables drift evaluation.
+pub fn drift_set_baseline(st: var Bytes, feat: Int, edges: borrow Vec[Float], ref_probs: borrow Vec[Float], ref_samples: borrow Vec[Float]): Result[FraudErr, Unit] {
+    if !_dr_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 16);
+    let nb = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    if feat < 0 || feat >= nf { return Err(FraudErr::OutOfRange); }
+    _dr_check_base(edges, ref_probs, ref_samples, nb, ws)?;
+    let f_off = 96 + feat * mf_rd_i64(st, 72);
+    let edges_off = f_off + 160;
+    let rprob_off = edges_off + (nb - 1) * 8;
+    let ccnt_off = rprob_off + nb * 8;
+    let ref_off = ccnt_off + nb * 8;
+    var i = 0;
+    while i < nb - 1 { mf_wr_f64(st, edges_off + i * 8, edges[i]); i = i + 1; }
+    i = 0;
+    while i < nb {
+        mf_wr_f64(st, rprob_off + i * 8, if ref_probs[i] < 1e-6 { 1e-6 } else { ref_probs[i] });
+        mf_wr_i64(st, ccnt_off + i * 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < ws { mf_wr_f64(st, ref_off + i * 8, ref_samples[i]); i = i + 1; }
+    _dr_heapsort(st, ref_off, ws);
+    mf_wr_i64(st, f_off, 0);
+    mf_wr_i64(st, f_off + 8, 0);
+    mf_wr_i64(st, f_off + 16, 0);
+    mf_wr_i64(st, 88, 1);
+    Ok({})
+}
+
+/// Observes one feature vector x (validates all finite before mutating state).
+pub fn drift_observe(st: var Bytes, x: borrow Vec[Float]): Result[FraudErr, Unit] {
+    if !_dr_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 16);
+    if vec_len(x) != nf { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite(x) { return Err(FraudErr::NonFinite); }
+    let nb = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let stride = mf_rd_i64(st, 72);
+    let ready = mf_rd_i64(st, 88);
+    var f = 0;
+    while f < nf {
+        _dr_observe_one(st, 96 + f * stride, nb, ws, ready, x[f]);
+        f = f + 1;
+    }
+    let ev = mf_sat_add(mf_rd_i64(st, 40), 1);
+    mf_wr_i64(st, 40, ev);
+    if ready == 0 && ev >= ws { _dr_freeze_baseline(st, nf, nb, ws, stride); }
+    Ok({})
+}
+
+/// Zero-alloc drift observation reading n_feat big-endian f64 features directly from feat_be.
+pub fn drift_observe_be(st: var Bytes, feat_be: borrow Bytes, n_feat: Int): Result[FraudErr, Unit] {
+    if !_dr_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 16);
+    if n_feat != nf || bytes_len(feat_be) < nf * 8 { return Err(FraudErr::ShapeMismatch); }
+    if !mf_all_finite_be(feat_be, 0, nf) { return Err(FraudErr::NonFinite); }
+    let nb = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let stride = mf_rd_i64(st, 72);
+    let ready = mf_rd_i64(st, 88);
+    var f = 0;
+    while f < nf {
+        _dr_observe_one(st, 96 + f * stride, nb, ws, ready, mf_rd_f64(feat_be, f * 8));
+        f = f + 1;
+    }
+    let ev = mf_sat_add(mf_rd_i64(st, 40), 1);
+    mf_wr_i64(st, 40, ev);
+    if ready == 0 && ev >= ws { _dr_freeze_baseline(st, nf, nb, ws, stride); }
+    Ok({})
+}
+
+fn _dr_feat_psi(st: borrow Bytes, f_off: Int, nb: Int): Float {
+    let n_obs = mf_rd_i64(st, f_off);
+    if n_obs <= 0 { return 0.0; }
+    let rprob_off = f_off + 160 + (nb - 1) * 8;
+    let ccnt_off = rprob_off + nb * 8;
+    let inv_n = 1.0 / float(n_obs);
+    var psi = 0.0;
+    var b = 0;
+    while b < nb {
+        let p_raw = mf_rd_f64(st, rprob_off + b * 8);
+        let p = if p_raw < 1e-6 { 1e-6 } else { p_raw };
+        let q_raw = float(mf_rd_i64(st, ccnt_off + b * 8)) * inv_n;
+        let q = if q_raw < 1e-6 { 1e-6 } else { q_raw };
+        psi = psi + (q - p) * num_ln(q / p);
+        b = b + 1;
+    }
+    psi
+}
+
+fn _dr_next_val(st: borrow Bytes, ref_off: Int, sc_off: Int, i: Int, j: Int, lims: Int): Float {
+    let ws = lims >> 16;
+    let n_cur = lims & 65535;
+    if j >= n_cur { return mf_rd_f64(st, ref_off + i * 8); }
+    if i >= ws { return mf_rd_f64(st, sc_off + j * 8); }
+    let vr = mf_rd_f64(st, ref_off + i * 8);
+    let vc = mf_rd_f64(st, sc_off + j * 8);
+    if vr < vc { vr } else { vc }
+}
+
+fn _dr_prep_ks(st: var Bytes, ref_off: Int, sc_off: Int, ws: Int, n_cur: Int): Bool {
+    let cur_off = ref_off + ws * 8;
+    var rchk = 0;
+    while rchk < ws {
+        if !mf_is_finite(mf_rd_f64(st, ref_off + rchk * 8)) { return false; }
+        rchk = rchk + 1;
+    }
+    var k = 0;
+    while k < n_cur {
+        let cv = mf_rd_f64(st, cur_off + k * 8);
+        if !mf_is_finite(cv) { return false; }
+        mf_wr_f64(st, sc_off + k * 8, cv);
+        k = k + 1;
+    }
+    _dr_heapsort(st, sc_off, n_cur);
+    true
+}
+
+fn _dr_feat_ks(st: var Bytes, f_off: Int, nb: Int, ws: Int, sc_off: Int): Float {
+    let n_raw = mf_rd_i64(st, f_off + 16);
+    if n_raw <= 0 { return 0.0; }
+    let n_cur = if n_raw > ws { ws } else { n_raw };
+    let ref_off = f_off + 160 + (nb - 1 + 2 * nb) * 8;
+    if !_dr_prep_ks(st, ref_off, sc_off, ws, n_cur) { return 0.0; }
+    var i = 0;
+    var j = 0;
+    var dmax = 0.0;
+    let inv_r = 1.0 / float(ws);
+    let inv_c = 1.0 / float(n_cur);
+    let lims = (ws << 16) | n_cur;
+    while i < ws || j < n_cur {
+        let v = _dr_next_val(st, ref_off, sc_off, i, j, lims);
+        while i < ws && mf_rd_f64(st, ref_off + i * 8) <= v { i = i + 1; }
+        while j < n_cur && mf_rd_f64(st, sc_off + j * 8) <= v { j = j + 1; }
+        let diff = abs(float(i) * inv_r - float(j) * inv_c);
+        if diff > dmax { dmax = diff; }
+    }
+    dmax
+}
+
+/// Evaluates Streaming PSI and Bounded-Ring Two-Sample KS across all features (zero heap allocations).
+pub fn drift_evaluate(st: var Bytes): Result[FraudErr, DriftOut] {
+    if !_dr_slab_ok(st) { return Err(FraudErr::BadState); }
+    if mf_rd_i64(st, 88) == 0 {
+        return Ok(DriftOut { max_psi: 0.0, max_ks: 0.0, worst_feature: 0, drifted: false });
+    }
+    let nf = mf_rd_i64(st, 16);
+    let nb = mf_rd_i64(st, 24);
+    let ws = mf_rd_i64(st, 32);
+    let alpha = mf_rd_f64(st, 64);
+    let stride = mf_rd_i64(st, 72);
+    let sc_off = mf_rd_i64(st, 80);
+    let c_alpha = sqrt(-0.5 * num_ln(alpha * 0.5));
+    var max_psi = 0.0;
+    var max_ks = 0.0;
+    var worst = 0;
+    var drifted = false;
+    var f = 0;
+    while f < nf {
+        let f_off = 96 + f * stride;
+        let psi = _dr_feat_psi(st, f_off, nb);
+        let ks = _dr_feat_ks(st, f_off, nb, ws, sc_off);
+        if psi > max_psi { max_psi = psi; worst = f; }
+        if ks > max_ks { max_ks = ks; }
+        let n_cur = mf_rd_i64(st, f_off + 16);
+        if n_cur >= 8 {
+            let ks_crit = c_alpha * sqrt(float(ws + n_cur) / float(ws * n_cur));
+            if psi >= 0.2 || ks > ks_crit { drifted = true; }
+        }
+        f = f + 1;
+    }
+    Ok(DriftOut { max_psi: max_psi, max_ks: max_ks, worst_feature: worst, drifted: drifted })
+}
+
+/// Returns the current P2 streaming median (or target quantile) estimate for feature feat.
+pub fn drift_p2_quantile(st: borrow Bytes, feat: Int): Result[FraudErr, Float] {
+    if !_dr_slab_ok(st) { return Err(FraudErr::BadState); }
+    let nf = mf_rd_i64(st, 16);
+    if feat < 0 || feat >= nf { return Err(FraudErr::OutOfRange); }
+    let f_off = 96 + feat * mf_rd_i64(st, 72);
+    let cnt = mf_rd_i64(st, f_off + 24);
+    if cnt <= 0 { return Ok(0.0); }
+    if cnt < 5 { return Ok(mf_rd_f64(st, f_off + 32 + (cnt / 2) * 8)); }
+    Ok(mf_rd_f64(st, f_off + 48))
+}
+
+test "drift: streaming PSI, P2 median accuracy, KS drift detection, and NaN guard" {
+    let cfg = DriftCfg { n_features: 2, n_bins: 10, win_size: 32, ks_alpha: 0.05 };
+    var st = match drift_new(cfg) { Ok(s) => s, Err(_) => { check false; return {}; } };
+    var i = 0;
+    while i < 32 {
+        let v0 = float(i) / 32.0;
+        let v1 = float((i * 7) % 32) / 32.0;
+        check drift_observe(st, [v0, v1]) is Ok(_);
+        i = i + 1;
+    }
+    // Same distribution -> low PSI & KS, not drifted
+    i = 0;
+    while i < 32 {
+        let v0 = float(i) / 32.0;
+        let v1 = float((i * 7) % 32) / 32.0;
+        check drift_observe(st, [v0, v1]) is Ok(_);
+        i = i + 1;
+    }
+    let calm = match drift_evaluate(st) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check !calm.drifted && calm.max_psi < 0.05 && calm.max_ks < 0.1;
+
+    // P2 median near 0.5
+    let med = match drift_p2_quantile(st, 0) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    check med > 0.35 && med < 0.65;
+
+    // NaN rejected without mutating event_count
+    let before = mf_rd_i64(st, 40);
+    check drift_observe(st, [0.0 / 0.0, 0.5]) is Err(NonFinite);
+    check mf_rd_i64(st, 40) == before;
+
+    // Large shift on feature 1 -> drifted == true
+    i = 0;
+    while i < 32 {
+        check drift_observe(st, [float(i) / 32.0, 5.0 + float(i) * 0.01]) is Ok(_);
+        i = i + 1;
+    }
+    let hot = match drift_evaluate(st) { Ok(o) => o, Err(_) => { check false; return {}; } };
+    check hot.drifted && hot.worst_feature == 1 && hot.max_ks > 0.9;
+}

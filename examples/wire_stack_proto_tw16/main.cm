@@ -1,0 +1,116 @@
+// Runnable entrypoint for the pure-Caiman Wire Stack prototype:
+// Protobuf (proto3) + HPACK (RFC 7541) + HTTP/2 (RFC 9113) + gRPC + Rapid-Reset simulation.
+import std.data;
+import proto3;
+import hpack;
+import h2;
+import grpc;
+
+struct WireDemoResult {
+    proto_bytes: Int,
+    h2_data_bytes: Int,
+    decoded_id: Int,
+    decoded_delta: Int,
+    hdr_count: Int,
+    dyn_entries: Int,
+    rapid_rst_accepted: Int,
+    rapid_goaway_sent: Bool,
+}
+
+fn run_rapid_reset_sim(rst_limit: Int, storm_streams: Int, out_goaway_sent: var Bytes): Int {
+    var conn = h2_conn_new(65535, H2_DEFAULT_MAX_FRAME, rst_limit);
+    var goaway = bytes_with_cap(32);
+    var accepted = 0;
+    var i = 0;
+    while i < storm_streams {
+        let sid = 1 + i * 2;
+        match h2_conn_on_stream_open(conn, sid) {
+            Ok(_) => {
+                match h2_conn_on_rst_stream(conn, sid, goaway) {
+                    Ok(_) => { accepted = accepted + 1; },
+                    Err(_) => { break; },
+                }
+            },
+            Err(_) => { break; },
+        }
+        i = i + 1;
+    }
+    bytes_put_be(out_goaway_sent, 0, 1, if h2_conn_goaway_sent(conn) { 1 } else { 0 });
+    accepted
+}
+
+fn run_wire_demo(rst_limit: Int, storm_streams: Int): WireDemoResult {
+    var pk = vi_new(4);
+    discard vi_push(pk, 11);
+    discard vi_push(pk, 22);
+    discard vi_push(pk, 33);
+
+    let req = ProtoWireMsg {
+        id: 101, count: 5, signed_delta: -77, fixed_id: 424242, fixed_ts: 1700000000999,
+        payload: bytes_from_str("wire-demo"), note_text: "tw16-main",
+        nested: ProtoSubMsg { id: 4, tag_code: 9 }, choice: OneofVal::NumTag(555), packed_vals: pk,
+    };
+    var pwire = bytes_with_cap(128);
+    discard proto_encode_demo(req, pwire);
+
+    var dt_enc = hpack_dyn_new(4096);
+    var hblk = bytes_with_cap(128);
+    discard grpc_encode_request_headers(hblk, dt_enc, "api.tw16.local", "/tw16.Svc/Echo");
+
+    var h2_req = bytes_with_cap(256);
+    discard h2_encode_frame(h2_req, H2_HEADERS, H2_FLAG_END_HEADERS, 1, hblk);
+    let data_bytes = match grpc_wrap_h2_data(1, true, false, pwire, h2_req) { Ok(n) => n, Err(_) => -1 };
+
+    var dt_dec = hpack_dyn_new(4096);
+    var hdr_pairs = vb_new(256);
+    var hdr_count = match h2_decode_validate(h2_req, 0, H2_DEFAULT_MAX_FRAME) {
+        Ok(h) => match hpack_decode_block(bd_sub(h2_req, 9, h.length), dt_dec, hdr_pairs, 4096) {
+            Ok(c) => c, Err(_) => -1,
+        },
+        Err(_) => -1,
+    };
+
+    var out_proto = bytes_with_cap(128);
+    discard grpc_unwrap_h2_data(h2_req, 9 + bytes_len(hblk), H2_DEFAULT_MAX_FRAME, 65536, out_proto);
+    var dec_id = -1;
+    var dec_delta = 0;
+    match proto_decode_demo(out_proto) {
+        Ok(d) => { dec_id = d.id; dec_delta = d.signed_delta; },
+        Err(_) => { dec_id = -1; },
+    }
+
+    var gs = bytes_new(1);
+    let accepted = run_rapid_reset_sim(rst_limit, storm_streams, gs);
+    WireDemoResult {
+        proto_bytes: bytes_len(pwire), h2_data_bytes: data_bytes, decoded_id: dec_id,
+        decoded_delta: dec_delta, hdr_count: hdr_count, dyn_entries: hpack_dyn_len(dt_dec),
+        rapid_rst_accepted: accepted, rapid_goaway_sent: bd_u8(gs, 0) != 0,
+    }
+}
+
+pub fn main() {
+    let r = run_wire_demo(4, 10);
+    print(
+        "wire_stack_proto_tw16",
+        "proto_bytes=" + int_str(r.proto_bytes),
+        "h2_data_bytes=" + int_str(r.h2_data_bytes),
+        "decoded_id=" + int_str(r.decoded_id),
+        "decoded_delta=" + int_str(r.decoded_delta),
+        "hdr_count=" + int_str(r.hdr_count),
+        "dyn_entries=" + int_str(r.dyn_entries),
+        "rapid_rst_accepted=" + int_str(r.rapid_rst_accepted),
+        "rapid_goaway=" + if r.rapid_goaway_sent { "true" } else { "false" }
+    );
+}
+
+test "main wire_demo integrates proto3, HPACK, gRPC, HTTP/2, and Rapid-Reset containment" {
+    let r = run_wire_demo(4, 10);
+    check r.proto_bytes > 20;
+    check r.h2_data_bytes == 14 + r.proto_bytes;
+    check r.decoded_id == 101;
+    check r.decoded_delta == -77;
+    check r.hdr_count == 6;
+    check r.dyn_entries == 4;
+    check r.rapid_rst_accepted == 3;
+    check r.rapid_goaway_sent;
+}

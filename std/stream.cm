@@ -1,0 +1,1137 @@
+// std/stream.cm: a bounded keyed stream core, written in Caiman (lane 346; docs/design/STREAM_CORE_DESIGN.md sections
+// 3 to 7, docs/spec/STD_STREAM.md). Events are `key,ts,amount`; the engine keeps per-key state in ONE Bytes that
+// se_new allocates at a hard memory ceiling and no function grows: a header of 8-byte big-endian slots, an
+// open-addressing key table with backward-shift deletion, and one row per key with a ring of event-time buckets.
+// se_apply classifies an event (1 applied, 2 late, 3 future, 4 bad, 5 refused), updates the window of an applied
+// event and returns its features. Idle keys are evicted by event time. The engine reads no clock, no random source
+// and no file, so the same input gives the same state bytes. No function stops the program on bad input: a bad
+// configuration gives a state that refuses every event; sums and products saturate at 2^62 and are counted.
+// Layout (informative; the format version is slot 0): see the constants below and docs/spec/STD_STREAM.md.
+// Lane 379: se_advance moves max_ts by an explicit trusted tick (se_tick_parse reads the line `t,TS`), counters
+// saturate, the entry points refuse a state whose header numbers are out of range, and se_state_check is the full walk.
+// allow: file_too_long reason="one engine (types, table, window, eviction, line format, v1 rules) over one Bytes layout; the split into files is a mechanical move"
+
+struct SeCfg {
+    window_ms: Int,
+    bucket_ms: Int,
+    lateness_ms: Int,
+    idle_ms: Int,
+    max_ahead_ms: Int,
+    max_keys: Int,
+    sweep_every: Int,
+    vel_n: Int,
+    out_min_events: Int,
+    out_min_amount: Int,
+    out_factor: Int,
+    cooldown_ms: Int,
+}
+
+struct Ev { key: Int, ts: Int, amount: Int }
+
+// The three secret numbers of a keyed table hash (lane 381, B-1088): a1 and a2 in 1 to P - 1, b in 0 to P - 1, P = 2147483629.
+// a1 = 0 is not a key (an invalid one): see se_key_from_bytes and se_new_keyed.
+struct SeKey { a1: Int, a2: Int, b: Int }
+
+struct SeFeat { amount: Int, wcount: Int, wsum: Int, pcount: Int, psum: Int, since_a: Int, since_s: Int }
+
+// cls: 1 applied, 2 late, 3 future, 4 bad, 5 refused. behind_ms is how far a late event is behind the watermark.
+struct SeOut { cls: Int, feat: SeFeat, behind_ms: Int }
+
+static SE_LIM: Int = 4611686018427387904;
+static SE_NEVER: Int = 1152921504606846976;
+static SE_TS_LIM: Int = 4398046511104;
+static SE_AMT_LIM: Int = 1099511627776;
+static SE_MAGIC: Int = 1397030913;
+static SE_HDR: Int = 256;
+static SE_P: Int = 2147483629;
+
+// Header slots (offset = 8 * slot): 0 magic and version, 1..6 window_ms bucket_ms lateness_ms idle_ms max_ahead_ms
+// max_keys, 7 ring_len, 8 table_cap, 9 row_bytes, 10 sweep_every, 11 max_ts (-1 none), 12 resume point, 13 rows
+// high-water mark, 14 free-row list head (row + 1, 0 none), 15 keys live, 16 events since the last sweep, 17..27 the
+// counters of se_stat (read applied late future bad refused evicted sweeps alertsA alertsS saturated), 28 bad
+// configuration flag, 29 30 31 the keyed hash numbers a1 a2 b (all zero: the unkeyed hash; lane 381). Row (8 slots, then ring_len triples of bucket id, count, sum): 0 key (-1 when free), 1 last
+// event time, 2 last alert A, 3 last alert S, 4 lifetime count, 5 lifetime sum, 6 late count, 7 free-list link.
+
+fn _se_rd(b: borrow Bytes, off: Int): Int {
+    widen(bytes_get_i64(b, off))
+}
+
+fn _se_wr(b: var Bytes, off: Int, v: Int) {
+    bytes_put_be(b, off, 8, v);
+}
+
+// True when st has a header made by se_new (a good or a bad configuration): the counters can be read.
+fn _se_has_hdr(st: borrow Bytes): Bool {
+    bytes_len(st) >= SE_HDR && widen(bytes_get_i64(st, 0)) == SE_MAGIC
+}
+
+fn _se_hdr(st: borrow Bytes, slot: Int): Int {
+    _se_rd(st, slot * 8)
+}
+
+fn _se_hset(st: var Bytes, slot: Int, v: Int) {
+    _se_wr(st, slot * 8, v);
+}
+
+// A counter goes up by one and stays at 2^62 (a forged slot at 2^63 - 1 stays where it is), so it never stops the program.
+fn _se_hbump(st: var Bytes, slot: Int) {
+    let v = _se_rd(st, slot * 8);
+    if v < SE_LIM {
+        _se_wr(st, slot * 8, v + 1);
+    }
+}
+
+// A counter goes up by n (0 to 2^20) and saturates at 2^62.
+fn _se_hadd(st: var Bytes, slot: Int, n: Int) {
+    let v = _se_rd(st, slot * 8);
+    if v < SE_LIM {
+        _se_wr(st, slot * 8, if v + n > SE_LIM { SE_LIM } else { v + n });
+    }
+}
+
+// An Int clamped into 0 to 2^62 (a negative one becomes 0).
+fn _se_clamp(a: Int): Int {
+    if a < 0 {
+        return 0;
+    }
+    if a > SE_LIM {
+        return SE_LIM;
+    }
+    a
+}
+
+// Saturating sum of two Ints; the arguments are clamped into 0 to 2^62 first, so it never stops the program.
+// core: id=std.stream.se_sat_add cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_sat_add(a: Int, b: Int): Int {
+    let x = _se_clamp(a);
+    let y = _se_clamp(b);
+    if x > SE_LIM - y {
+        return SE_LIM;
+    }
+    x + y
+}
+
+// Saturating product of two Ints, clamped into 0 to 2^62 first.
+// core: id=std.stream.se_sat_mul cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_sat_mul(a: Int, b: Int): Int {
+    let x = _se_clamp(a);
+    let y = _se_clamp(b);
+    if x != 0 && y > SE_LIM / x {
+        return SE_LIM;
+    }
+    x * y
+}
+
+// A sum that counts its own clamp in the `saturated` counter.
+fn _se_add(st: var Bytes, a: Int, b: Int): Int {
+    let x = _se_clamp(a);
+    let y = _se_clamp(b);
+    if x > SE_LIM - y {
+        _se_hbump(st, 27);
+        return SE_LIM;
+    }
+    x + y
+}
+
+fn _se_mul(st: var Bytes, a: Int, b: Int): Int {
+    let x = _se_clamp(a);
+    let y = _se_clamp(b);
+    if x != 0 && y > SE_LIM / x {
+        _se_hbump(st, 27);
+        return SE_LIM;
+    }
+    x * y
+}
+
+// ---------- configuration ----------
+
+fn _se_ring_len(cfg: borrow SeCfg): Int {
+    cfg.window_ms / cfg.bucket_ms + (cfg.lateness_ms + cfg.bucket_ms - 1) / cfg.bucket_ms + 1
+}
+
+fn _se_cap(max_keys: Int): Int {
+    var cap = 2;
+    while cap < 2 * max_keys {
+        cap = cap * 2;
+    }
+    cap
+}
+
+// The size in bytes of the state of cfg: 256 + 8 * table_cap + max_keys * row_bytes. -1 when a field that sizes the
+// state is out of range (se_cfg_check then answers a code), 2^40 when the ring is longer than 2^20 slots.
+// core: id=std.stream.se_bytes_ceiling cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_bytes_ceiling(cfg: borrow SeCfg): Int {
+    if cfg.window_ms < 1 || cfg.window_ms > SE_TS_LIM || cfg.bucket_ms < 1 || cfg.bucket_ms > cfg.window_ms {
+        return 0 - 1;
+    }
+    if cfg.lateness_ms < 0 || cfg.lateness_ms > SE_TS_LIM || cfg.max_keys < 1 || cfg.max_keys > 1048576 {
+        return 0 - 1;
+    }
+    let ring = _se_ring_len(cfg);
+    if ring > 1048576 {
+        return 1099511627776;
+    }
+    SE_HDR + 8 * _se_cap(cfg.max_keys) + cfg.max_keys * (8 * (8 + 3 * ring))
+}
+
+// 0 when cfg is usable, else a code: 1 window or bucket (not positive, bucket above window, window not a multiple
+// of the bucket), 2 a time field out of 0 to 2^42, 3 max_keys outside 1 to 1,048,576, 4 sweep_every outside 1 to
+// 2^40, 5 a rule field out of range, 6 the memory ceiling above 2^28 bytes.
+// core: id=std.stream.se_cfg_check cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_cfg_check(cfg: borrow SeCfg): Int {
+    if cfg.window_ms < 1 || cfg.window_ms > SE_TS_LIM || cfg.bucket_ms < 1 || cfg.bucket_ms > cfg.window_ms {
+        return 1;
+    }
+    if cfg.window_ms % cfg.bucket_ms != 0 {
+        return 1;
+    }
+    if cfg.lateness_ms < 0 || cfg.lateness_ms > SE_TS_LIM || cfg.idle_ms < 0 || cfg.idle_ms > SE_TS_LIM {
+        return 2;
+    }
+    if cfg.max_ahead_ms < 0 || cfg.max_ahead_ms > SE_TS_LIM || cfg.cooldown_ms < 0 || cfg.cooldown_ms > SE_TS_LIM {
+        return 2;
+    }
+    if cfg.max_keys < 1 || cfg.max_keys > 1048576 {
+        return 3;
+    }
+    if cfg.sweep_every < 1 || cfg.sweep_every > 1099511627776 {
+        return 4;
+    }
+    if cfg.vel_n < 1 || cfg.vel_n > 1099511627776 || cfg.out_min_events < 0 || cfg.out_min_events > 1099511627776 {
+        return 5;
+    }
+    if cfg.out_min_amount < 0 || cfg.out_min_amount > SE_LIM || cfg.out_factor < 0 || cfg.out_factor > SE_LIM {
+        return 5;
+    }
+    if se_bytes_ceiling(cfg) > 268435456 {
+        return 6;
+    }
+    0
+}
+
+// True when the echo of the configuration in the state is the one of cfg and the state is not flagged bad.
+fn _se_usable(cfg: borrow SeCfg, st: borrow Bytes): Bool {
+    if !_se_live(st) {
+        return false;
+    }
+    _se_hdr(st, 1) == cfg.window_ms && _se_hdr(st, 2) == cfg.bucket_ms && _se_hdr(st, 3) == cfg.lateness_ms
+        && _se_hdr(st, 4) == cfg.idle_ms && _se_hdr(st, 5) == cfg.max_ahead_ms && _se_hdr(st, 6) == cfg.max_keys
+        && _se_hdr(st, 10) == cfg.sweep_every
+}
+
+// The 256-byte state flagged bad that refuses every event (a bad configuration, or a bad key of se_new_keyed).
+fn _se_bad_state(): Bytes {
+    var bad = bytes_new(SE_HDR);
+    _se_hset(bad, 0, SE_MAGIC);
+    _se_hset(bad, 11, 0 - 1);
+    _se_hset(bad, 28, 1);
+    bad
+}
+
+// The state for cfg: one Bytes of se_bytes_ceiling(cfg) bytes, zeroed, with the header written. A bad cfg gives a
+// 256-byte state flagged bad that refuses every event.
+// core: id=std.stream.se_new cost=alloc alloc=yes syscalls=0 hot=none tune=none
+fn se_new(cfg: borrow SeCfg): Bytes {
+    if se_cfg_check(cfg) != 0 {
+        return _se_bad_state();
+    }
+    let ring = _se_ring_len(cfg);
+    var st = bytes_new(se_bytes_ceiling(cfg));
+    _se_hset(st, 0, SE_MAGIC);
+    _se_hset(st, 1, cfg.window_ms);
+    _se_hset(st, 2, cfg.bucket_ms);
+    _se_hset(st, 3, cfg.lateness_ms);
+    _se_hset(st, 4, cfg.idle_ms);
+    _se_hset(st, 5, cfg.max_ahead_ms);
+    _se_hset(st, 6, cfg.max_keys);
+    _se_hset(st, 7, ring);
+    _se_hset(st, 8, _se_cap(cfg.max_keys));
+    _se_hset(st, 9, 8 * (8 + 3 * ring));
+    _se_hset(st, 10, cfg.sweep_every);
+    _se_hset(st, 11, 0 - 1);
+    st
+}
+
+// ---------- the keyed table hash (lane 381, B-1088) ----------
+
+// A key from 24 bytes at off: three 8-byte big-endian numbers x1, x2, x3, each cut to its low 62 bits, then a1 = 1 + x1 mod
+// (P - 1), a2 = 1 + x2 mod (P - 1), b = x3 mod P (the bias of the reduction is below 2^-30). A Bytes with fewer than off + 24
+// bytes, a negative off or an off past the end gives the invalid key (all zero). Pure: the caller draws the bytes (std/crypto
+// random_bytes, or the first 24 bytes of hmac_sha256 of an operator secret) and wipes them after the call.
+// core: id=std.stream.se_key_from_bytes cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_key_from_bytes(b: borrow Bytes, off: Int): SeKey {
+    if off < 0 || off > bytes_len(b) - 24 {
+        return SeKey { a1: 0, a2: 0, b: 0 };
+    }
+    let x1 = bytes_get_be(b, off, 8) & 4611686018427387903;
+    let x2 = bytes_get_be(b, off + 8, 8) & 4611686018427387903;
+    let x3 = bytes_get_be(b, off + 16, 8) & 4611686018427387903;
+    SeKey { a1: 1 + x1 % (SE_P - 1), a2: 1 + x2 % (SE_P - 1), b: x3 % SE_P }
+}
+
+// se_new for cfg with the table hash keyed by key: slots 29, 30 and 31 hold a1, a2 and b. A key out of range (a1 or a2 outside
+// 1 to P - 1, b outside 0 to P - 1) or a bad cfg gives the 256-byte bad-configuration state that refuses every event, so an
+// invalid key never falls back to the unkeyed hash. The key is inside the state, so a snapshot carries it.
+// core: id=std.stream.se_new_keyed cost=alloc alloc=yes syscalls=0 hot=none tune=none
+fn se_new_keyed(cfg: borrow SeCfg, key: borrow SeKey): Bytes {
+    if key.a1 < 1 || key.a1 >= SE_P || key.a2 < 1 || key.a2 >= SE_P || key.b < 0 || key.b >= SE_P {
+        return _se_bad_state();
+    }
+    var st = se_new(cfg);
+    if _se_hdr(st, 28) != 0 {
+        return st;
+    }
+    _se_hset(st, 29, key.a1);
+    _se_hset(st, 30, key.a2);
+    _se_hset(st, 31, key.b);
+    st
+}
+
+// ---------- accessors ----------
+
+// Counter n: 0 events read, 1 applied, 2 late, 3 future, 4 bad, 5 refused, 6 evicted, 7 sweeps, 8 alerts of rule set
+// A, 9 alerts of rule set S, 10 saturated. -1 for another n.
+// core: id=std.stream.se_stat cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_stat(st: borrow Bytes, which: Int): Int {
+    if which < 0 || which > 10 || !_se_has_hdr(st) {
+        return 0 - 1;
+    }
+    _se_hdr(st, 17 + which)
+}
+
+// The largest event time of an applied event, -1 before the first.
+// core: id=std.stream.se_max_ts cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_max_ts(st: borrow Bytes): Int {
+    if !_se_has_hdr(st) {
+        return 0 - 1;
+    }
+    _se_hdr(st, 11)
+}
+
+// max_ts - lateness_ms, or -2^62 before the first applied event (and for bytes that are not a live state).
+// core: id=std.stream.se_watermark cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_watermark(st: borrow Bytes): Int {
+    if !_se_live(st) {
+        return 0 - SE_LIM;
+    }
+    let m = _se_hdr(st, 11);
+    if m < 0 {
+        return 0 - SE_LIM;
+    }
+    m - _se_hdr(st, 3)
+}
+
+// The resume point stored by the last se_apply or se_note_bad.
+// core: id=std.stream.se_resume cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_resume(st: borrow Bytes): Int {
+    if !_se_has_hdr(st) {
+        return 0;
+    }
+    _se_hdr(st, 12)
+}
+
+// Keys held now.
+// core: id=std.stream.se_keys cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_keys(st: borrow Bytes): Int {
+    if !_se_has_hdr(st) {
+        return 0;
+    }
+    _se_hdr(st, 15)
+}
+
+// Rows ever used (rows 0 to this minus 1 are live or on the free list).
+// core: id=std.stream.se_row_hwm cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_row_hwm(st: borrow Bytes): Int {
+    if !_se_has_hdr(st) {
+        return 0;
+    }
+    _se_hdr(st, 13)
+}
+
+fn _se_roff(st: borrow Bytes, r: Int): Int {
+    SE_HDR + 8 * _se_hdr(st, 8) + r * _se_hdr(st, 9)
+}
+
+// The header numbers the entry points compute with (lane 379, B-1091): the echo of the configuration (window, bucket a
+// divisor of it, lateness, idle, max_ahead), the ring length they imply, sweep_every, max_ts (-1 or inside the time
+// range) and the events since the last sweep. A forged number out of these ranges would stop the program on the next
+// sum or division. The resume point (slot 12) is only stored and returned, never computed with, so it is not checked
+// here (stream_346_policy_d pins that se_apply and se_note_bad store any Int); se_state_check checks it.
+fn _se_hdr_ok(st: borrow Bytes): Bool {
+    let w = _se_hdr(st, 1);
+    let b = _se_hdr(st, 2);
+    let l = _se_hdr(st, 3);
+    if w < 1 || w > SE_TS_LIM || b < 1 || b > w || l < 0 || l > SE_TS_LIM {
+        return false;
+    }
+    let i = _se_hdr(st, 4);
+    let a = _se_hdr(st, 5);
+    if i < 0 || i > SE_TS_LIM || a < 0 || a > SE_TS_LIM || w % b != 0 {
+        return false;
+    }
+    if _se_hdr(st, 7) != w / b + (l + b - 1) / b + 1 {
+        return false;
+    }
+    let sw = _se_hdr(st, 10);
+    let m = _se_hdr(st, 11);
+    let e = _se_hdr(st, 16);
+    sw >= 1 && sw <= 1099511627776 && m >= 0 - 1 && m < SE_TS_LIM && e >= 0 && e <= SE_LIM
+}
+
+// True when the key slots 29 to 31 hold a full key: a1 and a2 in 1 to P - 1, b in 0 to P - 1. _se_live calls it when any of
+// slots 29 to 31 is non-zero, so a half-written key (slot 29 zero with slot 30 or 31 non-zero) is refused by every entry point
+// instead of falling back to the unkeyed hash (B-1677).
+fn _se_keyed_ok(st: borrow Bytes): Bool {
+    let a1 = _se_hdr(st, 29);
+    let a2 = _se_hdr(st, 30);
+    let b = _se_hdr(st, 31);
+    a1 >= 1 && a1 < SE_P && a2 >= 1 && a2 < SE_P && b >= 0 && b < SE_P
+}
+
+// True for a Bytes made by se_new from a good configuration: the header is there, the magic and the flag are right, the
+// header numbers are in range (_se_hdr_ok) and the length is the ceiling the header states. Every function that reads
+// the table or a row checks this first. It does not walk the table or the rows: se_state_check does.
+fn _se_live(st: borrow Bytes): Bool {
+    if bytes_len(st) < SE_HDR || _se_hdr(st, 0) != SE_MAGIC || _se_hdr(st, 28) != 0 {
+        return false;
+    }
+    let cap = _se_hdr(st, 8);
+    let keys = _se_hdr(st, 6);
+    let rb = _se_hdr(st, 9);
+    if cap < 2 || keys < 1 || keys > 1048576 || rb < 64 || rb > 268435456 || cap > 2097152 || cap < 2 * keys
+        || (cap & (cap - 1)) != 0 {
+        return false;
+    }
+    let ring = _se_hdr(st, 7);
+    let hwm = _se_hdr(st, 13);
+    if ring < 1 || ring > 1048576 || rb != 8 * (8 + 3 * ring) || hwm < 0 || hwm > keys {
+        return false;
+    }
+    if _se_hdr(st, 14) < 0 || _se_hdr(st, 14) > hwm || _se_hdr(st, 15) < 0 || _se_hdr(st, 15) > hwm {
+        return false;
+    }
+    if (_se_hdr(st, 29) != 0 || _se_hdr(st, 30) != 0 || _se_hdr(st, 31) != 0) && !_se_keyed_ok(st) {
+        return false;
+    }
+    bytes_len(st) == SE_HDR + 8 * cap + keys * rb && _se_hdr_ok(st)
+}
+
+// Byte offset of row r (0 up to max_keys - 1) in a state made by se_new; -1 otherwise.
+// core: id=std.stream.se_row_off cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_row_off(st: borrow Bytes, r: Int): Int {
+    if !_se_live(st) || r < 0 || r >= _se_hdr(st, 6) {
+        return 0 - 1;
+    }
+    _se_roff(st, r)
+}
+
+// The key of row r, -1 for a free row or a row out of range.
+// core: id=std.stream.se_row_key cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_row_key(st: borrow Bytes, r: Int): Int {
+    if !_se_live(st) || r < 0 || r >= _se_hdr(st, 13) {
+        return 0 - 1;
+    }
+    _se_rd(st, _se_roff(st, r))
+}
+
+// ---------- the key table ----------
+
+// The first table slot of key. A state whose slot 29 is zero uses the unkeyed fold below (lane 346, unchanged). A keyed state
+// (se_new_keyed, lane 381) computes the multilinear hash (a1 * lo + a2 * hi + b) mod P of the two limbs of the key,
+// lo = key & (2^31 - 1) and hi = key >> 31, and masks it to the table. Every product is below 2^63 for any key (hi is masked
+// to 32 bits, so even a forged row key cannot overflow), and for a key in 0 to 2^62 both limbs are at most 2^31.
+fn _se_home(st: borrow Bytes, key: Int): Int {
+    let a1 = _se_hdr(st, 29);
+    if a1 != 0 {
+        let lo = key & 2147483647;
+        let hi = (key >> 31) & 4294967295;
+        let hk = ((a1 * lo) % SE_P + (_se_hdr(st, 30) * hi) % SE_P + _se_hdr(st, 31)) % SE_P;
+        return hk & (_se_hdr(st, 8) - 1);
+    }
+    let h = key ^ (key >> 31) ^ (key >> 17);
+    let m = (h % 2147483629) * 40503 + ((h / 2147483629) % 65536) * 977;
+    (m ^ (m >> 13) ^ (m >> 29)) & (_se_hdr(st, 8) - 1)
+}
+
+// The first table slot a lookup of key examines (0 to table_cap - 1), -1 for a state that is not live or a key outside 0 to 2^62.
+// For a test and an operator who wants to see why a probe is long.
+// core: id=std.stream.se_home_of cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_home_of(st: borrow Bytes, key: Int): Int {
+    if !_se_live(st) || key < 0 || key > SE_LIM {
+        return 0 - 1;
+    }
+    _se_home(st, key)
+}
+
+// The number of table slots a lookup of key examines: 1 for a key at its home slot, a miss counts up to and with the empty
+// slot. -1 for a state that is not live or a key outside 0 to 2^62. Never more than table_cap (a forged table with no empty slot).
+// core: id=std.stream.se_probe_len cost=On alloc=no syscalls=0 hot=none tune=expected O(1); linear in the cluster the key sits in
+fn se_probe_len(st: borrow Bytes, key: Int): Int {
+    if !_se_live(st) || key < 0 || key > SE_LIM {
+        return 0 - 1;
+    }
+    let cap = _se_hdr(st, 8);
+    let mask = cap - 1;
+    var i = _se_home(st, key);
+    var n = 1;
+    while n < cap {
+        let v = _se_rd(st, SE_HDR + 8 * i);
+        if v == 0 || _se_rd(st, _se_roff(st, v - 1)) == key {
+            return n;
+        }
+        i = (i + 1) & mask;
+        n = n + 1;
+    }
+    n
+}
+
+// The table slot holding key, or -1.
+fn _se_slot_of(st: borrow Bytes, key: Int): Int {
+    let mask = _se_hdr(st, 8) - 1;
+    var i = _se_home(st, key);
+    while true {
+        let v = _se_rd(st, SE_HDR + 8 * i);
+        if v == 0 {
+            return 0 - 1;
+        }
+        if _se_rd(st, _se_roff(st, v - 1)) == key {
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+    0 - 1
+}
+
+// The row of key in a state that _se_live already accepted (the internal callers: one liveness check per entry point,
+// not one per helper), or -1.
+fn _se_row_of(st: borrow Bytes, key: Int): Int {
+    if key < 0 || key > SE_LIM {
+        return 0 - 1;
+    }
+    let i = _se_slot_of(st, key);
+    if i < 0 {
+        return 0 - 1;
+    }
+    _se_rd(st, SE_HDR + 8 * i) - 1
+}
+
+// The row of key, or -1.
+// core: id=std.stream.se_row_of cost=O1 alloc=no syscalls=0 hot=none tune=expected O(1); linear probing at load <= 1/2
+fn se_row_of(st: borrow Bytes, key: Int): Int {
+    if !_se_live(st) {
+        return 0 - 1;
+    }
+    _se_row_of(st, key)
+}
+
+// True when key is held.
+// core: id=std.stream.se_has cost=O1 alloc=no syscalls=0 hot=none tune=expected O(1); linear probing at load <= 1/2
+fn se_has(st: borrow Bytes, key: Int): Bool {
+    se_row_of(st, key) >= 0
+}
+
+// One number of a held key: 0 last event time, 1 lifetime count, 2 lifetime sum, 3 late count, 4 last alert A,
+// 5 last alert S. -1 when the key is not held or which is another number.
+// core: id=std.stream.se_key_stat cost=O1 alloc=no syscalls=0 hot=none tune=expected O(1); linear probing at load <= 1/2
+fn se_key_stat(st: borrow Bytes, key: Int, which: Int): Int {
+    let r = se_row_of(st, key);
+    if r < 0 || which < 0 || which > 5 {
+        return 0 - 1;
+    }
+    let off = _se_roff(st, r);
+    if which == 0 {
+        return _se_rd(st, off + 8);
+    }
+    if which == 1 {
+        return _se_rd(st, off + 32);
+    }
+    if which == 2 {
+        return _se_rd(st, off + 40);
+    }
+    if which == 3 {
+        return _se_rd(st, off + 48);
+    }
+    if which == 4 {
+        return _se_rd(st, off + 16);
+    }
+    _se_rd(st, off + 24)
+}
+
+fn _se_tab_insert(st: var Bytes, key: Int, row: Int) {
+    let mask = _se_hdr(st, 8) - 1;
+    var i = _se_home(st, key);
+    while _se_rd(st, SE_HDR + 8 * i) != 0 {
+        i = (i + 1) & mask;
+    }
+    _se_wr(st, SE_HDR + 8 * i, row + 1);
+}
+
+// Removes the entry in table slot i and shifts the following entries of the cluster back, so there are no tombstones.
+fn _se_tab_delete(st: var Bytes, slot: Int) {
+    let mask = _se_hdr(st, 8) - 1;
+    var i = slot;
+    var j = slot;
+    var going = true;
+    _se_wr(st, SE_HDR + 8 * i, 0);
+    while going {
+        j = (j + 1) & mask;
+        let v = _se_rd(st, SE_HDR + 8 * j);
+        if v == 0 {
+            going = false;
+        } else {
+            let rk = _se_rd(st, _se_roff(st, v - 1));
+            let k = _se_home(st, rk);
+            if ((j - k) & mask) >= ((j - i) & mask) {
+                _se_wr(st, SE_HDR + 8 * i, v);
+                _se_wr(st, SE_HDR + 8 * j, 0);
+                i = j;
+            }
+        }
+    }
+}
+
+// A free row index, from the free list first, then the high-water mark; -1 when the table is full of live keys.
+fn _se_row_alloc(st: var Bytes): Int {
+    let head = _se_hdr(st, 14);
+    if head != 0 {
+        let r = head - 1;
+        let next = _se_rd(st, _se_roff(st, r) + 56);
+        let top = _se_hdr(st, 13);
+        _se_hset(st, 14, if next < 0 || next > top { 0 } else { next });
+        return r;
+    }
+    let hwm = _se_hdr(st, 13);
+    if hwm < _se_hdr(st, 6) {
+        _se_hset(st, 13, hwm + 1);
+        return hwm;
+    }
+    0 - 1
+}
+
+// A new row for key: ring cleared, alert times -1, entered in the table.
+fn _se_row_init(st: var Bytes, r: Int, key: Int, ts: Int) {
+    let off = _se_roff(st, r);
+    let n = _se_hdr(st, 9) / 8;
+    var i = 0;
+    while i < n {
+        _se_wr(st, off + 8 * i, 0);
+        i = i + 1;
+    }
+    _se_wr(st, off, key);
+    _se_wr(st, off + 8, ts);
+    _se_wr(st, off + 16, 0 - 1);
+    _se_wr(st, off + 24, 0 - 1);
+    _se_tab_insert(st, key, r);
+    _se_hbump(st, 15);
+}
+
+// ---------- eviction ----------
+
+// Removes every idle key (last event time + idle_ms < watermark), walking the rows in order; returns the count.
+fn _se_sweep(st: var Bytes): Int {
+    _se_hbump(st, 24);
+    _se_hset(st, 16, 0);
+    let m = _se_hdr(st, 11);
+    if m < 0 {
+        return 0;
+    }
+    let w = m - _se_hdr(st, 3);
+    let idle = _se_hdr(st, 4);
+    var n = 0;
+    var r = 0;
+    while r < _se_hdr(st, 13) {
+        let off = _se_roff(st, r);
+        let key = _se_rd(st, off);
+        if key >= 0 && _se_rd(st, off + 8) < w - idle {
+            let slot = _se_slot_of(st, key);
+            _se_tab_delete(st, slot);
+            let head = _se_hdr(st, 14);
+            _se_wr(st, off, 0 - 1);
+            _se_wr(st, off + 56, head);
+            _se_hset(st, 14, r + 1);
+            let live = _se_hdr(st, 15);
+            _se_hset(st, 15, live - 1);
+            n = n + 1;
+        }
+        r = r + 1;
+    }
+    _se_hadd(st, 23, n);
+    n
+}
+
+// True when sweep_every events have passed since the last sweep.
+// core: id=std.stream.se_sweep_due cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_sweep_due(st: borrow Bytes): Bool {
+    _se_live(st) && _se_hdr(st, 16) >= _se_hdr(st, 10)
+}
+
+// One sweep now; returns the number of keys evicted (0 for a state made by another configuration).
+// core: id=std.stream.se_sweep cost=On alloc=no syscalls=0 hot=none tune=one pass over the rows; O(max_keys)
+fn se_sweep(cfg: borrow SeCfg, st: var Bytes): Int {
+    if !_se_usable(cfg, st) {
+        return 0;
+    }
+    _se_sweep(st)
+}
+
+// The idle watermark advance (lane 379, B-1092). Only an applied event moves max_ts, and an event more than max_ahead_ms
+// beyond it is FUTURE, so a silence longer than max_ahead_ms would make every later event FUTURE. A caller that trusts a
+// time (the operator's clock, a heartbeat; never event data, which is what FUTURE guards against) feeds it here, and
+// max_ts moves to to_ts when an event has been applied, 0 <= to_ts < 2^42 and to_ts > max_ts; one sweep runs and the
+// answer is the number of keys it evicted. The resume point becomes `resume` (a byte position, 0 to 2^62, as for
+// se_apply) for a state usable with cfg, because the tick (the line `t,TS`, se_tick_parse) was consumed. In every other case (not usable with cfg, no applied event yet,
+// to_ts out of range or not above max_ts) the answer is -1 and nothing but that resume point changes. Pure: no clock.
+// core: id=std.stream.se_advance cost=On alloc=no syscalls=0 hot=none tune=one pass over the rows; O(max_keys)
+fn se_advance(cfg: borrow SeCfg, st: var Bytes, to_ts: Int, resume: Int): Int {
+    if !_se_usable(cfg, st) {
+        return 0 - 1;
+    }
+    _se_hset(st, 12, resume);
+    let m = _se_hdr(st, 11);
+    if m < 0 || to_ts < 0 || to_ts >= SE_TS_LIM || to_ts <= m {
+        return 0 - 1;
+    }
+    _se_hset(st, 11, to_ts);
+    _se_sweep(st)
+}
+
+// ---------- events ----------
+
+fn _se_zero_feat(): SeFeat {
+    SeFeat { amount: 0, wcount: 0, wsum: 0, pcount: 0, psum: 0, since_a: 0, since_s: 0 }
+}
+
+fn _se_out(cls: Int, behind: Int): SeOut {
+    SeOut { cls: cls, feat: _se_zero_feat(), behind_ms: behind }
+}
+
+// The start of every event: the periodic sweep (only when `live`: the caller checked _se_live), the read counter, the
+// sweep counter and the resume point.
+fn _se_begin(st: var Bytes, resume: Int, live: Bool) {
+    if live && _se_hdr(st, 16) >= _se_hdr(st, 10) {
+        discard _se_sweep(st);
+    }
+    _se_hbump(st, 17);
+    _se_hbump(st, 16);
+    _se_hset(st, 12, resume);
+}
+
+// Counts a line that did not parse: read and bad go up and the resume point moves, nothing else changes.
+// core: id=std.stream.se_note_bad cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_note_bad(st: var Bytes, resume: Int) {
+    if _se_has_hdr(st) {
+        let live = _se_live(st);
+        _se_begin(st, resume, live);
+        _se_hbump(st, 21);
+    }
+}
+
+// The class of an event that is not applied (4 bad, 3 future, 2 late) or 0 when it is applied. Counts the class; a
+// late event also raises the late count of its key when the key is held. `behind` gets how far a late one is behind.
+fn _se_class(cfg: borrow SeCfg, st: var Bytes, ev: borrow Ev): Int {
+    if ev.key < 0 || ev.key > SE_LIM || ev.ts < 0 || ev.ts >= SE_TS_LIM || ev.amount < 0 || ev.amount > SE_AMT_LIM {
+        _se_hbump(st, 21);
+        return 4;
+    }
+    let max_ts = _se_hdr(st, 11);
+    if max_ts >= 0 && ev.ts > max_ts + cfg.max_ahead_ms {
+        _se_hbump(st, 20);
+        return 3;
+    }
+    if max_ts >= 0 && ev.ts < max_ts - cfg.lateness_ms {
+        _se_hbump(st, 19);
+        let lr = _se_row_of(st, ev.key);
+        if lr >= 0 {
+            let lo = _se_roff(st, lr) + 48;
+            let lc = _se_rd(st, lo);
+            let nlc = _se_add(st, lc, 1);
+            _se_wr(st, lo, nlc);
+        }
+        return 2;
+    }
+    0
+}
+
+// The row of key for an applied event: its own, or a new one (one sweep when none is free); -1 when refused.
+fn _se_row_for(st: var Bytes, key: Int, ts: Int): Int {
+    var row = _se_row_of(st, key);
+    if row < 0 {
+        row = _se_row_alloc(st);
+        if row < 0 {
+            discard _se_sweep(st);
+            row = _se_row_alloc(st);
+        }
+        if row >= 0 {
+            _se_row_init(st, row, key, ts);
+        }
+    }
+    row
+}
+
+// Adds the event to its bucket and returns the features; updates the lifetime totals, last time and max_ts.
+fn _se_update(cfg: borrow SeCfg, st: var Bytes, row: Int, ev: borrow Ev): SeFeat {
+    let off = _se_roff(st, row);
+    let ring = _se_hdr(st, 7);
+    let ts = ev.ts;
+    let b = ts / cfg.bucket_ms;
+    let own = off + 64 + 24 * (b % ring);
+    if _se_rd(st, own) != b {
+        _se_wr(st, own, b);
+        _se_wr(st, own + 8, 0);
+        _se_wr(st, own + 16, 0);
+    }
+    let oc = _se_rd(st, own + 8);
+    let noc = _se_add(st, oc, 1);
+    _se_wr(st, own + 8, noc);
+    let old_sum = _se_rd(st, own + 16);
+    let osum = _se_add(st, old_sum, ev.amount);
+    _se_wr(st, own + 16, osum);
+    var wc = 0;
+    var ws = 0;
+    var j = b - cfg.window_ms / cfg.bucket_ms + 1;
+    if j < 0 {
+        j = 0;
+    }
+    while j <= b {
+        let at = off + 64 + 24 * (j % ring);
+        if _se_rd(st, at) == j {
+            let bc = _se_rd(st, at + 8);
+            wc = _se_add(st, wc, bc);
+            let bs = _se_rd(st, at + 16);
+            ws = _se_add(st, ws, bs);
+        }
+        j = j + 1;
+    }
+    let pc = _se_rd(st, off + 32);
+    let ps = _se_rd(st, off + 40);
+    let la = _se_rd(st, off + 16);
+    let ls = _se_rd(st, off + 24);
+    discard _se_mul(st, ev.amount, pc);
+    discard _se_mul(st, cfg.out_factor, ps);
+    let npc = _se_add(st, pc, 1);
+    _se_wr(st, off + 32, npc);
+    let nps = _se_add(st, ps, ev.amount);
+    _se_wr(st, off + 40, nps);
+    if ts > _se_rd(st, off + 8) {
+        _se_wr(st, off + 8, ts);
+    }
+    if ts > _se_hdr(st, 11) {
+        _se_hset(st, 11, ts);
+    }
+    _se_hbump(st, 18);
+    SeFeat { amount: ev.amount, wcount: wc, wsum: ws, pcount: pc, psum: ps,
+             since_a: if la < 0 { SE_NEVER } else { ts - la }, since_s: if ls < 0 { SE_NEVER } else { ts - ls } }
+}
+
+// Applies one event. Classes by the rule of the note, in order: BAD, FUTURE, LATE, then APPLIED (a new key needs a
+// row: one sweep when none is free, else REFUSED). `resume` is the byte position after the event's line.
+// core: id=std.stream.se_apply cost=O1 alloc=no syscalls=0 hot=none tune=window scan is window_ms/bucket_ms slots
+fn se_apply(cfg: borrow SeCfg, st: var Bytes, ev: borrow Ev, resume: Int): SeOut {
+    if !_se_has_hdr(st) {
+        return _se_out(5, 0);
+    }
+    if !_se_usable(cfg, st) {
+        _se_hbump(st, 17);
+        _se_hbump(st, 22);
+        _se_hset(st, 12, resume);
+        return _se_out(5, 0);
+    }
+    _se_begin(st, resume, true);
+    let cls = _se_class(cfg, st, ev);
+    if cls == 2 {
+        return _se_out(2, _se_hdr(st, 11) - cfg.lateness_ms - ev.ts);
+    }
+    if cls != 0 {
+        return _se_out(cls, 0);
+    }
+    let row = _se_row_for(st, ev.key, ev.ts);
+    if row < 0 {
+        _se_hbump(st, 22);
+        return _se_out(5, 0);
+    }
+    SeOut { cls: 1, feat: _se_update(cfg, st, row, ev), behind_ms: 0 }
+}
+
+// Records an alert of rule set `set` (0 is A, 1 is S) for a held key at event time ts and counts it; no effect when
+// the key is not held, when set is not 0 or 1, or when ts is outside 0 to 2^42 - 1.
+// core: id=std.stream.se_mark_alert cost=O1 alloc=no syscalls=0 hot=none tune=expected O(1); linear probing at load <= 1/2
+fn se_mark_alert(st: var Bytes, key: Int, set: Int, ts: Int) {
+    let r = se_row_of(st, key);
+    if r >= 0 && (set == 0 || set == 1) && ts >= 0 && ts < SE_TS_LIM {
+        let off = _se_roff(st, r);
+        if set == 0 {
+            _se_wr(st, off + 16, ts);
+            _se_hbump(st, 25);
+        } else {
+            _se_wr(st, off + 24, ts);
+            _se_hbump(st, 26);
+        }
+    }
+}
+
+// ---------- the line format ----------
+
+// Parses the n bytes at off as `key,ts,amount`: 1 to 18 decimal digits per field, no sign, no space, one CR allowed
+// at the end, at most 256 bytes. None for any other shape.
+// core: id=std.stream.se_line_parse cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn se_line_parse(b: borrow Bytes, off: Int, n: Int): Option[Ev] {
+    if n < 5 || n > 256 || off < 0 || off > bytes_len(b) || n > bytes_len(b) - off {
+        return None;
+    }
+    var end = off + n;
+    if widen(bytes_get(b, end - 1)) == 13 {
+        end = end - 1;
+    }
+    var p = off;
+    var f = 0;
+    var cur = 0;
+    var nd = 0;
+    var k = 0;
+    var t = 0;
+    while p < end {
+        let c = widen(bytes_get(b, p));
+        if c >= 48 && c <= 57 {
+            nd = nd + 1;
+            if nd > 18 {
+                return None;
+            }
+            cur = cur * 10 + (c - 48);
+        } else {
+            if c != 44 || nd == 0 || f >= 2 {
+                return None;
+            }
+            if f == 0 {
+                k = cur;
+            } else {
+                t = cur;
+            }
+            f = f + 1;
+            cur = 0;
+            nd = 0;
+        }
+        p = p + 1;
+    }
+    if f != 2 || nd == 0 {
+        return None;
+    }
+    Some(Ev { key: k, ts: t, amount: cur })
+}
+
+// Parses the n bytes at off as the tick line `t,TS`: a lower-case t, a comma, 1 to 18 decimal digits, no sign, no space,
+// one CR allowed at the end, at most 256 bytes. None for any other shape (an event line is not a tick).
+// core: id=std.stream.se_tick_parse cost=On alloc=bounded syscalls=0 hot=none tune=none
+fn se_tick_parse(b: borrow Bytes, off: Int, n: Int): Option[Int] {
+    if n < 3 || n > 256 || off < 0 || off > bytes_len(b) || n > bytes_len(b) - off {
+        return None;
+    }
+    var end = off + n;
+    if widen(bytes_get(b, end - 1)) == 13 {
+        end = end - 1;
+    }
+    if end - off < 3 || end - off > 20 || widen(bytes_get(b, off)) != 116 || widen(bytes_get(b, off + 1)) != 44 {
+        return None;
+    }
+    var p = off + 2;
+    var cur = 0;
+    while p < end {
+        let c = widen(bytes_get(b, p));
+        if c < 48 || c > 57 {
+            return None;
+        }
+        cur = cur * 10 + (c - 48);
+        p = p + 1;
+    }
+    Some(cur)
+}
+
+// ---------- the check of a state a loader read from a file (lane 379, B-1091) ----------
+
+// Code 1 beyond _se_live: the table capacity is the one se_new makes for max_keys, the resume point is in 0 to 2^62, each
+// counter is in 0 to 2^62 and the key slots are all zero or a full key (slot 29 zero with slot 30 or 31 not zero is a half-written key).
+fn _se_chk_hdr(st: borrow Bytes): Bool {
+    let r = _se_hdr(st, 12);
+    if _se_hdr(st, 8) != _se_cap(_se_hdr(st, 6)) || r < 0 || r > SE_LIM {
+        return false;
+    }
+    if _se_hdr(st, 29) == 0 && (_se_hdr(st, 30) != 0 || _se_hdr(st, 31) != 0) {
+        return false;
+    }
+    var s = 17;
+    while s <= 27 {
+        let v = _se_hdr(st, s);
+        if v < 0 || v > SE_LIM {
+            return false;
+        }
+        s = s + 1;
+    }
+    true
+}
+
+// The number of non-empty table entries, or -1 when one is outside 1 to the rows high-water mark. Counted before any
+// probe runs.
+fn _se_chk_entries(st: borrow Bytes, hwm: Int): Int {
+    let cap = _se_hdr(st, 8);
+    var n = 0;
+    var i = 0;
+    while i < cap {
+        let v = _se_rd(st, SE_HDR + 8 * i);
+        if v != 0 {
+            if v < 0 || v > hwm {
+                return 0 - 1;
+            }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+// Rows 0 to hwm - 1 whose key is not the free mark -1.
+fn _se_rows_live(st: borrow Bytes, hwm: Int): Int {
+    var n = 0;
+    var r = 0;
+    while r < hwm {
+        if _se_rd(st, _se_roff(st, r)) != 0 - 1 {
+            n = n + 1;
+        }
+        r = r + 1;
+    }
+    n
+}
+
+// True when a row below hwm has an out-of-range key, last event time, alert timestamp, lifetime total, or ring bucket entry.
+fn _se_rows_bad(st: borrow Bytes, hwm: Int): Bool {
+    let ring = _se_hdr(st, 7);
+    var r = 0;
+    while r < hwm {
+        let off = _se_roff(st, r);
+        let k = _se_rd(st, off);
+        let t = _se_rd(st, off + 8);
+        if (k != 0 - 1 && (k < 0 || k > SE_LIM)) || t < 0 || t >= SE_TS_LIM {
+            return true;
+        }
+        let la = _se_rd(st, off + 16);
+        let ls = _se_rd(st, off + 24);
+        if (la != 0 - 1 && (la < 0 || la >= SE_TS_LIM)) || (ls != 0 - 1 && (ls < 0 || ls >= SE_TS_LIM)) {
+            return true;
+        }
+        let pc = _se_rd(st, off + 32);
+        let ps = _se_rd(st, off + 40);
+        let lc = _se_rd(st, off + 48);
+        if pc < 0 || pc > SE_LIM || ps < 0 || ps > SE_LIM || lc < 0 || lc > SE_LIM {
+            return true;
+        }
+        if pc == 0 && ps != 0 {
+            return true;
+        }
+        var i = 0;
+        while i < ring {
+            let boff = off + 64 + 24 * i;
+            let bid = _se_rd(st, boff);
+            let bcnt = _se_rd(st, boff + 8);
+            let bsum = _se_rd(st, boff + 16);
+            if bid < 0 || bid >= SE_TS_LIM || bcnt < 0 || bcnt > SE_LIM || bsum < 0 || bsum > SE_LIM {
+                return true;
+            }
+            if bcnt == 0 && bsum != 0 {
+                return true;
+            }
+            if (bid != 0 || bcnt != 0) && bid % ring != i {
+                return true;
+            }
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+    false
+}
+
+// True when every entry names a live row and is the slot the probe of that row's key finds (a row with a key out of range
+// is code 4, not 2, and is not probed). Only called after the entries were counted: at most max_keys of at least
+// 2 * max_keys slots are set, so every probe meets an empty slot.
+fn _se_chk_probe(st: borrow Bytes): Bool {
+    let cap = _se_hdr(st, 8);
+    var i = 0;
+    while i < cap {
+        let v = _se_rd(st, SE_HDR + 8 * i);
+        if v != 0 {
+            let k = _se_rd(st, _se_roff(st, v - 1));
+            if k == 0 - 1 || (k >= 0 && k <= SE_LIM && _se_slot_of(st, k) != i) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// True when the free list has only free rows below hwm, no cycle (a walk longer than hwm steps), and free + live = hwm.
+fn _se_chk_free(st: borrow Bytes, hwm: Int, live: Int): Bool {
+    var head = _se_hdr(st, 14);
+    var steps = 0;
+    while head != 0 {
+        if steps >= hwm || head < 0 || head > hwm {
+            return false;
+        }
+        let off = _se_roff(st, head - 1);
+        if _se_rd(st, off) != 0 - 1 {
+            return false;
+        }
+        head = _se_rd(st, off + 56);
+        steps = steps + 1;
+    }
+    steps + live == hwm
+}
+
+// 0 when the bytes are a sound state, else the first of these codes: 1 not a live state (se_new from a good
+// configuration, the right length) or a header number out of range (the ranges _se_live checks, the table capacity
+// against max_keys, the resume point and each counter of slots 17 to 27 in 0 to 2^62); 2 a table problem (an entry above the rows
+// high-water mark, a number of entries other than the live key count, an entry of a free row, an entry that the probe
+// of its row's key does not find at that slot, which also catches two entries for one row, or a live row with no
+// entry); 3 a free-list problem (a link out of range, a row that is not free, a cycle, free + live rows not equal to
+// the high-water mark); 4 a row whose key, last event time, alert timestamp, lifetime total, or ring bucket entry is out
+// of range (bucket id in 0 to 2^42 - 1 at slot id mod ring_len; counts and sums in 0 to 2^62). Never stops, allocates
+// nothing, O(table_cap + max_keys * ring_len) plus one probe per entry (expected O(1); keys chosen to collide make a
+// cluster long and the probes quadratic in it, as for se_apply). The table is
+// counted before any probe runs, so a table with no empty slot is caught by the count and no probe can loop.
+// core: id=std.stream.se_state_check cost=On alloc=no syscalls=0 hot=none tune=O(table_cap + max_keys) plus one probe per entry, quadratic in a flooded cluster
+fn se_state_check(st: borrow Bytes): Int {
+    if !_se_live(st) || !_se_chk_hdr(st) {
+        return 1;
+    }
+    let hwm = _se_hdr(st, 13);
+    let live = _se_hdr(st, 15);
+    if _se_chk_entries(st, hwm) != live || _se_rows_live(st, hwm) != live || !_se_chk_probe(st) {
+        return 2;
+    }
+    if !_se_chk_free(st, hwm, live) {
+        return 3;
+    }
+    if _se_rows_bad(st, hwm) {
+        return 4;
+    }
+    0
+}
+
+// ---------- the two fixed rules of lane 301 (rules as data are goal 348) ----------
+
+// 60 for a velocity hit (window count at least vel_n) plus 50 for an outlier hit (at least out_min_events earlier
+// events, an amount of at least out_min_amount, and amount * pcount above out_factor * psum).
+// core: id=std.stream.se_decide_v1 cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_decide_v1(cfg: borrow SeCfg, f: borrow SeFeat): Int {
+    var s = 0;
+    if f.wcount >= cfg.vel_n {
+        s = 60;
+    }
+    if f.pcount >= cfg.out_min_events && f.amount >= cfg.out_min_amount
+        && se_sat_mul(f.amount, f.pcount) > se_sat_mul(cfg.out_factor, f.psum) {
+        s = s + 50;
+    }
+    s
+}
+
+// An alert needs a score of 50 and a quiet key: since_a at least cooldown_ms.
+// core: id=std.stream.se_alert_ok_v1 cost=O1 alloc=no syscalls=0 hot=none tune=none
+fn se_alert_ok_v1(cfg: borrow SeCfg, f: borrow SeFeat, score: Int): Bool {
+    score >= 50 && f.since_a >= cfg.cooldown_ms
+}

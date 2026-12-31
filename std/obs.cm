@@ -1,0 +1,1095 @@
+// std/obs.cm: observability for services, written in Caiman and run by both engines (lane 349, B-972, DECISIONS 117.349; design:
+// docs/design/OBSERVABILITY_DESIGN.md, spec: docs/spec/STD_OBS.md). Four parts, all pure except the owner loop (Suspend):
+//  1. a JSON-line logger: one line per call in a caller-owned `var Bytes`; the field functions take Str, Int and Bool and nothing
+//     else, so a Classified[Str] (lane 342) is a compile error where a Str is expected. Limits: a message is cut at 256 bytes (on a
+//     character boundary), a complete line is pinned at 4,079 bytes (always keeping 18 bytes for ,"truncated":true}, so a cut line is at most 4,096 bytes); a key must match [a-z][a-z0-9_]{0,31}; every line is valid JSON.
+//  2. a registry of counters, gauges and fixed-bucket histograms in one `Bytes` allocated once (obs_reg_new); updates allocate
+//     nothing and saturate at 2^62; there is no Float.
+//  3. the Prometheus text exposition (version 0.0.4, verified against the official Prometheus text format specification) of a registry.
+//  4. request ids (a counter pushed through a bijection: distinct, not random, not secret) and the owner riverflow pattern:
+//     packed Int messages on a Fail channel, a snapshot request answered on a Channel[Bytes], lost updates counted visibly.
+// The metrics endpoint of the lane is an application (prototype/tests/host/obs_349_server.cm), not part of this file.
+// Prefix obs_ (public) and _obs_ (private). Registry layout: 8-byte big-endian words; header of 8 words (0 max metrics, 1 count,
+// 2 bad updates, 3 truncated log lines, 4 lost updates), then one 48-word record per metric: 0 kind (1 counter, 2 gauge, 3
+// histogram), 1 name length, 2..9 the name (64 bytes), 10 value, 11 number of bounds, 12 sum, 13 count, 14..29 the bounds, 30..46 the
+// bucket counts (bounds plus the +Inf bucket), 47 unused.
+// allow: file_too_long reason="logger, registry, exposition, request ids and the owner loop share the packed-text helpers and the registry layout; the split waits for a package"
+import std.data;
+import std.io;
+import std.json;
+
+// ---------- small helpers ----------
+
+fn _obs_lim(): Int {
+    4611686018427387904
+}
+
+fn _obs_g(b: borrow Bytes, off: Int): Int {
+    bytes_get_be(b, off, 8)
+}
+
+fn _obs_p(b: var Bytes, off: Int, v: Int) {
+    bytes_put_be(b, off, 8, v);
+}
+
+fn _obs_min(a: Int, b: Int): Int {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// cur is in [0, 2^62] and n is not negative: the sum, stopping at 2^62.
+fn _obs_sat_add(cur: Int, n: Int): Int {
+    if n >= _obs_lim() - cur {
+        _obs_lim()
+    } else {
+        cur + n
+    }
+}
+
+// Adds n (not negative) to the word at off, stopping at 2^62.
+fn _obs_bump(reg: var Bytes, off: Int, n: Int) {
+    let cur = _obs_g(reg, off);
+    _obs_p(reg, off, _obs_sat_add(cur, n));
+}
+
+// The decimal text of n appended to w without a temporary buffer.
+fn _obs_push_int(w: var Bytes, n: Int) {
+    let at = bytes_len(w);
+    var i = 0;
+    while i < 20 {
+        bytes_push_be(w, 1, 0);
+        i = i + 1;
+    }
+    let end = bytes_put_text_int(w, at, n);
+    bytes_truncate(w, end);
+}
+
+// ---------- logger ----------
+
+// core: id=std.obs.obs_level_ok cost=O1 alloc=no syscalls=0 hot=none
+// True when a line of `level` passes the filter `min` (debug 10, info 20, warn 30, error 40).
+fn obs_level_ok(min: Int, level: Int): Bool {
+    level >= min
+}
+
+fn _obs_hex_digit(v: Int): Int {
+    if v < 10 {
+        48 + v
+    } else {
+        87 + v
+    }
+}
+
+// Starts a line in w (w is cleared first: one buffer holds one line): {"ts":T,"level":"info","msg":"..."  The closing brace comes
+// with obs_log_end. A message over 256 bytes is cut on a character boundary and the marker "msg_truncated":true follows it.
+// Allocates one temporary Bytes for the message text.
+// core: id=std.obs.obs_log_begin cost=On alloc=bounded syscalls=0 hot=none
+fn obs_log_begin(w: var Bytes, level: Int, ts_ms: Int, msg: Str) {
+    _obs_begin(w, level, ts_ms, bytes_from_str(msg));
+}
+
+// The same line start with a message prepared as Bytes (made once, for example with bytes_from_str): no allocation per line. The
+// value functions stay Str, Int and Bool; only the message and the keys (obs_key) are Bytes, and a Classified value cannot become Bytes.
+// core: id=std.obs.obs_log_begin_b cost=On alloc=no syscalls=0 hot=none
+fn obs_log_begin_b(w: var Bytes, level: Int, ts_ms: Int, msg: borrow Bytes) {
+    _obs_begin(w, level, ts_ms, msg);
+}
+
+fn _obs_begin(w: var Bytes, level: Int, ts_ms: Int, mb: borrow Bytes) {
+    bytes_clear(w);
+    _obs_t_ts_open(w);
+    _obs_push_int(w, ts_ms);
+    _obs_t_level(w);
+    if level <= 10 {
+        _obs_t_debug(w);
+    } else if level <= 20 {
+        _obs_t_info(w);
+    } else if level <= 30 {
+        _obs_t_warn(w);
+    } else {
+        _obs_t_error(w);
+    }
+    _obs_t_msg(w);
+    var n = bytes_len(mb);
+    var cut = false;
+    if n > 256 {
+        var c = 256;
+        var back = 0;
+        while c > 0 && back < 3 && widen(bytes_get(mb, c)) >= 128 && widen(bytes_get(mb, c)) < 192 {
+            c = c - 1;
+            back = back + 1;
+        }
+        n = c;
+        cut = true;
+    }
+    js_w_str(w, slice(mb, 0, n));
+    if cut {
+        _obs_t_msg_cut(w);
+    }
+}
+
+// The offset just after the closing quote of the message in a line made by obs_log_begin.
+fn _obs_msg_close(w: borrow Bytes): Int {
+    let n = bytes_len(w);
+    var i = 0;
+    while i + 8 <= n && bytes_get_be(w, i, 8) != 3180224629295954466 {
+        i = i + 1;
+    }
+    var j = i + 8;
+    while j < n && widen(bytes_get(w, j)) != 34 {
+        if widen(bytes_get(w, j)) == 92 {
+            j = j + 2;
+        } else {
+            j = j + 1;
+        }
+    }
+    j + 1
+}
+
+// True when the marker ,"msg_truncated":true follows the message that closes at `he`.
+fn _obs_has_msg_marker(w: borrow Bytes, he: Int): Bool {
+    he + 21 <= bytes_len(w) && bytes_get_be(w, he, 8) == 3180224629299967090 && bytes_get_be(w, he + 8, 8) == 8461810020091520034 && bytes_get_be(w, he + 16, 5) == 251061761381
+}
+
+// The offset where the request id goes: after the message and its marker.
+fn _obs_head_end(w: borrow Bytes): Int {
+    let he = _obs_msg_close(w);
+    if _obs_has_msg_marker(w, he) {
+        he + 21
+    } else {
+        he
+    }
+}
+
+// True when a field was refused for size: the line ends with the marker ,"truncated":true.
+fn _obs_line_cut(w: borrow Bytes): Bool {
+    let n = bytes_len(w);
+    n >= 17 && bytes_get_be(w, n - 17, 8) == 3180232321822253921 && bytes_get_be(w, n - 9, 8) == 8387219979219792501 && bytes_get_be(w, n - 1, 1) == 101
+}
+
+fn _obs_key_reserved(w: borrow Bytes, k0: Int, kn: Int): Bool {
+    if kn == 2 {
+        bytes_get_be(w, k0, 2) == 29811
+    } else if kn == 3 {
+        bytes_get_be(w, k0, 3) == 7172967 || bytes_get_be(w, k0, 3) == 7498084
+    } else if kn == 5 {
+        bytes_get_be(w, k0, 5) == 465558725996
+    } else if kn == 9 {
+        bytes_get_be(w, k0, 8) == 8390898172718838885 && bytes_get_be(w, k0 + 8, 1) == 100
+    } else if kn == 13 {
+        bytes_get_be(w, k0, 8) == 7886761032129082734 && bytes_get_be(w, k0 + 8, 5) == 426836780388
+    } else {
+        false
+    }
+}
+
+// [a-z][a-z0-9_]{0,31} and not one of ts, level, msg, rid, truncated, msg_truncated.
+fn _obs_key_ok(w: borrow Bytes, k0: Int, kn: Int): Bool {
+    if kn < 1 || kn > 32 {
+        return false;
+    }
+    let first = widen(bytes_get(w, k0));
+    if first < 97 || first > 122 {
+        return false;
+    }
+    var i = 1;
+    while i < kn {
+        let c = widen(bytes_get(w, k0 + i));
+        if (c < 97 || c > 122) && (c < 48 || c > 57) && c != 95 {
+            return false;
+        }
+        i = i + 1;
+    }
+    _obs_key_reserved(w, k0, kn) == false
+}
+
+// True when `key` (of length `kn`) already appears as a field key in `w[0..end)`.
+// Scans accepted fields after the header (_obs_head_end) without allocating.
+fn _obs_key_seen(w: borrow Bytes, end: Int, key: borrow Bytes, kn: Int): Bool {
+    var pos = _obs_head_end(w);
+    while pos < end {
+        if pos + 2 >= end || widen(bytes_get(w, pos)) != 44 || widen(bytes_get(w, pos + 1)) != 34 {
+            return false;
+        }
+        let f0 = pos + 2;
+        var p = f0;
+        while p < end && widen(bytes_get(w, p)) != 34 {
+            p = p + 1;
+        }
+        let kl = p - f0;
+        if kl == kn && bytes_eq(w, f0, key, 0, kn) {
+            return true;
+        }
+        var v = p + 2;
+        if v >= end {
+            return false;
+        }
+        if widen(bytes_get(w, v)) == 34 {
+            v = v + 1;
+            while v < end && widen(bytes_get(w, v)) != 34 {
+                if widen(bytes_get(w, v)) == 92 {
+                    v = v + 2;
+                } else {
+                    v = v + 1;
+                }
+            }
+            v = v + 1;
+        } else {
+            while v < end && widen(bytes_get(w, v)) != 44 {
+                v = v + 1;
+            }
+        }
+        pos = v;
+    }
+    false
+}
+
+// Opens a field: ,"key": . Answers the offset where the field starts, or -1 when the key is refused (bad form, reserved, or already present) or the line is already cut.
+fn _obs_field_open(w: var Bytes, key: Str): Int {
+    _obs_field_open_b(w, bytes_from_str(key))
+}
+
+fn _obs_field_open_b(w: var Bytes, key: borrow Bytes): Int {
+    if _obs_line_cut(w) {
+        return -1;
+    }
+    let kn = bytes_len(key);
+    let start = bytes_len(w);
+    if _obs_key_ok(key, 0, kn) == false || _obs_key_seen(w, start, key, kn) {
+        return -1;
+    }
+    _obs_t_key_open(w);
+    bytes_push_copy(w, key, 0, kn);
+    _obs_t_key_close(w);
+    start
+}
+
+// Accepts the field written since `start` when at most 4,078 bytes precede `}` (4,079 complete-line cap, reserving 18 bytes for ,"truncated":true} so a cut line is <= 4,096; B-1717), or takes it back and cuts the line.
+fn _obs_field_close(w: var Bytes, start: Int): Bool {
+    if bytes_len(w) + 18 > 4096 {
+        bytes_truncate(w, start);
+        _obs_t_cut(w);
+        return false;
+    }
+    true
+}
+
+// core: id=std.obs.obs_f_int cost=On alloc=bounded syscalls=0 hot=none
+// Appends ,"key":n. False when the key is refused (bad form, reserved, or duplicate) or the field does not fit (the line is then cut).
+fn obs_f_int(w: var Bytes, key: Str, v: Int): Bool {
+    let start = _obs_field_open(w, key);
+    if start < 0 {
+        return false;
+    }
+    _obs_push_int(w, v);
+    _obs_field_close(w, start)
+}
+
+// core: id=std.obs.obs_f_int_b cost=On alloc=no syscalls=0 hot=none
+// obs_f_int with a key prepared by obs_key: no allocation per call. An empty key (obs_key refused the name) writes nothing.
+fn obs_f_int_b(w: var Bytes, key: borrow Bytes, v: Int): Bool {
+    let start = _obs_field_open_b(w, key);
+    if start < 0 {
+        return false;
+    }
+    _obs_push_int(w, v);
+    _obs_field_close(w, start)
+}
+
+// core: id=std.obs.obs_f_bool_b cost=O1 alloc=no syscalls=0 hot=none
+fn obs_f_bool_b(w: var Bytes, key: borrow Bytes, v: Bool): Bool {
+    let start = _obs_field_open_b(w, key);
+    if start < 0 {
+        return false;
+    }
+    if v {
+        _obs_t_true(w);
+    } else {
+        _obs_t_false(w);
+    }
+    _obs_field_close(w, start)
+}
+
+// core: id=std.obs.obs_key cost=On alloc=yes syscalls=0 hot=none
+// A key made once for obs_f_int_b and obs_f_bool_b: the bytes of name, or an empty Bytes when the name is not [a-z][a-z0-9_]{0,31}
+// or is reserved (the field functions then write nothing and answer false).
+fn obs_key(name: Str): Bytes {
+    let b = bytes_from_str(name);
+    var probe = bytes_with_cap(bytes_len(b) + 1);
+    bytes_push_copy(probe, b, 0, bytes_len(b));
+    if _obs_key_ok(probe, 0, bytes_len(b)) {
+        b
+    } else {
+        bytes_with_cap(1)
+    }
+}
+
+// core: id=std.obs.obs_f_bool cost=O1 alloc=bounded syscalls=0 hot=none
+fn obs_f_bool(w: var Bytes, key: Str, v: Bool): Bool {
+    let start = _obs_field_open(w, key);
+    if start < 0 {
+        return false;
+    }
+    if v {
+        _obs_t_true(w);
+    } else {
+        _obs_t_false(w);
+    }
+    _obs_field_close(w, start)
+}
+
+// core: id=std.obs.obs_f_str cost=On alloc=bounded syscalls=0 hot=none
+// Appends ,"key":"value" with the JSON escapes (js_w_str). A byte that is not well-formed UTF-8 (a Str made by arg() in a C binary
+// can hold one) is written as U+FFFD, so the line is always valid JSON.
+fn obs_f_str(w: var Bytes, key: Str, v: Str): Bool {
+    let start = _obs_field_open(w, key);
+    if start < 0 {
+        return false;
+    }
+    js_w_str(w, bytes_from_str(v));
+    _obs_field_close(w, start)
+}
+
+// Appends the 16 lower-case hex digits of rid.
+// core: id=std.obs.obs_rid_hex cost=O1 alloc=bounded syscalls=0 hot=none
+fn obs_rid_hex(w: var Bytes, rid: Int) {
+    var shift = 60;
+    while shift >= 0 {
+        bytes_push_be(w, 1, _obs_hex_digit((rid >> shift) & 15));
+        shift = shift - 4;
+    }
+}
+
+// core: id=std.obs.obs_f_rid cost=O1 alloc=bounded syscalls=0 hot=none
+// Appends ,"rid":"<16 hex digits>" right after the message. False (nothing written) when a field is already in the line.
+fn obs_f_rid(w: var Bytes, rid: Int): Bool {
+    if bytes_len(w) != _obs_head_end(w) {
+        return false;
+    }
+    _obs_t_rid(w);
+    obs_rid_hex(w, rid);
+    bytes_push_be(w, 1, 34);
+    true
+}
+
+// Ends the line with a closing brace. True when nothing was cut: neither the message nor a field.
+// core: id=std.obs.obs_log_end cost=O1 alloc=no syscalls=0 hot=none
+fn obs_log_end(w: var Bytes): Bool {
+    let msg_cut = _obs_has_msg_marker(w, _obs_msg_close(w));
+    let line_cut = _obs_line_cut(w);
+    bytes_push_be(w, 1, 125);
+    msg_cut == false && line_cut == false
+}
+
+// ---------- registry ----------
+
+fn _obs_base(id: Int): Int {
+    64 + id * 384
+}
+
+// core: id=std.obs.obs_reg_new cost=alloc alloc=yes syscalls=0 hot=none
+// A registry for 1 to 64 metrics (a value outside the range is clamped), allocated once: updates never allocate.
+fn obs_reg_new(max_metrics: Int): Bytes {
+    var m = max_metrics;
+    if m < 1 {
+        m = 1;
+    }
+    if m > 64 {
+        m = 64;
+    }
+    var reg = bytes_new(64 + m * 384);
+    _obs_p(reg, 0, m);
+    reg
+}
+
+// core: id=std.obs.obs_count cost=O1 alloc=no syscalls=0 hot=none
+// The number of metrics registered.
+fn obs_count(reg: borrow Bytes): Int {
+    _obs_g(reg, 8)
+}
+
+// core: id=std.obs.obs_bad cost=O1 alloc=no syscalls=0 hot=none
+// The updates ignored so far: an id out of range, the wrong kind of metric, a negative add or observation, an unknown message.
+fn obs_bad(reg: borrow Bytes): Int {
+    _obs_g(reg, 16)
+}
+
+// core: id=std.obs.obs_log_truncated cost=O1 alloc=no syscalls=0 hot=none
+// The log lines reported as cut by obs_note_log.
+fn obs_log_truncated(reg: borrow Bytes): Int {
+    _obs_g(reg, 24)
+}
+
+// core: id=std.obs.obs_lost cost=O1 alloc=no syscalls=0 hot=none
+// The updates that workers reported lost (op 4) to the owner.
+fn obs_lost(reg: borrow Bytes): Int {
+    _obs_g(reg, 32)
+}
+
+// core: id=std.obs.obs_note_log cost=O1 alloc=no syscalls=0 hot=none
+// Records the result of obs_log_end: false (a cut line) adds one to the truncated-lines counter.
+fn obs_note_log(reg: var Bytes, complete: Bool) {
+    if complete == false {
+        _obs_bump(reg, 24, 1);
+    }
+}
+
+fn _obs_bump_bad(reg: var Bytes) {
+    _obs_bump(reg, 16, 1);
+}
+
+// core: id=std.obs.obs_kind cost=O1 alloc=no syscalls=0 hot=none
+// 1 counter, 2 gauge, 3 histogram, 0 for an id that names no metric.
+fn obs_kind(reg: borrow Bytes, id: Int): Int {
+    if id < 0 || id >= _obs_g(reg, 8) {
+        0
+    } else {
+        _obs_g(reg, _obs_base(id))
+    }
+}
+
+// core: id=std.obs.obs_bounds_ms cost=alloc alloc=yes syscalls=0 hot=none
+// The default latency bounds in milliseconds: 1 2 5 10 25 50 100 250 500 1000 (an Int vector of std/data.cm).
+fn obs_bounds_ms(): Bytes {
+    var v = vi_new(10);
+    discard vi_push(v, 1);
+    discard vi_push(v, 2);
+    discard vi_push(v, 5);
+    discard vi_push(v, 10);
+    discard vi_push(v, 25);
+    discard vi_push(v, 50);
+    discard vi_push(v, 100);
+    discard vi_push(v, 250);
+    discard vi_push(v, 500);
+    discard vi_push(v, 1000);
+    v
+}
+
+fn _obs_name_ok(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n < 1 || n > 64 {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        let alpha = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 58;
+        let digit = c >= 48 && c <= 57;
+        if alpha == false && (digit == false || i == 0) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// "caiman_obs_" is the prefix of the self-metrics; a program's own names may not use it.
+fn _obs_name_reserved(b: borrow Bytes): Bool {
+    bytes_len(b) >= 11 && bytes_get_be(b, 0, 8) == 7161120801002774383 && bytes_get_be(b, 8, 3) == 6452063
+}
+
+fn _obs_find(reg: borrow Bytes, name: borrow Bytes): Int {
+    let n = _obs_g(reg, 8);
+    var i = 0;
+    while i < n {
+        let base = _obs_base(i);
+        if _obs_g(reg, base + 8) == bytes_len(name) && bytes_eq(reg, base + 16, name, 0, bytes_len(name)) {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _obs_bounds_ok(bounds: borrow Bytes): Bool {
+    let n = vi_len(bounds);
+    if n < 1 || n > 16 {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        let b = vi_get(bounds, i);
+        if b < 0 || (i > 0 && b <= vi_get(bounds, i - 1)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn _obs_same_bounds(reg: borrow Bytes, id: Int, bounds: borrow Bytes): Bool {
+    let base = _obs_base(id);
+    let n = vi_len(bounds);
+    if _obs_g(reg, base + 88) != n {
+        return false;
+    }
+    var i = 0;
+    while i < n {
+        if _obs_g(reg, base + 112 + i * 8) != vi_get(bounds, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Registers (or finds) a metric. -1: bad name, full registry, the name exists with another kind (or other bounds).
+fn _obs_register(reg: var Bytes, name: Str, kind: Int, bounds: borrow Bytes): Int {
+    let nb = bytes_from_str(name);
+    if _obs_name_ok(nb) == false || _obs_name_reserved(nb) {
+        return -1;
+    }
+    if kind == 3 && _obs_bounds_ok(bounds) == false {
+        return -1;
+    }
+    let found = _obs_find(reg, nb);
+    if found >= 0 {
+        if _obs_g(reg, _obs_base(found)) != kind {
+            return -1;
+        }
+        if kind == 3 && _obs_same_bounds(reg, found, bounds) == false {
+            return -1;
+        }
+        return found;
+    }
+    let id = _obs_g(reg, 8);
+    if id >= _obs_g(reg, 0) {
+        return -1;
+    }
+    let base = _obs_base(id);
+    _obs_p(reg, base, kind);
+    _obs_p(reg, base + 8, bytes_len(nb));
+    bytes_copy(reg, base + 16, nb, 0, bytes_len(nb));
+    if kind == 3 {
+        let n = vi_len(bounds);
+        _obs_p(reg, base + 88, n);
+        var i = 0;
+        while i < n {
+            _obs_p(reg, base + 112 + i * 8, vi_get(bounds, i));
+            i = i + 1;
+        }
+    }
+    _obs_p(reg, 8, id + 1);
+    id
+}
+
+// core: id=std.obs.obs_counter cost=On alloc=bounded syscalls=0 hot=none
+// Registers a counter ([a-zA-Z_:][a-zA-Z0-9_:]*, at most 64 bytes, not starting with caiman_obs_) and answers its id, or -1.
+fn obs_counter(reg: var Bytes, name: Str): Int {
+    _obs_register(reg, name, 1, vi_new(1))
+}
+
+// core: id=std.obs.obs_gauge cost=On alloc=bounded syscalls=0 hot=none
+fn obs_gauge(reg: var Bytes, name: Str): Int {
+    _obs_register(reg, name, 2, vi_new(1))
+}
+
+// core: id=std.obs.obs_histogram cost=On alloc=bounded syscalls=0 hot=none
+// Registers a histogram with 1 to 16 strictly ascending bounds, none negative (an Int vector); the +Inf bucket is implied.
+fn obs_histogram(reg: var Bytes, name: Str, bounds: borrow Bytes): Int {
+    _obs_register(reg, name, 3, bounds)
+}
+
+// core: id=std.obs.obs_add cost=O1 alloc=no syscalls=0 hot=none
+// Adds n (not negative) to a counter, stopping at 2^62. Anything else is ignored and counted by obs_bad.
+fn obs_add(reg: var Bytes, id: Int, n: Int) {
+    if obs_kind(reg, id) != 1 || n < 0 {
+        _obs_bump_bad(reg);
+    } else {
+        let off = _obs_base(id) + 80;
+        _obs_bump(reg, off, n);
+    }
+}
+
+// core: id=std.obs.obs_inc cost=O1 alloc=no syscalls=0 hot=none
+fn obs_inc(reg: var Bytes, id: Int) {
+    obs_add(reg, id, 1);
+}
+
+// core: id=std.obs.obs_set cost=O1 alloc=no syscalls=0 hot=none
+// Sets a gauge, clamped to plus or minus 2^62.
+fn obs_set(reg: var Bytes, id: Int, v: Int) {
+    if obs_kind(reg, id) != 2 {
+        _obs_bump_bad(reg);
+    } else {
+        var x = v;
+        if x > _obs_lim() {
+            x = _obs_lim();
+        }
+        if x < 0 - _obs_lim() {
+            x = 0 - _obs_lim();
+        }
+        _obs_p(reg, _obs_base(id) + 80, x);
+    }
+}
+
+// core: id=std.obs.obs_observe cost=O1 alloc=no syscalls=0 hot=none
+// Counts v (not negative) in the first bucket whose bound is at least v, or in +Inf; adds v to the sum, saturating at 2^62.
+fn obs_observe(reg: var Bytes, id: Int, v: Int) {
+    if obs_kind(reg, id) != 3 || v < 0 {
+        _obs_bump_bad(reg);
+    } else {
+        let base = _obs_base(id);
+        let nb = _obs_g(reg, base + 88);
+        var k = 0;
+        while k < nb && v > _obs_g(reg, base + 112 + k * 8) {
+            k = k + 1;
+        }
+        let bo = base + 240 + k * 8;
+        _obs_bump(reg, bo, 1);
+        _obs_bump(reg, base + 96, v);
+        _obs_bump(reg, base + 104, 1);
+    }
+}
+
+// core: id=std.obs.obs_value cost=O1 alloc=no syscalls=0 hot=none
+// The value of a counter or gauge; 0 for a histogram or an id out of range (obs_kind tells them apart).
+fn obs_value(reg: borrow Bytes, id: Int): Int {
+    let k = obs_kind(reg, id);
+    if k == 1 || k == 2 {
+        _obs_g(reg, _obs_base(id) + 80)
+    } else {
+        0
+    }
+}
+
+// core: id=std.obs.obs_hist_count cost=O1 alloc=no syscalls=0 hot=none
+fn obs_hist_count(reg: borrow Bytes, id: Int): Int {
+    if obs_kind(reg, id) == 3 {
+        _obs_g(reg, _obs_base(id) + 104)
+    } else {
+        0
+    }
+}
+
+// core: id=std.obs.obs_hist_sum cost=O1 alloc=no syscalls=0 hot=none
+fn obs_hist_sum(reg: borrow Bytes, id: Int): Int {
+    if obs_kind(reg, id) == 3 {
+        _obs_g(reg, _obs_base(id) + 96)
+    } else {
+        0
+    }
+}
+
+// core: id=std.obs.obs_hist_bucket cost=O1 alloc=no syscalls=0 hot=none
+// The count of bucket i (0 to the number of bounds; the last is +Inf), not cumulative; -1 when i or id is out of range.
+fn obs_hist_bucket(reg: borrow Bytes, id: Int, i: Int): Int {
+    if obs_kind(reg, id) == 3 && i >= 0 && i <= _obs_g(reg, _obs_base(id) + 88) {
+        _obs_g(reg, _obs_base(id) + 240 + i * 8)
+    } else {
+        -1
+    }
+}
+
+// ---------- exposition ----------
+
+// An upper bound of the bytes obs_w_metrics writes for reg: the room the caller reserves in the buffer (its capacity).
+// core: id=std.obs.obs_metrics_room cost=On alloc=no syscalls=0 hot=none
+fn obs_metrics_room(reg: borrow Bytes): Int {
+    var room = 400;
+    let n = _obs_g(reg, 8);
+    var i = 0;
+    while i < n {
+        let base = _obs_base(i);
+        let nl = _obs_g(reg, base + 8);
+        var buckets = 1;
+        if _obs_g(reg, base) == 3 {
+            buckets = _obs_g(reg, base + 88) + 1;
+        }
+        room = room + 130 + 4 * nl + buckets * (nl + 56);
+        i = i + 1;
+    }
+    room
+}
+
+fn _obs_w_name(w: var Bytes, reg: borrow Bytes, base: Int) {
+    bytes_push_copy(w, reg, base + 16, _obs_g(reg, base + 8));
+}
+
+fn _obs_w_sample(w: var Bytes, reg: borrow Bytes, base: Int, v: Int) {
+    _obs_w_name(w, reg, base);
+    bytes_push_be(w, 1, 32);
+    _obs_push_int(w, v);
+    bytes_push_be(w, 1, 10);
+}
+
+fn _obs_w_self(w: var Bytes, which: Int, v: Int) {
+    _obs_t_type(w);
+    if which == 0 {
+        _obs_t_bad_name(w);
+    } else if which == 1 {
+        _obs_t_trunc_name(w);
+    } else {
+        _obs_t_lost_name(w);
+    }
+    _obs_t_counter(w);
+    if which == 0 {
+        _obs_t_bad_name(w);
+    } else if which == 1 {
+        _obs_t_trunc_name(w);
+    } else {
+        _obs_t_lost_name(w);
+    }
+    bytes_push_be(w, 1, 32);
+    _obs_push_int(w, v);
+    bytes_push_be(w, 1, 10);
+}
+
+// Appends the Prometheus text exposition (version 0.0.4) of reg: for every metric in registration order a "# TYPE" line and its
+// samples (a histogram as cumulative _bucket{le="B"} samples, +Inf, _sum and _count), then the three self-metrics
+// caiman_obs_bad_updates_total, caiman_obs_log_truncated_total and caiman_obs_lost_updates_total. No labels except le. False, and
+// nothing written, when the capacity of w has less than obs_metrics_room(reg) bytes left.
+// core: id=std.obs.obs_w_metrics cost=On alloc=bounded syscalls=0 hot=none
+fn obs_w_metrics(w: var Bytes, reg: borrow Bytes): Bool {
+    if bytes_cap(w) - bytes_len(w) < obs_metrics_room(reg) {
+        return false;
+    }
+    let n = _obs_g(reg, 8);
+    var i = 0;
+    while i < n {
+        let base = _obs_base(i);
+        let kind = _obs_g(reg, base);
+        _obs_t_type(w);
+        _obs_w_name(w, reg, base);
+        if kind == 1 {
+            _obs_t_counter(w);
+            _obs_w_sample(w, reg, base, _obs_g(reg, base + 80));
+        } else if kind == 2 {
+            _obs_t_gauge(w);
+            _obs_w_sample(w, reg, base, _obs_g(reg, base + 80));
+        } else {
+            _obs_t_histogram(w);
+            let nb = _obs_g(reg, base + 88);
+            var acc = 0;
+            var k = 0;
+            while k <= nb {
+                acc = acc + _obs_g(reg, base + 240 + k * 8);
+                _obs_w_name(w, reg, base);
+                _obs_t_bucket(w);
+                if k < nb {
+                    _obs_push_int(w, _obs_g(reg, base + 112 + k * 8));
+                } else {
+                    _obs_t_inf(w);
+                }
+                _obs_t_bucket_close(w);
+                _obs_push_int(w, acc);
+                bytes_push_be(w, 1, 10);
+                k = k + 1;
+            }
+            _obs_w_name(w, reg, base);
+            _obs_t_sum(w);
+            _obs_push_int(w, _obs_g(reg, base + 96));
+            bytes_push_be(w, 1, 10);
+            _obs_w_name(w, reg, base);
+            _obs_t_count(w);
+            _obs_push_int(w, _obs_g(reg, base + 104));
+            bytes_push_be(w, 1, 10);
+        }
+        i = i + 1;
+    }
+    _obs_w_self(w, 0, _obs_g(reg, 16));
+    _obs_w_self(w, 1, _obs_g(reg, 24));
+    _obs_w_self(w, 2, _obs_g(reg, 32));
+    true
+}
+
+// ---------- request ids ----------
+
+// The generator state: 16 bytes, the next counter and the seed reduced to 0 to 2^62 - 1.
+// core: id=std.obs.obs_rid_new cost=alloc alloc=yes syscalls=0 hot=none
+fn obs_rid_new(seed: Int): Bytes {
+    var g = bytes_new(16);
+    var s = seed % _obs_lim();
+    if s < 0 {
+        s = s + _obs_lim();
+    }
+    _obs_p(g, 8, s);
+    g
+}
+
+fn _obs_feistel_f(r: Int, k: Int): Int {
+    (r * 40503 + k + r / 128) % 2147483648
+}
+
+// A bijection of the 62-bit numbers (four Feistel rounds on two 31-bit halves, additions modulo 2^31), so distinct inputs give
+// distinct ids. It mixes the bits for readability of the hex form; it is not random and not secret.
+fn _obs_mix(x: Int): Int {
+    var l = x / 2147483648;
+    var r = x % 2147483648;
+    var round = 0;
+    while round < 4 {
+        let t = (l + _obs_feistel_f(r, 1013904223 + round * 1664525)) % 2147483648;
+        l = r;
+        r = t;
+        round = round + 1;
+    }
+    l * 2147483648 + r
+}
+
+// The next request id: 62 bits, distinct for 2^62 calls with one seed. For correlation, not for secrecy: ids are neither random nor
+// unpredictable (a bank that needs unguessable ids uses a CSPRNG).
+// core: id=std.obs.obs_rid_next cost=O1 alloc=no syscalls=0 hot=none
+fn obs_rid_next(gen: var Bytes): Int {
+    let c = _obs_g(gen, 0);
+    var nx = c + 1;
+    if nx >= _obs_lim() {
+        nx = 0;
+    }
+    _obs_p(gen, 0, nx);
+    _obs_mix((c + _obs_g(gen, 8)) % _obs_lim())
+}
+
+// ---------- the owner riverflow ----------
+
+// A packed update: id (16 bits) * 2^44 + op (4 bits) * 2^40 + value (40 bits). Ops: 1 add, 2 set, 3 observe, 4 report lost updates,
+// 14 stop, 15 snapshot request. id (0 .. 65535), op (0 .. 15) and value (0 .. 2^40 - 1) are clamped silently before packing, so a
+// counter add above 2^40 - 1 or a negative update packed with obs_msg is clamped rather than counted in obs_bad (unlike direct
+// obs_add / obs_observe calls).
+// core: id=std.obs.obs_msg cost=O1 alloc=no syscalls=0 hot=none
+fn obs_msg(id: Int, op: Int, v: Int): Int {
+    let i = if id < 0 { 0 } else if id > 65535 { 65535 } else { id };
+    let o = if op < 0 { 0 } else if op > 15 { 15 } else { op };
+    let x = if v < 0 { 0 } else if v > 1099511627775 { 1099511627775 } else { v };
+    i * 17592186044416 + o * 1099511627776 + x
+}
+
+// Applies one packed message to reg and answers its op (1 to 4 are applied with the unpacked 40-bit value in 0 .. 2^40 - 1; 14 and
+// 15 are for the owner loop). Values clamped by obs_msg arrive already in 0 .. 2^40 - 1 and do not increment obs_bad; only a
+// negative message (answers 0), an unknown op, or an id/kind mismatch is counted by obs_bad. Pure: testable without channels.
+// core: id=std.obs.obs_apply cost=O1 alloc=no syscalls=0 hot=none
+fn obs_apply(reg: var Bytes, m: Int): Int {
+    if m < 0 {
+        _obs_bump_bad(reg);
+        return 0;
+    }
+    let id = m / 17592186044416;
+    let op = (m / 1099511627776) % 16;
+    let v = m % 1099511627776;
+    if op == 1 {
+        obs_add(reg, id, v);
+    } else if op == 2 {
+        obs_set(reg, id, v);
+    } else if op == 3 {
+        obs_observe(reg, id, v);
+    } else if op == 4 {
+        _obs_bump(reg, 32, v);
+    } else if op != 14 && op != 15 {
+        _obs_bump_bad(reg);
+    }
+    op
+}
+
+// The owner loop: applies every message of inbox to reg (moved in), answers every snapshot request (op 15) with the rendered text on
+// the single shared `reply` channel, and ends on the stop message (op 14). Because all snapshot answers go to that one `reply`
+// channel, callers must either keep a single dedicated snapshot caller on `reply` (a dedicated reply channel per caller when using
+// separate owner channels) or serialize `obs_snapshot` calls across concurrent callers (e.g. with a mutex, as
+// prototype/tests/host/obs_349_server.cm does); otherwise concurrent callers sharing `reply` can swap replies.
+// core: id=std.obs.obs_serve cost=On alloc=bounded syscalls=0 hot=none
+fn obs_serve(inbox: Channel[Int], reply: Channel[Bytes], reg: Bytes) with Suspend {
+    var r = reg;
+    var running = true;
+    while running {
+        let m = recv(inbox);  // not inside the call: the AST and the MIR engines count one operation apart when a `var` Bytes argument and a blocking recv meet in one call (B-1743)
+        let op = obs_apply(r, m);
+        if op == 14 {
+            running = false;
+        } else if op == 15 {
+            var w = io_w_new(obs_metrics_room(r));
+            discard obs_w_metrics(w, r);
+            discard send(reply, w);
+        }
+    }
+}
+
+fn _obs_try(ch: Channel[Int], m: Int): Bool with Suspend {
+    match send(ch, m) {
+        Ok(u) => true,
+        Err(e) => false,
+    }
+}
+
+// Sends an update on a Fail channel. False when the channel was full: the update is lost, and `lost` goes up by one. After a send
+// that succeeds, a non-zero `lost` is reported to the owner as one op 4 message (if that fits too; else it stays for the next call).
+// An overloaded service loses metrics visibly and never waits on them (the audit log of BANKING_FRAMEWORK 2.3 is the opposite).
+// core: id=std.obs.obs_send cost=O1 alloc=no syscalls=0 hot=none tune=may suspend the task
+fn obs_send(ch: Channel[Int], m: Int, lost: var Int): Bool with Suspend {
+    if _obs_try(ch, m) == false {
+        lost = lost + 1;
+        return false;
+    }
+    if lost > 0 {
+        var n = 1099511627775;
+        if lost < n {
+            n = lost + 0;
+        }
+        if _obs_try(ch, obs_msg(0, 4, n)) {
+            lost = lost - n;
+        }
+    }
+    true
+}
+
+// Reports the rest of `lost` to the owner, yielding to the other riverflows until the channel takes it.
+// core: id=std.obs.obs_flush cost=On alloc=no syscalls=0 hot=none tune=may suspend the task
+fn obs_flush(ch: Channel[Int], lost: var Int) with Suspend {
+    while lost > 0 {
+        var n = 1099511627775;
+        if lost < n {
+            n = lost + 0;
+        }
+        if _obs_try(ch, obs_msg(0, 4, n)) {
+            lost = lost - n;
+        } else {
+            yield();
+        }
+    }
+}
+
+// A control message (snapshot, stop) must not be lost: send until the channel takes it.
+fn _obs_send_ctl(ch: Channel[Int], m: Int) with Suspend {
+    while _obs_try(ch, m) == false {
+        yield();
+    }
+}
+
+// Asks the owner for the metrics text and waits for it on `reply`. Because `obs_serve` sends every snapshot answer on that single
+// `reply` channel, concurrent `obs_snapshot` calls sharing one `reply` channel can swap replies: either give the caller a
+// dedicated `reply` channel (single caller per `(obs_serve, reply)` pair) or serialize `obs_snapshot` calls with a mutex (as in
+// prototype/tests/host/obs_349_server.cm).
+// core: id=std.obs.obs_snapshot cost=On alloc=bounded syscalls=0 hot=none tune=may suspend the task
+fn obs_snapshot(inbox: Channel[Int], reply: Channel[Bytes]): Bytes with Suspend {
+    _obs_send_ctl(inbox, obs_msg(0, 15, 0));
+    recv(reply)
+}
+
+// Tells the owner to end.
+// core: id=std.obs.obs_stop cost=O1 alloc=no syscalls=0 hot=none tune=may suspend the task
+fn obs_stop(inbox: Channel[Int]) with Suspend {
+    _obs_send_ctl(inbox, obs_msg(0, 14, 0));
+}
+// ---------- fixed texts, pushed without a temporary Bytes (a Str literal would cost one allocation per use) ----------
+
+fn _obs_t_ts_open(w: var Bytes) {
+    bytes_push_be(w, 6, 135387912806970);  // {"ts":
+}
+
+fn _obs_t_level(w: var Bytes) {
+    bytes_push_be(w, 8, 3180223469910846498);  // ,"level"
+    bytes_push_be(w, 2, 14882);  // :"
+}
+
+fn _obs_t_msg(w: var Bytes) {
+    bytes_push_be(w, 8, 2462380949747737146);  // ","msg":
+}
+
+fn _obs_t_msg_cut(w: var Bytes) {
+    bytes_push_be(w, 8, 3180224629299967090);  // ,"msg_tr
+    bytes_push_be(w, 8, 8461810020091520034);  // uncated"
+    bytes_push_be(w, 5, 251061761381);  // :true
+}
+
+fn _obs_t_cut(w: var Bytes) {
+    bytes_push_be(w, 8, 3180232321822253921);  // ,"trunca
+    bytes_push_be(w, 8, 8387219979219792501);  // ted":tru
+    bytes_push_be(w, 1, 101);  // e
+}
+
+fn _obs_t_rid(w: var Bytes) {
+    bytes_push_be(w, 8, 3180230083854088738);  // ,"rid":"
+}
+
+fn _obs_t_key_open(w: var Bytes) {
+    bytes_push_be(w, 2, 11298);  // ,"
+}
+
+fn _obs_t_key_close(w: var Bytes) {
+    bytes_push_be(w, 2, 8762);  // ":
+}
+
+fn _obs_t_true(w: var Bytes) {
+    bytes_push_be(w, 4, 1953658213);  // true
+}
+
+fn _obs_t_false(w: var Bytes) {
+    bytes_push_be(w, 5, 439721161573);  // false
+}
+
+fn _obs_t_debug(w: var Bytes) {
+    bytes_push_be(w, 5, 431197680999);  // debug
+}
+
+fn _obs_t_info(w: var Bytes) {
+    bytes_push_be(w, 4, 1768842863);  // info
+}
+
+fn _obs_t_warn(w: var Bytes) {
+    bytes_push_be(w, 4, 2002874990);  // warn
+}
+
+fn _obs_t_error(w: var Bytes) {
+    bytes_push_be(w, 5, 435711799154);  // error
+}
+
+fn _obs_t_type(w: var Bytes) {
+    bytes_push_be(w, 7, 9887170832647456);  // # TYPE 
+}
+
+fn _obs_t_counter(w: var Bytes) {
+    bytes_push_be(w, 8, 2333831582063027570);  //  counter
+    bytes_push_be(w, 1, 10);  // \n
+}
+
+fn _obs_t_gauge(w: var Bytes) {
+    bytes_push_be(w, 7, 9120867533939978);  //  gauge\n
+}
+
+fn _obs_t_histogram(w: var Bytes) {
+    bytes_push_be(w, 8, 2335232351387215730);  //  histogr
+    bytes_push_be(w, 3, 6384906);  // am\n
+}
+
+fn _obs_t_bucket(w: var Bytes) {
+    bytes_push_be(w, 8, 6873185051184821371);  // _bucket{
+    bytes_push_be(w, 4, 1818574114);  // le="
+}
+
+fn _obs_t_bucket_close(w: var Bytes) {
+    bytes_push_be(w, 3, 2260256);  // "} 
+}
+
+fn _obs_t_inf(w: var Bytes) {
+    bytes_push_be(w, 4, 726232678);  // +Inf
+}
+
+fn _obs_t_sum(w: var Bytes) {
+    bytes_push_be(w, 5, 409958968608);  // _sum 
+}
+
+fn _obs_t_count(w: var Bytes) {
+    bytes_push_be(w, 7, 26849453150204960);  // _count 
+}
+
+fn _obs_t_bad_name(w: var Bytes) {
+    bytes_push_be(w, 8, 7161120801002774383);  // caiman_o
+    bytes_push_be(w, 8, 7094118714184064885);  // bs_bad_u
+    bytes_push_be(w, 8, 8098705182465154932);  // pdates_t
+    bytes_push_be(w, 4, 1869898092);  // otal
+}
+
+fn _obs_t_trunc_name(w: var Bytes) {
+    bytes_push_be(w, 8, 7161120801002774383);  // caiman_o
+    bytes_push_be(w, 8, 7094118757368815476);  // bs_log_t
+    bytes_push_be(w, 8, 8247619665714767204);  // runcated
+    bytes_push_be(w, 6, 104953690743148);  // _total
+}
+
+fn _obs_t_lost_name(w: var Bytes) {
+    bytes_push_be(w, 8, 7161120801002774383);  // caiman_o
+    bytes_push_be(w, 8, 7094118757369607263);  // bs_lost_
+    bytes_push_be(w, 8, 8462374069556573023);  // updates_
+    bytes_push_be(w, 5, 500086104428);  // total
+}
+

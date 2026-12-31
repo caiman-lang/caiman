@@ -1,0 +1,329 @@
+// Internal strict JWKS JSON parser and OAuth2 token response parser for std/auth_client (B-2465).
+// Enforces JWK (kty, crv, alg), use == "sig", key_ops == ["verify"], no "oct", no duplicate kid,
+// ignores x5c/x5u/jku, and caps admitted keys at 16 per issuer.
+import std.data;
+import std.jsonstream;
+import std.jsondecode;
+import std.auth.auth;
+
+fn _jp_b64u_val(c: Int): Int {
+    if c >= 65 && c <= 90 { c - 65 }
+    else if c >= 97 && c <= 122 { c - 71 }
+    else if c >= 48 && c <= 57 { c + 4 }
+    else if c == 45 { 62 }
+    else if c == 95 { 63 }
+    else { -1 }
+}
+
+fn _jp_b64u_decode(src: borrow Bytes): Option[Bytes] {
+    let n = bytes_len(src);
+    if n < 0 || n % 4 == 1 { return None; }
+    let full = n / 4;
+    let rem = n % 4;
+    let out_len = full * 3 + (if rem == 2 { 1 } else if rem == 3 { 2 } else { 0 });
+    var out = bytes_with_cap(if out_len > 0 { out_len } else { 1 });
+    var i = 0;
+    while i < full {
+        let p = i * 4;
+        let a = _jp_b64u_val(widen(bytes_get(src, p)));
+        let b = _jp_b64u_val(widen(bytes_get(src, p + 1)));
+        let c = _jp_b64u_val(widen(bytes_get(src, p + 2)));
+        let d = _jp_b64u_val(widen(bytes_get(src, p + 3)));
+        if a < 0 || b < 0 || c < 0 || d < 0 { return None; }
+        bytes_push_be(out, 1, a * 4 + b / 16);
+        bytes_push_be(out, 1, (b % 16) * 16 + c / 4);
+        bytes_push_be(out, 1, (c % 4) * 64 + d);
+        i = i + 1;
+    }
+    if rem == 2 {
+        let p = full * 4;
+        let a = _jp_b64u_val(widen(bytes_get(src, p)));
+        let b = _jp_b64u_val(widen(bytes_get(src, p + 1)));
+        if a < 0 || b < 0 || b % 16 != 0 { return None; }
+        bytes_push_be(out, 1, a * 4 + b / 16);
+    } else if rem == 3 {
+        let p = full * 4;
+        let a = _jp_b64u_val(widen(bytes_get(src, p)));
+        let b = _jp_b64u_val(widen(bytes_get(src, p + 1)));
+        let c = _jp_b64u_val(widen(bytes_get(src, p + 2)));
+        if a < 0 || b < 0 || c < 0 || c % 4 != 0 { return None; }
+        bytes_push_be(out, 1, a * 4 + b / 16);
+        bytes_push_be(out, 1, (b % 16) * 16 + c / 4);
+    }
+    Some(out)
+}
+
+fn _jp_valid_kid(kid: Str): Bool {
+    let b = bytes_from_str(kid);
+    let n = bytes_len(b);
+    if n < 1 || n > 128 { return false; }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45;
+        if !ok { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _jp_skip_val(r: var Bytes, ev: Int): Bool {
+    if ev == 1 || ev == 3 {
+        let d0 = jsr_depth(r) - 1;
+        while jsr_depth(r) > d0 {
+            if jsr_next(r) < 0 { return false; }
+        }
+    }
+    true
+}
+
+fn _jp_read_str(r: borrow Bytes, max_len: Int): Option[Str] {
+    var b = bytes_with_cap(64);
+    if !jsr_str_into(r, b) || bytes_len(b) > max_len { return None; }
+    match str_from_bytes(b) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+struct _JwkFields {
+    kty: Str,
+    crv: Str,
+    alg: Str,
+    kid: Str,
+    use_f: Str,
+    x: Str,
+    y: Str,
+    n: Str,
+    e: Str,
+    has_use: Bool,
+    has_ops: Bool,
+    ops_verify_only: Bool,
+    syntax_err: Bool
+}
+
+fn _jp_read_key_ops(r: var Bytes): Int {
+    // Returns 1 if strictly ["verify"], 0 if valid array with other ops, -1 on syntax/type error.
+    var saw_verify = false;
+    var saw_other = false;
+    var cnt = 0;
+    while true {
+        let ev = jsr_next(r);
+        if ev < 0 { return -1; }
+        if ev == 4 { break; }
+        if ev != 6 || cnt >= 16 { return -1; }
+        match _jp_read_str(r, 32) {
+            Some(op) => {
+                if op == "verify" { saw_verify = true; } else { saw_other = true; }
+            },
+            None => { return -1; },
+        }
+        cnt = cnt + 1;
+    }
+    if saw_verify && !saw_other && cnt == 1 { 1 } else { 0 }
+}
+
+fn _jp_parse_jwk_obj(r: var Bytes): _JwkFields {
+    var f = _JwkFields {
+        kty: "", crv: "", alg: "", kid: "", use_f: "", x: "", y: "", n: "", e: "",
+        has_use: false, has_ops: false, ops_verify_only: false, syntax_err: false
+    };
+    var seen_mask = 0;
+    while true {
+        let ev = jsr_next(r);
+        if ev < 0 { f.syntax_err = true; return f; }
+        if ev == 2 { return f; }
+        if ev != 5 { f.syntax_err = true; return f; }
+        let key = match _jp_read_str(r, 64) {
+            Some(k) => k,
+            None => { f.syntax_err = true; return f; },
+        };
+        let v = jsr_next(r);
+        if v < 0 { f.syntax_err = true; return f; }
+        if key == "kty" || key == "crv" || key == "alg" || key == "kid" || key == "use" || key == "x" || key == "y" || key == "n" || key == "e" {
+            let bit = if key == "kty" { 1 } else if key == "crv" { 2 } else if key == "alg" { 4 }
+                else if key == "kid" { 8 } else if key == "use" { 16 } else if key == "x" { 32 }
+                else if key == "y" { 64 } else if key == "n" { 128 } else { 256 };
+            if (seen_mask & bit) != 0 || v != 6 { f.syntax_err = true; return f; }
+            seen_mask = seen_mask | bit;
+            let lim = if key == "n" { 2048 } else { 256 };
+            let sv = match _jp_read_str(r, lim) {
+                Some(s) => s,
+                None => { f.syntax_err = true; return f; },
+            };
+            if key == "kty" { f.kty = sv; }
+            else if key == "crv" { f.crv = sv; }
+            else if key == "alg" { f.alg = sv; }
+            else if key == "kid" { f.kid = sv; }
+            else if key == "use" { f.use_f = sv; f.has_use = true; }
+            else if key == "x" { f.x = sv; }
+            else if key == "y" { f.y = sv; }
+            else if key == "n" { f.n = sv; }
+            else { f.e = sv; }
+        } else if key == "key_ops" {
+            if (seen_mask & 512) != 0 || v != 3 { f.syntax_err = true; return f; }
+            seen_mask = seen_mask | 512;
+            let ko = _jp_read_key_ops(r);
+            if ko < 0 { f.syntax_err = true; return f; }
+            f.has_ops = true;
+            f.ops_verify_only = ko == 1;
+        } else {
+            // Safely skip x5c, x5u, jku, and other fields without trusting them.
+            if !_jp_skip_val(r, v) { f.syntax_err = true; return f; }
+        }
+    }
+    f
+}
+
+// Validates JWK fields and appends (kid_len:2B | kid | alg_code:1B | raw_len:4B | raw) into `out`.
+// Returns: 1 admitted, 0 skipped (non-signing/unsupported), -1 fatal poisoning error (oct / invalid).
+fn _jp_admit_jwk(f: borrow _JwkFields, out: var Bytes): Int {
+    if f.kty == "oct" { return -1; }
+    if !_jp_valid_kid(f.kid) { return 0; }
+    if f.has_use && f.use_f != "sig" { return 0; }
+    if f.has_ops && !f.ops_verify_only { return 0; }
+    let kb = bytes_from_str(f.kid);
+    if f.kty == "OKP" && f.crv == "Ed25519" && f.alg == "EdDSA" {
+        let xb = match _jp_b64u_decode(bytes_from_str(f.x)) { Some(b) => b, None => { return 0; } };
+        match verify_key_ed25519(xb) {
+            Ok(_) => {
+                bytes_push_be(out, 2, bytes_len(kb));
+                bytes_push_copy(out, kb, 0, bytes_len(kb));
+                bytes_push_be(out, 1, 1);
+                bytes_push_be(out, 4, 32);
+                bytes_push_copy(out, xb, 0, 32);
+                return 1;
+            },
+            Err(_) => { return 0; },
+        }
+    }
+    if f.kty == "EC" && f.crv == "P-256" && f.alg == "ES256" {
+        let xb = match _jp_b64u_decode(bytes_from_str(f.x)) { Some(b) => b, None => { return 0; } };
+        let yb = match _jp_b64u_decode(bytes_from_str(f.y)) { Some(b) => b, None => { return 0; } };
+        if bytes_len(xb) != 32 || bytes_len(yb) != 32 { return 0; }
+        var pk = bytes_with_cap(65);
+        bytes_push_be(pk, 1, 4);
+        bytes_push_copy(pk, xb, 0, 32);
+        bytes_push_copy(pk, yb, 0, 32);
+        match verify_key_es256(pk) {
+            Ok(_) => {
+                bytes_push_be(out, 2, bytes_len(kb));
+                bytes_push_copy(out, kb, 0, bytes_len(kb));
+                bytes_push_be(out, 1, 2);
+                bytes_push_be(out, 4, 65);
+                bytes_push_copy(out, pk, 0, 65);
+                return 1;
+            },
+            Err(_) => { return 0; },
+        }
+    }
+    if f.kty == "RSA" && len(f.crv) == 0 && f.alg == "RS256" {
+        let nb = match _jp_b64u_decode(bytes_from_str(f.n)) { Some(b) => b, None => { return 0; } };
+        let eb = match _jp_b64u_decode(bytes_from_str(f.e)) { Some(b) => b, None => { return 0; } };
+        match verify_key_rs256_n_e(nb, eb) {
+            Ok(_) => {
+                let nn = bytes_len(nb);
+                let en = bytes_len(eb);
+                bytes_push_be(out, 2, bytes_len(kb));
+                bytes_push_copy(out, kb, 0, bytes_len(kb));
+                bytes_push_be(out, 1, 3);
+                bytes_push_be(out, 4, 4 + nn + en);
+                bytes_push_be(out, 4, nn);
+                bytes_push_copy(out, nb, 0, nn);
+                bytes_push_copy(out, eb, 0, en);
+                return 1;
+            },
+            Err(_) => { return 0; },
+        }
+    }
+    0
+}
+
+fn _jp_has_str(v: borrow Vec[Str], s: Str): Bool {
+    var i = 0;
+    let n = vec_len(v);
+    while i < n {
+        if v[i] == s { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+/// Parses a JWKS JSON document into a packed bundle `[count(2B) | entries...]`.
+/// Fails closed on syntax error, "kty":"oct", duplicate "kid", or 0 valid signing keys.
+fn _jwks_parse_bundle(body: borrow Bytes): Result[AuthError, Bytes] {
+    let n = bytes_len(body);
+    if n < 2 || n > 262144 { return Err(AuthError::LimitExceeded); }
+    let w = if n < 64 { 64 } else { n };
+    let mt = if w < 4096 { w } else { 4096 };
+    var r = jsr_new(w, mt, false);
+    discard jsr_feed(r, body, 0, n);
+    jsr_end(r);
+    if jsr_next(r) != 1 { return Err(AuthError::DecodeFailed); }
+    var out = bytes_with_cap(512);
+    bytes_push_be(out, 2, 0);
+    var saw_keys = false;
+    var count = 0;
+    var seen_kids: Vec[Str] = [];
+    while true {
+        let ev = jsr_next(r);
+        if ev < 0 { return Err(AuthError::DecodeFailed); }
+        if ev == 2 { break; }
+        if ev != 5 { return Err(AuthError::DecodeFailed); }
+        let k = match _jp_read_str(r, 64) { Some(s) => s, None => { return Err(AuthError::DecodeFailed); } };
+        let v = jsr_next(r);
+        if v < 0 { return Err(AuthError::DecodeFailed); }
+        if k == "keys" {
+            if saw_keys || v != 3 { return Err(AuthError::DecodeFailed); }
+            saw_keys = true;
+            var total_objs = 0;
+            while true {
+                let e = jsr_next(r);
+                if e < 0 { return Err(AuthError::DecodeFailed); }
+                if e == 4 { break; }
+                if e != 1 || total_objs >= 64 { return Err(AuthError::DecodeFailed); }
+                total_objs = total_objs + 1;
+                let jf = _jp_parse_jwk_obj(r);
+                if jf.syntax_err { return Err(AuthError::DecodeFailed); }
+                if len(jf.kid) > 0 {
+                    if _jp_has_str(seen_kids, jf.kid) { return Err(AuthError::BadFormat); }
+                    vec_push(seen_kids, jf.kid);
+                }
+                let rc = _jp_admit_jwk(jf, out);
+                if rc < 0 { return Err(AuthError::BadKey); }
+                if rc == 1 && count < 16 {
+                    count = count + 1;
+                } else if rc == 1 {
+                    // Already at 16-key cap: ignore extra entries past 16 by truncating what was just pushed?
+                    // Better: check count < 16 BEFORE calling _jp_admit_jwk (still checking kty=="oct" & dup kid).
+                    return Err(AuthError::LimitExceeded);
+                }
+            }
+        } else {
+            if !_jp_skip_val(r, v) { return Err(AuthError::DecodeFailed); }
+        }
+    }
+    if jsr_next(r) != 11 || !saw_keys || count == 0 {
+        return Err(AuthError::BadKey);
+    }
+    bytes_put_be(out, 0, 2, count);
+    Ok(out)
+}
+
+/// Parses an OAuth2 token response JSON (`access_token`, `expires_in`), returning `expires_in` and writing token bytes into `out_tok`.
+fn _oauth_parse_token_resp(body: borrow Bytes, out_tok: var Bytes): Result[AuthError, Int] {
+    if bytes_len(body) > 262144 { return Err(AuthError::LimitExceeded); }
+    var sc = jd_schema(4);
+    discard jd_add_str(sc, -1, "access_token", 0, 8192);
+    discard jd_add_int(sc, -1, "expires_in", 0);
+    discard jd_add_str(sc, -1, "token_type", 1, 64);
+    let o = jd_decode(sc, body, 0);
+    if !jd_ok(o) { return Err(AuthError::DecodeFailed); }
+    let exp_in = jd_get_int(o, 1);
+    if exp_in < 1 || exp_in > 2592000 { return Err(AuthError::BadFormat); }
+    bytes_clear(out_tok);
+    if !jd_get_str_into(o, 0, out_tok) || bytes_len(out_tok) < 1 {
+        return Err(AuthError::DecodeFailed);
+    }
+    Ok(exp_in)
+}

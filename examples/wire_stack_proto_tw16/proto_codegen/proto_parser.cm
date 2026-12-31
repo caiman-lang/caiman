@@ -1,0 +1,352 @@
+// Pure-Caiman proto3 parser (0 @foreign, 0 C lines).
+// Produces a flat, scalar-indexed ProtoAst with contiguous per-message fields/oneofs.
+import std.data;
+import proto_ast;
+import proto_lexer;
+
+fn _full_name_id(strs: var Vec[Str], msgs: borrow Vec[MsgRow], parent_idx: Int, name: Str): Int {
+    if parent_idx < 0 { return ast_intern(strs, name); }
+    let combined = strs[msgs[parent_idx].full_name_id] + "_" + name;
+    ast_intern(strs, combined)
+}
+
+fn _parse_enum(
+    toks: borrow Vec[Tok],
+    cur: var Vec[Int],
+    strs: var Vec[Str],
+    msgs: borrow Vec[MsgRow],
+    enums: var Vec[EnumRow],
+    enum_vals: var Vec[EnumValRow]
+): Result[ProtoParseErr, Bool] {
+    let nm_tok = tok_expect(toks, cur, TokKind::TIdent)?;
+    let nm = tok_str(nm_tok, strs);
+    let nm_id = ast_intern(strs, nm);
+    let full_id = _full_name_id(strs, msgs, cur[1], nm);
+    let brace = tok_expect(toks, cur, TokKind::TLBrace)?;
+    let val_start = vec_len(enum_vals);
+    var val_count = 0;
+    while !(tok_at(toks, cur[0]).kind is TokKind::TRBrace) {
+        let t = tok_at(toks, cur[0]);
+        if t.kind is TokKind::TEof { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        if t.kind is TokKind::TSemi { cur[0] = cur[0] + 1; continue; }
+        let vt = tok_expect(toks, cur, TokKind::TIdent)?;
+        let vs = tok_str(vt, strs);
+        if vs == "option" || vs == "reserved" { discard tok_skip_semi(toks, cur)?; continue; }
+        discard tok_expect(toks, cur, TokKind::TEq)?;
+        var neg = false;
+        if tok_at(toks, cur[0]).kind is TokKind::TMinus { neg = true; cur[0] = cur[0] + 1; }
+        let nt = tok_expect(toks, cur, TokKind::TInt)?;
+        let num = if neg { 0 - nt.int_val } else { nt.int_val };
+        if val_count == 0 && num != 0 { return Err(ProtoParseErr::UnexpectedToken(nt.line)); }
+        discard tok_skip_bracks(toks, cur)?;
+        discard tok_expect(toks, cur, TokKind::TSemi)?;
+        vec_push(enum_vals, EnumValRow { name_id: ast_intern(strs, vs), number: num });
+        val_count = val_count + 1;
+    }
+    discard tok_expect(toks, cur, TokKind::TRBrace)?;
+    if val_count == 0 { return Err(ProtoParseErr::UnexpectedToken(brace.line)); }
+    vec_push(enums, EnumRow {
+        name_id: nm_id, full_name_id: full_id, parent_msg_idx: cur[1],
+        val_start: val_start, val_count: val_count,
+    });
+    Ok(true)
+}
+
+fn _valid_field_num(num: Int): Bool {
+    if num < 1 || num > 536870911 { return false; }
+    !(num >= 19000 && num <= 19999)
+}
+
+fn _has_field_num(my_fields: borrow Vec[FieldRow], num: Int): Bool {
+    let n = vec_len(my_fields);
+    var i = 0;
+    while i < n {
+        if my_fields[i].number == num { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn _parse_field_rest(
+    toks: borrow Vec[Tok],
+    cur: var Vec[Int],
+    strs: var Vec[Str],
+    label: FieldLabel,
+    oneof_idx: Int,
+    my_fields: var Vec[FieldRow]
+): Result[ProtoParseErr, Bool] {
+    let t0 = tok_at(toks, cur[0]);
+    if t0.kind is TokKind::TIdent && tok_str(t0, strs) == "group" {
+        return Err(ProtoParseErr::ReservedConstruct(t0.line));
+    }
+    let tname = tok_parse_qname(toks, cur, strs)?;
+    let fname_tok = tok_expect(toks, cur, TokKind::TIdent)?;
+    let fname_s = tok_str(fname_tok, strs);
+    let fname_id = ast_intern(strs, fname_s);
+    discard tok_expect(toks, cur, TokKind::TEq)?;
+    var neg = false;
+    if tok_at(toks, cur[0]).kind is TokKind::TMinus { neg = true; cur[0] = cur[0] + 1; }
+    let fnum_tok = tok_expect(toks, cur, TokKind::TInt)?;
+    let fnum = if neg { 0 - fnum_tok.int_val } else { fnum_tok.int_val };
+    if !_valid_field_num(fnum) { return Err(ProtoParseErr::InvalidFieldNum(fnum)); }
+    if _has_field_num(my_fields, fnum) { return Err(ProtoParseErr::DuplicateFieldNum(fnum)); }
+    discard tok_skip_bracks(toks, cur)?;
+    discard tok_expect(toks, cur, TokKind::TSemi)?;
+    let kind_opt = field_kind_from_str(tname);
+    let kind = match kind_opt { Some(k) => k, None => FieldKind::KMsg };
+    let tname_id = match kind_opt { Some(_) => -1, None => ast_intern(strs, tname) };
+    let res_idx = match kind_opt { Some(_) => -1, None => 0 - t0.line };
+    vec_push(my_fields, FieldRow {
+        name_id: fname_id, number: fnum, kind: kind, label: label,
+        type_name_id: tname_id, resolved_idx: res_idx, oneof_idx: oneof_idx,
+    });
+    Ok(true)
+}
+
+fn _parse_oneof(
+    toks: borrow Vec[Tok],
+    cur: var Vec[Int],
+    strs: var Vec[Str],
+    my_fields: var Vec[FieldRow],
+    my_oneofs: var Vec[OneofRow]
+): Result[ProtoParseErr, Bool] {
+    let nm_tok = tok_expect(toks, cur, TokKind::TIdent)?;
+    let nm_s = tok_str(nm_tok, strs);
+    let nm_id = ast_intern(strs, nm_s);
+    discard tok_expect(toks, cur, TokKind::TLBrace)?;
+    let local_o_idx = vec_len(my_oneofs);
+    let f_start = vec_len(my_fields);
+    var f_count = 0;
+    while !(tok_at(toks, cur[0]).kind is TokKind::TRBrace) {
+        let t = tok_at(toks, cur[0]);
+        if t.kind is TokKind::TEof { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        if t.kind is TokKind::TSemi { cur[0] = cur[0] + 1; continue; }
+        if t.kind is TokKind::TIdent {
+            let s = tok_str(t, strs);
+            if s == "option" { cur[0] = cur[0] + 1; discard tok_skip_semi(toks, cur)?; continue; }
+            if s == "required" || s == "group" { return Err(ProtoParseErr::ReservedConstruct(t.line)); }
+            if s == "repeated" || s == "optional" { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        } else if !(t.kind is TokKind::TDot) {
+            return Err(ProtoParseErr::UnexpectedToken(t.line));
+        }
+        discard _parse_field_rest(toks, cur, strs, FieldLabel::LSingular, local_o_idx, my_fields)?;
+        f_count = f_count + 1;
+    }
+    discard tok_expect(toks, cur, TokKind::TRBrace)?;
+    vec_push(my_oneofs, OneofRow {
+        name_id: nm_id, msg_idx: cur[1], field_start: f_start, field_count: f_count,
+    });
+    Ok(true)
+}
+
+fn _flush_msg(my_idx: Int, msgs: var Vec[MsgRow], fields: var Vec[FieldRow], oneofs: var Vec[OneofRow], my_fields: borrow Vec[FieldRow], my_oneofs: borrow Vec[OneofRow]) {
+    let f_start = vec_len(fields);
+    let o_start = vec_len(oneofs);
+    let nf = vec_len(my_fields);
+    var i = 0;
+    while i < nf {
+        let f = my_fields[i];
+        let oidx = if f.oneof_idx >= 0 { f.oneof_idx + o_start } else { -1 };
+        vec_push(fields, FieldRow { name_id: f.name_id, number: f.number, kind: f.kind, label: f.label, type_name_id: f.type_name_id, resolved_idx: f.resolved_idx, oneof_idx: oidx });
+        i = i + 1;
+    }
+    let no = vec_len(my_oneofs);
+    i = 0;
+    while i < no {
+        let o = my_oneofs[i];
+        vec_push(oneofs, OneofRow { name_id: o.name_id, msg_idx: o.msg_idx, field_start: o.field_start + f_start, field_count: o.field_count });
+        i = i + 1;
+    }
+    let m = msgs[my_idx];
+    msgs[my_idx] = MsgRow { name_id: m.name_id, full_name_id: m.full_name_id, parent_msg_idx: m.parent_msg_idx, field_start: f_start, field_count: nf, oneof_start: o_start, oneof_count: no };
+}
+
+fn _parse_msg(toks: borrow Vec[Tok], cur: var Vec[Int], strs: var Vec[Str], msgs: var Vec[MsgRow], fields: var Vec[FieldRow], oneofs: var Vec[OneofRow], enums: var Vec[EnumRow], enum_vals: var Vec[EnumValRow]): Result[ProtoParseErr, Bool] {
+    if cur[2] >= 32 { return Err(ProtoParseErr::TooDeep); }
+    let nm_tok = tok_expect(toks, cur, TokKind::TIdent)?;
+    let nm = tok_str(nm_tok, strs);
+    let nm_id = ast_intern(strs, nm);
+    let full_id = _full_name_id(strs, msgs, cur[1], nm);
+    discard tok_expect(toks, cur, TokKind::TLBrace)?;
+    let my_idx = vec_len(msgs);
+    vec_push(msgs, MsgRow { name_id: nm_id, full_name_id: full_id, parent_msg_idx: cur[1], field_start: 0, field_count: 0, oneof_start: 0, oneof_count: 0 });
+    let saved_parent = cur[1];
+    let saved_depth = cur[2];
+    cur[1] = my_idx;
+    cur[2] = saved_depth + 1;
+    var my_fields: Vec[FieldRow] = vec_new();
+    var my_oneofs: Vec[OneofRow] = vec_new();
+    while !(tok_at(toks, cur[0]).kind is TokKind::TRBrace) {
+        let t = tok_at(toks, cur[0]);
+        if t.kind is TokKind::TEof { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        if t.kind is TokKind::TSemi { cur[0] = cur[0] + 1; continue; }
+        if t.kind is TokKind::TDot {
+            discard _parse_field_rest(toks, cur, strs, FieldLabel::LSingular, -1, my_fields)?;
+            continue;
+        }
+        if !(t.kind is TokKind::TIdent) { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        let s = tok_str(t, strs);
+        if s == "message" {
+            cur[0] = cur[0] + 1;
+            discard _parse_msg(toks, cur, strs, msgs, fields, oneofs, enums, enum_vals)?;
+        } else if s == "enum" {
+            cur[0] = cur[0] + 1;
+            discard _parse_enum(toks, cur, strs, msgs, enums, enum_vals)?;
+        } else if s == "oneof" {
+            cur[0] = cur[0] + 1;
+            discard _parse_oneof(toks, cur, strs, my_fields, my_oneofs)?;
+        } else if s == "option" || s == "reserved" {
+            cur[0] = cur[0] + 1;
+            discard tok_skip_semi(toks, cur)?;
+        } else if s == "extensions" || s == "extend" || s == "group" || s == "required" {
+            return Err(ProtoParseErr::ReservedConstruct(t.line));
+        } else if s == "repeated" {
+            cur[0] = cur[0] + 1;
+            discard _parse_field_rest(toks, cur, strs, FieldLabel::LRepeated, -1, my_fields)?;
+        } else if s == "optional" {
+            cur[0] = cur[0] + 1;
+            discard _parse_field_rest(toks, cur, strs, FieldLabel::LOptional, -1, my_fields)?;
+        } else {
+            discard _parse_field_rest(toks, cur, strs, FieldLabel::LSingular, -1, my_fields)?;
+        }
+    }
+    discard tok_expect(toks, cur, TokKind::TRBrace)?;
+    cur[1] = saved_parent;
+    cur[2] = saved_depth;
+    _flush_msg(my_idx, msgs, fields, oneofs, my_fields, my_oneofs);
+    Ok(true)
+}
+
+fn _lookup_exact(strs: borrow Vec[Str], msgs: borrow Vec[MsgRow], enums: borrow Vec[EnumRow], cand: Str): Int {
+    let nm = vec_len(msgs);
+    var i = 0;
+    while i < nm {
+        if ast_msg_proto_path(strs, msgs, i) == cand { return i; }
+        i = i + 1;
+    }
+    let ne = vec_len(enums);
+    i = 0;
+    while i < ne {
+        let p = enums[i].parent_msg_idx;
+        let ep = if p < 0 { strs[enums[i].name_id] } else { ast_msg_proto_path(strs, msgs, p) + "." + strs[enums[i].name_id] };
+        if ep == cand { return -2 - i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _resolve_name(pkg: Str, scope_idx: Int, strs: borrow Vec[Str], msgs: borrow Vec[MsgRow], enums: borrow Vec[EnumRow], tname: Str): Int {
+    match ast_strip_prefix(tname, ".") {
+        Some(q) => {
+            let r = _lookup_exact(strs, msgs, enums, q);
+            if r != -1 { return r; }
+            if pkg != "" {
+                match ast_strip_prefix(q, pkg + ".") {
+                    Some(q2) => { return _lookup_exact(strs, msgs, enums, q2); },
+                    None => {},
+                }
+            }
+            return -1;
+        },
+        None => {},
+    }
+    var sc = scope_idx;
+    while sc >= 0 {
+        let r = _lookup_exact(strs, msgs, enums, ast_msg_proto_path(strs, msgs, sc) + "." + tname);
+        if r != -1 { return r; }
+        sc = msgs[sc].parent_msg_idx;
+    }
+    let r0 = _lookup_exact(strs, msgs, enums, tname);
+    if r0 != -1 { return r0; }
+    if pkg != "" {
+        match ast_strip_prefix(tname, pkg + ".") {
+            Some(t2) => { return _lookup_exact(strs, msgs, enums, t2); },
+            None => {},
+        }
+    }
+    -1
+}
+
+fn _resolve_types(pkg: Str, strs: borrow Vec[Str], msgs: borrow Vec[MsgRow], fields: var Vec[FieldRow], enums: borrow Vec[EnumRow]): Result[ProtoParseErr, Bool] {
+    let nm = vec_len(msgs);
+    var m = 0;
+    while m < nm {
+        let f0 = msgs[m].field_start;
+        let fc = msgs[m].field_count;
+        var k = 0;
+        while k < fc {
+            let fidx = f0 + k;
+            let f = fields[fidx];
+            if f.type_name_id >= 0 {
+                let code = _resolve_name(pkg, m, strs, msgs, enums, strs[f.type_name_id]);
+                if code == -1 { return Err(ProtoParseErr::UnknownType(0 - f.resolved_idx)); }
+                let kind = if code >= 0 { FieldKind::KMsg } else { FieldKind::KEnum };
+                let ridx = if code >= 0 { code } else { -2 - code };
+                let tid = if code >= 0 { msgs[ridx].full_name_id } else { enums[ridx].full_name_id };
+                fields[fidx] = FieldRow {
+                    name_id: f.name_id, number: f.number, kind: kind, label: f.label,
+                    type_name_id: tid, resolved_idx: ridx, oneof_idx: f.oneof_idx,
+                };
+            }
+            k = k + 1;
+        }
+        m = m + 1;
+    }
+    Ok(true)
+}
+
+fn _parse_syntax(toks: borrow Vec[Tok], cur: var Vec[Int], strs: borrow Vec[Str]): Result[ProtoParseErr, Bool] {
+    let t0 = tok_at(toks, 0);
+    if !(t0.kind is TokKind::TIdent) || tok_str(t0, strs) != "syntax" {
+        return Err(ProtoParseErr::MissingSyntaxProto3);
+    }
+    cur[0] = 1;
+    discard tok_expect(toks, cur, TokKind::TEq)?;
+    let st = tok_expect(toks, cur, TokKind::TStr)?;
+    let sv = tok_str(st, strs);
+    if sv == "proto2" { return Err(ProtoParseErr::UnsupportedProto2); }
+    if sv != "proto3" { return Err(ProtoParseErr::UnexpectedToken(st.line)); }
+    discard tok_expect(toks, cur, TokKind::TSemi)?;
+    Ok(true)
+}
+
+pub fn proto_parse(src: borrow Bytes): Result[ProtoParseErr, ProtoAst] {
+    var toks: Vec[Tok] = vec_new();
+    var strs: Vec[Str] = vec_new();
+    discard proto_lex_into(src, toks, strs)?;
+    if vec_len(toks) <= 1 { return Err(ProtoParseErr::EmptyInput); }
+    var cur: Vec[Int] = [0, -1, 0];
+    discard _parse_syntax(toks, cur, strs)?;
+    var pkg = "";
+    var msgs: Vec[MsgRow] = vec_new();
+    var fields: Vec[FieldRow] = vec_new();
+    var oneofs: Vec[OneofRow] = vec_new();
+    var enums: Vec[EnumRow] = vec_new();
+    var enum_vals: Vec[EnumValRow] = vec_new();
+    while !(tok_at(toks, cur[0]).kind is TokKind::TEof) {
+        let t = tok_at(toks, cur[0]);
+        if t.kind is TokKind::TSemi { cur[0] = cur[0] + 1; continue; }
+        if !(t.kind is TokKind::TIdent) { return Err(ProtoParseErr::UnexpectedToken(t.line)); }
+        let s = tok_str(t, strs);
+        cur[0] = cur[0] + 1;
+        if s == "package" {
+            pkg = tok_parse_qname(toks, cur, strs)?;
+            discard tok_expect(toks, cur, TokKind::TSemi)?;
+        } else if s == "option" || s == "import" {
+            discard tok_skip_semi(toks, cur)?;
+        } else if s == "enum" {
+            discard _parse_enum(toks, cur, strs, msgs, enums, enum_vals)?;
+        } else if s == "message" {
+            discard _parse_msg(toks, cur, strs, msgs, fields, oneofs, enums, enum_vals)?;
+        } else if s == "extend" || s == "extensions" || s == "group" || s == "required" {
+            return Err(ProtoParseErr::ReservedConstruct(t.line));
+        } else {
+            return Err(ProtoParseErr::UnexpectedToken(t.line));
+        }
+    }
+    discard _resolve_types(pkg, strs, msgs, fields, enums)?;
+    Ok(ProtoAst {
+        pkg: pkg, strs: strs, msgs: msgs, fields: fields,
+        oneofs: oneofs, enums: enums, enum_vals: enum_vals,
+    })
+}

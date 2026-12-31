@@ -1,0 +1,99 @@
+import std.data;
+import std.io;
+import std.kafka;
+
+fn hx(s: Str): Bytes {
+    tx_hex_decode(bytes_from_str(s))
+}
+
+fn same(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bytes_eq(a, 0, b, 0, bytes_len(a))
+}
+
+// Lane 345 (B-989): the record-batch builder of std/kafka.cm against kafka-subset/tests/client.py `make_batch` (null keys, delta 0) and
+// against the lane's own keyed encoder in prototype/tests/kafka_345/oracle.py (keys, timestamp deltas).
+
+fn plain(): Bytes {
+    var b = kf_batch_new(1700000000000);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_from_str("alpha"), 0);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_new(0), 0);
+    discard kf_batch_add(b, bytes_new(0), false, hx("6363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363"), 0);
+    b
+}
+
+test "a keyless batch equals client.py make_batch byte for byte" {
+    var b = plain();
+    check kf_batch_finish(b) == 3;
+    check same(b, hx("000000000000000000000115ffffffff0259fbe18a0000000000020000018bcfe568000000018bcfe56800ffffffffffffffffffffffffffff0000000316000000010a616c706861000c0000020100009e03000004019003636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636300"));
+}
+
+test "a keyed batch with timestamp deltas equals the lane encoder" {
+    var b = kf_batch_new(1700000000000);
+    discard kf_batch_add(b, bytes_from_str("k1"), true, bytes_from_str("v1"), 0);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_from_str("v2"), 5);
+    discard kf_batch_add(b, bytes_new(0), true, bytes_from_str("v3"), 9);
+    discard kf_batch_add(b, bytes_from_str("key4"), true, bytes_new(0), 1000);
+    check kf_batch_finish(b) == 4;
+    check same(b, hx("00000000000000000000005affffffff0217ca58560000000000030000018bcfe568000000018bcfe56be8ffffffffffffffffffffffffffff0000000414000000046b310476310010000a0201047632001000120400047633001600d00f06086b6579340000"));
+}
+
+test "the length, the last offset delta, the maximum timestamp and the CRC are written by finish" {
+    var b = plain();
+    check kf_batch_finish(b) == 3;
+    check bytes_get_be(b, 8, 4) == bytes_len(b) - 12;
+    check bytes_get_be(b, 23, 4) == 2 && bytes_get_be(b, 57, 4) == 3 && bytes_get_be(b, 16, 1) == 2;
+    check bytes_get_be(b, 17, 4) == widen(crc32c(b, 21, bytes_len(b) - 21));
+    check widen(crc32c(bytes_from_str("123456789"), 0, 9)) == 3808858755;
+}
+
+test "finish can be called again after more records and finish of an empty batch counts zero" {
+    var b = kf_batch_new(5);
+    check kf_batch_finish(b) == 0 && bytes_len(b) == 61 && bytes_get_be(b, 8, 4) == 49;
+    discard kf_batch_add(b, bytes_new(0), false, bytes_from_str("x"), 0);
+    check kf_batch_finish(b) == 1;
+    discard kf_batch_add(b, bytes_new(0), false, bytes_from_str("y"), 0);
+    check kf_batch_finish(b) == 2 && bytes_get_be(b, 23, 4) == 1;
+}
+
+test "a negative timestamp delta is written and the maximum timestamp is the largest" {
+    var b = kf_batch_new(1000);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_new(0), -7);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_new(0), 40);
+    discard kf_batch_add(b, bytes_new(0), false, bytes_new(0), 3);
+    discard kf_batch_finish(b);
+    check bytes_get_i64(b, 35) == 1040;
+}
+
+// The limit of 65,535 records is checked on both engines by prototype/tests/kafka_345.rs C1 (c_limits: 65,535 adds, the next one refused,
+// the batch unchanged); a unit would need about 20 s in the interpreter.
+
+test "a record that would pass 4,194,304 bytes is refused and the batch is unchanged" {
+    var b = kf_batch_new(0);
+    var added = 0;
+    var i = 0;
+    while i < 5 {
+        if kf_batch_add(b, bytes_new(0), false, bytes_new(1000000), 0) {
+            added = added + 1;
+        }
+        i = i + 1;
+    }
+    check added == 4 && bytes_len(b) < 4194304 && bytes_len(b) + 1000009 > 4194304;
+    let before = bytes_len(b);
+    check !kf_batch_add(b, bytes_new(0), false, bytes_new(1000000), 0) && bytes_len(b) == before;
+}
+
+test "a timestamp delta of 2^61 or more is refused" {
+    var b = kf_batch_new(0);
+    check !kf_batch_add(b, bytes_new(0), false, bytes_new(0), 2305843009213693952) && !kf_batch_add(b, bytes_new(0), false, bytes_new(0), -2305843009213693952);
+    check kf_batch_add(b, bytes_new(0), false, bytes_new(0), 2305843009213693951) && bytes_len(b) > 61;
+}
+
+test "B-1223: a Bytes not from kf_batch_new gives an error code, not a stop" {
+    var empty = bytes_new(0);
+    var small = bytes_new(10);
+    var zeroed = bytes_new(100);
+    check !kf_batch_add(empty, bytes_new(0), false, bytes_from_str("v"), 0) && bytes_len(empty) == 0;
+    check !kf_batch_add(small, bytes_new(0), false, bytes_from_str("v"), 0) && bytes_len(small) == 10;
+    check !kf_batch_add(zeroed, bytes_new(0), false, bytes_from_str("v"), 0) && bytes_len(zeroed) == 100;
+    check kf_batch_finish(empty) == -1 && kf_batch_finish(small) == -1 && kf_batch_finish(zeroed) == -1;
+}

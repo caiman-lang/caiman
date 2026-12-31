@@ -1,0 +1,1100 @@
+// std/auth/auth.cm: Hardened offline PASETO v4 (v4.local, v4.public), JWT/OIDC
+// (EdDSA, ES256, RS256), bounded claims validation, Classified[Str] principal identity,
+// Stage-F2 secret handles (PasetoLocalKey, ClientSecret), and O(1) ReplayRing (B-2463/B-2464).
+import std.data;
+import std.classified;
+import std.jsondecode;
+import std.crypto.crypto;
+import std.crypto.paseto_kdf;
+import b64url;
+import claims_scan;
+import replay_ops;
+
+/// Supported asymmetric verification algorithms (counted enum: no None, no HS256).
+enum VerifyAlg { Ed25519, Es256, Rs256, PasetoV4Public }
+
+/// Closed authentication & token verification error enum (never leaks secret bytes).
+enum AuthError {
+    BadKey,
+    BadFormat,
+    BadHeader,
+    AlgMismatch,
+    BadSignature,
+    Expired,
+    NotYetValid,
+    BadIssuer,
+    BadAudience,
+    MissingSubject,
+    ReplayDetected,
+    SkewOutOfRange,
+    LimitExceeded,
+    CryptoFailed,
+    NetworkFailed,
+    TlsFailed,
+    DecodeFailed
+}
+impl Error for AuthError { code: "auth", retryable: false, personal: false }
+
+/// Opaque asymmetric verification key (E0706 outside std/auth).
+unique type VerifyKey {
+    alg: VerifyAlg,
+    key_bytes: Vec[Int]
+}
+
+/// Stage-F2 symmetric key handle for PASETO v4.local & keyed subject HMAC (OPENSSL_cleanse on close/unwind).
+@foreign(lib: Auth, reason: "frees symmetric PASETO v4.local key after OPENSSL_cleanse", closes: cm_auth_local_key_free)
+resource type PasetoLocalKey closes AuthError { }
+
+/// Stage-F2 OAuth2 client secret handle (OPENSSL_cleanse on close/unwind).
+@foreign(lib: Auth, reason: "frees OAuth2 client secret after OPENSSL_cleanse", closes: cm_auth_secret_free)
+resource type ClientSecret closes AuthError { }
+
+/// Opaque verification policy (E0706 outside std/auth).
+struct VerifyPolicy {
+    expected_iss: Str,
+    expected_aud: Str,
+    expected_typ: Str,
+    expected_cert_sha256_hex: Str,
+    require_nbf: Bool,
+    require_jti: Bool,
+    max_skew_sec: Int,
+    default_jti_ttl_ms: Int
+}
+
+/// Opaque verified token carrying Classified[Str] subject identity (E0706/E0406/E1002/E1401).
+unique type VerifiedToken {
+    alg: VerifyAlg,
+    iss: Str,
+    aud: Str,
+    sub: Classified[Str],
+    _sub_digest: Bytes,
+    _sub_msg: Bytes,
+    jti: Str,
+    tenant_id: Str,
+    scopes_csv: Str,
+    iat_ms: Int,
+    nbf_ms: Int,
+    exp_ms: Int
+}
+
+/// Opaque authenticated principal carrying Classified[Str] subject identity (E0706/E0406/E1002/E1401).
+unique type AuthPrincipal {
+    sub: Classified[Str],
+    _sub_digest: Bytes,
+    _sub_msg: Bytes,
+    iss: Str,
+    aud: Str,
+    tenant_id: Str,
+    scopes_csv: Str,
+    expires_at_ms: Int,
+    auth_method: VerifyAlg
+}
+
+/// Opaque O(1) open-addressed replay guard backed by a monotonic FIFO ring.
+unique type ReplayRing {
+    tbl_ep: Vec[Int],
+    tbl_h: Vec[Int],
+    ord_exp: Vec[Int],
+    ord_d0: Vec[Int],
+    ord_d1: Vec[Int],
+    ord_d2: Vec[Int],
+    ord_d3: Vec[Int],
+    cap: Int,
+    tbl_cap: Int,
+    head: Int,
+    count: Int
+}
+
+@foreign(lib: Auth, reason: "copies 32-byte key into Stage-F2 handle; wrapper wipes raw_key", symbol: "cm_auth_local_key_new")
+fn _auth_local_key_raw(raw_key: borrow Bytes): Option[PasetoLocalKey] with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "copies client secret into Stage-F2 handle; wrapper wipes raw_secret", symbol: "cm_auth_secret_new")
+fn _auth_secret_raw(raw_secret: borrow Bytes): Option[ClientSecret] with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "reads length of Stage-F2 ClientSecret handle", symbol: "cm_auth_secret_len")
+fn _auth_secret_len_raw(s: borrow ClientSecret): Int with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "copies ClientSecret bytes into caller out buffer", symbol: "cm_auth_secret_copy_into")
+fn _auth_secret_copy_raw(s: borrow ClientSecret, out: var Bytes): Int with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "computes 32-byte HMAC-SHA256 under PasetoLocalKey pepper into out", symbol: "cm_auth_sub_hmac")
+fn _auth_sub_hmac_raw(pepper: borrow PasetoLocalKey, msg: borrow Bytes, out: var Bytes): Int with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "authenticates and decrypts PASETO v4.local body into out inside C without exposing subkeys", symbol: "cm_auth_paseto_v4_local_open")
+fn _auth_v4_local_open_raw(key: borrow PasetoLocalKey, body: borrow Bytes, footer: borrow Bytes, ia: borrow Bytes, out: var Bytes): Int with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "reads count of cleansed Auth F2 handles for memory-hygiene tests", symbol: "cm_auth_cleanse_count")
+fn _auth_cleanse_count_raw(): Int with Foreign[Auth];
+
+@foreign(lib: Auth, reason: "reads count of currently live Auth F2 handles for leak tests", symbol: "cm_auth_live_handles")
+fn _auth_live_handles_raw(): Int with Foreign[Auth];
+
+/// Number of PasetoLocalKey and ClientSecret handles cleansed via OPENSSL_cleanse.
+pub fn auth_cleanse_count(): Int with Foreign[Auth] {
+    _auth_cleanse_count_raw()
+}
+
+/// Number of currently live PasetoLocalKey and ClientSecret handles.
+pub fn auth_live_handles(): Int with Foreign[Auth] {
+    _auth_live_handles_raw()
+}
+
+// ---- Key & secret constructors ----
+
+fn _vk_from_bytes(alg: VerifyAlg, raw: borrow Bytes): VerifyKey {
+    let n = bytes_len(raw);
+    var v = vec_fill(n, 0);
+    var i = 0;
+    while i < n {
+        v[i] = widen(bytes_get(raw, i));
+        i = i + 1;
+    }
+    VerifyKey { alg: alg, key_bytes: v }
+}
+
+fn _vk_to_bytes(k: borrow VerifyKey): Bytes {
+    let n = vec_len(k.key_bytes);
+    var b = bytes_new(n);
+    var i = 0;
+    while i < n {
+        bytes_put_be(b, i, 1, k.key_bytes[i]);
+        i = i + 1;
+    }
+    b
+}
+
+/// Constructs a JWT EdDSA (Ed25519) verification key from a 32-byte public key.
+pub fn verify_key_ed25519(pk: borrow Bytes): Result[AuthError, VerifyKey] {
+    if bytes_len(pk) != 32 { Err(AuthError::BadKey) } else { Ok(_vk_from_bytes(VerifyAlg::Ed25519, pk)) }
+}
+
+/// Constructs a PASETO v4.public (Ed25519) verification key from a 32-byte public key.
+pub fn verify_key_paseto_v4_public(pk: borrow Bytes): Result[AuthError, VerifyKey] {
+    if bytes_len(pk) != 32 { Err(AuthError::BadKey) } else { Ok(_vk_from_bytes(VerifyAlg::PasetoV4Public, pk)) }
+}
+
+/// Constructs a JWT ES256 (P-256) verification key from a 65-byte uncompressed SEC1 point (`0x04 || X || Y`).
+pub fn verify_key_es256(pk_sec1_uncompressed: borrow Bytes): Result[AuthError, VerifyKey] {
+    if bytes_len(pk_sec1_uncompressed) != 65 || widen(bytes_get(pk_sec1_uncompressed, 0)) != 4 {
+        Err(AuthError::BadKey)
+    } else {
+        Ok(_vk_from_bytes(VerifyAlg::Es256, pk_sec1_uncompressed))
+    }
+}
+
+/// Constructs a JWT RS256 verification key from big-endian `(n, e)` enforcing 2048..8192-bit n and odd e in 3..65537.
+pub fn verify_key_rs256_n_e(n_be: borrow Bytes, e_be: borrow Bytes): Result[AuthError, VerifyKey] {
+    let nn = bytes_len(n_be);
+    let en = bytes_len(e_be);
+    if nn < 256 || nn > 1024 || en < 1 || en > 4 { return Err(AuthError::BadKey); }
+    let n0 = widen(bytes_get(n_be, 0));
+    let e0 = widen(bytes_get(e_be, 0));
+    if n0 == 0 || e0 == 0 || (nn == 256 && n0 < 128) { return Err(AuthError::BadKey); }
+    var ev = 0;
+    var i = 0;
+    while i < en {
+        ev = ev * 256 + widen(bytes_get(e_be, i));
+        i = i + 1;
+    }
+    if ev < 3 || ev > 65537 || ev % 2 == 0 { return Err(AuthError::BadKey); }
+    var packed = bytes_with_cap(4 + nn + en);
+    bytes_push_be(packed, 4, nn);
+    bytes_push_copy(packed, n_be, 0, nn);
+    bytes_push_copy(packed, e_be, 0, en);
+    Ok(_vk_from_bytes(VerifyAlg::Rs256, packed))
+}
+
+/// Returns the algorithm bound to this verification key.
+pub fn verify_key_alg(k: borrow VerifyKey): VerifyAlg { k.alg }
+
+/// Clones a verification key into an independent owned value.
+pub fn verify_key_clone(k: borrow VerifyKey): VerifyKey {
+    let n = vec_len(k.key_bytes);
+    var v = vec_fill(n, 0);
+    var i = 0;
+    while i < n {
+        v[i] = k.key_bytes[i];
+        i = i + 1;
+    }
+    VerifyKey { alg: k.alg, key_bytes: v }
+}
+
+/// Overwrites a verification key's bytes with zeroes and clears its length.
+pub fn verify_key_wipe(k: var VerifyKey) with Foreign[Crypto] {
+    let n = vec_len(k.key_bytes);
+    var i = 0;
+    while i < n {
+        k.key_bytes[i] = 0;
+        i = i + 1;
+    }
+    vec_clear(k.key_bytes);
+    var z = bytes_new(0);
+    wipe(z);
+}
+
+/// Moves a 32-byte symmetric key into a Stage-F2 PasetoLocalKey handle and wipes `raw_key` on both Ok and Err.
+pub fn paseto_local_key_from_bytes(raw_key: var Bytes): Result[AuthError, PasetoLocalKey] with Foreign[Auth], Foreign[Crypto] {
+    if bytes_len(raw_key) != 32 {
+        wipe(raw_key);
+        Err(AuthError::BadKey)
+    } else {
+        let res = _auth_local_key_raw(raw_key);
+        wipe(raw_key);
+        match res {
+            Some(k) => Ok(k),
+            None => Err(AuthError::CryptoFailed),
+        }
+    }
+}
+
+/// Moves an OAuth2 client secret (1..4096 bytes) into a Stage-F2 ClientSecret handle and wipes `raw_secret` on Ok and Err.
+pub fn client_secret_from_bytes(raw_secret: var Bytes): Result[AuthError, ClientSecret] with Foreign[Auth], Foreign[Crypto] {
+    let n = bytes_len(raw_secret);
+    if n < 1 || n > 4096 {
+        wipe(raw_secret);
+        Err(AuthError::BadKey)
+    } else {
+        let res = _auth_secret_raw(raw_secret);
+        wipe(raw_secret);
+        match res {
+            Some(s) => Ok(s),
+            None => Err(AuthError::CryptoFailed),
+        }
+    }
+}
+
+/// Copies a ClientSecret into caller's `out` buffer without growing if `bytes_cap(out) >= secret_len`.
+pub fn client_secret_copy_into(s: borrow ClientSecret, out: var Bytes): Result[AuthError, Int] with Foreign[Auth] {
+    let need = _auth_secret_len_raw(s);
+    if need < 1 || need > 4096 {
+        return Err(AuthError::BadKey);
+    }
+    _auth_fill_zero_to(out, need);
+    let rc = _auth_secret_copy_raw(s, out);
+    if rc == need {
+        Ok(rc)
+    } else {
+        bytes_clear(out);
+        Err(AuthError::CryptoFailed)
+    }
+}
+
+// ---- Policy & ReplayRing ----
+
+/// Constructs a default verification policy clamping `max_skew_sec` to [0, 300].
+pub fn verify_policy_default(expected_iss: Str, expected_aud: Str, max_skew_sec: Int): Result[AuthError, VerifyPolicy] {
+    if len(expected_iss) < 1 || len(expected_iss) > 256 {
+        return Err(AuthError::BadIssuer);
+    }
+    if len(expected_aud) < 1 || len(expected_aud) > 256 {
+        return Err(AuthError::BadAudience);
+    }
+    let skew = if max_skew_sec < 0 { 0 } else if max_skew_sec > 300 { 300 } else { max_skew_sec };
+    Ok(VerifyPolicy {
+        expected_iss: expected_iss,
+        expected_aud: expected_aud,
+        expected_typ: "",
+        expected_cert_sha256_hex: "",
+        require_nbf: false,
+        require_jti: false,
+        max_skew_sec: skew,
+        default_jti_ttl_ms: 300000,
+    })
+}
+
+/// Constructs a full verification policy validating `max_skew_sec` strictly in [0, 300] (else SkewOutOfRange).
+pub fn verify_policy_new(
+    expected_iss: Str,
+    expected_aud: Str,
+    expected_typ: Str,
+    expected_cert_sha256_hex: Str,
+    require_nbf: Bool,
+    require_jti: Bool,
+    max_skew_sec: Int,
+    default_jti_ttl_ms: Int
+): Result[AuthError, VerifyPolicy] {
+    if len(expected_iss) < 1 || len(expected_iss) > 256 { return Err(AuthError::BadIssuer); }
+    if len(expected_aud) < 1 || len(expected_aud) > 256 { return Err(AuthError::BadAudience); }
+    if len(expected_typ) > 64 { return Err(AuthError::BadHeader); }
+    if max_skew_sec < 0 || max_skew_sec > 300 { return Err(AuthError::SkewOutOfRange); }
+    if len(expected_cert_sha256_hex) > 0 {
+        match _auth_decode_thumb32(expected_cert_sha256_hex) {
+            Some(_) => {},
+            None => { return Err(AuthError::BadFormat); },
+        }
+    }
+    let ttl = if default_jti_ttl_ms < 1000 { 1000 } else if default_jti_ttl_ms > 86400000 { 86400000 } else { default_jti_ttl_ms };
+    Ok(VerifyPolicy {
+        expected_iss: expected_iss,
+        expected_aud: expected_aud,
+        expected_typ: expected_typ,
+        expected_cert_sha256_hex: expected_cert_sha256_hex,
+        require_nbf: require_nbf,
+        require_jti: require_jti,
+        max_skew_sec: max_skew_sec,
+        default_jti_ttl_ms: ttl,
+    })
+}
+
+/// Returns the expected issuer configured on the verification policy.
+pub fn verify_policy_expected_iss(p: borrow VerifyPolicy): Str {
+    p.expected_iss
+}
+
+/// Allocates a fixed-capacity O(1) open-addressed ReplayRing (`cap` in 16..65536).
+pub fn replay_ring_new(cap: Int): Result[AuthError, ReplayRing] {
+    if cap < 16 || cap > 65536 {
+        return Err(AuthError::LimitExceeded);
+    }
+    let tbl_cap = _rr_next_pow2(cap * 2);
+    Ok(ReplayRing {
+        tbl_ep: _rr_zeros(tbl_cap),
+        tbl_h: _rr_zeros(tbl_cap),
+        ord_exp: _rr_zeros(cap),
+        ord_d0: _rr_zeros(cap),
+        ord_d1: _rr_zeros(cap),
+        ord_d2: _rr_zeros(cap),
+        ord_d3: _rr_zeros(cap),
+        cap: cap,
+        tbl_cap: tbl_cap,
+        head: 0,
+        count: 0,
+    })
+}
+
+fn _ring_del_slot(ring: var ReplayRing, order_idx: Int, h56: Int) {
+    let want = order_idx + 1;
+    let tc = ring.tbl_cap;
+    var pos = h56 % tc;
+    var steps = 0;
+    while steps < tc {
+        let ep = ring.tbl_ep[pos];
+        if ep == 0 { return {}; }
+        if ep == want { break; }
+        pos = (pos + 1) % tc;
+        steps = steps + 1;
+    }
+    if steps >= tc { return {}; }
+    var hole = pos;
+    var cur = (hole + 1) % tc;
+    var moved = 0;
+    while moved < tc {
+        let cep = ring.tbl_ep[cur];
+        if cep == 0 { break; }
+        let ch = ring.tbl_h[cur];
+        let home = ch % tc;
+        let d_hole = (hole - home + tc) % tc;
+        let d_cur = (cur - home + tc) % tc;
+        if d_hole < d_cur {
+            ring.tbl_ep[hole] = cep;
+            ring.tbl_h[hole] = ch;
+            hole = cur;
+        }
+        cur = (cur + 1) % tc;
+        moved = moved + 1;
+    }
+    ring.tbl_ep[hole] = 0;
+    ring.tbl_h[hole] = 0;
+}
+
+fn _ring_evict_expired(ring: var ReplayRing, now_ms: Int) {
+    while ring.count > 0 {
+        let h = ring.head;
+        if ring.ord_exp[h] > now_ms { break; }
+        var tmp = bytes_new(32);
+        _rr_pack_digest(ring.ord_d0[h], ring.ord_d1[h], ring.ord_d2[h], ring.ord_d3[h], tmp);
+        _ring_del_slot(ring, h, _rr_h56(tmp));
+        ring.head = (h + 1) % ring.cap;
+        ring.count = ring.count - 1;
+    }
+}
+
+fn _ring_probe(ring: borrow ReplayRing, digest32: borrow Bytes, h56: Int): Int with Foreign[Crypto] {
+    let tc = ring.tbl_cap;
+    var pos = h56 % tc;
+    var steps = 0;
+    var cmp = bytes_new(32);
+    while steps < tc {
+        let ep = ring.tbl_ep[pos];
+        if ep == 0 { return -1 - pos; }
+        if ring.tbl_h[pos] == h56 {
+            let idx = ep - 1;
+            _rr_pack_digest(ring.ord_d0[idx], ring.ord_d1[idx], ring.ord_d2[idx], ring.ord_d3[idx], cmp);
+            if ct_equal(digest32, cmp) { return idx; }
+        }
+        pos = (pos + 1) % tc;
+        steps = steps + 1;
+    }
+    -1
+}
+
+/// Checks `(iss, jti)` against the replay ring and inserts with monotonic TTL `ttl_ms`, failing closed on replay or saturation.
+pub fn replay_ring_check_and_insert(ring: var ReplayRing, iss: borrow Str, jti: borrow Str, ttl_ms: Int): Result[AuthError, Unit] with Foreign[Crypto], Clock {
+    if len(iss) < 1 || len(jti) < 1 || ttl_ms < 1 || ttl_ms > 31536000000 {
+        return Err(AuthError::BadFormat);
+    }
+    let now_ms = monotonic_ms();
+    if now_ms < 0 || now_ms > 4102444800000 {
+        return Err(AuthError::BadFormat);
+    }
+    let ib = bytes_from_str(iss);
+    let jb = bytes_from_str(jti);
+    var msg = bytes_with_cap(bytes_len(ib) + 1 + bytes_len(jb));
+    bytes_push_copy(msg, ib, 0, bytes_len(ib));
+    bytes_push_be(msg, 1, 0);
+    bytes_push_copy(msg, jb, 0, bytes_len(jb));
+    let digest = match sha256(msg) {
+        Ok(d) => d,
+        Err(_) => { return Err(AuthError::CryptoFailed); },
+    };
+    let h56 = _rr_h56(digest);
+    _ring_evict_expired(ring, now_ms);
+    let found = _ring_probe(ring, digest, h56);
+    if found >= 0 {
+        if ring.ord_exp[found] > now_ms {
+            return Err(AuthError::ReplayDetected);
+        }
+        ring.ord_exp[found] = now_ms + ttl_ms;
+        return Ok({});
+    }
+    if ring.count >= ring.cap {
+        return Err(AuthError::LimitExceeded);
+    }
+    let empty_pos = -1 - found;
+    if empty_pos < 0 || empty_pos >= ring.tbl_cap {
+        return Err(AuthError::LimitExceeded);
+    }
+    let tail = (ring.head + ring.count) % ring.cap;
+    ring.ord_exp[tail] = now_ms + ttl_ms;
+    ring.ord_d0[tail] = bytes_get_be(digest, 0, 8);
+    ring.ord_d1[tail] = bytes_get_be(digest, 8, 8);
+    ring.ord_d2[tail] = bytes_get_be(digest, 16, 8);
+    ring.ord_d3[tail] = bytes_get_be(digest, 24, 8);
+    ring.tbl_ep[empty_pos] = tail + 1;
+    ring.tbl_h[empty_pos] = h56;
+    ring.count = ring.count + 1;
+    Ok({})
+}
+
+// ---- Claims validation (pure dual-engine + verified token builder) ----
+
+fn _auth_check_ts_window(
+    exp_sec: Int,
+    has_nbf: Bool,
+    nbf_sec: Int,
+    has_iat: Bool,
+    iat_sec: Int,
+    policy: borrow VerifyPolicy,
+    now_wall_ms: Int
+): Result[AuthError, Int] {
+    if exp_sec < 0 || exp_sec > 4102444800 { return Err(AuthError::BadFormat); }
+    if has_nbf && (nbf_sec < 0 || nbf_sec > 4102444800) { return Err(AuthError::BadFormat); }
+    if has_iat && (iat_sec < 0 || iat_sec > 4102444800) { return Err(AuthError::BadFormat); }
+    if now_wall_ms < 0 || now_wall_ms > 4102444800000 { return Err(AuthError::BadFormat); }
+    if policy.require_nbf && !has_nbf { return Err(AuthError::NotYetValid); }
+    let skew_ms = policy.max_skew_sec * 1000;
+    let exp_ms = exp_sec * 1000;
+    if now_wall_ms - skew_ms >= exp_ms {
+        return Err(AuthError::Expired);
+    }
+    if has_nbf {
+        let nbf_ms = nbf_sec * 1000;
+        if now_wall_ms + skew_ms < nbf_ms {
+            return Err(AuthError::NotYetValid);
+        }
+    }
+    Ok(exp_ms)
+}
+
+fn _auth_check_cnf_pure(has_cnf: Bool, cnf_x5t: Str, expected_hex: Str): Result[AuthError, Unit] {
+    if len(expected_hex) == 0 {
+        return Ok({});
+    }
+    if !has_cnf || len(cnf_x5t) == 0 {
+        return Err(AuthError::TlsFailed);
+    }
+    let want = match _auth_decode_thumb32(expected_hex) {
+        Some(b) => b,
+        None => { return Err(AuthError::BadFormat); },
+    };
+    let got = match _auth_decode_thumb32(cnf_x5t) {
+        Some(b) => b,
+        None => { return Err(AuthError::TlsFailed); },
+    };
+    if !_auth_ct_eq32_pure(want, got) {
+        return Err(AuthError::TlsFailed);
+    }
+    Ok({})
+}
+
+/// Pure dual-engine bounded claims validator (std/jsondecode, zero Foreign effects; returns exp_ms).
+pub fn auth_validate_claims_pure(claims_json: borrow Bytes, policy: borrow VerifyPolicy, now_wall_ms: Int): Result[AuthError, Int] {
+    if bytes_len(claims_json) > 16384 { return Err(AuthError::LimitExceeded); }
+    let sc = _claims_jd_schema();
+    let o = jd_decode(sc, claims_json, 0);
+    if !jd_ok(o) {
+        let e = jd_err(o);
+        return if e == 7 { Err(AuthError::LimitExceeded) } else { Err(AuthError::BadFormat) };
+    }
+    let iss = jd_get_str(o, 0);
+    let aud = jd_get_str(o, 1);
+    let sub = jd_get_str(o, 2);
+    if iss != policy.expected_iss { return Err(AuthError::BadIssuer); }
+    if aud != policy.expected_aud { return Err(AuthError::BadAudience); }
+    if len(sub) == 0 { return Err(AuthError::MissingSubject); }
+    let jti = if jd_has(o, 6) { jd_get_str(o, 6) } else { "" };
+    if policy.require_jti && len(jti) == 0 { return Err(AuthError::BadFormat); }
+    let has_cnf = jd_has(o, 10);
+    let cnf_x5t = if has_cnf { jd_get_str(o, 10) } else { "" };
+    _auth_check_cnf_pure(has_cnf, cnf_x5t, policy.expected_cert_sha256_hex)?;
+    _auth_check_ts_window(jd_get_int(o, 3), jd_has(o, 4), jd_get_int(o, 4), jd_has(o, 5), jd_get_int(o, 5), policy, now_wall_ms)
+}
+
+fn _auth_replay_ttl(policy: borrow VerifyPolicy, exp_ms: Int, now_wall_ms: Int): Int {
+    let skew_ms = policy.max_skew_sec * 1000;
+    let rem = if exp_ms > now_wall_ms { exp_ms - now_wall_ms } else { 0 };
+    let needed = rem + skew_ms;
+    let base = if needed > policy.default_jti_ttl_ms { needed } else { policy.default_jti_ttl_ms };
+    if base < 1000 { 1000 } else if base > 31536000000 { 31536000000 } else { base }
+}
+
+fn _auth_finish_token_jd(
+    alg: VerifyAlg,
+    claims_json: borrow Bytes,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Clock {
+    let now_wall_ms = wall_clock_ms();
+    if bytes_len(claims_json) > 16384 { return Err(AuthError::LimitExceeded); }
+    let sc = _claims_jd_schema();
+    let o = jd_decode(sc, claims_json, 0);
+    if !jd_ok(o) {
+        return if jd_err(o) == 7 { Err(AuthError::LimitExceeded) } else { Err(AuthError::BadFormat) };
+    }
+    let iss = jd_get_str(o, 0);
+    let aud = jd_get_str(o, 1);
+    let sub = jd_get_str(o, 2);
+    if iss != policy.expected_iss { return Err(AuthError::BadIssuer); }
+    if aud != policy.expected_aud { return Err(AuthError::BadAudience); }
+    if len(sub) == 0 { return Err(AuthError::MissingSubject); }
+    let jti = if jd_has(o, 6) { jd_get_str(o, 6) } else { "" };
+    if policy.require_jti && len(jti) == 0 { return Err(AuthError::BadFormat); }
+    let has_cnf = jd_has(o, 10);
+    let cnf_x5t = if has_cnf { jd_get_str(o, 10) } else { "" };
+    _auth_check_cnf_pure(has_cnf, cnf_x5t, policy.expected_cert_sha256_hex)?;
+    let exp_ms = _auth_check_ts_window(jd_get_int(o, 3), jd_has(o, 4), jd_get_int(o, 4), jd_has(o, 5), jd_get_int(o, 5), policy, now_wall_ms)?;
+    if len(jti) > 0 {
+        let ttl = _auth_replay_ttl(policy, exp_ms, now_wall_ms);
+        replay_ring_check_and_insert(replay, iss, jti, ttl)?;
+    }
+    let sub_msg = _auth_make_sub_msg(iss, sub);
+    let sub_dig = match sha256(sub_msg) {
+        Ok(d) => d,
+        Err(_) => { return Err(AuthError::CryptoFailed); },
+    };
+    let nbf_ms = if jd_has(o, 4) { jd_get_int(o, 4) * 1000 } else { 0 };
+    let iat_ms = if jd_has(o, 5) { jd_get_int(o, 5) * 1000 } else { 0 };
+    Ok(VerifiedToken {
+        alg: alg,
+        iss: iss,
+        aud: aud,
+        sub: classify(sub),
+        _sub_digest: sub_dig,
+        _sub_msg: sub_msg,
+        jti: jti,
+        tenant_id: if jd_has(o, 7) { jd_get_str(o, 7) } else { "" },
+        scopes_csv: if jd_has(o, 8) { jd_get_str(o, 8) } else { "" },
+        iat_ms: iat_ms,
+        nbf_ms: nbf_ms,
+        exp_ms: exp_ms,
+    })
+}
+
+fn _auth_slab_str(slab: borrow Bytes, slot: Int): Result[AuthError, Str] {
+    let off = bytes_get_be(slab, 64 + slot * 16, 8);
+    let sl = bytes_get_be(slab, 64 + slot * 16 + 8, 8);
+    if sl == 0 {
+        return Ok("");
+    }
+    match str_from_bytes(bd_sub(slab, off, sl)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(AuthError::DecodeFailed),
+    }
+}
+
+fn _auth_finish_token_slab(
+    slab: borrow Bytes,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Clock {
+    let now_wall_ms = wall_clock_ms();
+    let mask = _cs_gw(slab, 0);
+    if (mask & 1) == 0 || (mask & 2) == 0 || (mask & 4) == 0 || (mask & 128) == 0 {
+        return Err(AuthError::BadFormat);
+    }
+    let iss = _auth_slab_str(slab, 0)?;
+    let aud = _auth_slab_str(slab, 1)?;
+    let sub = _auth_slab_str(slab, 2)?;
+    if iss != policy.expected_iss { return Err(AuthError::BadIssuer); }
+    if aud != policy.expected_aud { return Err(AuthError::BadAudience); }
+    if len(sub) == 0 { return Err(AuthError::MissingSubject); }
+    let jti = if (mask & 8) != 0 { _auth_slab_str(slab, 3)? } else { "" };
+    if policy.require_jti && len(jti) == 0 { return Err(AuthError::BadFormat); }
+    let has_cnf = (mask & 64) != 0;
+    let cnf_x5t = if has_cnf { _auth_slab_str(slab, 6)? } else { "" };
+    _auth_check_cnf_pure(has_cnf, cnf_x5t, policy.expected_cert_sha256_hex)?;
+    let has_nbf = (mask & 256) != 0;
+    let has_iat = (mask & 512) != 0;
+    let exp_ms = _auth_check_ts_window(_cs_gw(slab, 1), has_nbf, _cs_gw(slab, 2), has_iat, _cs_gw(slab, 3), policy, now_wall_ms)?;
+    if len(jti) > 0 {
+        let ttl = _auth_replay_ttl(policy, exp_ms, now_wall_ms);
+        replay_ring_check_and_insert(replay, iss, jti, ttl)?;
+    }
+    let sub_msg = _auth_make_sub_msg(iss, sub);
+    let sub_dig = match sha256(sub_msg) {
+        Ok(d) => d,
+        Err(_) => { return Err(AuthError::CryptoFailed); },
+    };
+    let ten = if (mask & 16) != 0 { _auth_slab_str(slab, 4)? } else { "" };
+    let scp = if (mask & 32) != 0 { _auth_slab_str(slab, 5)? } else { "" };
+    Ok(VerifiedToken {
+        alg: VerifyAlg::PasetoV4Public,
+        iss: iss,
+        aud: aud,
+        sub: classify(sub),
+        _sub_digest: sub_dig,
+        _sub_msg: sub_msg,
+        jti: jti,
+        tenant_id: ten,
+        scopes_csv: scp,
+        iat_ms: if has_iat { _cs_gw(slab, 3) * 1000 } else { 0 },
+        nbf_ms: if has_nbf { _cs_gw(slab, 2) * 1000 } else { 0 },
+        exp_ms: exp_ms,
+    })
+}
+
+// ---- PASETO v4.public & v4.local ----
+
+fn _paseto_split_body_footer(tb: borrow Bytes, pfx_len: Int): Result[AuthError, Int] {
+    let dot = _paseto_find_footer_dot(tb, pfx_len);
+    if dot == -2 { Err(AuthError::BadFormat) } else { Ok(dot) }
+}
+
+/// Verifies a PASETO v4.public token (Ed25519 + PAE) with optional footer and implicit assertion.
+pub fn paseto_v4_public_verify(
+    token: borrow Str,
+    key: borrow VerifyKey,
+    implicit_assertion: borrow Bytes,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Foreign[CryptoExt], Clock {
+    match key.alg {
+        VerifyAlg::PasetoV4Public => {},
+        _ => { return Err(AuthError::AlgMismatch); },
+    }
+    if len(token) > 16384 { return Err(AuthError::LimitExceeded); }
+    let tb = bytes_from_str(token);
+    let pfx = bytes_from_str("v4.public.");
+    if bytes_len(tb) <= 10 || !bytes_eq(tb, 0, pfx, 0, 10) {
+        return Err(AuthError::BadFormat);
+    }
+    let dot = _paseto_split_body_footer(tb, 10)?;
+    let pay_end = if dot < 0 { bytes_len(tb) } else { dot };
+    let body = match _b64u_decode_range(tb, 10, pay_end - 10) {
+        Some(b) => b,
+        None => { return Err(AuthError::BadFormat); },
+    };
+    if bytes_len(body) < 64 { return Err(AuthError::BadFormat); }
+    let footer = if dot < 0 {
+        bytes_new(0)
+    } else {
+        match _b64u_decode_range(tb, dot + 1, bytes_len(tb) - dot - 1) {
+            Some(f) => { if bytes_len(f) > 4096 { return Err(AuthError::LimitExceeded); } f },
+            None => { return Err(AuthError::BadFormat); },
+        }
+    };
+    let mlen = bytes_len(body) - 64;
+    let msg = bd_sub(body, 0, mlen);
+    let sig = bd_sub(body, mlen, 64);
+    let pae = _pae_v4_public(msg, footer, implicit_assertion);
+    if vec_len(key.key_bytes) != 32 { return Err(AuthError::BadKey); }
+    let pk = _vk_to_bytes(key);
+    let ok = match ed25519_verify(pk, pae, sig) {
+        Ok(v) => v,
+        Err(_) => { return Err(AuthError::CryptoFailed); },
+    };
+    if !ok { return Err(AuthError::BadSignature); }
+    _auth_finish_token_jd(VerifyAlg::PasetoV4Public, msg, policy, replay)
+}
+
+/// Opens and authenticates a PASETO v4.local token using RFC 7693 BLAKE2b(56) key derivation
+/// inside cm_auth.c and zero-growth secret_new claims extraction with unconditional wipe on Ok and Err.
+pub fn paseto_v4_local_open(
+    token: borrow Str,
+    key: borrow PasetoLocalKey,
+    implicit_assertion: borrow Bytes,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Auth], Foreign[Crypto], Foreign[CryptoExt], Clock {
+    discard crypto_ext_ready();
+    if len(token) > 16384 { return Err(AuthError::LimitExceeded); }
+    let tb = bytes_from_str(token);
+    let pfx = bytes_from_str("v4.local.");
+    if bytes_len(tb) <= 9 || !bytes_eq(tb, 0, pfx, 0, 9) {
+        return Err(AuthError::BadFormat);
+    }
+    let dot = _paseto_split_body_footer(tb, 9)?;
+    let pay_end = if dot < 0 { bytes_len(tb) } else { dot };
+    let body = match _b64u_decode_range(tb, 9, pay_end - 9) {
+        Some(b) => b,
+        None => { return Err(AuthError::BadFormat); },
+    };
+    if bytes_len(body) < 66 { return Err(AuthError::BadFormat); }
+    let footer = if dot < 0 {
+        bytes_new(0)
+    } else {
+        match _b64u_decode_range(tb, dot + 1, bytes_len(tb) - dot - 1) {
+            Some(f) => { if bytes_len(f) > 4096 { return Err(AuthError::LimitExceeded); } f },
+            None => { return Err(AuthError::BadFormat); },
+        }
+    };
+    let ctn = bytes_len(body) - 64;
+    var m_buf = match secret_new(ctn) {
+        Ok(b) => b,
+        Err(_) => { return Err(AuthError::LimitExceeded); },
+    };
+    _auth_fill_zero_to(m_buf, ctn);
+    var slab = match secret_new(4096) {
+        Ok(b) => b,
+        Err(_) => { wipe(m_buf); return Err(AuthError::CryptoFailed); },
+    };
+    _auth_fill_zero_to(slab, 4096);
+    let dec = _auth_v4_local_open_raw(key, body, footer, implicit_assertion, m_buf);
+    let res = if dec != ctn {
+        Err(if dec == -1 { AuthError::BadFormat } else { AuthError::BadSignature })
+    } else if _claims_scan_into(m_buf, slab) != 0 {
+        Err(AuthError::BadFormat)
+    } else {
+        _auth_finish_token_slab(slab, policy, replay)
+    };
+    wipe(m_buf);
+    wipe(slab);
+    res
+}
+
+// ---- Hardened JWT verification ----
+
+fn _jwt_find_dots(tb: borrow Bytes): Result[AuthError, Int] {
+    let dots = _jwt_find_two_dots(tb);
+    if dots < 0 { Err(AuthError::BadFormat) } else { Ok(dots) }
+}
+
+fn _jwt_decode_header(tb: borrow Bytes, d1: Int): Result[AuthError, Bytes] {
+    if d1 > 5464 { return Err(AuthError::LimitExceeded); }
+    let hdr_bytes = match _b64u_decode_range(tb, 0, d1) {
+        Some(b) => b,
+        None => { return Err(AuthError::BadFormat); },
+    };
+    if bytes_len(hdr_bytes) > 4096 { return Err(AuthError::LimitExceeded); }
+    let sc = _jwt_hdr_jd_schema();
+    let o = jd_decode(sc, hdr_bytes, 0);
+    if !jd_ok(o) {
+        return if jd_err(o) == 7 { Err(AuthError::LimitExceeded) } else { Err(AuthError::BadHeader) };
+    }
+    // RFC 7515 section 4.1.11: reject ANY presence of "crit" (including "crit": []).
+    if jd_has(o, 3) || jd_is_null(o, 3) {
+        return Err(AuthError::BadHeader);
+    }
+    // Reject RFC 7797 "b64": false.
+    if jd_has(o, 4) && !jd_get_bool(o, 4) {
+        return Err(AuthError::BadHeader);
+    }
+    Ok(o)
+}
+
+fn _jwt_expected_alg(alg: VerifyAlg): Result[AuthError, Str] {
+    match alg {
+        VerifyAlg::Ed25519 => Ok("EdDSA"),
+        VerifyAlg::Es256 => Ok("ES256"),
+        VerifyAlg::Rs256 => Ok("RS256"),
+        VerifyAlg::PasetoV4Public => Err(AuthError::AlgMismatch),
+    }
+}
+
+fn _jwt_verify_sig(key: borrow VerifyKey, signing_input: borrow Bytes, sig: borrow Bytes): Result[AuthError, Unit] with Foreign[CryptoExt] {
+    if vec_len(key.key_bytes) == 0 { return Err(AuthError::BadKey); }
+    let kb = _vk_to_bytes(key);
+    let r = match key.alg {
+        VerifyAlg::Ed25519 => ed25519_verify(kb, signing_input, sig),
+        VerifyAlg::Es256 => ecdsa_p256_verify(kb, signing_input, sig),
+        VerifyAlg::Rs256 => {
+            let nlen = bytes_get_be(kb, 0, 4);
+            let n_be = bd_sub(kb, 4, nlen);
+            let e_be = bd_sub(kb, 4 + nlen, bytes_len(kb) - 4 - nlen);
+            rs256_verify(n_be, e_be, signing_input, sig)
+        },
+        VerifyAlg::PasetoV4Public => { return Err(AuthError::AlgMismatch); },
+    };
+    match r {
+        Ok(true) => Ok({}),
+        Ok(false) => Err(AuthError::BadSignature),
+        Err(CryptoError::InvalidLength) => Err(AuthError::BadSignature),
+        Err(_) => Err(AuthError::CryptoFailed),
+    }
+}
+
+fn _jwt_verify_core(
+    token: borrow Str,
+    require_kid: Bool,
+    expected_kid: borrow Str,
+    key: borrow VerifyKey,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Foreign[CryptoExt], Clock {
+    if len(token) > 16384 { return Err(AuthError::LimitExceeded); }
+    let tb = bytes_from_str(token);
+    let dots = _jwt_find_dots(tb)?;
+    let d1 = dots / 65536;
+    let d2 = dots % 65536;
+    let ho = _jwt_decode_header(tb, d1)?;
+    let want_alg = _jwt_expected_alg(key.alg)?;
+    if !ct_equal(bytes_from_str(jd_get_str(ho, 0)), bytes_from_str(want_alg)) {
+        return Err(AuthError::AlgMismatch);
+    }
+    if len(policy.expected_typ) > 0 {
+        if !jd_has(ho, 1) || !ct_equal(bytes_from_str(jd_get_str(ho, 1)), bytes_from_str(policy.expected_typ)) {
+            return Err(AuthError::BadHeader);
+        }
+    }
+    if require_kid {
+        if !jd_has(ho, 2) { return Err(AuthError::BadHeader); }
+        let hdr_kid = jd_get_str(ho, 2);
+        let hkb = bytes_from_str(hdr_kid);
+        if !_auth_valid_kid_bytes(hkb) || !ct_equal(hkb, bytes_from_str(expected_kid)) {
+            return Err(AuthError::BadHeader);
+        }
+    }
+    let sig = match _b64u_decode_range(tb, d2 + 1, bytes_len(tb) - d2 - 1) {
+        Some(b) => b,
+        None => { return Err(AuthError::BadFormat); },
+    };
+    let signing_input = bd_sub(tb, 0, d2);
+    _jwt_verify_sig(key, signing_input, sig)?;
+    let payload = match _b64u_decode_range(tb, d1 + 1, d2 - d1 - 1) {
+        Some(b) => b,
+        None => { return Err(AuthError::BadFormat); },
+    };
+    _auth_finish_token_jd(key.alg, payload, policy, replay)
+}
+
+/// Verifies a hardened JWT (EdDSA, ES256, or RS256) with algorithm bound strictly to `key`.
+pub fn jwt_verify_token(
+    token: borrow Str,
+    key: borrow VerifyKey,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Foreign[CryptoExt], Clock {
+    _jwt_verify_core(token, false, "", key, policy, replay)
+}
+
+/// Verifies a hardened JWT requiring a valid header `"kid"` matching `expected_kid`.
+pub fn jwt_verify_with_kid(
+    token: borrow Str,
+    expected_kid: borrow Str,
+    key: borrow VerifyKey,
+    policy: borrow VerifyPolicy,
+    replay: var ReplayRing
+): Result[AuthError, VerifiedToken] with Foreign[Crypto], Foreign[CryptoExt], Clock {
+    if !_auth_valid_kid_bytes(bytes_from_str(expected_kid)) {
+        return Err(AuthError::BadHeader);
+    }
+    _jwt_verify_core(token, true, expected_kid, key, policy, replay)
+}
+
+/// Extracts and validates the unverified `"kid"` header field before JWKS lookup (enforcing bounds, no crit/b64=false).
+pub fn jwt_peek_unverified_kid(token: borrow Str): Result[AuthError, Str] {
+    if len(token) > 16384 { return Err(AuthError::LimitExceeded); }
+    let tb = bytes_from_str(token);
+    let dots = _jwt_find_dots(tb)?;
+    let ho = _jwt_decode_header(tb, dots / 65536)?;
+    if !jd_has(ho, 2) { return Err(AuthError::BadHeader); }
+    let kid = jd_get_str(ho, 2);
+    if !_auth_valid_kid_bytes(bytes_from_str(kid)) {
+        return Err(AuthError::BadHeader);
+    }
+    Ok(kid)
+}
+
+// ---- AuthPrincipal accessors ----
+
+/// Projects a VerifiedToken into an AuthPrincipal while keeping `sub` wrapped in Classified[Str].
+pub fn principal_from_token(tok: borrow VerifiedToken): AuthPrincipal {
+    AuthPrincipal {
+        sub: tok.sub,
+        _sub_digest: bd_sub(tok._sub_digest, 0, bytes_len(tok._sub_digest)),
+        _sub_msg: bd_sub(tok._sub_msg, 0, bytes_len(tok._sub_msg)),
+        iss: tok.iss,
+        aud: tok.aud,
+        tenant_id: tok.tenant_id,
+        scopes_csv: tok.scopes_csv,
+        expires_at_ms: tok.exp_ms,
+        auth_method: tok.alg,
+    }
+}
+
+/// Returns the Classified[Str] subject identity without unwrapping.
+pub fn principal_sub(p: borrow AuthPrincipal): Classified[Str] {
+    p.sub
+}
+
+/// Returns a masked display form (`"****"` + last 4 bytes when length >= 8).
+pub fn principal_sub_masked(p: borrow AuthPrincipal): Str {
+    cls_mask_last(p.sub, 4)
+}
+
+/// Constant-time subject equality via CRYPTO_memcmp on private 32-byte digests (never cls_same_str).
+pub fn principal_sub_same(a: borrow AuthPrincipal, b: borrow AuthPrincipal): Bool with Foreign[Crypto] {
+    ct_equal(a._sub_digest, b._sub_digest)
+}
+
+/// Audited human reveal of the subject identity through std/classified.
+pub fn principal_sub_reveal(
+    p: borrow AuthPrincipal,
+    audit: Channel[RevealEntry],
+    actor_id: Int,
+    object_id: Int,
+    reason_code: Int
+): Result[AuditFail, Str] with Suspend {
+    cls_reveal_str(p.sub, audit, actor_id, 1, object_id, reason_code)
+}
+
+/// Computes keyed 32-byte HMAC-SHA256(pepper, "caiman:sub:v1:" || iss || "\0" || sub) inside cm_auth.c.
+pub fn principal_sub_hmac(p: borrow AuthPrincipal, pepper: borrow PasetoLocalKey): Result[AuthError, Bytes] with Foreign[Auth], Foreign[Crypto] {
+    var out = bytes_new(32);
+    let st = _auth_sub_hmac_raw(pepper, p._sub_msg, out);
+    if st == 32 {
+        Ok(out)
+    } else if st == -1 {
+        Err(AuthError::BadKey)
+    } else {
+        Err(AuthError::CryptoFailed)
+    }
+}
+
+pub fn principal_iss(p: borrow AuthPrincipal): Str { p.iss }
+pub fn principal_aud(p: borrow AuthPrincipal): Str { p.aud }
+pub fn principal_tenant(p: borrow AuthPrincipal): Str { p.tenant_id }
+pub fn principal_scopes(p: borrow AuthPrincipal): Str { p.scopes_csv }
+pub fn principal_expires_ms(p: borrow AuthPrincipal): Int { p.expires_at_ms }
+
+// ---- Unit tests (`caiman-proto test --engine c std/auth/auth.cm`) ----
+
+fn _at_hex_bytes(s: Str): Bytes {
+    let raw = bytes_from_str(s);
+    let n = bytes_len(raw) / 2;
+    var out = bytes_new(n);
+    var i = 0;
+    while i < n {
+        let hi = _auth_hex_nib(widen(bytes_get(raw, i * 2)));
+        let lo = _auth_hex_nib(widen(bytes_get(raw, i * 2 + 1)));
+        bytes_put_be(out, i, 1, hi * 16 + lo);
+        i = i + 1;
+    }
+    out
+}
+
+fn _at_all_zero(b: borrow Bytes): Bool {
+    var i = 0;
+    while i < bytes_len(b) {
+        if widen(bytes_get(b, i)) != 0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+test "paseto v4.local official vector v4-E-1 raw decrypt matches exact JSON" {
+    discard crypto_ext_ready();
+    var raw_k = _at_hex_bytes("707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f");
+    let before = auth_cleanse_count();
+    with k = paseto_local_key_from_bytes(raw_k)? {
+        check _at_all_zero(raw_k);
+        let body_b64 = bytes_from_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAr68PS4AXe7If_ZgesdkUMvSwssBiAllpk5HC0e8kApeaqMfGo_7OpBnwJOAbY9V7WU6abu74MmcUE8YWAiaArVI8XICrrTL1sp7lagKb3YyK5Pv6LZ8yEHNExlr_UvWC1nz_w");
+        match _b64u_decode(body_b64) {
+            Some(body) => {
+                let ctn = bytes_len(body) - 64;
+                var pt = bytes_new(ctn);
+                let got = _auth_v4_local_open_raw(k, body, bytes_new(0), bytes_new(0), pt);
+                check got == ctn;
+                check bytes_eq_str(pt, "{\"data\":\"this is a signed message\",\"exp\":\"2022-01-01T00:00:00+00:00\"}");
+                wipe(pt);
+            },
+            None => { check false; },
+        }
+    }
+    check auth_cleanse_count() == before + 1;
+    check auth_live_handles() == 0;
+}
+
+test "paseto v4.local and v4.public full verify with footer, implicit assertion, and replay guard" {
+    let pol = verify_policy_default("https://idp.example", "api.caiman", 60)?;
+    var ring = replay_ring_new(64)?;
+    var raw_k = _at_hex_bytes("707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f");
+    let tok_local = "v4.local.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQArOuOm0YRaTIY-9gYIE4Gc6Cn8cehwFx6kYAVBa8ggtefKMbEpb3Y9M8ncDcYpNGsyBpH7Gpr4rJGFIZQQueDbNP6y2UVOot4JC7G5bSciUs0XwBZB4IZbOm0fPW7lcGdwuW-DQ4U6dllmKw9V6TNRWT5HK-H8BxxUcwTkPrdhGPBuHGGS-_9nqLzP4P45sr3SdUfn89EWowpk-M4i0F94l1509CIg0xDqlrhU2cPZlXvjS1Xlo2b7xluZMHhX4YB1LvPH-v3Eu4qQuS4Oebnaka.eyJraWQiOiJrMSJ9";
+    with k = paseto_local_key_from_bytes(raw_k)? {
+        let vt = paseto_v4_local_open(tok_local, k, bytes_from_str("ctx-v1"), pol, ring)?;
+        let p = principal_from_token(vt);
+        check principal_iss(p) == "https://idp.example";
+        check principal_aud(p) == "api.caiman";
+        check principal_tenant(p) == "t-acme";
+        check principal_scopes(p) == "read write";
+        check principal_sub_masked(p) == "****5678";
+        // Replaying the same jti must fail with ReplayDetected
+        check match paseto_v4_local_open(tok_local, k, bytes_from_str("ctx-v1"), pol, ring) {
+            Ok(_) => false,
+            Err(AuthError::ReplayDetected) => true,
+            Err(_) => false,
+        };
+        // Wrong implicit assertion fails with BadSignature
+        check match paseto_v4_local_open(tok_local, k, bytes_from_str("wrong-ia"), pol, ring) {
+            Ok(_) => false,
+            Err(AuthError::BadSignature) => true,
+            Err(_) => false,
+        };
+    }
+    var ring2 = replay_ring_new(64)?;
+    let pk_pub = verify_key_paseto_v4_public(_at_hex_bytes("1eb9dbbbbc047c03fd70604e0071f0987e16b28b757225c11f00415d0e20b1a2"))?;
+    let tok_pub = "v4.public.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwiYXVkIjoiYXBpLmNhaW1hbiIsInN1YiI6InVzZXItMTIzNDU2NzgiLCJqdGkiOiJqdGktMDAxIiwidGVuYW50X2lkIjoidC1hY21lIiwic2NvcGUiOiJyZWFkIHdyaXRlIiwiaWF0IjoxNzAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDAsImV4cCI6NDAwMDAwMDAwMH3ZExsjrpFRVycrc8voO_73UUON-poY5e8A97gpu_SLXy3a0l65JioA0ljPWyesgwKCoS7KwRlyKlz3REuNscoL.eyJraWQiOiJrMSJ9";
+    let vp = paseto_v4_public_verify(tok_pub, pk_pub, bytes_from_str("ctx-v1"), pol, ring2)?;
+    let p2 = principal_from_token(vp);
+    check principal_tenant(p2) == "t-acme";
+}
+
+test "jwt_verify_with_kid checks EdDSA, typ, cnf.x5t#S256, and keyed principal_sub_hmac" {
+    let pol = verify_policy_new(
+        "https://idp.example",
+        "api.caiman",
+        "at+jwt",
+        "b5bbe0b8f871f91651b85e275d5c658b480b61f319efd9969e978a881b281c60",
+        true,
+        true,
+        60,
+        300000
+    )?;
+    var ring = replay_ring_new(64)?;
+    let key = verify_key_ed25519(_at_hex_bytes("1eb9dbbbbc047c03fd70604e0071f0987e16b28b757225c11f00415d0e20b1a2"))?;
+    let tok = "eyJhbGciOiJFZERTQSIsInR5cCI6ImF0K2p3dCIsImtpZCI6ImVkLTEifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwiYXVkIjoiYXBpLmNhaW1hbiIsInN1YiI6ImFsaWNlQGV4YW1wbGUuY29tIiwianRpIjoiand0LWp0aS0xIiwidGVuYW50X2lkIjoidC1hY21lIiwic2NvcGUiOiJhZG1pbiIsImlhdCI6MTcwMDAwMDAwMCwibmJmIjoxNzAwMDAwMDAwLCJleHAiOjQwMDAwMDAwMDAsImNuZiI6eyJ4NXQjUzI1NiI6InRidmd1UGh4LVJaUnVGNG5YVnhsaTBnTFlmTVo3OW1XbnBlS2lCc29IR0EifX0.K3tnT9GZWHaByrcuT2ThclKFCBdGlAa8wIZWtANFtyndY0LEDyIWFs1VYWvgJv3AWFpQxiQRShvzec8GCnjvAg";
+    check match jwt_peek_unverified_kid(tok) { Ok(k) => k == "ed-1", Err(_) => false };
+    let vt = jwt_verify_with_kid(tok, "ed-1", key, pol, ring)?;
+    let p = principal_from_token(vt);
+    check principal_sub_same(p, p);
+    check principal_sub_masked(p) == "****.com";
+    var pepper_raw = _at_hex_bytes("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+    let expected_mac = match hmac_sha256(pepper_raw, _auth_make_sub_msg("https://idp.example", "alice@example.com")) {
+        Ok(m) => m,
+        Err(_) => bytes_new(0),
+    };
+    with pepper = paseto_local_key_from_bytes(pepper_raw)? {
+        let got_mac = principal_sub_hmac(p, pepper)?;
+        check ct_equal(got_mac, expected_mac);
+    }
+}

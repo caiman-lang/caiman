@@ -1,0 +1,283 @@
+// std/postgres/numeric.cm: PostgreSQL Wire v3 NUMERIC (OID 1700, NBASE=10000) codec & canonical JSON decimal helpers.
+// Dual-engine safe: imports only std.data, std.io, std.json, std.jsondecode, std.decimal.decimal, and wire_v3.
+import std.data;
+import std.io;
+import std.json;
+import std.jsondecode;
+import std.decimal.decimal;
+import wire_v3;
+
+static PG_OID_NUMERIC: Int = 1700;
+static PG_NUMERIC_POS: Int = 0;
+static PG_NUMERIC_NEG: Int = 16384;
+static PG_NUMERIC_NAN: Int = 49152;
+static PG_NUMERIC_PINF: Int = 53248;
+static PG_NUMERIC_NINF: Int = 61440;
+
+fn _pg_num_write_digits36(hi: Int, lo: Int, buf: var Bytes, start: Int) {
+    var v = lo;
+    var i = 35;
+    while i >= 18 {
+        bytes_put_be(buf, start + i, 1, v % 10);
+        v = v / 10;
+        i = i - 1;
+    }
+    v = hi;
+    while i >= 0 {
+        bytes_put_be(buf, start + i, 1, v % 10);
+        v = v / 10;
+        i = i - 1;
+    }
+}
+
+fn _pg_num_group4(buf: borrow Bytes, g: Int): Int {
+    let p = g * 4;
+    let d0 = widen(bytes_get(buf, p));
+    let d1 = widen(bytes_get(buf, p + 1));
+    let d2 = widen(bytes_get(buf, p + 2));
+    let d3 = widen(bytes_get(buf, p + 3));
+    d0 * 1000 + d1 * 100 + d2 * 10 + d3
+}
+
+fn _pg_num_find_first_nz(buf: borrow Bytes, total_groups: Int): Int {
+    var g = 0;
+    while g < total_groups {
+        if _pg_num_group4(buf, g) != 0 { return g; }
+        g = g + 1;
+    }
+    -1
+}
+
+fn _pg_num_find_last_nz(buf: borrow Bytes, total_groups: Int): Int {
+    var g = total_groups - 1;
+    while g >= 0 {
+        if _pg_num_group4(buf, g) != 0 { return g; }
+        g = g - 1;
+    }
+    -1
+}
+
+pub fn pg_numeric_encode_dec128(w: var Bytes, d: Decimal128): Result[DecimalError, Int] {
+    if !dec128_is_valid(d) { return Err(DecimalError::InvalidScale); }
+    let p = dec128_parts(d);
+    if p.scale < 0 || p.scale > 28 { return Err(DecimalError::InvalidScale); }
+    if p.hi == 0 && p.lo == 0 {
+        bytes_push_be(w, 2, 0);
+        bytes_push_be(w, 2, 0);
+        bytes_push_be(w, 2, PG_NUMERIC_POS);
+        bytes_push_be(w, 2, p.scale);
+        return Ok(8);
+    }
+    let int_len = 36 - p.scale;
+    let int_pad = (4 - (int_len % 4)) % 4;
+    let int_groups = (int_len + int_pad) / 4;
+    let frac_groups = (p.scale + 3) / 4;
+    let total_groups = int_groups + frac_groups;
+    var buf = bytes_new(44);
+    _pg_num_write_digits36(p.hi, p.lo, buf, int_pad);
+    let first = _pg_num_find_first_nz(buf, total_groups);
+    let last = _pg_num_find_last_nz(buf, total_groups);
+    let ndigits = last - first + 1;
+    let weight = int_groups - 1 - first;
+    let sign = if p.neg { PG_NUMERIC_NEG } else { PG_NUMERIC_POS };
+    bytes_push_be(w, 2, ndigits);
+    bytes_push_be(w, 2, weight & 65535);
+    bytes_push_be(w, 2, sign);
+    bytes_push_be(w, 2, p.scale);
+    var g = first;
+    while g <= last {
+        bytes_push_be(w, 2, _pg_num_group4(buf, g));
+        g = g + 1;
+    }
+    Ok(8 + 2 * ndigits)
+}
+
+fn _pg_num_tz4(dig: Int): Int {
+    if dig % 1000 == 0 { 3 }
+    else if dig % 100 == 0 { 2 }
+    else if dig % 10 == 0 { 1 }
+    else { 0 }
+}
+
+fn _pg_num_check_digits(b: borrow Bytes, off: Int, ndigits: Int): Bool {
+    var i = 0;
+    while i < ndigits {
+        let dig = widen(bytes_get_i16(b, off + 8 + 2 * i));
+        if dig < 0 || dig >= 10000 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _pg_num_place_digit(digits36: var Bytes, dig_val: Int, pow10: Int): Result[DecimalError, Int] {
+    if dig_val == 0 { return Ok(0); }
+    if pow10 < 0 { return Err(DecimalError::InvalidScale); }
+    if pow10 >= 36 { return Err(DecimalError::Overflow); }
+    bytes_put_be(digits36, 35 - pow10, 1, dig_val);
+    Ok(0)
+}
+
+fn _pg_num_place_group(digits36: var Bytes, dig: Int, base_pow: Int): Result[DecimalError, Int] {
+    discard _pg_num_place_digit(digits36, dig % 10, base_pow)?;
+    discard _pg_num_place_digit(digits36, (dig / 10) % 10, base_pow + 1)?;
+    discard _pg_num_place_digit(digits36, (dig / 100) % 10, base_pow + 2)?;
+    _pg_num_place_digit(digits36, (dig / 1000) % 10, base_pow + 3)
+}
+
+fn _pg_num_fold18(digits36: borrow Bytes, start: Int): Int {
+    var acc = 0;
+    var i = 0;
+    while i < 18 {
+        acc = acc * 10 + widen(bytes_get(digits36, start + i));
+        i = i + 1;
+    }
+    acc
+}
+
+fn _pg_num_check_special(sign: Int, ndigits: Int, len: Int): Result[DecimalError, Int] {
+    if sign == PG_NUMERIC_NAN || sign == PG_NUMERIC_PINF || sign == PG_NUMERIC_NINF {
+        if len == 8 && ndigits == 0 { return Err(DecimalError::NaNOrInfinity); }
+        return Err(DecimalError::BadWireNumeric);
+    }
+    if sign != PG_NUMERIC_POS && sign != PG_NUMERIC_NEG { return Err(DecimalError::BadWireNumeric); }
+    Ok(0)
+}
+
+fn _pg_num_check_canon(b: borrow Bytes, off: Int, ndigits: Int, weight: Int, sign: Int): Result[DecimalError, Int] {
+    if ndigits == 0 {
+        if weight != 0 || sign != 0 { return Err(DecimalError::BadWireNumeric); }
+        return Ok(0);
+    }
+    let first_dig = widen(bytes_get_i16(b, off + 8));
+    let last_dig = widen(bytes_get_i16(b, off + 8 + 2 * (ndigits - 1)));
+    if first_dig == 0 || last_dig == 0 { return Err(DecimalError::BadWireNumeric); }
+    Ok(ndigits)
+}
+
+fn _pg_num_validate_hdr(b: borrow Bytes, off: Int, len: Int): Result[DecimalError, Int] {
+    if off < 0 || len < 8 || off > bytes_len(b) || len > bytes_len(b) - off { return Err(DecimalError::BadWireNumeric); }
+    let ndigits = bytes_get_be(b, off, 2);
+    let weight = widen(bytes_get_i16(b, off + 2));
+    let sign = bytes_get_be(b, off + 4, 2);
+    let dscale = bytes_get_be(b, off + 6, 2);
+    discard _pg_num_check_special(sign, ndigits, len)?;
+    if len != 8 + 2 * ndigits || dscale > 16383 { return Err(DecimalError::BadWireNumeric); }
+    if !_pg_num_check_digits(b, off, ndigits) { return Err(DecimalError::BadWireNumeric); }
+    discard _pg_num_check_canon(b, off, ndigits, weight, sign)?;
+    if dscale > 28 { return Err(DecimalError::InvalidScale); }
+    Ok(ndigits)
+}
+
+pub fn pg_numeric_decode_dec128(b: borrow Bytes, off: Int, len: Int): Result[DecimalError, Decimal128] {
+    let ndigits = _pg_num_validate_hdr(b, off, len)?;
+    let weight = widen(bytes_get_i16(b, off + 2));
+    let sign = bytes_get_be(b, off + 4, 2);
+    let dscale = bytes_get_be(b, off + 6, 2);
+    if ndigits == 0 {
+        return dec128_from_parts(Dec128Parts { neg: false, hi: 0, lo: 0, scale: dscale });
+    }
+    if weight >= 9 { return Err(DecimalError::Overflow); }
+    let last_w = weight - (ndigits - 1);
+    let last_dig = widen(bytes_get_i16(b, off + 8 + 2 * (ndigits - 1)));
+    let min_frac = if last_w >= 0 { 0 } else { (0 - last_w) * 4 - _pg_num_tz4(last_dig) };
+    let target_scale = if dscale > min_frac { dscale } else { min_frac };
+    if target_scale > 28 { return Err(DecimalError::InvalidScale); }
+    var digits36 = bytes_new(36);
+    var i = 0;
+    while i < ndigits {
+        let dig = widen(bytes_get_i16(b, off + 8 + 2 * i));
+        let base_pow = 4 * (weight - i) + target_scale;
+        discard _pg_num_place_group(digits36, dig, base_pow)?;
+        i = i + 1;
+    }
+    let hi = _pg_num_fold18(digits36, 0);
+    let lo = _pg_num_fold18(digits36, 18);
+    dec128_from_parts(Dec128Parts { neg: sign == PG_NUMERIC_NEG, hi: hi, lo: lo, scale: target_scale })
+}
+
+pub fn pg_params_push_numeric(p: var Bytes, d: Decimal128): Result[PgError, Int] {
+    var tmp = bytes_with_cap(32);
+    match pg_numeric_encode_dec128(tmp, d) {
+        Ok(_) => pg_params_push_bytes(p, tmp),
+        Err(_) => Err(PgError::Protocol),
+    }
+}
+
+fn _pg_num_is_ascii(b: borrow Bytes): Bool {
+    let n = bytes_len(b);
+    if n == 0 { return false; }
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 32 || c > 126 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn pg_rows_dec128(rows: borrow PgRows, row: Int, col: Int): Result[DecimalError, Decimal128] {
+    match pg_rows_bytes(rows, row, col) {
+        Err(_) => Err(DecimalError::BadWireNumeric),
+        Ok(raw) => {
+            if _pg_num_is_ascii(raw) {
+                if bytes_eq_str(raw, "NaN") || bytes_eq_str(raw, "Infinity") || bytes_eq_str(raw, "-Infinity") || bytes_eq_str(raw, "+Infinity") {
+                    return Err(DecimalError::NaNOrInfinity);
+                }
+                return dec128_parse(raw, 0, bytes_len(raw));
+            }
+            pg_numeric_decode_dec128(raw, 0, bytes_len(raw))
+        },
+    }
+}
+
+pub fn pg_json_write_dec128(w: var Bytes, d: Decimal128): Result[DecimalError, Int] {
+    dec128_write_json(w, d)
+}
+
+pub fn pg_json_decode_field_into(obj: borrow Bytes, field_id: Int, scratch: var Bytes): Result[DecimalError, Decimal128] {
+    bytes_clear(scratch);
+    if !jd_get_str_into(obj, field_id, scratch) {
+        return Err(DecimalError::BadText);
+    }
+    dec128_parse(scratch, 0, bytes_len(scratch))
+}
+
+pub fn pg_json_decode_field_str(obj: borrow Bytes, field_id: Int): Result[DecimalError, Decimal128] {
+    if !jd_has(obj, field_id) {
+        return Err(DecimalError::BadText);
+    }
+    let s = jd_get_str(obj, field_id);
+    dec128_parse_str(s)
+}
+
+pub fn pg_json_parse_token(b: borrow Bytes, pos: Int, scratch: var Bytes): Result[DecimalError, Decimal128] {
+    let p = js_skip_ws(b, pos);
+    if p < 0 || p >= bytes_len(b) { return Err(DecimalError::BadText); }
+    if widen(bytes_get(b, p)) == 34 {
+        bytes_clear(scratch);
+        if !js_str_into(b, p, scratch) { return Err(DecimalError::BadText); }
+        return dec128_parse(scratch, 0, bytes_len(scratch));
+    }
+    let end = js_num_end(b, p);
+    if end < 0 { return Err(DecimalError::BadText); }
+    dec128_parse(b, p, end - p)
+}
+
+test "postgres numeric OID 1700 core vectors and JSON token decode" {
+    let d = match dec128_parse_str("12345.67") { Ok(x) => x, Err(_) => { check false; return {}; } };
+    var w = bytes_with_cap(32);
+    check pg_numeric_encode_dec128(w, d) is Ok(14);
+    check bytes_get_be(w, 0, 2) == 3 && bytes_get_be(w, 2, 2) == 1 && bytes_get_be(w, 6, 2) == 2;
+    let d2 = match pg_numeric_decode_dec128(w, 0, bytes_len(w)) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    let p2 = dec128_parts(d2);
+    check !p2.neg && p2.hi == 0 && p2.lo == 1234567 && p2.scale == 2;
+
+    var jw = bytes_with_cap(32);
+    check pg_json_write_dec128(jw, d) is Ok(10);
+    var scr = bytes_with_cap(32);
+    let dj = match pg_json_parse_token(jw, 0, scr) { Ok(x) => x, Err(_) => { check false; return {}; } };
+    let pj = dec128_parts(dj);
+    check pj.lo == 1234567 && pj.scale == 2;
+    check pg_numeric_decode_dec128(w, 9223372036854775807, 8) is Err(BadWireNumeric);
+    check pg_numeric_decode_dec128(w, 1, 9223372036854775807) is Err(BadWireNumeric);
+}

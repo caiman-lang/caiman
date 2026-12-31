@@ -1,0 +1,619 @@
+// std/opt/micro_simplex.cm: Pure-Caiman deterministic two-phase Bland simplex + MILP branch-and-bound (B-2390 Tier 1).
+// allow: file_too_long reason="two-phase Bland simplex and MILP branch-and-bound in one self-contained solver module"
+import status;
+import model;
+
+static _LP_INF_BND: Float = 1.0e20;
+static _LP_MAX_ITERS: Int = 20000;
+static _BB_MAX_NODES: Int = 2000;
+
+unique type _VarMap { vinfo: Vec[Int], shift: Vec[Float], nz: Int }
+unique type _RowMap { rmeta: Vec[Int], rsign: Vec[Float], rrhs: Vec[Float] }
+
+fn _pow10_f(digits: Int): Float {
+    var p = 1.0;
+    var i = 0;
+    while i < digits { p = p * 10.0; i = i + 1; }
+    p
+}
+
+fn _scale_obj(digits: Int, obj: Float): Int {
+    let sf = round(obj * _pow10_f(digits));
+    if sf != sf || sf >= 9223372036854774784.0 { return 9223372036854775807; }
+    if sf <= -9223372036854774784.0 { return -9223372036854775807; }
+    to_int(sf)
+}
+
+fn _is_neg_inf(x: Float): Bool { x <= 0.0 - _LP_INF_BND }
+fn _is_pos_inf(x: Float): Bool { x >= _LP_INF_BND }
+fn _is_nan(x: Float): Bool { x != x }
+
+fn _pivot_row(tab: var Vec[Float], stride: Int, pbase: Int, r: Int, pc: Int) {
+    let rbase = r * stride;
+    let fac = tab[rbase + pc];
+    if fac != 0.0 {
+        var k = 0;
+        while k < stride {
+            tab[rbase + k] = tab[rbase + k] - fac * tab[pbase + k];
+            k = k + 1;
+        }
+        tab[rbase + pc] = 0.0;
+    }
+}
+
+// dims = [m_rows, n_cols, stride, active_rc_cols]
+fn _pivot(tab: var Vec[Float], rc: var Vec[Float], dims: borrow Vec[Int], pr: Int, pc: Int) {
+    let m_rows = dims[0];
+    let stride = dims[2];
+    let n_rc = dims[3];
+    let pbase = pr * stride;
+    let piv = tab[pbase + pc];
+    var c = 0;
+    while c < stride { tab[pbase + c] = tab[pbase + c] / piv; c = c + 1; }
+    tab[pbase + pc] = 1.0;
+    var r = 0;
+    while r < m_rows {
+        if r != pr { _pivot_row(tab, stride, pbase, r, pc); }
+        r = r + 1;
+    }
+    let rpc = rc[pc];
+    c = 0;
+    while c < n_rc { rc[c] = rc[c] - rpc * tab[pbase + c]; c = c + 1; }
+    rc[pc] = 0.0;
+}
+
+fn _bland_enter(rc: borrow Vec[Float], n: Int): Int {
+    var j = 0;
+    while j < n {
+        if rc[j] < -1.0e-9 { return j; }
+        j = j + 1;
+    }
+    -1
+}
+
+fn _bland_leave(tab: borrow Vec[Float], basis: borrow Vec[Int], dims: borrow Vec[Int], pc: Int): Int {
+    let m_rows = dims[0];
+    let stride = dims[2];
+    let rhs_col = stride - 1;
+    var best_r = -1;
+    var best_ratio = 0.0;
+    var best_var = 0;
+    var r = 0;
+    while r < m_rows {
+        let a = tab[r * stride + pc];
+        if a > 1.0e-11 {
+            var rhs = tab[r * stride + rhs_col];
+            if rhs < 0.0 { rhs = 0.0; }
+            let ratio = rhs / a;
+            let diff = ratio - best_ratio;
+            if best_r < 0 || diff < -1.0e-12 || (abs(diff) <= 1.0e-12 && basis[r] < best_var) {
+                best_r = r; best_ratio = ratio; best_var = basis[r];
+            }
+        }
+        r = r + 1;
+    }
+    best_r
+}
+
+fn _simplex_run(tab: var Vec[Float], basis: var Vec[Int], rc: var Vec[Float], dims: borrow Vec[Int]): Int {
+    let n_rc = dims[3];
+    var it = 0;
+    while it < _LP_MAX_ITERS {
+        let pc = _bland_enter(rc, n_rc);
+        if pc < 0 { return -1; }
+        let pr = _bland_leave(tab, basis, dims, pc);
+        if pr < 0 { return pc; }
+        _pivot(tab, rc, dims, pr, pc);
+        basis[pr] = pc;
+        it = it + 1;
+    }
+    -2
+}
+
+fn _solve_no_rows(m: borrow Bytes, vmap: borrow _VarMap): SolveStatus {
+    let nv = opt_var_count(m);
+    let nc = opt_con_count(m);
+    let is_max = match opt_get_sense(m) { Sense::Maximize => true, Sense::Minimize => false };
+    var vals = vec_fill(nv, 0.0);
+    var obj = 0.0;
+    var j = 0;
+    while j < nv {
+        let vk = vmap.vinfo[j * 3];
+        let c = opt_get_obj(m, j);
+        let ceff = if is_max { 0.0 - c } else { c };
+        if (vk == 0 && ceff < -1.0e-12) || (vk == 1 && ceff > 1.0e-12) || (vk == 2 && abs(ceff) > 1.0e-12) {
+            var ray = vec_fill(nv, 0.0);
+            ray[j] = if vk == 1 || (vk == 2 && ceff > 0.0) { -1.0 } else { 1.0 };
+            return SolveStatus::Unbounded(Proof { ray_or_farkas: ray });
+        }
+        vals[j] = vmap.shift[j];
+        obj = obj + c * vmap.shift[j];
+        j = j + 1;
+    }
+    SolveStatus::Optimal(Solution { objective: obj, objective_scaled: _scale_obj(opt_get_scale_digits(m), obj), values: vals, duals: vec_fill(nc, 0.0) })
+}
+
+fn _push_row(m: borrow Bytes, con: Int, kind: Int, rhs_raw: Float, shift: borrow Vec[Float], out_f: var Vec[Float]) {
+    let nv = opt_var_count(m);
+    var rhs = rhs_raw;
+    var j = 0;
+    while j < nv {
+        rhs = rhs - opt_get_coef(m, con, j) * shift[j];
+        j = j + 1;
+    }
+    var sgn = 1.0;
+    if rhs < 0.0 { sgn = -1.0; rhs = 0.0 - rhs; }
+    vec_push(out_f, float(con));
+    vec_push(out_f, float(kind));
+    vec_push(out_f, sgn);
+    vec_push(out_f, rhs);
+}
+
+fn _collect_rows(m: borrow Bytes, bounds: borrow Vec[Float], vmap: borrow _VarMap): _RowMap {
+    let nv = opt_var_count(m);
+    let nc = opt_con_count(m);
+    var raw: Vec[Float] = [];
+    var i = 0;
+    while i < nc {
+        let lo = opt_get_con_lo(m, i);
+        let hi = opt_get_con_hi(m, i);
+        let has_lo = !_is_neg_inf(lo);
+        let has_hi = !_is_pos_inf(hi);
+        if has_lo && has_hi && abs(hi - lo) <= 1.0e-12 {
+            _push_row(m, i, 2, hi, vmap.shift, raw);
+        } else {
+            if has_hi { _push_row(m, i, 0, hi, vmap.shift, raw); }
+            if has_lo { _push_row(m, i, 1, lo, vmap.shift, raw); }
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < nv {
+        if vmap.vinfo[j * 3] == 0 && !_is_pos_inf(bounds[nv + j]) {
+            vec_push(raw, float(-1 - j)); vec_push(raw, 0.0); vec_push(raw, 1.0);
+            vec_push(raw, bounds[nv + j] - bounds[j]);
+        }
+        j = j + 1;
+    }
+    var rmeta: Vec[Int] = [];
+    var rsign: Vec[Float] = [];
+    var rrhs: Vec[Float] = [];
+    var k = 0;
+    while k < vec_len(raw) {
+        vec_push(rmeta, to_int(raw[k])); vec_push(rmeta, to_int(raw[k + 1]));
+        vec_push(rsign, raw[k + 2]); vec_push(rrhs, raw[k + 3]);
+        k = k + 4;
+    }
+    _RowMap { rmeta: rmeta, rsign: rsign, rrhs: rrhs }
+}
+
+fn _fill_row_coefs(m: borrow Bytes, vmap: borrow _VarMap, tag: Int, sgn: Float, tab: var Vec[Float], base: Int) {
+    if tag < 0 {
+        let vj = -1 - tag;
+        tab[base + vmap.vinfo[vj * 3 + 1]] = 1.0;
+    } else {
+        let nv = opt_var_count(m);
+        var j = 0;
+        while j < nv {
+            let a = opt_get_coef(m, tag, j) * sgn;
+            let vk = vmap.vinfo[j * 3];
+            let zp1 = vmap.vinfo[j * 3 + 1];
+            let zp2 = vmap.vinfo[j * 3 + 2];
+            if vk == 0 { tab[base + zp1] = a; }
+            else if vk == 1 { tab[base + zp1] = 0.0 - a; }
+            else { tab[base + zp1] = a; tab[base + zp2] = 0.0 - a; }
+            j = j + 1;
+        }
+    }
+}
+
+fn _fill_tab_rows(m: borrow Bytes, vmap: borrow _VarMap, rmap: borrow _RowMap, tab: var Vec[Float], basis: var Vec[Int], dims: borrow Vec[Int]) {
+    let m_rows = dims[0];
+    let n_cols = dims[1];
+    let stride = dims[2];
+    var slack_idx = dims[3];
+    var r = 0;
+    while r < m_rows {
+        let tag = rmap.rmeta[r * 2];
+        let kind = rmap.rmeta[r * 2 + 1];
+        let sgn = rmap.rsign[r];
+        let base = r * stride;
+        _fill_row_coefs(m, vmap, tag, sgn, tab, base);
+        tab[base + n_cols + r] = 1.0;
+        tab[base + stride - 1] = rmap.rrhs[r];
+        basis[r] = n_cols + r;
+        if kind != 2 {
+            let sc = if kind == 0 { sgn } else { 0.0 - sgn };
+            tab[base + slack_idx] = sc;
+            if sc > 0.0 { basis[r] = slack_idx; }
+            slack_idx = slack_idx + 1;
+        }
+        r = r + 1;
+    }
+}
+
+fn _farkas_proof(tab: borrow Vec[Float], basis: borrow Vec[Int], dims: borrow Vec[Int], rmap: borrow _RowMap, nc: Int): SolveStatus {
+    let m_rows = dims[0];
+    let n_cols = dims[1];
+    let stride = dims[2];
+    var farkas = vec_fill(nc, 0.0);
+    var k = 0;
+    while k < m_rows {
+        let tag = rmap.rmeta[k * 2];
+        if tag >= 0 {
+            var yk = 0.0;
+            var r = 0;
+            while r < m_rows {
+                if basis[r] >= n_cols { yk = yk + tab[r * stride + n_cols + k]; }
+                r = r + 1;
+            }
+            farkas[tag] = farkas[tag] - yk * rmap.rsign[k];
+        }
+        k = k + 1;
+    }
+    SolveStatus::Infeasible(Proof { ray_or_farkas: farkas })
+}
+
+fn _drive_out_art(tab: var Vec[Float], basis: var Vec[Int], rc: var Vec[Float], dims: borrow Vec[Int]) {
+    let m_rows = dims[0];
+    let n_cols = dims[1];
+    let stride = dims[2];
+    var r = 0;
+    while r < m_rows {
+        if basis[r] >= n_cols {
+            var j = 0;
+            while j < n_cols {
+                if abs(tab[r * stride + j]) > 1.0e-9 {
+                    _pivot(tab, rc, dims, r, j);
+                    basis[r] = j;
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        r = r + 1;
+    }
+}
+
+fn _phase1_solve(tab: var Vec[Float], basis: var Vec[Int], dims: borrow Vec[Int], rmap: borrow _RowMap, nc: Int): Option[SolveStatus] {
+    let m_rows = dims[0];
+    let n_cols = dims[1];
+    let stride = dims[2];
+    var rc = vec_fill(n_cols, 0.0);
+    var has_art = false;
+    var r = 0;
+    while r < m_rows {
+        if basis[r] >= n_cols {
+            has_art = true;
+            var j = 0;
+            while j < n_cols { rc[j] = rc[j] - tab[r * stride + j]; j = j + 1; }
+        }
+        r = r + 1;
+    }
+    if !has_art { return None; }
+    let p1_dims: Vec[Int] = [m_rows, n_cols, stride, n_cols];
+    let res = _simplex_run(tab, basis, rc, p1_dims);
+    if res == -2 { return Some(SolveStatus::Aborted(AbortReason::IterationLimit)); }
+    if res >= 0 { return Some(SolveStatus::Aborted(AbortReason::NumericalTrouble)); }
+    var p1_sum = 0.0;
+    r = 0;
+    while r < m_rows {
+        if basis[r] >= n_cols { p1_sum = p1_sum + tab[r * stride + stride - 1]; }
+        r = r + 1;
+    }
+    if p1_sum > 1.0e-6 { return Some(_farkas_proof(tab, basis, dims, rmap, nc)); }
+    _drive_out_art(tab, basis, rc, p1_dims);
+    None
+}
+
+fn _extract_duals(rmap: borrow _RowMap, tab: borrow Vec[Float], basis: borrow Vec[Int], cost: borrow Vec[Float], dims: borrow Vec[Int], is_max: Bool): Vec[Float] {
+    let m_rows = dims[0];
+    let n_cols = dims[1];
+    let stride = dims[2];
+    let nc = dims[4];
+    var duals = vec_fill(nc, 0.0);
+    var k = 0;
+    while k < m_rows {
+        let tag = rmap.rmeta[k * 2];
+        if tag >= 0 {
+            var yk = 0.0;
+            var r = 0;
+            while r < m_rows {
+                if basis[r] < n_cols { yk = yk + cost[basis[r]] * tab[r * stride + n_cols + k]; }
+                r = r + 1;
+            }
+            duals[tag] = duals[tag] + (if is_max { 0.0 - yk * rmap.rsign[k] } else { yk * rmap.rsign[k] });
+        }
+        k = k + 1;
+    }
+    duals
+}
+
+fn _extract_solution(m: borrow Bytes, vmap: borrow _VarMap, rmap: borrow _RowMap, tab: borrow Vec[Float], basis: borrow Vec[Int], cost: borrow Vec[Float]): SolveStatus {
+    let nv = opt_var_count(m);
+    let nc = opt_con_count(m);
+    let m_rows = vec_len(basis);
+    let n_cols = vec_len(cost);
+    let stride = n_cols + m_rows + 1;
+    let is_max = match opt_get_sense(m) { Sense::Maximize => true, Sense::Minimize => false };
+    var z = vec_fill(vmap.nz, 0.0);
+    var r = 0;
+    while r < m_rows {
+        let rhs = tab[r * stride + stride - 1];
+        if rhs < -1.0e-5 { return SolveStatus::Aborted(AbortReason::NumericalTrouble); }
+        if basis[r] < vmap.nz { z[basis[r]] = if rhs < 0.0 { 0.0 } else { rhs }; }
+        r = r + 1;
+    }
+    var vals = vec_fill(nv, 0.0);
+    var obj = 0.0;
+    var j = 0;
+    while j < nv {
+        let vk = vmap.vinfo[j * 3];
+        let zp1 = vmap.vinfo[j * 3 + 1];
+        var x = vmap.shift[j];
+        if vk == 0 { x = x + z[zp1]; }
+        else if vk == 1 { x = x - z[zp1]; }
+        else { x = z[zp1] - z[vmap.vinfo[j * 3 + 2]]; }
+        if _is_nan(x) { return SolveStatus::Aborted(AbortReason::NumericalTrouble); }
+        vals[j] = x;
+        obj = obj + opt_get_obj(m, j) * x;
+        j = j + 1;
+    }
+    let d_dims: Vec[Int] = [m_rows, n_cols, stride, vmap.nz, nc];
+    let duals = _extract_duals(rmap, tab, basis, cost, d_dims, is_max);
+    SolveStatus::Optimal(Solution { objective: obj, objective_scaled: _scale_obj(opt_get_scale_digits(m), obj), values: vals, duals: duals })
+}
+
+fn _extract_unbounded(nv: Int, vmap: borrow _VarMap, tab: borrow Vec[Float], basis: borrow Vec[Int], stride: Int, pc: Int): SolveStatus {
+    let m_rows = vec_len(basis);
+    var dz = vec_fill(vmap.nz, 0.0);
+    if pc < vmap.nz { dz[pc] = 1.0; }
+    var r = 0;
+    while r < m_rows {
+        if basis[r] < vmap.nz { dz[basis[r]] = 0.0 - tab[r * stride + pc]; }
+        r = r + 1;
+    }
+    var dx = vec_fill(nv, 0.0);
+    var j = 0;
+    while j < nv {
+        let vk = vmap.vinfo[j * 3];
+        let zp1 = vmap.vinfo[j * 3 + 1];
+        if vk == 0 { dx[j] = dz[zp1]; }
+        else if vk == 1 { dx[j] = 0.0 - dz[zp1]; }
+        else { dx[j] = dz[zp1] - dz[vmap.vinfo[j * 3 + 2]]; }
+        j = j + 1;
+    }
+    SolveStatus::Unbounded(Proof { ray_or_farkas: dx })
+}
+
+fn _phase2_solve(m: borrow Bytes, vmap: borrow _VarMap, rmap: borrow _RowMap, tab: var Vec[Float], basis: var Vec[Int], dims: borrow Vec[Int]): SolveStatus {
+    let nv = opt_var_count(m);
+    let m_rows = dims[0];
+    let n_cols = dims[1];
+    let stride = dims[2];
+    let is_max = match opt_get_sense(m) { Sense::Maximize => true, Sense::Minimize => false };
+    var cost = vec_fill(n_cols, 0.0);
+    var j = 0;
+    while j < nv {
+        let c = opt_get_obj(m, j);
+        let ceff = if is_max { 0.0 - c } else { c };
+        let vk = vmap.vinfo[j * 3];
+        let zp1 = vmap.vinfo[j * 3 + 1];
+        if vk == 0 { cost[zp1] = ceff; }
+        else if vk == 1 { cost[zp1] = 0.0 - ceff; }
+        else { cost[zp1] = ceff; cost[vmap.vinfo[j * 3 + 2]] = 0.0 - ceff; }
+        j = j + 1;
+    }
+    var rc = vec_fill(n_cols, 0.0);
+    j = 0;
+    while j < n_cols {
+        var s = cost[j];
+        var r = 0;
+        while r < m_rows {
+            if basis[r] < n_cols { s = s - cost[basis[r]] * tab[r * stride + j]; }
+            r = r + 1;
+        }
+        rc[j] = s;
+        j = j + 1;
+    }
+    let p2_dims: Vec[Int] = [m_rows, n_cols, stride, n_cols];
+    let res = _simplex_run(tab, basis, rc, p2_dims);
+    if res == -2 { return SolveStatus::Aborted(AbortReason::IterationLimit); }
+    if res >= 0 { return _extract_unbounded(nv, vmap, tab, basis, stride, res); }
+    _extract_solution(m, vmap, rmap, tab, basis, cost)
+}
+
+fn _build_varmap(m: borrow Bytes, bounds: borrow Vec[Float]): _VarMap {
+    let nv = opt_var_count(m);
+    var vinfo: Vec[Int] = [];
+    var shift: Vec[Float] = [];
+    var nz = 0;
+    var j = 0;
+    while j < nv {
+        let lo = bounds[j];
+        let hi = bounds[nv + j];
+        var vk = 2;
+        var sh = 0.0;
+        var zp1 = nz;
+        var zp2 = -1;
+        if !_is_neg_inf(lo) { vk = 0; sh = lo; nz = nz + 1; }
+        else if !_is_pos_inf(hi) { vk = 1; sh = hi; nz = nz + 1; }
+        else { zp2 = nz + 1; nz = nz + 2; }
+        vec_push(vinfo, vk); vec_push(vinfo, zp1); vec_push(vinfo, zp2);
+        vec_push(shift, sh);
+        j = j + 1;
+    }
+    _VarMap { vinfo: vinfo, shift: shift, nz: nz }
+}
+
+fn _lp_solve(m: borrow Bytes, bounds: borrow Vec[Float]): SolveStatus {
+    let nv = opt_var_count(m);
+    let nc = opt_con_count(m);
+    var j = 0;
+    while j < nv {
+        if _is_nan(bounds[j]) || _is_nan(bounds[nv + j]) || _is_nan(opt_get_obj(m, j)) {
+            return SolveStatus::Aborted(AbortReason::NumericalTrouble);
+        }
+        if bounds[j] > bounds[nv + j] + 1.0e-9 { return SolveStatus::Infeasible(Proof { ray_or_farkas: [] }); }
+        j = j + 1;
+    }
+    let vmap = _build_varmap(m, bounds);
+    let rmap = _collect_rows(m, bounds, vmap);
+    let m_rows = vec_len(rmap.rsign);
+    if m_rows == 0 { return _solve_no_rows(m, vmap); }
+    var n_slacks = 0;
+    var r = 0;
+    while r < m_rows {
+        if rmap.rmeta[r * 2 + 1] != 2 { n_slacks = n_slacks + 1; }
+        r = r + 1;
+    }
+    let n_cols = vmap.nz + n_slacks;
+    let stride = n_cols + m_rows + 1;
+    var tab = vec_fill(m_rows * stride, 0.0);
+    var basis = vec_fill(m_rows, 0);
+    let dims: Vec[Int] = [m_rows, n_cols, stride, vmap.nz];
+    _fill_tab_rows(m, vmap, rmap, tab, basis, dims);
+    match _phase1_solve(tab, basis, dims, rmap, nc) {
+        Some(err_st) => err_st,
+        None => _phase2_solve(m, vmap, rmap, tab, basis, dims),
+    }
+}
+
+fn _push_bb(stk: var Vec[Float], bounds: borrow Vec[Float], nv: Int, k: Int, new_val: Float, is_hi: Bool) {
+    var i = 0;
+    while i < 2 * nv {
+        if is_hi && i == nv + k { vec_push(stk, new_val); }
+        else if !is_hi && i == k { vec_push(stk, new_val); }
+        else { vec_push(stk, bounds[i]); }
+        i = i + 1;
+    }
+}
+
+fn _pop_bb(stk: var Vec[Float], bounds: var Vec[Float], nv: Int) {
+    vec_clear(bounds);
+    let base = vec_len(stk) - 2 * nv;
+    var i = 0;
+    while i < 2 * nv { vec_push(bounds, stk[base + i]); i = i + 1; }
+    i = 0;
+    while i < 2 * nv { discard vec_pop(stk); i = i + 1; }
+}
+
+fn _first_frac(m: borrow Bytes, vals: borrow Vec[Float]): Int {
+    let nv = opt_var_count(m);
+    var j = 0;
+    while j < nv {
+        if opt_get_var_int(m, j) && abs(vals[j] - round(vals[j])) > 1.0e-6 { return j; }
+        j = j + 1;
+    }
+    -1
+}
+
+fn _branch_bb(stk: var Vec[Float], bounds: borrow Vec[Float], nv: Int, fk: Int, v: Float) {
+    let fv = floor(v);
+    let cv = fv + 1.0;
+    let lo_k = bounds[fk];
+    let hi_k = bounds[nv + fk];
+    if v - fv <= 0.5 {
+        if cv <= hi_k + 1.0e-9 { _push_bb(stk, bounds, nv, fk, cv, false); }
+        if fv >= lo_k - 1.0e-9 { _push_bb(stk, bounds, nv, fk, fv, true); }
+    } else {
+        if fv >= lo_k - 1.0e-9 { _push_bb(stk, bounds, nv, fk, fv, true); }
+        if cv <= hi_k + 1.0e-9 { _push_bb(stk, bounds, nv, fk, cv, false); }
+    }
+}
+
+fn _milp_solve(m: borrow Bytes, b0: var Vec[Float]): SolveStatus {
+    let nv = opt_var_count(m);
+    let nc = opt_con_count(m);
+    let is_max = match opt_get_sense(m) { Sense::Maximize => true, Sense::Minimize => false };
+    var j = 0;
+    while j < nv {
+        if opt_get_var_int(m, j) {
+            if !_is_neg_inf(b0[j]) { b0[j] = ceil(b0[j] - 1.0e-9); }
+            if !_is_pos_inf(b0[nv + j]) { b0[nv + j] = floor(b0[nv + j] + 1.0e-9); }
+            if b0[j] > b0[nv + j] + 1.0e-9 { return SolveStatus::Infeasible(Proof { ray_or_farkas: [] }); }
+        }
+        j = j + 1;
+    }
+    var stk: Vec[Float] = [];
+    _push_bb(stk, b0, nv, 0, b0[0], false);
+    var cur: Vec[Float] = [];
+    var has_best = false;
+    var best_obj = 0.0;
+    var best_vals: Vec[Float] = [];
+    var nodes = 0;
+    while vec_len(stk) > 0 && nodes < _BB_MAX_NODES {
+        _pop_bb(stk, cur, nv);
+        nodes = nodes + 1;
+        match _lp_solve(m, cur) {
+            SolveStatus::Infeasible(_) => {},
+            SolveStatus::Unbounded(p) => { if !has_best { return SolveStatus::Unbounded(p); } },
+            SolveStatus::Aborted(why) => { if !has_best { return SolveStatus::Aborted(why); } break; },
+            SolveStatus::Feasible(_, _) => {},
+            SolveStatus::Optimal(sol) => {
+                let Solution { objective, objective_scaled, values, duals } = sol;
+                let eff = if is_max { 0.0 - objective } else { objective };
+                let best_eff = if is_max { 0.0 - best_obj } else { best_obj };
+                if !has_best || eff < best_eff - 1.0e-7 {
+                    let fk = _first_frac(m, values);
+                    if fk < 0 { has_best = true; best_obj = objective; best_vals = values; }
+                    else { _branch_bb(stk, cur, nv, fk, values[fk]); }
+                }
+            },
+        }
+    }
+    if !has_best {
+        if nodes >= _BB_MAX_NODES { return SolveStatus::Aborted(AbortReason::IterationLimit); }
+        return SolveStatus::Infeasible(Proof { ray_or_farkas: [] });
+    }
+    let sol = Solution { objective: best_obj, objective_scaled: _scale_obj(opt_get_scale_digits(m), best_obj), values: best_vals, duals: vec_fill(nc, 0.0) };
+    if vec_len(stk) > 0 { SolveStatus::Feasible(sol, 0) } else { SolveStatus::Optimal(sol) }
+}
+
+fn _validate_model_inputs(m: borrow Bytes): Option[SolveStatus] {
+    let nv = opt_var_count(m);
+    let nc = opt_con_count(m);
+    if nv > 50 || nc > 100 { return Some(SolveStatus::Aborted(AbortReason::ModelTooLarge)); }
+    var i = 0;
+    while i < nc {
+        let lo = opt_get_con_lo(m, i);
+        let hi = opt_get_con_hi(m, i);
+        if _is_nan(lo) || _is_nan(hi) { return Some(SolveStatus::Aborted(AbortReason::NumericalTrouble)); }
+        if lo > hi + 1.0e-9 { return Some(SolveStatus::Infeasible(Proof { ray_or_farkas: [] })); }
+        var j = 0;
+        while j < nv {
+            if _is_nan(opt_get_coef(m, i, j)) { return Some(SolveStatus::Aborted(AbortReason::NumericalTrouble)); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    None
+}
+
+pub fn micro_solve(m: borrow Bytes, deadline_ms: Int): SolveStatus {
+    if deadline_ms <= 0 { return SolveStatus::Aborted(AbortReason::Deadline); }
+    if !opt_model_valid(m) { return SolveStatus::Aborted(AbortReason::NumericalTrouble); }
+    match _validate_model_inputs(m) {
+        Some(st) => { return st; },
+        None => {},
+    }
+    let nv = opt_var_count(m);
+    var bounds = vec_fill(2 * nv, 0.0);
+    var has_int = false;
+    var j = 0;
+    while j < nv {
+        bounds[j] = opt_get_var_lo(m, j);
+        bounds[nv + j] = opt_get_var_hi(m, j);
+        if opt_get_var_int(m, j) { has_int = true; }
+        j = j + 1;
+    }
+    if has_int { _milp_solve(m, bounds) } else { _lp_solve(m, bounds) }
+}
+
+pub fn opt_solve(m: borrow Bytes, tier: Tier, deadline_ms: Int): SolveStatus {
+    match tier {
+        Tier::MicroSimplex => micro_solve(m, deadline_ms),
+        Tier::Highs => SolveStatus::Aborted(AbortReason::SolverMissing),
+        Tier::Ortools => SolveStatus::Aborted(AbortReason::SolverMissing),
+    }
+}

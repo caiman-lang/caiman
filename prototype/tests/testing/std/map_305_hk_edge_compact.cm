@@ -1,0 +1,151 @@
+// Lane 305 (B-970), validator probe kept as a test: variable-width hk_ with an empty key, a 1,000-byte key and equal-length keys;
+// removes that trigger key-byte compaction, then hk_grown, re-adds, hk_grown again, hk_retain_ge and a full model check.
+
+import std.data;
+
+// mode 0: mixed lengths incl. empty (id 0) and 1000 bytes (id 1); mode 1: all keys length 12
+fn key(i: Int, mode: Int): Bytes {
+    var len = 8 + (i * 37) % 30;
+    if mode == 0 {
+        if i == 0 { return bytes_new(0); }
+        if i == 1 { len = 1000; }
+    } else {
+        len = 12;
+    }
+    var b = bytes_new(len);
+    bytes_put_be(b, 0, 8, i);
+    var j = 8;
+    while j < len {
+        bytes_put_be(b, j, 1, (i + j) % 251);
+        j = j + 1;
+    }
+    b
+}
+fn kid(b: borrow Bytes): Int {
+    if bytes_len(b) == 0 { return 0; }
+    bytes_get_be(b, 0, 8)
+}
+fn keq(a: borrow Bytes, b: borrow Bytes): Bool {
+    bytes_len(a) == bytes_len(b) && bd_eq_range(a, 0, b, 0, bytes_len(a))
+}
+fn zeros(n: Int, v: Int): Vec[Int] {
+    var r = [v];
+    var i = 1;
+    while i < n { vec_push(r, v); i = i + 1; }
+    r
+}
+// verify table against model mv (value or -1)
+fn verify(m: borrow Bytes, mv: borrow Vec[Int], mode: Int): Bool {
+    var want = 0;
+    var i = 0;
+    while i < vec_len(mv) {
+        if mv[i] >= 0 {
+            want = want + 1;
+            let g = opt_or(hk_get(m, key(i, mode)), -999);
+            if g != mv[i] { return false; }
+        } else {
+            if hk_has(m, key(i, mode)) { return false; }
+        }
+        i = i + 1;
+    }
+    if hk_len(m) != want { return false; }
+    var seen = zeros(vec_len(mv), 0);
+    var e = 0;
+    while e < hk_len(m) {
+        let kb = hk_key_at(m, e);
+        let id = kid(kb);
+        if id < 0 || id >= vec_len(mv) { return false; }
+        if seen[id] != 0 { return false; }
+        if mv[id] != hk_value_at(m, e) { return false; }
+        if !keq(kb, key(id, mode)) { return false; }
+        seen[id] = 1;
+        e = e + 1;
+    }
+    true
+}
+
+fn run(mode: Int, n: Int): Bool {
+    var m = hk_new(n, 0);
+    var mv = zeros(n, -1);
+    var i = 0;
+    while i < n {
+        if !hk_put(m, key(i, mode), i * 5 + 3) { return false; }
+        mv[i] = i * 5 + 3;
+        i = i + 1;
+    }
+    if !verify(m, mv, mode) { return false; }
+    // remove many (including ids 0 and 1) to trigger compaction
+    i = 0;
+    while i < n {
+        if i % 3 != 2 || i < 2 {
+            if !hk_remove(m, key(i, mode)) { return false; }
+            mv[i] = -1;
+        }
+        i = i + 1;
+    }
+    if !verify(m, mv, mode) { return false; }
+    // grow
+    let g = hk_grown(m, n * 2);
+    if hk_capacity(g) != n * 2 { return false; }
+    if !verify(g, mv, mode) { return false; }
+    // re-add removed keys incl. empty and 1000-byte
+    var g2 = g;
+    i = 0;
+    while i < 20 && i < n {
+        if !hk_put(g2, key(i, mode), 700 + i) { return false; }
+        mv[i] = 700 + i;
+        i = i + 1;
+    }
+    if !verify(g2, mv, mode) { return false; }
+    // grown again, from a table with a compaction behind it; then retain
+    let g3 = hk_grown(g2, 3);
+    if !verify(g3, mv, mode) { return false; }
+    var r = g3;
+    let cut = 300;
+    let removed = hk_retain_ge(r, cut);
+    var exp = 0;
+    i = 0;
+    while i < n {
+        if mv[i] >= 0 && mv[i] < cut { mv[i] = -1; exp = exp + 1; }
+        i = i + 1;
+    }
+    if removed != exp { return false; }
+    if !verify(r, mv, mode) { return false; }
+    if hk_retain_ge(r, cut) != 0 { return false; }
+    // grow after retain, then put to full
+    var q = hk_grown(r, hk_len(r) + 5);
+    i = 0;
+    var added = 0;
+    while added < 5 && i < n {
+        if mv[i] < 0 {
+            if !hk_put(q, key(i, mode), 1000 + i) { return false; }
+            mv[i] = 1000 + i;
+            added = added + 1;
+        }
+        i = i + 1;
+    }
+    if !verify(q, mv, mode) { return false; }
+    true
+}
+
+test "var width mixed, 120" { check run(0, 120); }
+test "var width mixed, 40" { check run(0, 40); }
+test "var width mixed, 7" { check run(0, 7); }
+test "var width equal-length, 120" { check run(1, 120); }
+test "var width equal-length, 30" { check run(1, 30); }
+test "empty key alone" {
+    var m = hk_new(2, 0);
+    check hk_put(m, bytes_new(0), 5);
+    check hk_put(m, bytes_new(0), 6);
+    check hk_len(m) == 1;
+    var g = hk_grown(m, 8);
+    check hk_len(g) == 1 && hk_value_at(g, 0) == 6 && bytes_len(hk_key_at(g, 0)) == 0;
+    check opt_or(hk_get(g, bytes_new(0)), -1) == 6;
+    check hk_remove(g, bytes_new(0));
+    check hk_len(g) == 0;
+    let g4 = hk_grown(g, 4);
+    check hk_len(g4) == 0 && hk_capacity(g4) == 4;
+    var g5 = g4;
+    check hk_put(g5, bytes_new(0), 1);
+    check hk_retain_ge(g5, 100) == 1 && hk_len(g5) == 0;
+}

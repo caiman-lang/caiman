@@ -1,0 +1,146 @@
+name: PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+    branches:
+      - main
+      - 'train/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    if: github.repository == 'caiman-lang/caiman'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - "$BASE_SHA" "$HEAD_SHA" <<'PY' >> "$GITHUB_OUTPUT"
+          import subprocess, sys
+          base, head = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output(["git", "diff", "--name-only", base, head], text=True)
+          paths = [p for p in out.splitlines() if p]
+          docs_only = bool(paths) and all(p.endswith(".md") or p.startswith("docs/") for p in paths)
+          print(f"docs_only={'true' if docs_only else 'false'}")
+          PY
+
+  dco:
+    if: github.repository == 'caiman-lang/caiman'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Check DCO Signed-off-by on non-merge commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash tools/ci/dco_check.sh "$BASE_SHA" "$HEAD_SHA"
+
+  cheap:
+    if: github.repository == 'caiman-lang/caiman'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: prototype/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cheap-${{ hashFiles('prototype/Cargo.lock') }}
+      - name: Install system C11 headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc clang libssl-dev zlib1g-dev libsqlite3-dev
+      - name: Build debug compiler & run cheap steps + publish audit
+        run: |
+          (cd prototype && cargo build --color never)
+          bash tools/cheap_steps.sh
+          bash tools/publish_audit.sh --no-gitleaks
+          python3 tools/workflows_check.py
+          python3 tools/labels_check.py
+
+  linux-tier1:
+    if: github.repository == 'caiman-lang/caiman' && needs.changes.outputs.docs_only != 'true'
+    needs: [changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: prototype/target
+          key: ${{ runner.os }}-${{ runner.arch }}-tier1-${{ hashFiles('prototype/Cargo.lock') }}
+      - name: Install C11 & sanitizer dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc clang llvm libssl-dev zlib1g-dev libsqlite3-dev valgrind
+      - name: Zero-warning check, unit tests, runtime C & differential conformance
+        run: |
+          (cd prototype && RUSTFLAGS="-D warnings" cargo check --all-targets --color never)
+          (cd prototype && cargo build --release --color never)
+          (cd prototype && cargo test --release --bins --color never)
+          bash runtime/tests/run.sh
+          (cd prototype && CAIMAN_DIFF_C_ONLY=c58 cargo test --release --test diff_c --color never)
+
+  macos-tier1:
+    if: github.repository == 'caiman-lang/caiman' && needs.changes.outputs.docs_only != 'true'
+    needs: [changes]
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: prototype/target
+          key: ${{ runner.os }}-${{ runner.arch }}-tier1-${{ hashFiles('prototype/Cargo.lock') }}
+      - name: Install Homebrew LLVM (LeakSanitizer) & OpenSSL
+        run: brew install llvm openssl@3 sqlite
+      - name: Zero-warning check, unit tests, runtime C & macOS conformance
+        run: |
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          (cd prototype && RUSTFLAGS="-D warnings" cargo check --all-targets --color never)
+          (cd prototype && cargo build --release --color never)
+          (cd prototype && cargo test --release --bins --color never)
+          bash runtime/tests/run.sh
+          (cd prototype && CAIMAN_DIFF_C_ONLY=c58 cargo test --release --test diff_c --color never)
+
+  required:
+    if: always() && github.repository == 'caiman-lang/caiman'
+    needs: [changes, dco, cheap, linux-tier1, macos-tier1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify all required checks passed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          must_pass = ("changes", "dco", "cheap")
+          allow_skip = ("linux-tier1", "macos-tier1")
+          bad = [f"{k}={(needs.get(k) or {}).get('result')}" for k in must_pass if (needs.get(k) or {}).get("result") != "success"]
+          bad += [f"{k}={(needs.get(k) or {}).get('result')}" for k in allow_skip if (needs.get(k) or {}).get("result") not in ("success", "skipped")]
+          if bad:
+              print("required: failing check(s): " + ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("required: all checks satisfied")
+          PY

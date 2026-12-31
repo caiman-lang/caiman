@@ -1,0 +1,291 @@
+// std/dns/resolve.cm: Stage-F3 blocking-pool DNS resolution (getaddrinfo + UDP/TCP wire queries) and cached wrappers.
+import std.data;
+import dns_types;
+import msg;
+import cache;
+
+unique type DnsRawOut { status: Int32, buf: Bytes }
+
+@foreign(lib: Dns, reason: "checks whether CAIMAN_DNS_SERVERS env override is set; keeps nothing", symbol: "cm_dns_has_override")
+fn _dns_raw_has_override(): Int with Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs POSIX getaddrinfo on Stage-F3 blocking pool (150ms tier); keeps no caller pointers", symbol: "cm_dns_getaddrinfo", blocking: true, deadline: 150)
+fn _dns_gai_150(req_len: Int, port: Int, family_pref: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs POSIX getaddrinfo on Stage-F3 blocking pool (500ms tier); keeps no caller pointers", symbol: "cm_dns_getaddrinfo", blocking: true, deadline: 500)
+fn _dns_gai_500(req_len: Int, port: Int, family_pref: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs POSIX getaddrinfo on Stage-F3 blocking pool (1500ms tier); keeps no caller pointers", symbol: "cm_dns_getaddrinfo", blocking: true, deadline: 1500)
+fn _dns_gai_1500(req_len: Int, port: Int, family_pref: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs POSIX getaddrinfo on Stage-F3 blocking pool (5500ms tier); keeps no caller pointers", symbol: "cm_dns_getaddrinfo", blocking: true, deadline: 5500)
+fn _dns_gai_5500(req_len: Int, port: Int, family_pref: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs POSIX getaddrinfo on Stage-F3 blocking pool (30000ms tier); keeps no caller pointers", symbol: "cm_dns_getaddrinfo", blocking: true, deadline: 30000)
+fn _dns_gai_30000(req_len: Int, port: Int, family_pref: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs RFC 1035 UDP/TCP wire DNS query on Stage-F3 blocking pool (150ms tier); keeps no caller pointers", symbol: "cm_dns_wire_query", blocking: true, deadline: 150)
+fn _dns_wire_150(req_len: Int, attempt_ms: Int, max_attempts: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs RFC 1035 UDP/TCP wire DNS query on Stage-F3 blocking pool (500ms tier); keeps no caller pointers", symbol: "cm_dns_wire_query", blocking: true, deadline: 500)
+fn _dns_wire_500(req_len: Int, attempt_ms: Int, max_attempts: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs RFC 1035 UDP/TCP wire DNS query on Stage-F3 blocking pool (1500ms tier); keeps no caller pointers", symbol: "cm_dns_wire_query", blocking: true, deadline: 1500)
+fn _dns_wire_1500(req_len: Int, attempt_ms: Int, max_attempts: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs RFC 1035 UDP/TCP wire DNS query on Stage-F3 blocking pool (5500ms tier); keeps no caller pointers", symbol: "cm_dns_wire_query", blocking: true, deadline: 5500)
+fn _dns_wire_5500(req_len: Int, attempt_ms: Int, max_attempts: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+@foreign(lib: Dns, reason: "runs RFC 1035 UDP/TCP wire DNS query on Stage-F3 blocking pool (30000ms tier); keeps no caller pointers", symbol: "cm_dns_wire_query", blocking: true, deadline: 30000)
+fn _dns_wire_30000(req_len: Int, attempt_ms: Int, max_attempts: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns];
+
+/// Returns true when `CAIMAN_DNS_SERVERS` is set in the process environment.
+pub fn dns_has_override_servers(): Bool with Foreign[Dns] {
+    _dns_raw_has_override() != 0
+}
+
+fn _dns_pack_req(src: borrow Bytes, cap: Int): Bytes {
+    let n = bytes_len(src);
+    let sz = if n > cap { n } else { cap };
+    var buf = bytes_new(sz);
+    if n > 0 { bytes_copy(buf, 0, src, 0, n); }
+    buf
+}
+
+fn _dns_map_status(st: Int): DnsError {
+    if st == -1 { return DnsError::Malformed; }
+    if st == -2 { return DnsError::NxDomain; }
+    if st == -3 { return DnsError::ServFail; }
+    if st == -4 { return DnsError::Timeout; }
+    if st == -10 { return DnsError::NoNameserver; }
+    DnsError::Io
+}
+
+fn _dns_gai_dispatch(req_len: Int, port: Int, fam: Int, dl: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns] {
+    if dl <= 120 { return _dns_gai_150(req_len, port, fam, buf); }
+    if dl <= 450 { return _dns_gai_500(req_len, port, fam, buf); }
+    if dl <= 1350 { return _dns_gai_1500(req_len, port, fam, buf); }
+    if dl <= 5000 { return _dns_gai_5500(req_len, port, fam, buf); }
+    _dns_gai_30000(req_len, port, fam, buf)
+}
+
+fn _dns_wire_dispatch(req_len: Int, att_ms: Int, max_att: Int, dl: Int, buf: unique Bytes): Result[IoError, DnsRawOut] with Suspend, Foreign[Dns] {
+    if dl <= 120 { return _dns_wire_150(req_len, att_ms, max_att, buf); }
+    if dl <= 450 { return _dns_wire_500(req_len, att_ms, max_att, buf); }
+    if dl <= 1350 { return _dns_wire_1500(req_len, att_ms, max_att, buf); }
+    if dl <= 5000 { return _dns_wire_5500(req_len, att_ms, max_att, buf); }
+    _dns_wire_30000(req_len, att_ms, max_att, buf)
+}
+
+fn _dns_split_addrs(buf: borrow Bytes, off: Int, len: Int): Vec[Str] {
+    var out: Vec[Str] = [];
+    if len <= 0 { return out; }
+    var pos = off;
+    let lim = off + len;
+    while pos < lim {
+        var end = pos;
+        while end < lim && widen(bytes_get(buf, end)) != 10 { end = end + 1; }
+        if end > pos {
+            match str_from_bytes(bd_sub(buf, pos, end - pos)) {
+                Ok(s) => { vec_push(out, s); },
+                Err(_) => {},
+            }
+        }
+        pos = end + 1;
+    }
+    out
+}
+
+fn _dns_resolve_fam(host: borrow Str, port: Int, fam: Int, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns] {
+    if deadline_ms <= 0 { return Err(DnsError::Timeout); }
+    let hb = bytes_from_str(host);
+    let hlen = bytes_len(hb);
+    if hlen <= 0 || hlen >= 256 { return Err(DnsError::Malformed); }
+    let buf0 = _dns_pack_req(hb, 4096);
+    match _dns_gai_dispatch(hlen, port, fam, deadline_ms, buf0) {
+        Err(IoError::TimedOut) => Err(DnsError::Timeout),
+        Err(_) => Err(DnsError::Io),
+        Ok(out) => {
+            let DnsRawOut { status, buf } = out;
+            let st = widen(status);
+            if st != 0 { return Err(_dns_map_status(st)); }
+            if bytes_len(buf) < 4 { return Err(DnsError::Malformed); }
+            let rlen = bytes_get_be(buf, 0, 4);
+            if 4 + rlen > bytes_len(buf) { return Err(DnsError::Malformed); }
+            Ok(_dns_split_addrs(buf, 4, rlen))
+        },
+    }
+}
+
+/// Resolves `host` via POSIX `getaddrinfo` on the Stage-F3 pool, returning RFC 8305 Happy-Eyeballs interleaved IPv6+IPv4 addresses.
+pub fn dns_resolve_host(host: borrow Str, port: Int, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns] {
+    _dns_resolve_fam(host, port, 0, deadline_ms)
+}
+
+/// Resolves `host` via POSIX `getaddrinfo` on the Stage-F3 pool restricted to IPv4 (`AF_INET`).
+pub fn dns_resolve_host_v4(host: borrow Str, port: Int, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns] {
+    _dns_resolve_fam(host, port, 4, deadline_ms)
+}
+
+fn _dns_wire_once(pkt: borrow Bytes, att_ms: Int, max_att: Int, dl: Int, cap: Int): Result[DnsError, Bytes] with Suspend, Foreign[Dns] {
+    let qlen = bytes_len(pkt);
+    let buf0 = _dns_pack_req(pkt, cap);
+    match _dns_wire_dispatch(qlen, att_ms, max_att, dl, buf0) {
+        Err(IoError::TimedOut) => Err(DnsError::Timeout),
+        Err(_) => Err(DnsError::Io),
+        Ok(out) => {
+            let DnsRawOut { status, buf } = out;
+            let st = widen(status);
+            if st != 0 { return Err(_dns_map_status(st)); }
+            if bytes_len(buf) < 4 { return Err(DnsError::Malformed); }
+            let rlen = bytes_get_be(buf, 0, 4);
+            if 4 + rlen > bytes_len(buf) { return Err(DnsError::Malformed); }
+            Ok(bd_sub(buf, 4, rlen))
+        },
+    }
+}
+
+fn _dns_wire_run(pkt: borrow Bytes, att_ms: Int, max_att: Int, dl: Int, cap: Int): Result[DnsError, Bytes] with Suspend, Foreign[Dns] {
+    let qlen = bytes_len(pkt);
+    let buf0 = _dns_pack_req(pkt, cap);
+    match _dns_wire_dispatch(qlen, att_ms, max_att, dl, buf0) {
+        Err(IoError::TimedOut) => Err(DnsError::Timeout),
+        Err(_) => Err(DnsError::Io),
+        Ok(out) => {
+            let DnsRawOut { status, buf } = out;
+            let st = widen(status);
+            if st == -5 && bytes_len(buf) >= 4 {
+                let need = bytes_get_be(buf, 0, 4) + 16;
+                if need > cap && need <= 65552 {
+                    return _dns_wire_once(pkt, att_ms, max_att, dl, need);
+                }
+                return Err(DnsError::Io);
+            }
+            if st != 0 { return Err(_dns_map_status(st)); }
+            if bytes_len(buf) < 4 { return Err(DnsError::Malformed); }
+            let rlen = bytes_get_be(buf, 0, 4);
+            if 4 + rlen > bytes_len(buf) { return Err(DnsError::Malformed); }
+            Ok(bd_sub(buf, 4, rlen))
+        },
+    }
+}
+
+/// Executes one RFC 1035 wire query over UDP (with automatic TCP fallback on `TC == 1`) on the Stage-F3 pool.
+pub fn dns_wire_query(name: borrow Str, qtype: Int, deadline_ms: Int): Result[DnsError, DnsDecoded] with Suspend, Foreign[Dns], Clock {
+    if deadline_ms <= 0 { return Err(DnsError::Timeout); }
+    let h = str_hash64(name);
+    let txid = ((monotonic_ms() ^ h ^ (qtype * 131)) & 65535);
+    let id = if txid == 0 { 1 } else { txid };
+    let pkt = dns_encode_query(id, name, qtype)?;
+    let max_att = if deadline_ms < 250 { 1 } else { 2 };
+    let att_ms = if max_att == 1 { deadline_ms } else { cv_clamp(deadline_ms / 2, 50, 500) };
+    let resp = _dns_wire_run(pkt, att_ms, max_att, deadline_ms, 4096)?;
+    let decoded = dns_decode_message(resp)?;
+    if decoded.id != id { return Err(DnsError::Malformed); }
+    discard dns_check_rcode(decoded.rcode)?;
+    Ok(decoded)
+}
+
+fn _dns_extract_type(decoded: borrow DnsDecoded, want: Int): Vec[Str] {
+    var out: Vec[Str] = [];
+    let n = vec_len(decoded.meta);
+    var i = 0;
+    while i < n {
+        if decoded.meta[i].rtype == want { vec_push(out, decoded.values[i]); }
+        i = i + 1;
+    }
+    out
+}
+
+fn _dns_min_ttl(decoded: borrow DnsDecoded, want: Int): Int {
+    var best = 300;
+    var found = false;
+    let n = vec_len(decoded.meta);
+    var i = 0;
+    while i < n {
+        if decoded.meta[i].rtype == want {
+            let t = decoded.meta[i].ttl_s;
+            if !found || t < best { best = t; found = true; }
+        }
+        i = i + 1;
+    }
+    if found { best } else { 1 }
+}
+
+/// Looks up IPv4 `A` records for `name` via RFC 1035 wire query.
+pub fn dns_lookup_a(name: borrow Str, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns], Clock {
+    let dec = dns_wire_query(name, DNS_TYPE_A, deadline_ms)?;
+    Ok(_dns_extract_type(dec, DNS_TYPE_A))
+}
+
+/// Looks up IPv6 `AAAA` records for `name` via RFC 1035 wire query.
+pub fn dns_lookup_aaaa(name: borrow Str, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns], Clock {
+    let dec = dns_wire_query(name, DNS_TYPE_AAAA, deadline_ms)?;
+    Ok(_dns_extract_type(dec, DNS_TYPE_AAAA))
+}
+
+/// Looks up and sorts `SRV` records for `name` (`priority ASC, weight DESC, target ASC`).
+pub fn dns_lookup_srv(name: borrow Str, deadline_ms: Int): Result[DnsError, DnsSrvList] with Suspend, Foreign[Dns], Clock {
+    let dec = dns_wire_query(name, DNS_TYPE_SRV, deadline_ms)?;
+    let raw = dns_extract_srv(dec);
+    Ok(dns_sort_srv(raw))
+}
+
+fn _dns_lookup_cached_addrs(cache: var DnsCache, qtype: Int, name: borrow Str, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns], Clock {
+    let now = monotonic_ms();
+    let DnsCacheHit { kind, values, ttl_left_ms } = dns_cache_get_at(cache, qtype, name, now);
+    discard ttl_left_ms;
+    match kind {
+        DnsCacheKind::Hit => { return Ok(values); },
+        DnsCacheKind::NegHit => { return Err(DnsError::NxDomain); },
+        DnsCacheKind::Miss => {},
+    }
+    match dns_wire_query(name, qtype, deadline_ms) {
+        Err(DnsError::NxDomain) => {
+            dns_cache_put_neg_at(cache, qtype, name, monotonic_ms());
+            Err(DnsError::NxDomain)
+        },
+        Err(e) => Err(e),
+        Ok(dec) => {
+            let addrs = _dns_extract_type(dec, qtype);
+            let ttl = _dns_min_ttl(dec, qtype);
+            dns_cache_put_at(cache, qtype, name, addrs, ttl, monotonic_ms());
+            Ok(addrs)
+        },
+    }
+}
+
+/// Cached `A` lookup using `DnsCache` (`1..300 s` positive TTL, `5 s` negative TTL).
+pub fn dns_lookup_a_cached(cache: var DnsCache, name: borrow Str, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns], Clock {
+    _dns_lookup_cached_addrs(cache, DNS_TYPE_A, name, deadline_ms)
+}
+
+/// Cached `AAAA` lookup using `DnsCache` (`1..300 s` positive TTL, `5 s` negative TTL).
+pub fn dns_lookup_aaaa_cached(cache: var DnsCache, name: borrow Str, deadline_ms: Int): Result[DnsError, Vec[Str]] with Suspend, Foreign[Dns], Clock {
+    _dns_lookup_cached_addrs(cache, DNS_TYPE_AAAA, name, deadline_ms)
+}
+
+/// Cached `SRV` lookup using `DnsCache` (`1..300 s` positive TTL, `5 s` negative TTL).
+pub fn dns_lookup_srv_cached(cache: var DnsCache, name: borrow Str, deadline_ms: Int): Result[DnsError, DnsSrvList] with Suspend, Foreign[Dns], Clock {
+    let now = monotonic_ms();
+    let DnsCacheHit { kind, values, ttl_left_ms } = dns_cache_get_at(cache, DNS_TYPE_SRV, name, now);
+    discard ttl_left_ms;
+    match kind {
+        DnsCacheKind::Hit => { return Ok(dns_cache_decode_srv(values)); },
+        DnsCacheKind::NegHit => { return Err(DnsError::NxDomain); },
+        DnsCacheKind::Miss => {},
+    }
+    match dns_wire_query(name, DNS_TYPE_SRV, deadline_ms) {
+        Err(DnsError::NxDomain) => {
+            dns_cache_put_neg_at(cache, DNS_TYPE_SRV, name, monotonic_ms());
+            Err(DnsError::NxDomain)
+        },
+        Err(e) => Err(e),
+        Ok(dec) => {
+            let sorted = dns_sort_srv(dns_extract_srv(dec));
+            let ttl = _dns_min_ttl(dec, DNS_TYPE_SRV);
+            dns_cache_put_srv_at(cache, name, sorted, ttl, monotonic_ms());
+            Ok(sorted)
+        },
+    }
+}

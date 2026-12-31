@@ -1,0 +1,376 @@
+// Tests for std/audit.cm (lane 311). Run: caiman-proto test examples/apps/audit_log/audit_tests.cm   (both engines)
+// Every log here is built in memory: the verifier core does no I/O, so the interpreter and C must agree.
+import std.data;
+import std.io;
+import std.audit;
+
+fn act_of(i: Int): AuAction {
+    match i - (i / 7) * 7 {
+        0 => AuAction::Login,
+        1 => AuAction::Read,
+        2 => AuAction::Write,
+        3 => AuAction::Approve,
+        4 => AuAction::Deny,
+        5 => AuAction::RuleChange,
+        _ => AuAction::Call,
+    }
+}
+
+fn mk(seq: Int, act: AuAction, link: Int): AuEntry {
+    AuEntry { seq: seq, time_utc: 1700000000 + seq, principal: 7, action: act, object: 40 + seq, link: link, outcome: 0, reason: 5, input_digest: 99 }
+}
+
+// Appends one framed entry to img and returns its hash.
+fn add(img: var Bytes, seq: Int, act: AuAction, link: Int, prev: Int): Int {
+    let body = au_encode(mk(seq, act, link), bytes_new(0), prev);
+    let h = au_rec_hash(body, 0);
+    bytes_push_copy(img, au_frame(body), 0, 8 + bytes_len(body));
+    h
+}
+
+fn add_header(img: var Bytes, segno: Int, prev_last: Int, first_seq: Int) {
+    let hb = au_header_body(1, segno, prev_last, first_seq);
+    bytes_push_copy(img, au_frame(hb), 0, 8 + bytes_len(hb));
+}
+
+// Entries first..first+count-1 (plain actions), chained from prev; returns the last hash.
+fn add_run(img: var Bytes, first: Int, count: Int, prev: Int): Int {
+    var h = prev;
+    var i = 0;
+    while i < count {
+        h = add(img, first + i, act_of(first + i), 0, h);
+        i = i + 1;
+    }
+    h
+}
+
+// One segment: header (segment 1) and entries 1..count.
+fn plain_log(count: Int): Bytes {
+    var img = bytes_with_cap(16384);
+    add_header(img, 1, 0, 1);
+    discard add_run(img, 1, count, 0);
+    img
+}
+
+// Verify one segment image as the last segment, placeholder accepted; returns the state.
+fn run_image(img: borrow Bytes): Bytes {
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    discard au_verify_image(st, op, img, true);
+    discard au_finish(st);
+    st
+}
+
+fn hex(b: borrow Bytes): Bytes {
+    var w = io_w_new(256);
+    var i = 0;
+    while i < bytes_len(b) {
+        let v = widen(bytes_get(b, i));
+        let hi = v / 16;
+        let lo = v - hi * 16;
+        io_w_byte(w, if hi < 10 { 48 + hi } else { 87 + hi });
+        io_w_byte(w, if lo < 10 { 48 + lo } else { 87 + lo });
+        i = i + 1;
+    }
+    w
+}
+
+// The sample entry of the design document (section 3.3).
+fn sample(): Bytes {
+    let e = AuEntry { seq: 1, time_utc: 1700000000, principal: 7, action: AuAction::Write, object: 42, link: 0, outcome: 0, reason: 5, input_digest: 99 };
+    au_encode(e, bytes_from_str("ok"), 0)
+}
+
+// Flip the low bit pattern of one byte (adds 1, wrapping): any change will do.
+fn damage(img: borrow Bytes, at: Int): Bytes {
+    var c = bd_sub(img, 0, bytes_len(img));
+    bytes_put_be(c, at, 1, widen(bytes_get(c, at)) + 1);
+    c
+}
+
+// The image without the bytes [from, from + n).
+fn cut(img: borrow Bytes, from: Int, n: Int): Bytes {
+    var c = bd_sub(img, 0, from);
+    bytes_push_copy(c, img, from + n, bytes_len(img) - from - n);
+    c
+}
+
+static HDR: Int = 53;
+static FRAME: Int = 92;
+
+// Frame k (1-based) of a plain log starts at HDR + (k - 1) * FRAME.
+fn frame_at(k: Int): Int {
+    HDR + (k - 1) * FRAME
+}
+
+test "codec: every action variant round-trips" {
+    var code = 1;
+    while code <= 9 {
+        let act = au_action_from(code)?;
+        let e = AuEntry { seq: code, time_utc: 5, principal: 6, action: act, object: 7, link: 8, outcome: 9, reason: 10, input_digest: 11 };
+        let b = au_encode(e, bytes_from_str("lbl"), 77);
+        let d = au_decode(b, 0, bytes_len(b))?;
+        check d == e;
+        check au_action_code(d.action) == code;
+        check au_rec_label(b, 0) == bytes_from_str("lbl");
+        check au_rec_prev(b, 0) == 77;
+        code = code + 1;
+    }
+}
+
+test "codec: the design hex example is reproduced byte for byte" {
+    check hex(sample()) == bytes_from_str("020000000000000001000000006553f100000000000000000703000000000000002a000000000000000000000000000000000000000000000005000000000000006300026f6b0000000000000000000000008a01f156");
+    check bytes_len(sample()) == 86;
+}
+
+test "codec: unknown action is a typed error, not a stop" {
+    check au_action_from(0) is Err(_);
+    check au_action_from(10) is Err(_);
+    check au_action_from(99) == Err(AuError::UnknownAction(99));
+    var b = sample();
+    bytes_put_be(b, 25, 1, 99);
+    check au_decode(b, 0, bytes_len(b)) == Err(AuError::UnknownAction(99));
+    check au_decode(b, 0, 10) == Err(AuError::ShortRecord);
+}
+
+test "chain: a valid log of 100 entries verifies" {
+    let st = run_image(plain_log(100));
+    check au_status(st) == 0;
+    check au_entries(st) == 100;
+    check au_last_seq(st) == 100;
+    check !au_torn(st);
+}
+
+test "chain: flipping one byte at every position of entry 3 reports first bad seq 3" {
+    let img = plain_log(10);
+    var pos = frame_at(3);
+    var bad = 0;
+    while pos < frame_at(4) {
+        let st = run_image(damage(img, pos));
+        if au_status(st) == 0 || au_first_bad_seq(st) != 3 || au_torn(st) {
+            bad = bad + 1;
+        }
+        pos = pos + 1;
+    }
+    check bad == 0;
+}
+
+test "chain: removing entry 3 is a gap at 3" {
+    let st = run_image(cut(plain_log(10), frame_at(3), FRAME));
+    check au_status(st) == AU_E_GAP;
+    check au_first_bad_seq(st) == 3;
+}
+
+test "chain: swapping entries 3 and 4 is reported at 3" {
+    let img = plain_log(10);
+    var sw = bd_sub(img, 0, frame_at(3));
+    bytes_push_copy(sw, img, frame_at(4), FRAME);
+    bytes_push_copy(sw, img, frame_at(3), FRAME);
+    bytes_push_copy(sw, img, frame_at(5), bytes_len(img) - frame_at(5));
+    check bytes_len(sw) == bytes_len(img);
+    let st = run_image(sw);
+    check au_status(st) != 0;
+    check au_first_bad_seq(st) == 3;
+}
+
+test "chain: a replayed (duplicated) entry is reported" {
+    let img = plain_log(10);
+    var d = bd_sub(img, 0, frame_at(4));
+    bytes_push_copy(d, img, frame_at(3), FRAME);
+    bytes_push_copy(d, img, frame_at(4), bytes_len(img) - frame_at(4));
+    let st = run_image(d);
+    check au_status(st) == AU_E_SEQ_BACK;
+    check au_first_bad_seq(st) == 4;
+}
+
+test "segments: a chain split across two segments verifies" {
+    var s1 = bytes_with_cap(4096);
+    add_header(s1, 1, 0, 1);
+    let h = add_run(s1, 1, 5, 0);
+    var s2 = bytes_with_cap(4096);
+    add_header(s2, 2, h, 6);
+    discard add_run(s2, 6, 5, h);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, s1, false) == 0;
+    check au_verify_image(st, op, s2, true) == 0;
+    check au_finish(st) == 0;
+    check au_entries(st) == 10;
+    check au_segments(st) == 2;
+    check au_last_seq(st) == 10;
+}
+
+test "segments: a wrong previous-segment hash is reported" {
+    var s1 = bytes_with_cap(4096);
+    add_header(s1, 1, 0, 1);
+    let h = add_run(s1, 1, 5, 0);
+    var s2 = bytes_with_cap(4096);
+    add_header(s2, 2, h + 1, 6);
+    discard add_run(s2, 6, 5, h);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, s1, false) == 0;
+    check au_verify_image(st, op, s2, true) == AU_E_SEGMENT;
+    check au_first_bad_seq(st) == 6;
+}
+
+test "segments: a segment that is cut short inside the log is not a torn tail" {
+    var s1 = plain_log(5);
+    let short = bd_sub(s1, 0, bytes_len(s1) - 10);
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, short, false) == AU_E_TORN_MID;
+}
+
+test "in doubt: an Intent without an Outcome is listed, one with an Outcome is not" {
+    var img = bytes_with_cap(4096);
+    add_header(img, 1, 0, 1);
+    var h = add(img, 1, AuAction::Intent, 3, 0);
+    h = add(img, 2, AuAction::Outcome, 1, h);
+    h = add(img, 3, AuAction::Intent, 3, h);
+    let st = run_image(img);
+    var op = au_open_new();
+    var st2 = au_vs_new(true);
+    discard au_verify_image(st2, op, img, true);
+    check au_status(st) == 0;
+    check au_intents(st2) == 2;
+    check au_outcomes(st2) == 1;
+    check au_in_doubt(op) == 1;
+    check au_in_doubt_seq(op, 0) == 3;
+}
+
+test "in doubt: an Outcome that names no open Intent is an error" {
+    var img = bytes_with_cap(4096);
+    add_header(img, 1, 0, 1);
+    var h = add(img, 1, AuAction::Login, 0, 0);
+    h = add(img, 2, AuAction::Outcome, 1, h);
+    let st = run_image(img);
+    check au_status(st) == AU_E_DANGLING;
+    check au_first_bad_seq(st) == 2;
+}
+
+test "tail: a truncated tail is NOT detected without a checkpoint" {
+    let img = plain_log(10);
+    let short = bd_sub(img, 0, frame_at(8));
+    let st = run_image(short);
+    check au_status(st) == 0;
+    check au_last_seq(st) == 7;
+}
+
+test "tail: a truncated tail IS detected against a checkpoint" {
+    let img = plain_log(10);
+    let full = run_image(img);
+    let short = bd_sub(img, 0, frame_at(8));
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    au_vs_checkpoint(st, 10, au_last_hash(full));
+    check au_verify_image(st, op, short, true) == 0;
+    check au_finish(st) == AU_E_TRUNCATED;
+    check au_first_bad_seq(st) == 8;
+}
+
+test "tail: a checkpoint also catches a log rewritten from scratch" {
+    let img = plain_log(10);
+    let full = run_image(img);
+    var other = bytes_with_cap(8192);
+    add_header(other, 1, 0, 1);
+    var i = 1;
+    var h = 0;
+    while i <= 10 {
+        h = add(other, i, AuAction::Read, 0, h);
+        i = i + 1;
+    }
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    au_vs_checkpoint(st, 10, au_last_hash(full));
+    check au_verify_image(st, op, other, true) == AU_E_CHECKPOINT;
+    check au_first_bad_seq(st) == 10;
+}
+
+test "tail: a torn final record is a torn tail, not tampering" {
+    let img = plain_log(10);
+    var k = 1;
+    var bad = 0;
+    while k < FRAME {
+        let st = run_image(bd_sub(img, 0, frame_at(10) + k));
+        if au_status(st) != 0 || !au_torn(st) || au_last_seq(st) != 9 || au_valid_end(st) != frame_at(10) {
+            bad = bad + 1;
+        }
+        k = k + 1;
+    }
+    check bad == 0;
+}
+
+test "placeholder: the verifier refuses algorithm 1 unless told to accept it" {
+    let img = plain_log(3);
+    var st = au_vs_new(false);
+    var op = au_open_new();
+    check au_verify_image(st, op, img, true) == AU_E_ALGO_PLACEHOLDER;
+    check au_entries(st) == 0;
+}
+
+test "placeholder: forgeable, a rewritten chain from entry 3 on verifies" {
+    // The attacker changes entry 3 (another action) and recomputes the hashes of entries 3 to 10. No key is needed.
+    let img = plain_log(10);
+    var forged = bd_sub(img, 0, frame_at(3));
+    var h = au_rec_hash(img, frame_at(2) + 8);
+    h = add(forged, 3, AuAction::Deny, 0, h);
+    h = add_run(forged, 4, 7, h);
+    let st = run_image(forged);
+    check au_status(st) == 0;
+    check au_last_seq(st) == 10;
+    check au_last_hash(st) != au_last_hash(run_image(img));
+}
+
+test "placeholder: forging one entry without fixing its successors breaks the chain at the next" {
+    let img = plain_log(10);
+    var forged = bd_sub(img, 0, frame_at(3));
+    let h2 = au_rec_hash(img, frame_at(2) + 8);
+    discard add(forged, 3, AuAction::Deny, 0, h2);
+    bytes_push_copy(forged, img, frame_at(4), bytes_len(img) - frame_at(4));
+    let st = run_image(forged);
+    check au_status(st) == AU_E_PREV;
+    check au_first_bad_seq(st) == 4;
+}
+
+test "action: an unknown action code with a valid hash is a typed verifier error" {
+    let e = mk(1, AuAction::Login, 0);
+    var body = au_encode(e, bytes_new(0), 0);
+    bytes_put_be(body, 25, 1, 99);
+    let h = au_chain_hash(0, body, 0, 68);
+    bytes_put_be(body, 84 - 8, 8, h);
+    var img = bytes_with_cap(512);
+    add_header(img, 1, 0, 1);
+    bytes_push_copy(img, au_frame(body), 0, 8 + bytes_len(body));
+    let st = run_image(img);
+    check au_status(st) == AU_E_ACTION;
+    check au_first_bad_seq(st) == 1;
+}
+
+test "header: an algorithm id this build cannot read is reported" {
+    var img = bytes_with_cap(256);
+    let hb = au_header_body(2, 1, 0, 1);
+    bytes_push_copy(img, au_frame(hb), 0, 8 + bytes_len(hb));
+    let st = run_image(img);
+    check au_status(st) == AU_E_ALGO_UNKNOWN;
+    check au_entries(st) == 0;
+}
+
+test "frame: a damaged length field is corruption, never a torn tail" {
+    let img = plain_log(5);
+    var at = frame_at(3);
+    var bad = 0;
+    while at < frame_at(3) + 8 {
+        let st = run_image(damage(img, at));
+        if au_status(st) != AU_E_FRAME || au_torn(st) {
+            bad = bad + 1;
+        }
+        at = at + 1;
+    }
+    check bad == 0;
+}
+
+test "names: segment file names" {
+    check au_seg_path("d", 1) == "d/audit-000001.log";
+    check au_seg_path("d", 123456) == "d/audit-123456.log";
+}
