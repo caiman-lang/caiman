@@ -1,0 +1,190 @@
+// std/grpc_net/context_wire.cm: Context deadline <-> grpc-timeout, W3C traceparent, and mTLS CAPM trailer gate.
+import std.data;
+import std.ctx.ctx;
+import std.h2_server.stream_io;
+import std.grpc_ipc.grpc_wire;
+import status;
+
+static _MAX_SAFE_REMAINING_MS: Int = 9223372036854;
+
+unique type GrpcInboundCtx {
+    ctx: Context,
+    method_path: Str,
+    authority: Str,
+    timeout_ns: Int,
+    is_mtls: Bool,
+    peer_spiffe: Bytes,
+    wants_apm: Bool,
+    traceparent: Str,
+}
+
+/// Encodes `ctx_remaining_ms` into a gRPC `grpc-timeout` header value (`""` when unbounded).
+pub fn grpc_ctx_encode_timeout(ctx: borrow Context): Result[GrpcNetError, Str] with Clock {
+    match ctx_remaining_ms(ctx) {
+        None => Ok(""),
+        Some(rem_ms) => {
+            if rem_ms <= 0 { return Err(GrpcNetError::DeadlineExceeded); }
+            let clamped = if rem_ms > _MAX_SAFE_REMAINING_MS { _MAX_SAFE_REMAINING_MS } else { rem_ms };
+            Ok(grpc_format_timeout(clamped * 1000000))
+        },
+    }
+}
+
+/// Formats `ctx` W3C `traceparent` (`55` chars) or `""` when no trace context is set.
+pub fn grpc_ctx_format_traceparent(ctx: borrow Context): Str {
+    var out = bytes_with_cap(56);
+    if !ctx_format_traceparent(ctx, out) { return ""; }
+    match str_from_bytes(out) { Ok(s) => s, Err(_) => "" }
+}
+
+fn _hdr_str_or_empty(headers_vb: borrow Bytes, name: Str): Str {
+    match h2_req_header(headers_vb, name) {
+        None => "",
+        Some(b) => match str_from_bytes(b) { Ok(s) => s, Err(_) => "" },
+    }
+}
+
+fn _validate_grpc_req_headers(headers_vb: borrow Bytes): Result[GrpcNetError, Str] {
+    let m_ok = match h2_req_header(headers_vb, ":method") {
+        Some(b) => bytes_eq_str(b, "POST"),
+        None => false,
+    };
+    if !m_ok { return Err(GrpcNetError::Status(GrpcStatus::InvalidArgument, "invalid method")); }
+    let ct_ok = match h2_req_header(headers_vb, "content-type") {
+        Some(b) => bd_starts_with(b, bytes_from_str("application/grpc")),
+        None => false,
+    };
+    if !ct_ok { return Err(GrpcNetError::Status(GrpcStatus::InvalidArgument, "invalid content-type")); }
+    let path = _hdr_str_or_empty(headers_vb, ":path");
+    let pb = bytes_from_str(path);
+    if bytes_len(pb) < 2 || widen(bytes_get(pb, 0)) != 47 {
+        return Err(GrpcNetError::Status(GrpcStatus::InvalidArgument, "invalid path"));
+    }
+    Ok(path)
+}
+
+fn _clamp_timeout(ns: Int, max_rpc_timeout_ns: Int): Int {
+    if max_rpc_timeout_ns > 0 && ns > max_rpc_timeout_ns { max_rpc_timeout_ns } else { ns }
+}
+
+fn _parse_hdr_timeout_ns(tb: borrow Bytes, max_rpc_timeout_ns: Int): Result[GrpcNetError, Int] {
+    let ts = match str_from_bytes(tb) { Ok(s) => s, Err(_) => { return Err(GrpcNetError::DeadlineExceeded); } };
+    let parsed = match grpc_parse_timeout_ns(ts) { Ok(v) => v, Err(_) => { return Err(GrpcNetError::DeadlineExceeded); } };
+    if parsed <= 0 { return Err(GrpcNetError::DeadlineExceeded); }
+    Ok(_clamp_timeout(parsed, max_rpc_timeout_ns))
+}
+
+fn _resolve_timeout_ns(parent: borrow Context, headers_vb: borrow Bytes, max_rpc_timeout_ns: Int): Result[GrpcNetError, Int] with Clock {
+    if h2_req_header(headers_vb, "grpc-timeout") is Some(tb) {
+        return _parse_hdr_timeout_ns(tb, max_rpc_timeout_ns);
+    }
+    match ctx_remaining_ms(parent) {
+        Some(rem_ms) => {
+            if rem_ms <= 0 { return Err(GrpcNetError::DeadlineExceeded); }
+            let clamped = if rem_ms > _MAX_SAFE_REMAINING_MS { _MAX_SAFE_REMAINING_MS } else { rem_ms };
+            Ok(_clamp_timeout(clamped * 1000000, max_rpc_timeout_ns))
+        },
+        None => Ok(if max_rpc_timeout_ns > 0 { max_rpc_timeout_ns } else { 0 }),
+    }
+}
+
+fn _narrow_ctx_deadline(parent: borrow Context, timeout_ns: Int): Result[GrpcNetError, Context] with Clock {
+    if timeout_ns <= 0 { return Ok(ctx_detach(parent, "unbounded")); }
+    let t_ms = if timeout_ns < 1000000 { 1 } else { timeout_ns / 1000000 };
+    match ctx_timeout(parent, t_ms) {
+        Err(ce) => Err(convert(ce)),
+        Ok(ds) => {
+            let child = scope_ctx(ds);
+            discard deadline_scope_close(ds);
+            Ok(child)
+        },
+    }
+}
+
+/// Parses inbound HTTP/2 request headers into a deadline-narrowed `GrpcInboundCtx`.
+pub fn grpc_ctx_from_headers(
+    parent: borrow Context,
+    headers_vb: borrow Bytes,
+    peer_spiffe: borrow Bytes,
+    is_mtls: Bool,
+    max_rpc_timeout_ns: Int
+): Result[GrpcNetError, GrpcInboundCtx] with Clock {
+    ctx_check(parent)?;
+    let method_path = _validate_grpc_req_headers(headers_vb)?;
+    let timeout_ns = _resolve_timeout_ns(parent, headers_vb, max_rpc_timeout_ns)?;
+    let narrowed = _narrow_ctx_deadline(parent, timeout_ns)?;
+    let tp_bytes = match h2_req_header(headers_vb, "traceparent") { Some(b) => b, None => bytes_new(0) };
+    let apm_bytes = if is_mtls {
+        match h2_req_header(headers_vb, "x-caiman-apm") { Some(b) => b, None => bytes_new(0) }
+    } else {
+        bytes_new(0)
+    };
+    let wants_apm = is_mtls && bytes_len(apm_bytes) > 0;
+    let spiffe_copy = if is_mtls && bytes_len(peer_spiffe) > 0 {
+        bd_sub(peer_spiffe, 0, bytes_len(peer_spiffe))
+    } else {
+        bytes_new(0)
+    };
+    let th = if bytes_len(spiffe_copy) > 0 { bytes_hash64(spiffe_copy, 0, bytes_len(spiffe_copy)) } else { 0 };
+    let parsed_ctx = ctx_parse_headers(narrowed, tp_bytes, apm_bytes, th);
+    let tp_str = grpc_ctx_format_traceparent(parsed_ctx);
+    Ok(GrpcInboundCtx {
+        ctx: parsed_ctx,
+        method_path: method_path,
+        authority: _hdr_str_or_empty(headers_vb, ":authority"),
+        timeout_ns: timeout_ns,
+        is_mtls: is_mtls,
+        peer_spiffe: spiffe_copy,
+        wants_apm: wants_apm,
+        traceparent: tp_str,
+    })
+}
+
+/// Strips `CAPM v1` hex APM trailers (`""`) unless `is_mtls` is true.
+pub fn grpc_ctx_filter_apm_trailer(is_mtls: Bool, apm_hex: Str): Str {
+    if is_mtls { apm_hex } else { "" }
+}
+
+test "grpc_ctx_from_headers propagates timeout, traceparent, and strips non-mTLS APM" {
+    let bg = ctx_background();
+    with ds = ctx_timeout(bg, 250)? {
+        let pctx = scope_ctx(ds);
+        let to_hdr = grpc_ctx_encode_timeout(pctx);
+        check to_hdr is Ok(_);
+        var hv = vb_new(512);
+        check vb_push(hv, bytes_from_str(":method")); check vb_push(hv, bytes_from_str("POST"));
+        check vb_push(hv, bytes_from_str(":path")); check vb_push(hv, bytes_from_str("/test.Svc/Ping"));
+        check vb_push(hv, bytes_from_str(":authority")); check vb_push(hv, bytes_from_str("127.0.0.1"));
+        check vb_push(hv, bytes_from_str("content-type")); check vb_push(hv, bytes_from_str("application/grpc+proto"));
+        check vb_push(hv, bytes_from_str("grpc-timeout")); check vb_push(hv, bytes_from_str("150m"));
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        check vb_push(hv, bytes_from_str("traceparent")); check vb_push(hv, bytes_from_str(tp));
+        check vb_push(hv, bytes_from_str("x-caiman-apm")); check vb_push(hv, bytes_from_str("0000000000000001"));
+
+        match grpc_ctx_from_headers(pctx, hv, bytes_new(0), false, 1000000000) {
+            Err(_) => { check false; },
+            Ok(ext) => {
+                check ext.timeout_ns == 150000000;
+                check ext.traceparent == tp;
+                check !ext.wants_apm;
+            },
+        }
+        check grpc_ctx_filter_apm_trailer(false, "4341504d") == "";
+        check grpc_ctx_filter_apm_trailer(true, "4341504d") == "4341504d";
+
+        match grpc_ctx_from_headers(pctx, hv, bytes_from_str("spiffe://mesh/gw"), true, 1000000000) {
+            Err(_) => { check false; },
+            Ok(mtls) => {
+                check mtls.wants_apm;
+                check bytes_eq_str(mtls.peer_spiffe, "spiffe://mesh/gw");
+            },
+        }
+    }
+
+    var exp_hv = vb_new(256);
+    check vb_push(exp_hv, bytes_from_str(":method")); check vb_push(exp_hv, bytes_from_str("POST"));
+    check vb_push(exp_hv, bytes_from_str(":path")); check vb_push(exp_hv, bytes_from_str("/test.Svc/Ping"));
+    check vb_push(exp_hv, bytes_from_str("content-type")); check vb_push(exp_hv, bytes_from_str("application/grpc"));
+    check vb_push(exp_hv, bytes_from_str("grpc-timeout")); check vb_push(exp_hv, bytes_from_str("0n"));
+    check grpc_ctx_from_headers(bg, exp_hv, bytes_new(0), false, 1000000000) is Err(DeadlineExceeded);
+}

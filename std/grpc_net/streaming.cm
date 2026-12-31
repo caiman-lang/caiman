@@ -1,0 +1,578 @@
+// std/grpc_net/streaming.cm: 4-mode gRPC streaming runtime over std/h2_server with bounded per-message arenas.
+import std.data;
+import std.acl;
+import std.ctx.ctx;
+import std.ctx.drain;
+import std.syncx.watch;
+import std.h2.frame;
+import std.h2.hpack;
+import std.h2_server.stream_io;
+import std.h2_server.h2_server;
+import std.grpc_ipc.grpc_wire;
+import status;
+import context_wire;
+import middleware;
+
+static _GRPC_MAX_MSG_DEFAULT: Int = 4194304;
+static _GRPC_MAX_TIMEOUT_NS_DEFAULT: Int = 60000000000;
+static _GRPC_ARENA_BUDGET_DEFAULT: Int = 65536;
+
+unique type GrpcRecvItem {
+    has_msg: Bool,
+    msg: Bytes,
+}
+
+struct GrpcStreamSummary {
+    frames_sent: Int,
+    bytes_sent: Int,
+}
+
+struct _GrpcTxMeta {
+    sent_n: Int,
+    sent_b: Int,
+    headers_sent: Bool,
+}
+
+struct GrpcServerCfg { h2_cfg: H2ServerCfg, max_recv_msg_bytes: Int, max_send_msg_bytes: Int, max_rpc_timeout_ns: Int, per_msg_arena_budget: Int, enable_reflection: Bool }
+struct GrpcMethodRoute { path: Str, shape: Int }
+unique type GrpcServerSendStream { stream_id: Int, tx: H2StreamTx, max_msg_bytes: Int, meta_ch: Channel[_GrpcTxMeta] }
+unique type GrpcServerRecvStream { stream_id: Int, rx: H2StreamRx, max_msg_bytes: Int, buf_ch: Channel[Bytes], eof_ch: Channel[Bool] }
+unique type GrpcClientRecvStream { rx_ch: Channel[Result[GrpcNetError, Bytes]], cancel_ch: Channel[Int], max_msg_bytes: Int, buf_ch: Channel[Bytes], done_ch: Channel[Bool] }
+unique type GrpcBidiStream { tx_ch: Channel[Bytes], rx_ch: Channel[Result[GrpcNetError, Bytes]], cancel_ch: Channel[Int], max_send_bytes: Int, max_recv_bytes: Int, buf_ch: Channel[Bytes], state_ch: Channel[Int] }
+unique type GrpcServer { h2: H2Server, cfg: GrpcServerCfg, health_tx: WatchTx[Int], health_rx: WatchRx[Int] }
+unique type GrpcAcceptedStream { inbound: GrpcInboundCtx, rx: GrpcServerRecvStream, tx: GrpcServerSendStream, permit_id: Int }
+
+trait GrpcByteHandler {
+    fn method_shape(borrow self, path: Str): Int;
+    fn handle_unary(borrow self, ctx: borrow Context, method: Str, req_proto: borrow Bytes): Result[GrpcSafeStatus, Bytes] with Suspend, Clock;
+    fn handle_server_stream(borrow self, ctx: borrow Context, method: Str, req_proto: borrow Bytes, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock;
+    fn handle_client_stream(borrow self, ctx: borrow Context, method: Str, rx: borrow GrpcServerRecvStream): Result[GrpcSafeStatus, Bytes] with Suspend, Clock;
+    fn handle_bidi_stream(borrow self, ctx: borrow Context, method: Str, rx: borrow GrpcServerRecvStream, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock;
+}
+
+/// Returns default `GrpcServerCfg` for `mode` (`enable_reflection = false`).
+pub fn grpc_server_cfg_default(mode: H2TransportMode): GrpcServerCfg {
+    GrpcServerCfg {
+        h2_cfg: h2_server_cfg_default(mode),
+        max_recv_msg_bytes: _GRPC_MAX_MSG_DEFAULT,
+        max_send_msg_bytes: _GRPC_MAX_MSG_DEFAULT,
+        max_rpc_timeout_ns: _GRPC_MAX_TIMEOUT_NS_DEFAULT,
+        per_msg_arena_budget: _GRPC_ARENA_BUDGET_DEFAULT,
+        enable_reflection: false,
+    }
+}
+
+/// Constructs a `GrpcServer` over `std/h2_server` with an initialized `Health` watch channel (`Serving = 1`).
+pub fn grpc_server_new(cfg: GrpcServerCfg, tls_ctx: Int, own acl: SubjectTab): Result[GrpcNetError, GrpcServer] with Suspend {
+    if cfg.max_recv_msg_bytes < 1 || cfg.max_send_msg_bytes < 1 || cfg.per_msg_arena_budget < 256 {
+        return Err(GrpcNetError::Internal);
+    }
+    let h2 = match h2_server_new(cfg.h2_cfg, tls_ctx, acl) {
+        Ok(s) => s,
+        Err(e) => { return Err(convert(e)); },
+    };
+    let (htx, hrx) = watch_new(1);
+    Ok(GrpcServer { h2: h2, cfg: cfg, health_tx: htx, health_rx: hrx })
+}
+
+/// Returns a `WatchRx[Int]` observing server health (`1 = Serving`, `2 = NotServing`).
+pub fn grpc_server_health_rx(srv: borrow GrpcServer): WatchRx[Int] {
+    srv.health_rx
+}
+
+fn _grpc_drain_bridge(
+    ev_ch: Channel[Int],
+    h2_drain_ch: Channel[Int],
+    health_tx: WatchTx[Int],
+    stop_ch: Channel[Int],
+    done_ch: Channel[Int]
+) with Suspend {
+    select {
+        _ <- recv(ev_ch) => {
+            watch_publish(health_tx, 2);
+            discard send(h2_drain_ch, 1);
+        },
+        _ <- recv(stop_ch) => {},
+    }
+    discard send(done_ch, 1);
+}
+
+/// Binds `port`, bridges `DrainHandle` -> `health_tx` + `h2_server_drain_ch`, and serves until drained.
+pub fn grpc_server_listen_and_serve(
+    srv: borrow GrpcServer,
+    req_ch: Channel[H2StreamReq],
+    dh: borrow DrainHandle,
+    port: Int,
+    ready_ch: Channel[Int]
+): Result[GrpcNetError, H2DrainStats] with Foreign[Tls], Net, Suspend, Spawn, Clock {
+    let h2_drain = h2_server_drain_ch(srv.h2);
+    let stop_b: Channel[Int] = channel(1, DropOldest);
+    let done_b: Channel[Int] = channel(1, Block);
+    if !(drain_state(dh) is Running) {
+        watch_publish(srv.health_tx, 2);
+        discard send(h2_drain, 1);
+    }
+    discard spawn _grpc_drain_bridge(drain_events(dh), h2_drain, srv.health_tx, stop_b.clone(), done_b.clone());
+    let res = h2_server_listen_and_serve(srv.h2, port, req_ch, ready_ch);
+    discard send(stop_b, 1);
+    discard recv(done_b);
+    match res {
+        Ok(st) => Ok(st),
+        Err(e) => Err(convert(e)),
+    }
+}
+
+fn _push_trailers_only_fail(tx: borrow H2StreamTx, stream_id: Int, st: borrow GrpcSafeStatus) with Suspend {
+    var wire = bytes_with_cap(256);
+    if grpc_safe_encode_trailers_only(wire, stream_id, st, "") {
+        let _ = h2_stream_tx_push_wire(tx, wire);
+    }
+}
+
+fn _tenant_key_from_hdrs(headers_vb: borrow Bytes, peer_spiffe: borrow Bytes): Bytes {
+    if bytes_len(peer_spiffe) > 0 { return bd_sub(peer_spiffe, 0, bytes_len(peer_spiffe)); }
+    match h2_req_header(headers_vb, ":authority") {
+        Some(a) => if bytes_len(a) > 0 { a } else { bytes_from_str("anon") },
+        None => bytes_from_str("anon"),
+    }
+}
+
+fn _new_srv_recv(stream_id: Int, own rx: H2StreamRx, max_msg_bytes: Int): GrpcServerRecvStream with Suspend {
+    let cap = if max_msg_bytes < 65536 { max_msg_bytes + 64 } else { 65536 };
+    let buf_ch: Channel[Bytes] = channel(1, Block);
+    let init_b = bytes_with_cap(cap);
+    discard send(buf_ch, init_b);
+    let eof_ch: Channel[Bool] = channel(1, Block);
+    discard send(eof_ch, false);
+    GrpcServerRecvStream { stream_id: stream_id, rx: rx, max_msg_bytes: max_msg_bytes, buf_ch: buf_ch, eof_ch: eof_ch }
+}
+
+fn _new_srv_send(stream_id: Int, own tx: H2StreamTx, max_msg_bytes: Int): GrpcServerSendStream with Suspend {
+    let meta_ch: Channel[_GrpcTxMeta] = channel(1, Block);
+    discard send(meta_ch, _GrpcTxMeta { sent_n: 0, sent_b: 0, headers_sent: false });
+    GrpcServerSendStream { stream_id: stream_id, tx: tx, max_msg_bytes: max_msg_bytes, meta_ch: meta_ch }
+}
+
+/// Runs Phases 1-3 (`PreArenaShed` -> `TransportMeta` -> `AuthVerify`) on an accepted `H2StreamReq`.
+pub fn grpc_server_accept_req(
+    req: H2StreamReq,
+    mw: borrow GrpcMiddlewareHandle,
+    cfg: GrpcServerCfg,
+    parent_ctx: borrow Context
+): Result[GrpcSafeStatus, GrpcAcceptedStream] with Suspend, Clock {
+    let H2StreamReq { stream_id, headers_vb, rx, tx, is_sse, peer_spiffe_id } = req;
+    let _ = is_sse;
+    let is_mtls = (cfg.h2_cfg.transport_mode is MtlsSpiffe) || bytes_len(peer_spiffe_id) > 0;
+    let tkey = _tenant_key_from_hdrs(headers_vb, peer_spiffe_id);
+    let pid = match grpc_mw_handle_shed(mw, tkey, monotonic_ms() * 1000000) {
+        Ok(p) => p,
+        Err(st) => { _push_trailers_only_fail(tx, stream_id, st); return Err(st); },
+    };
+    let inbound = match grpc_mw_phase2_transport_meta(headers_vb, peer_spiffe_id, is_mtls, parent_ctx, cfg.max_rpc_timeout_ns) {
+        Ok(ib) => ib,
+        Err(st) => {
+            if pid > 0 { grpc_mw_handle_release(mw, pid); }
+            _push_trailers_only_fail(tx, stream_id, st);
+            return Err(st);
+        },
+    };
+    if grpc_mw_handle_auth(mw, headers_vb, is_mtls, peer_spiffe_id, wall_clock_ms()) is Err(st) {
+        if pid > 0 { grpc_mw_handle_release(mw, pid); }
+        _push_trailers_only_fail(tx, stream_id, st);
+        return Err(st);
+    }
+    let srv_rx = _new_srv_recv(stream_id, rx, cfg.max_recv_msg_bytes);
+    let srv_tx = _new_srv_send(stream_id, tx, cfg.max_send_msg_bytes);
+    Ok(GrpcAcceptedStream { inbound: inbound, rx: srv_rx, tx: srv_tx, permit_id: pid })
+}
+
+/// Emits terminal gRPC trailers (or Trailers-Only) and releases any middleware bulkhead permit.
+pub fn grpc_server_finish_stream(
+    own stream: GrpcServerSendStream,
+    status: borrow GrpcSafeStatus,
+    apm_hex: Str,
+    mw: borrow GrpcMiddlewareHandle,
+    permit_id: Int
+) with Suspend {
+    let GrpcServerSendStream { stream_id, tx, max_msg_bytes, meta_ch } = stream;
+    let _ = max_msg_bytes;
+    let meta = recv(meta_ch);
+    var wire = bytes_with_cap(256);
+    let ok = if meta.headers_sent {
+        grpc_safe_encode_trailers(wire, stream_id, status, apm_hex)
+    } else {
+        grpc_safe_encode_trailers_only(wire, stream_id, status, apm_hex)
+    };
+    if ok { let _ = h2_stream_tx_push_wire(tx, wire); }
+    if permit_id > 0 { grpc_mw_handle_release(mw, permit_id); }
+}
+
+/// Closes the underlying `H2Server` resources inside `srv`.
+pub fn grpc_server_close(own srv: GrpcServer) with Suspend {
+    let GrpcServer { h2, cfg, health_tx, health_rx } = srv;
+    let _ = cfg;
+    let _ = health_tx;
+    let _ = health_rx;
+    h2_server_close(h2);
+}
+
+/// Reassembles the next 5-byte length-prefixed gRPC message from `buf`, returning `has_msg = false` if incomplete.
+pub fn grpc_reassemble_next_frame(buf: var Bytes, max_msg_bytes: Int): Result[GrpcNetError, GrpcRecvItem] {
+    let total = bytes_len(buf);
+    if total < 5 { return Ok(GrpcRecvItem { has_msg: false, msg: bytes_new(0) }); }
+    let comp = widen(bytes_get(buf, 0));
+    if comp == 1 { return Err(GrpcNetError::WireError(GrpcError::CompressedUnsupported)); }
+    if comp != 0 { return Err(GrpcNetError::WireError(GrpcError::ProtocolError)); }
+    let msg_len = bytes_get_be(buf, 1, 4);
+    if msg_len < 0 || msg_len > max_msg_bytes {
+        return Err(GrpcNetError::Status(GrpcStatus::ResourceExhausted, "message too large"));
+    }
+    let need = 5 + msg_len;
+    if total < need { return Ok(GrpcRecvItem { has_msg: false, msg: bytes_new(0) }); }
+    let msg = bd_sub(buf, 5, msg_len);
+    if need == total {
+        bytes_clear(buf);
+    } else {
+        let rem_len = total - need;
+        var rem = bytes_with_cap(rem_len);
+        bytes_push_copy(rem, buf, need, rem_len);
+        bytes_clear(buf);
+        bytes_push_copy(buf, rem, 0, rem_len);
+    }
+    Ok(GrpcRecvItem { has_msg: true, msg: msg })
+}
+
+fn _encode_resp_headers_into(h2_tx: borrow H2StreamTx, out_wire: var Bytes): Bool with Suspend {
+    var names = vb_new(128);
+    var vals = vb_new(128);
+    if !vb_push(names, bytes_from_str(":status")) || !vb_push(vals, bytes_from_str("200")) { return false; }
+    if !vb_push(names, bytes_from_str("content-type")) || !vb_push(vals, bytes_from_str("application/grpc+proto")) { return false; }
+    var tbl = hpack_table_new(4096, 8192);
+    var hblk = bytes_with_cap(128);
+    if !hpack_encode_headers(tbl, names, vals, hblk) { return false; }
+    h2_stream_tx_send_headers(h2_tx, hblk, false, out_wire)
+}
+
+/// Frames and pushes a single protobuf response payload onto `s`.
+pub fn grpc_server_send_bytes(
+    s: borrow GrpcServerSendStream,
+    ctx: borrow Context,
+    msg_proto: borrow Bytes
+): Result[GrpcNetError, Unit] with Suspend, Clock {
+    ctx_check(ctx)?;
+    let n = bytes_len(msg_proto);
+    if n > s.max_msg_bytes {
+        return Err(GrpcNetError::Status(GrpcStatus::ResourceExhausted, "message too large"));
+    }
+    var meta = recv(s.meta_ch);
+    var wire = bytes_with_cap(n + 256);
+    if !meta.headers_sent {
+        if !_encode_resp_headers_into(s.tx, wire) {
+            discard send(s.meta_ch, meta);
+            return Err(GrpcNetError::Canceled);
+        }
+        meta.headers_sent = true;
+    }
+    var framed = bytes_with_cap(n + 5);
+    if grpc_frame_encode(framed, false, msg_proto, s.max_msg_bytes) is Err(_) {
+        discard send(s.meta_ch, meta);
+        return Err(GrpcNetError::Status(GrpcStatus::ResourceExhausted, "message too large"));
+    }
+    let ok_d = h2_stream_tx_send_data(s.tx, framed, false, wire);
+    let ok_p = if ok_d { h2_stream_tx_push_wire(s.tx, wire) } else { false };
+    if !ok_p {
+        discard send(s.meta_ch, meta);
+        return Err(GrpcNetError::Canceled);
+    }
+    meta.sent_n = meta.sent_n + 1;
+    meta.sent_b = meta.sent_b + n;
+    discard send(s.meta_ch, meta);
+    Ok({})
+}
+
+fn _srv_rx_pull_step(s: borrow GrpcServerRecvStream, ctx: borrow Context, buf: var Bytes): Result[GrpcNetError, Bool] with Suspend, Clock {
+    let opt_c = h2_stream_rx_try_recv(s.rx);
+    if opt_c is Some(chunk) {
+        if bytes_len(chunk) > 0 { bytes_push_copy(buf, chunk, 0, bytes_len(chunk)); }
+        return Ok(false);
+    }
+    if h2_stream_rx_is_closed(s.rx) { return Ok(true); }
+    select {
+        ce <- ctx_done(ctx) => Err(convert(ce)),
+        after 1 => Ok(false),
+    }
+}
+
+fn _srv_recv_loop(
+    s: borrow GrpcServerRecvStream,
+    ctx: borrow Context,
+    buf: var Bytes,
+    eof: var Bool
+): Result[GrpcNetError, GrpcRecvItem] with Suspend, Clock {
+    while true {
+        ctx_check(ctx)?;
+        let rr = grpc_reassemble_next_frame(buf, s.max_msg_bytes)?;
+        if rr.has_msg { return Ok(rr); }
+        if eof {
+            return if bytes_len(buf) > 0 { Err(GrpcNetError::WireError(GrpcError::WireTruncated)) } else { Ok(GrpcRecvItem { has_msg: false, msg: bytes_new(0) }) };
+        }
+        if _srv_rx_pull_step(s, ctx, buf)? { eof = true; }
+    }
+    Ok(GrpcRecvItem { has_msg: false, msg: bytes_new(0) })
+}
+
+/// Receives and reassembles the next 5-byte gRPC message from `s` across arbitrary H2 `DATA` splits.
+pub fn grpc_server_recv_bytes(s: borrow GrpcServerRecvStream, ctx: borrow Context): Result[GrpcNetError, GrpcRecvItem] with Suspend, Clock {
+    var buf = recv(s.buf_ch);
+    var eof = recv(s.eof_ch);
+    let res = _srv_recv_loop(s, ctx, buf, eof);
+    discard send(s.buf_ch, buf);
+    discard send(s.eof_ch, eof);
+    res
+}
+
+fn _ch_rx_pull_step(rx_ch: Channel[Result[GrpcNetError, Bytes]], cancel_ch: Channel[Int], ctx: borrow Context, buf: var Bytes): Result[GrpcNetError, Bool] with Suspend, Clock {
+    let res: Result[GrpcNetError, Bytes] = select {
+        item <- recv(rx_ch) => item,
+        ce <- ctx_done(ctx) => Err(convert(ce)),
+    };
+    match res {
+        Ok(chunk) => {
+            if bytes_len(chunk) == 0 { return Ok(true); }
+            bytes_push_copy(buf, chunk, 0, bytes_len(chunk));
+            Ok(false)
+        },
+        Err(e) => {
+            if e is Canceled || e is DeadlineExceeded { discard send(cancel_ch, 1); }
+            Err(e)
+        },
+    }
+}
+
+fn _ch_recv_loop(rx_ch: Channel[Result[GrpcNetError, Bytes]], cancel_ch: Channel[Int], ctx: borrow Context, max_bytes: Int, buf: var Bytes, done: var Bool): Result[GrpcNetError, GrpcRecvItem] with Suspend, Clock {
+    while true {
+        if ctx_check(ctx) is Err(ce) { discard send(cancel_ch, 1); return Err(convert(ce)); }
+        let rr = grpc_reassemble_next_frame(buf, max_bytes)?;
+        if rr.has_msg { return Ok(rr); }
+        if done {
+            return if bytes_len(buf) > 0 { Err(GrpcNetError::WireError(GrpcError::WireTruncated)) } else { Ok(GrpcRecvItem { has_msg: false, msg: bytes_new(0) }) };
+        }
+        if _ch_rx_pull_step(rx_ch, cancel_ch, ctx, buf)? { done = true; }
+    }
+    Ok(GrpcRecvItem { has_msg: false, msg: bytes_new(0) })
+}
+
+/// Receives and reassembles the next 5-byte gRPC message from client stream `s`.
+pub fn grpc_client_recv_bytes(s: borrow GrpcClientRecvStream, ctx: borrow Context): Result[GrpcNetError, GrpcRecvItem] with Suspend, Clock {
+    var buf = recv(s.buf_ch);
+    var done = recv(s.done_ch);
+    let res = _ch_recv_loop(s.rx_ch, s.cancel_ch, ctx, s.max_msg_bytes, buf, done);
+    discard send(s.buf_ch, buf);
+    discard send(s.done_ch, done);
+    res
+}
+
+/// Frames and sends a client-to-server protobuf message on `s`.
+pub fn grpc_bidi_send_bytes(
+    s: borrow GrpcBidiStream,
+    ctx: borrow Context,
+    msg_proto: borrow Bytes
+): Result[GrpcNetError, Unit] with Suspend, Clock {
+    if ctx_check(ctx) is Err(ce) { discard send(s.cancel_ch, 1); return Err(convert(ce)); }
+    let st = recv(s.state_ch);
+    discard send(s.state_ch, st);
+    if (st & 1) != 0 { return Err(GrpcNetError::PoolClosed); }
+    let n = bytes_len(msg_proto);
+    if n > s.max_send_bytes { return Err(GrpcNetError::Status(GrpcStatus::ResourceExhausted, "message too large")); }
+    var framed = bytes_with_cap(n + 5);
+    if grpc_frame_encode(framed, false, msg_proto, s.max_send_bytes) is Err(_) {
+        return Err(GrpcNetError::Status(GrpcStatus::ResourceExhausted, "message too large"));
+    }
+    let res = send(s.tx_ch, framed);
+    if res is Err(_) { return Err(GrpcNetError::PoolClosed); }
+    Ok({})
+}
+
+/// Receives and reassembles the next server-to-client protobuf message on `s`.
+pub fn grpc_bidi_recv_bytes(s: borrow GrpcBidiStream, ctx: borrow Context): Result[GrpcNetError, GrpcRecvItem] with Suspend, Clock {
+    var buf = recv(s.buf_ch);
+    let st = recv(s.state_ch);
+    var done = (st & 2) != 0;
+    let res = _ch_recv_loop(s.rx_ch, s.cancel_ch, ctx, s.max_recv_bytes, buf, done);
+    discard send(s.buf_ch, buf);
+    let next_st = if done { st | 2 } else { st };
+    discard send(s.state_ch, next_st);
+    res
+}
+
+/// Half-closes the outbound send side of `s` by enqueueing an `END_STREAM` sentinel.
+pub fn grpc_bidi_close_send(s: borrow GrpcBidiStream): Result[GrpcNetError, Unit] with Suspend {
+    let st = recv(s.state_ch);
+    let was_closed = (st & 1) != 0;
+    discard send(s.state_ch, st | 1);
+    if !was_closed {
+        let eof_b = bytes_new(0);
+        discard send(s.tx_ch, eof_b);
+    }
+    Ok({})
+}
+
+/// Returns the stream summary (`frames_sent`, `bytes_sent`) recorded on `tx`.
+pub fn grpc_server_send_summary(tx: borrow GrpcServerSendStream): GrpcStreamSummary with Suspend {
+    let meta = recv(tx.meta_ch);
+    let sum = GrpcStreamSummary { frames_sent: meta.sent_n, bytes_sent: meta.sent_b };
+    discard send(tx.meta_ch, meta);
+    sum
+}
+
+/// Returns a new `GrpcClientRecvStream` over `rx_ch` and `cancel_ch`.
+pub fn grpc_client_recv_stream_new(rx_ch: Channel[Result[GrpcNetError, Bytes]], cancel_ch: Channel[Int], max_msg_bytes: Int): GrpcClientRecvStream with Suspend {
+    let cap = if max_msg_bytes < 65536 { max_msg_bytes + 64 } else { 65536 };
+    let buf_ch: Channel[Bytes] = channel(1, Block); let init_b = bytes_with_cap(cap); discard send(buf_ch, init_b);
+    let done_ch: Channel[Bool] = channel(1, Block); discard send(done_ch, false);
+    GrpcClientRecvStream { rx_ch: rx_ch, cancel_ch: cancel_ch, max_msg_bytes: max_msg_bytes, buf_ch: buf_ch, done_ch: done_ch }
+}
+
+/// Returns a new `GrpcBidiStream` over `tx_ch`, `rx_ch`, and `cancel_ch`.
+pub fn grpc_bidi_stream_new(tx_ch: Channel[Bytes], rx_ch: Channel[Result[GrpcNetError, Bytes]], cancel_ch: Channel[Int], max_send_bytes: Int, max_recv_bytes: Int): GrpcBidiStream with Suspend {
+    let cap = if max_recv_bytes < 65536 { max_recv_bytes + 64 } else { 65536 };
+    let buf_ch: Channel[Bytes] = channel(1, Block); let init_b = bytes_with_cap(cap); discard send(buf_ch, init_b);
+    let state_ch: Channel[Int] = channel(1, Block); discard send(state_ch, 0);
+    GrpcBidiStream { tx_ch: tx_ch, rx_ch: rx_ch, cancel_ch: cancel_ch, max_send_bytes: max_send_bytes, max_recv_bytes: max_recv_bytes, buf_ch: buf_ch, state_ch: state_ch }
+}
+
+/// Closes `s` and drains its internal buffer/state channels so no queued `Bytes` remain live.
+pub fn grpc_client_recv_stream_close(own s: GrpcClientRecvStream) with Suspend {
+    let GrpcClientRecvStream { rx_ch, cancel_ch, max_msg_bytes, buf_ch, done_ch } = s;
+    let _ = max_msg_bytes; let _ = recv(buf_ch); let _ = recv(done_ch);
+    while try_recv(rx_ch) is Some(_) {}
+    while try_recv(cancel_ch) is Some(_) {}
+}
+
+/// Closes `s` and drains its internal buffer/state channels so no queued `Bytes` remain live.
+pub fn grpc_bidi_stream_close(own s: GrpcBidiStream) with Suspend {
+    let GrpcBidiStream { tx_ch, rx_ch, cancel_ch, max_send_bytes, max_recv_bytes, buf_ch, state_ch } = s;
+    let _ = max_send_bytes; let _ = max_recv_bytes; let _ = recv(buf_ch); let _ = recv(state_ch);
+    while try_recv(tx_ch) is Some(_) {}
+    while try_recv(rx_ch) is Some(_) {}
+    while try_recv(cancel_ch) is Some(_) {}
+}
+
+fn _run_unary_or_ss[H: GrpcByteHandler](
+    handler: borrow H,
+    shape: Int,
+    inbound: borrow GrpcInboundCtx,
+    rx: borrow GrpcServerRecvStream,
+    tx: borrow GrpcServerSendStream
+): GrpcSafeStatus with Suspend, Clock {
+    var obs = bytes_new(0);
+    let item = match grpc_server_recv_bytes(rx, inbound.ctx) {
+        Ok(it) => it,
+        Err(e) => { return grpc_safe_from_net_err(e, obs); },
+    };
+    if !item.has_msg {
+        return grpc_safe_status(GrpcStatus::InvalidArgument, "empty unary request", 0);
+    }
+    let GrpcRecvItem { has_msg, msg } = item;
+    let _ = has_msg;
+    let req_bytes = msg;
+    if shape == 0 {
+        let res = arena msg_arena budget 65536 {
+            let _scratch = bytes_new_in(msg_arena, 64);
+            handler.handle_unary(inbound.ctx, inbound.method_path, req_bytes)
+        };
+        return match res {
+            Err(st) => st,
+            Ok(resp) => match grpc_server_send_bytes(tx, inbound.ctx, resp) {
+                Ok(_) => grpc_safe_ok(),
+                Err(e) => grpc_safe_from_net_err(e, obs),
+            },
+        };
+    }
+    let sres = arena msg_arena budget 65536 {
+        let _scratch = bytes_new_in(msg_arena, 64);
+        handler.handle_server_stream(inbound.ctx, inbound.method_path, req_bytes, tx)
+    };
+    match sres { Ok(_) => grpc_safe_ok(), Err(st) => st }
+}
+
+/// Accepts and dispatches a single `H2StreamReq` across all 4 gRPC RPC modes with per-message arena bounds.
+pub fn grpc_server_dispatch_req[H: GrpcByteHandler](
+    req: H2StreamReq,
+    mw: borrow GrpcMiddlewareHandle,
+    cfg: GrpcServerCfg,
+    parent_ctx: borrow Context,
+    handler: borrow H
+): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {
+    let acc = grpc_server_accept_req(req, mw, cfg, parent_ctx)?;
+    let GrpcAcceptedStream { inbound, rx, tx, permit_id } = acc;
+    let shape = handler.method_shape(inbound.method_path);
+    var obs = bytes_new(0);
+    let st = if shape == 0 || shape == 1 {
+        _run_unary_or_ss(handler, shape, inbound, rx, tx)
+    } else if shape == 2 {
+        match handler.handle_client_stream(inbound.ctx, inbound.method_path, rx) {
+            Err(s) => s,
+            Ok(resp) => match grpc_server_send_bytes(tx, inbound.ctx, resp) {
+                Ok(_) => grpc_safe_ok(),
+                Err(e) => grpc_safe_from_net_err(e, obs),
+            },
+        }
+    } else if shape == 3 {
+        match handler.handle_bidi_stream(inbound.ctx, inbound.method_path, rx, tx) {
+            Ok(_) => grpc_safe_ok(),
+            Err(s) => s,
+        }
+    } else {
+        grpc_safe_status(GrpcStatus::Unimplemented, "unimplemented", 0)
+    };
+    let summary = grpc_server_send_summary(tx);
+    grpc_server_finish_stream(tx, st, "", mw, permit_id);
+    if grpc_safe_code(st) is Ok { Ok(summary) } else { Err(st) }
+}
+
+test "grpc_reassemble_next_frame across splits and client/bidi channel streams" {
+    var f1 = bytes_with_cap(32);
+    check grpc_frame_encode(f1, false, bytes_from_str("hello"), 1024) is Ok(_);
+    var f2 = bytes_with_cap(32);
+    check grpc_frame_encode(f2, false, bytes_from_str("world!"), 1024) is Ok(_);
+
+    var buf = bytes_with_cap(64);
+    bytes_push_copy(buf, f1, 0, 3);
+    let r0 = grpc_reassemble_next_frame(buf, 1024);
+    check r0 is Ok(_);
+    match r0 { Ok(it) => { check !it.has_msg; }, Err(_) => { check false; } }
+
+    bytes_push_copy(buf, f1, 3, bytes_len(f1) - 3);
+    bytes_push_copy(buf, f2, 0, 6);
+    let r1 = grpc_reassemble_next_frame(buf, 1024);
+    match r1 { Ok(it) => { check it.has_msg && bytes_eq_str(it.msg, "hello"); }, Err(_) => { check false; } }
+    let r1b = grpc_reassemble_next_frame(buf, 1024);
+    match r1b { Ok(it) => { check !it.has_msg; }, Err(_) => { check false; } }
+
+    bytes_push_copy(buf, f2, 6, bytes_len(f2) - 6);
+    let r2 = grpc_reassemble_next_frame(buf, 1024);
+    match r2 { Ok(it) => { check it.has_msg && bytes_eq_str(it.msg, "world!"); }, Err(_) => { check false; } }
+    check bytes_len(buf) == 0;
+
+    var big = bytes_new(6);
+    bytes_put_be(big, 0, 1, 0);
+    bytes_put_be(big, 1, 4, 2048);
+    check grpc_reassemble_next_frame(big, 1024) is Err(Status(_, _));
+
+    let rx_ch: Channel[Result[GrpcNetError, Bytes]] = channel(4, Block);
+    let c_ch: Channel[Int] = channel(2, DropOldest);
+    let cr = grpc_client_recv_stream_new(rx_ch.clone(), c_ch, 1024);
+    discard send(rx_ch, Ok(bd_sub(f1, 0, 4)));
+    discard send(rx_ch, Ok(bd_sub(f1, 4, bytes_len(f1) - 4)));
+    discard send(rx_ch, Ok(bytes_new(0)));
+    let bg = ctx_background();
+    match grpc_client_recv_bytes(cr, bg) {
+        Ok(it) => { check it.has_msg && bytes_eq_str(it.msg, "hello"); },
+        Err(_) => { check false; },
+    }
+    match grpc_client_recv_bytes(cr, bg) {
+        Ok(it) => { check !it.has_msg; },
+        Err(_) => { check false; },
+    }
+}

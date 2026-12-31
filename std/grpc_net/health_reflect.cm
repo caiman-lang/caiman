@@ -1,0 +1,321 @@
+// std/grpc_net/health_reflect.cm: grpc.health.v1.Health (Check/Watch) and opt-in static grpc.reflection.v1.ServerReflection.
+import std.data;
+import std.ctx.ctx;
+import std.ctx.drain;
+import std.syncx.watch;
+import std.authz.authz;
+import std.grpc_ipc.protobuf;
+import std.grpc_ipc.grpc_wire;
+import status;
+import context_wire;
+import streaming;
+
+enum HealthServingStatus {
+    Unknown,
+    Serving,
+    NotServing,
+    ServiceUnknown,
+}
+
+unique type GrpcReflectionConfig {
+    enabled: Bool,
+    descriptor_bytes: Bytes,
+    policy: PolicyStore,
+    registry: SubjectRegistry,
+    admin_perm_bit: Int,
+    target_digest: Bytes,
+    spiffe_digest: Bytes,
+}
+
+/// Maps `HealthServingStatus` to its gRPC Health proto enum code (`0..3`).
+pub fn grpc_health_status_code(st: HealthServingStatus): Int {
+    match st {
+        HealthServingStatus::Unknown => 0,
+        HealthServingStatus::Serving => 1,
+        HealthServingStatus::NotServing => 2,
+        HealthServingStatus::ServiceUnknown => 3,
+    }
+}
+
+/// Maps a numeric gRPC Health proto enum code (`0..3`) to `HealthServingStatus`.
+pub fn grpc_health_status_from_code(c: Int): HealthServingStatus {
+    match c {
+        1 => HealthServingStatus::Serving,
+        2 => HealthServingStatus::NotServing,
+        3 => HealthServingStatus::ServiceUnknown,
+        _ => HealthServingStatus::Unknown,
+    }
+}
+
+fn _health_encode_resp(code: Int): Bytes {
+    var out = bytes_with_cap(8);
+    discard proto_encode_tag(out, 1, PROTO_WIRE_VARINT);
+    discard proto_encode_varint64(out, 0, if code >= 0 && code <= 3 { code } else { 0 });
+    out
+}
+
+fn _health_step_field(req_proto: borrow Bytes, pos: Int): Result[GrpcSafeStatus, Int] {
+    let tag = match proto_decode_tag(req_proto, pos) {
+        Ok(t) => t,
+        Err(_) => { return Err(grpc_safe_status(GrpcStatus::InvalidArgument, "invalid health request", 0)); },
+    };
+    if tag.field_num == 1 && tag.wire_type == PROTO_WIRE_LEN {
+        let sp = match proto_decode_len_span(req_proto, tag.next_pos) {
+            Ok(s) => s,
+            Err(_) => { return Err(grpc_safe_status(GrpcStatus::InvalidArgument, "invalid health request", 0)); },
+        };
+        if proto_decode_str(req_proto, sp.off, sp.len) is Err(_) {
+            return Err(grpc_safe_status(GrpcStatus::InvalidArgument, "invalid health request", 0));
+        }
+        return Ok(sp.next_pos);
+    }
+    match proto_skip_field(req_proto, tag.next_pos, tag.wire_type, 0) {
+        Ok(np) => Ok(np),
+        Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, "invalid health request", 0)),
+    }
+}
+
+fn _health_validate_req(req_proto: borrow Bytes): Result[GrpcSafeStatus, Unit] {
+    let n = bytes_len(req_proto);
+    var pos = 0;
+    while pos < n {
+        pos = _health_step_field(req_proto, pos)?;
+    }
+    Ok({})
+}
+
+/// Synchronizes `WatchTx[Int]` with `dh`, publishing `NotServing` (`2`) on `Draining`/`Stopped`.
+pub fn grpc_health_sync_drain(dh: borrow DrainHandle, tx: borrow WatchTx[Int]) {
+    match drain_state(dh) {
+        DrainState::Running => { watch_publish(tx, 1); },
+        DrainState::Draining(_, _) => { watch_publish(tx, 2); },
+        DrainState::Stopped(_) => { watch_publish(tx, 2); },
+    }
+}
+
+/// Handles unary `grpc.health.v1.Health/Check` returning a proto3 `HealthCheckResponse`.
+pub fn grpc_health_handle_check(rx: borrow WatchRx[Int], req_proto: borrow Bytes): Result[GrpcSafeStatus, Bytes] {
+    _health_validate_req(req_proto)?;
+    Ok(_health_encode_resp(watch_get(rx)))
+}
+
+fn _health_effective_code(rx: borrow WatchRx[Int], dh: borrow DrainHandle): Int {
+    match drain_state(dh) {
+        DrainState::Running => watch_get(rx),
+        _ => 2,
+    }
+}
+
+fn _health_send_code(ctx: borrow Context, tx: borrow GrpcServerSendStream, code: Int): Result[GrpcSafeStatus, Int] with Suspend, Clock {
+    let resp = _health_encode_resp(code);
+    let n = bytes_len(resp);
+    var obs = bytes_new(0);
+    match grpc_server_send_bytes(tx, ctx, resp) {
+        Ok(_) => Ok(n),
+        Err(e) => Err(grpc_safe_from_net_err(e, obs)),
+    }
+}
+
+fn _health_is_stopped(dh: borrow DrainHandle): Bool {
+    match drain_state(dh) {
+        DrainState::Stopped(_) => true,
+        _ => false,
+    }
+}
+
+/// Handles server-streaming `grpc.health.v1.Health/Watch`, flipping to `NOT_SERVING` on `DrainState` entry.
+pub fn grpc_health_handle_watch(
+    ctx: borrow Context,
+    rx: borrow WatchRx[Int],
+    dh: borrow DrainHandle,
+    tx: borrow GrpcServerSendStream
+): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {
+    var obs = bytes_new(0);
+    if ctx_check(ctx) is Err(ce) {
+        let ne: GrpcNetError = convert(ce);
+        return Err(grpc_safe_from_net_err(ne, obs));
+    }
+    var last = _health_effective_code(rx, dh);
+    var total_bytes = _health_send_code(ctx, tx, last)?;
+    var frames = 1;
+    var watching = !_health_is_stopped(dh);
+    while watching {
+        select {
+            _ <- ctx_done(ctx) => { watching = false; },
+            after 5 => {},
+        }
+        let next = _health_effective_code(rx, dh);
+        if next != last {
+            total_bytes = total_bytes + _health_send_code(ctx, tx, next)?;
+            frames = frames + 1;
+            last = next;
+        }
+        if _health_is_stopped(dh) { watching = false; }
+    }
+    Ok(GrpcStreamSummary { frames_sent: frames, bytes_sent: total_bytes })
+}
+
+fn _unreachable_pol(d: Int): PolicyStore {
+    if d >= 0 { exit(1); }
+    let r = _unreachable_pol(d + 1);
+    r
+}
+
+fn _unreachable_reg(d: Int): SubjectRegistry {
+    if d >= 0 { exit(1); }
+    let r = _unreachable_reg(d + 1);
+    r
+}
+
+/// Returns a disabled `GrpcReflectionConfig` (`enabled = false`).
+pub fn grpc_reflect_cfg_disabled(): GrpcReflectionConfig {
+    let pol = match authz_pure_policy_new(0) { Ok(p) => p, Err(_) => _unreachable_pol(0) };
+    let reg = match authz_pure_registry_new(0) { Ok(r) => r, Err(_) => _unreachable_reg(0) };
+    GrpcReflectionConfig {
+        enabled: false,
+        descriptor_bytes: bytes_new(0),
+        policy: pol,
+        registry: reg,
+        admin_perm_bit: 0,
+        target_digest: bytes_new(0),
+        spiffe_digest: bytes_new(0),
+    }
+}
+
+/// Constructs an opt-in static descriptor `GrpcReflectionConfig` gated by `AuthProof` authorization.
+pub fn grpc_reflect_cfg_static(
+    descriptor_bytes: borrow Bytes,
+    own policy: PolicyStore,
+    own registry: SubjectRegistry,
+    admin_perm_bit: Int
+): GrpcReflectionConfig {
+    GrpcReflectionConfig {
+        enabled: true,
+        descriptor_bytes: bd_sub(descriptor_bytes, 0, bytes_len(descriptor_bytes)),
+        policy: policy,
+        registry: registry,
+        admin_perm_bit: admin_perm_bit,
+        target_digest: bytes_new(32),
+        spiffe_digest: bytes_new(32),
+    }
+}
+
+/// Constructs a tenant- and SPIFFE-scoped static descriptor `GrpcReflectionConfig`.
+pub fn grpc_reflect_cfg_static_scoped(
+    descriptor_bytes: borrow Bytes,
+    own policy: PolicyStore,
+    own registry: SubjectRegistry,
+    admin_perm_bit: Int,
+    target_digest: borrow Bytes,
+    spiffe_digest: borrow Bytes
+): GrpcReflectionConfig {
+    GrpcReflectionConfig {
+        enabled: true,
+        descriptor_bytes: bd_sub(descriptor_bytes, 0, bytes_len(descriptor_bytes)),
+        policy: policy,
+        registry: registry,
+        admin_perm_bit: admin_perm_bit,
+        target_digest: bd_sub(target_digest, 0, bytes_len(target_digest)),
+        spiffe_digest: bd_sub(spiffe_digest, 0, bytes_len(spiffe_digest)),
+    }
+}
+
+fn _reflect_map_authz_err(e: AuthzError): GrpcSafeStatus {
+    match e {
+        AuthzError::Unauthenticated => grpc_safe_status(GrpcStatus::Unauthenticated, "unauthenticated", 0),
+        AuthzError::Expired => grpc_safe_status(GrpcStatus::Unauthenticated, "unauthenticated", 0),
+        AuthzError::SubjectStale => grpc_safe_status(GrpcStatus::Unauthenticated, "unauthenticated", 0),
+        _ => grpc_safe_status(GrpcStatus::PermissionDenied, "permission denied", 0),
+    }
+}
+
+/// Serves static build-time `descriptor_bytes` iff enabled, `is_mtls`, and `admin_proof` passes `authz_pure_eval`.
+pub fn grpc_reflect_handle_with_proof(
+    cfg: borrow GrpcReflectionConfig,
+    is_mtls: Bool,
+    admin_proof: borrow AuthProof,
+    req_proto: borrow Bytes
+): Result[GrpcSafeStatus, Bytes] with Clock {
+    let _ = req_proto;
+    if !cfg.enabled { return Err(grpc_safe_status(GrpcStatus::Unimplemented, "reflection disabled", 0)); }
+    if !is_mtls { return Err(grpc_safe_status(GrpcStatus::Unauthenticated, "mtls required", 0)); }
+    let req = AuthzRequest {
+        target_tenant: "", target_resource_id: AUTHZ_RESOURCE_ANY,
+        env: EnvStage::Prod, required_clearance: 0,
+        expected_spiffe_uri: "", ticket_id: 0,
+    };
+    let eval_res = authz_pure_eval(cfg.policy, cfg.registry, admin_proof, cfg.admin_perm_bit, req, cfg.target_digest, cfg.spiffe_digest, 1);
+    match eval_res {
+        Ok(_) => Ok(bd_sub(cfg.descriptor_bytes, 0, bytes_len(cfg.descriptor_bytes))),
+        Err(ae) => Err(_reflect_map_authz_err(ae)),
+    }
+}
+
+/// Serves static build-time `descriptor_bytes` iff enabled, `is_mtls`, and `Some(admin_proof)` is authorized.
+pub fn grpc_reflect_handle(
+    cfg: borrow GrpcReflectionConfig,
+    is_mtls: Bool,
+    own admin_proof: Option[AuthProof],
+    req_proto: borrow Bytes
+): Result[GrpcSafeStatus, Bytes] with Clock {
+    if !cfg.enabled { return Err(grpc_safe_status(GrpcStatus::Unimplemented, "reflection disabled", 0)); }
+    if !is_mtls { return Err(grpc_safe_status(GrpcStatus::Unauthenticated, "mtls required", 0)); }
+    match admin_proof {
+        None => Err(grpc_safe_status(GrpcStatus::Unauthenticated, "missing admin proof", 0)),
+        Some(proof) => grpc_reflect_handle_with_proof(cfg, is_mtls, proof, req_proto),
+    }
+}
+
+fn _hr_d32(seed: Int): Bytes {
+    var b = bytes_new(32);
+    var i = 0;
+    while i < 32 { bytes_put_be(b, i, 1, (seed * 31 + i * 17 + 7) & 255); i = i + 1; }
+    b
+}
+
+test "health check sync_drain and static reflection mTLS AuthProof gate" {
+    let (htx, hrx) = watch_new(1);
+    let r1 = grpc_health_handle_check(hrx, bytes_new(0));
+    check r1 is Ok(_);
+    match r1 {
+        Ok(b) => { check bytes_len(b) == 2 && widen(bytes_get(b, 1)) == 1; },
+        Err(_) => { check false; },
+    }
+    let dh = drain_install(500)?;
+    grpc_health_sync_drain(dh, htx);
+    check watch_get(hrx) == 1;
+    drain_trigger(dh, 500);
+    grpc_health_sync_drain(dh, htx);
+    check watch_get(hrx) == 2;
+    let r2 = grpc_health_handle_check(hrx, bytes_new(0));
+    match r2 {
+        Ok(b) => { check bytes_len(b) == 2 && widen(bytes_get(b, 1)) == 2; },
+        Err(_) => { check false; },
+    }
+
+    let dis = grpc_reflect_cfg_disabled();
+    check grpc_reflect_handle(dis, true, None, bytes_new(0)) is Err(_);
+
+    var pol = match authz_pure_policy_new(1) { Ok(p) => p, Err(_) => { check false; return {}; } };
+    var reg = match authz_pure_registry_new(1) { Ok(r) => r, Err(_) => { check false; return {}; } };
+    let sa = _hr_d32(1); let ta = _hr_d32(2); let sp = _hr_d32(3); let z = bytes_new(32);
+    check authz_pure_registry_upsert(reg, sa, ta, sp, 1, 5) is Ok(_);
+    check authz_pure_policy_allow_bit(pol, 0, 1) is Ok(_);
+    let rule = AbacRule {
+        perm_bit: 1, require_same_tenant: false, allow_cross_tenant: false,
+        min_clearance: 1, prod_only: true, require_spiffe_match: false,
+        expected_spiffe_uri: "", require_sod_approval: false, ttl_ms: 30000,
+    };
+    check authz_pure_policy_set_rule(pol, rule, z) is Ok(_);
+    let proof = match authz_pure_proof_bind(reg, "adm@mesh", "t", "spiffe://gw", sa, ta, sp, wall_clock_ms() + 60000) {
+        Ok(p) => p, Err(_) => { check false; return {}; },
+    };
+    let desc = bytes_from_str("static-fdp-v1");
+    let rcfg = grpc_reflect_cfg_static(desc, pol, reg, 1);
+    check grpc_reflect_handle_with_proof(rcfg, false, proof, bytes_new(0)) is Err(_);
+    let ok_d = grpc_reflect_handle(rcfg, true, Some(proof), bytes_new(0));
+    match ok_d {
+        Ok(b) => { check bytes_eq_str(b, "static-fdp-v1"); },
+        Err(_) => { check false; },
+    }
+}

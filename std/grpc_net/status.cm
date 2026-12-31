@@ -1,0 +1,242 @@
+// std/grpc_net/status.cm: Opaque GrpcSafeStatus trailer firewall, GrpcNetError mappings, and static error catalog.
+import std.data;
+import std.obs;
+import std.ctx.ctx;
+import std.resilience.types;
+import std.h2.frame;
+import std.h2.hpack;
+import std.h2_server.stream_io;
+import std.grpc_ipc.protobuf;
+import std.grpc_ipc.grpc_wire;
+
+struct GrpcSafeStatus {
+    code: GrpcStatus,
+    public_msg: Str,
+    retry_pushback_ms: Int,
+}
+
+impl Error for GrpcSafeStatus { code: "E_GRPC_SAFE_STATUS", retryable: false, personal: false }
+
+enum GrpcNetError {
+    Status(GrpcStatus, Str),
+    DeadlineExceeded,
+    Canceled,
+    PoolClosed,
+    BreakerOpen(Int),
+    BulkheadFull,
+    ConnectFailed,
+    TlsVerifyFailed,
+    WireError(GrpcError),
+    ProtoDecode(ProtoError),
+    Unauthorized,
+    PermissionDenied,
+    Internal,
+}
+
+impl Error for GrpcNetError { code: "E_GRPC_NET", retryable: false, personal: false }
+
+impl Convert[CtxErr, GrpcNetError] for CtxErr {
+    fn convert(self): GrpcNetError {
+        match self {
+            CtxErr::DeadlineExceeded => GrpcNetError::DeadlineExceeded,
+            CtxErr::Canceled => GrpcNetError::Canceled,
+            _ => GrpcNetError::Internal,
+        }
+    }
+}
+
+impl Convert[ResilienceErr, GrpcNetError] for ResilienceErr {
+    fn convert(self): GrpcNetError {
+        match self {
+            ResilienceErr::BreakerOpen(ns) => GrpcNetError::BreakerOpen(ns),
+            ResilienceErr::BulkheadFull(_) => GrpcNetError::BulkheadFull,
+            ResilienceErr::RateLimited(_) => GrpcNetError::BulkheadFull,
+            ResilienceErr::Overloaded(_) => GrpcNetError::BulkheadFull,
+            ResilienceErr::HalfOpenFull => GrpcNetError::BulkheadFull,
+            ResilienceErr::TableFull => GrpcNetError::BulkheadFull,
+            _ => GrpcNetError::Internal,
+        }
+    }
+}
+
+impl Convert[H2ServerErr, GrpcNetError] for H2ServerErr {
+    fn convert(self): GrpcNetError {
+        match self {
+            H2ServerErr::TimedOut => GrpcNetError::DeadlineExceeded,
+            H2ServerErr::Closed => GrpcNetError::PoolClosed,
+            H2ServerErr::UnauthorizedPeer => GrpcNetError::PermissionDenied,
+            H2ServerErr::TlsHandshakeFailed => GrpcNetError::TlsVerifyFailed,
+            H2ServerErr::AlpnNotH2 => GrpcNetError::TlsVerifyFailed,
+            _ => GrpcNetError::Internal,
+        }
+    }
+}
+
+impl Convert[ProtoError, GrpcNetError] for ProtoError {
+    fn convert(self): GrpcNetError {
+        GrpcNetError::ProtoDecode(self)
+    }
+}
+
+fn _grpc_catalog_for_status(code: GrpcStatus): Str {
+    match code {
+        GrpcStatus::Ok => "",
+        GrpcStatus::Canceled => "canceled",
+        GrpcStatus::Unknown => "unknown error",
+        GrpcStatus::InvalidArgument => "invalid argument",
+        GrpcStatus::DeadlineExceeded => "deadline exceeded",
+        GrpcStatus::NotFound => "not found",
+        GrpcStatus::AlreadyExists => "already exists",
+        GrpcStatus::PermissionDenied => "permission denied",
+        GrpcStatus::ResourceExhausted => "resource exhausted",
+        GrpcStatus::FailedPrecondition => "failed precondition",
+        GrpcStatus::Aborted => "aborted",
+        GrpcStatus::OutOfRange => "out of range",
+        GrpcStatus::Unimplemented => "unimplemented",
+        GrpcStatus::Internal => "internal error",
+        GrpcStatus::Unavailable => "unavailable",
+        GrpcStatus::DataLoss => "data loss",
+        GrpcStatus::Unauthenticated => "unauthenticated",
+        _ => "unknown error",
+    }
+}
+
+fn _grpc_net_err_kind(err: borrow GrpcNetError): Int {
+    match err {
+        GrpcNetError::Status(_, _) => 1,
+        GrpcNetError::DeadlineExceeded => 2,
+        GrpcNetError::Canceled => 3,
+        GrpcNetError::PoolClosed => 4,
+        GrpcNetError::BreakerOpen(_) => 5,
+        GrpcNetError::BulkheadFull => 6,
+        GrpcNetError::ConnectFailed => 7,
+        GrpcNetError::TlsVerifyFailed => 8,
+        GrpcNetError::WireError(_) => 9,
+        GrpcNetError::ProtoDecode(_) => 10,
+        GrpcNetError::Unauthorized => 11,
+        GrpcNetError::PermissionDenied => 12,
+        GrpcNetError::Internal => 13,
+    }
+}
+
+fn _grpc_status_from_net_err(err: borrow GrpcNetError): GrpcSafeStatus {
+    match err {
+        GrpcNetError::Status(code, _) => GrpcSafeStatus { code: code, public_msg: _grpc_catalog_for_status(code), retry_pushback_ms: 0 },
+        GrpcNetError::DeadlineExceeded => GrpcSafeStatus { code: GrpcStatus::DeadlineExceeded, public_msg: "deadline exceeded", retry_pushback_ms: 0 },
+        GrpcNetError::Canceled => GrpcSafeStatus { code: GrpcStatus::Canceled, public_msg: "canceled", retry_pushback_ms: 0 },
+        GrpcNetError::PoolClosed => GrpcSafeStatus { code: GrpcStatus::Unavailable, public_msg: "unavailable", retry_pushback_ms: 50 },
+        GrpcNetError::BreakerOpen(ns) => {
+            let ms = if ns > 0 { (ns + 999999) / 1000000 } else { 1 };
+            GrpcSafeStatus { code: GrpcStatus::Unavailable, public_msg: "unavailable", retry_pushback_ms: ms }
+        },
+        GrpcNetError::BulkheadFull => GrpcSafeStatus { code: GrpcStatus::ResourceExhausted, public_msg: "resource exhausted", retry_pushback_ms: 25 },
+        GrpcNetError::ConnectFailed => GrpcSafeStatus { code: GrpcStatus::Unavailable, public_msg: "unavailable", retry_pushback_ms: 50 },
+        GrpcNetError::TlsVerifyFailed => GrpcSafeStatus { code: GrpcStatus::Unauthenticated, public_msg: "unauthenticated", retry_pushback_ms: 0 },
+        GrpcNetError::WireError(_) => GrpcSafeStatus { code: GrpcStatus::InvalidArgument, public_msg: "invalid wire frame", retry_pushback_ms: 0 },
+        GrpcNetError::ProtoDecode(_) => GrpcSafeStatus { code: GrpcStatus::InvalidArgument, public_msg: "invalid payload", retry_pushback_ms: 0 },
+        GrpcNetError::Unauthorized => GrpcSafeStatus { code: GrpcStatus::Unauthenticated, public_msg: "unauthenticated", retry_pushback_ms: 0 },
+        GrpcNetError::PermissionDenied => GrpcSafeStatus { code: GrpcStatus::PermissionDenied, public_msg: "permission denied", retry_pushback_ms: 0 },
+        GrpcNetError::Internal => GrpcSafeStatus { code: GrpcStatus::Internal, public_msg: "internal error", retry_pushback_ms: 0 },
+    }
+}
+
+/// Returns an OK `GrpcSafeStatus` with empty message and zero retry pushback.
+pub fn grpc_safe_ok(): GrpcSafeStatus {
+    GrpcSafeStatus { code: GrpcStatus::Ok, public_msg: "", retry_pushback_ms: 0 }
+}
+
+/// Constructs an opaque `GrpcSafeStatus` from a status code, fixed catalog message, and pushback ms.
+pub fn grpc_safe_status(code: GrpcStatus, catalog_msg: Str, retry_pushback_ms: Int): GrpcSafeStatus {
+    let ms = if retry_pushback_ms > 0 { retry_pushback_ms } else { 0 };
+    let msg = if code is Ok { "" } else { catalog_msg };
+    GrpcSafeStatus { code: code, public_msg: msg, retry_pushback_ms: ms }
+}
+
+/// Maps an internal `GrpcNetError` to a sanitized static-catalog `GrpcSafeStatus` and logs codes via `std.obs`.
+pub fn grpc_safe_from_net_err(err: borrow GrpcNetError, obs_log: var Bytes): GrpcSafeStatus {
+    let safe = _grpc_status_from_net_err(err);
+    if bytes_cap(obs_log) >= 128 {
+        obs_log_begin(obs_log, 40, 0, "grpc_net_err");
+        discard obs_f_int(obs_log, "grpc_code", grpc_status_code(safe.code));
+        discard obs_f_int(obs_log, "err_kind", _grpc_net_err_kind(err));
+        discard obs_log_end(obs_log);
+    }
+    safe
+}
+
+/// Returns the `GrpcStatus` code of `s`.
+pub fn grpc_safe_code(s: borrow GrpcSafeStatus): GrpcStatus { s.code }
+
+/// Returns the sanitized catalog `grpc-message` string of `s`.
+pub fn grpc_safe_message(s: borrow GrpcSafeStatus): Str { s.public_msg }
+
+/// Returns the retry pushback duration in milliseconds (`0` when absent).
+pub fn grpc_safe_retry_ms(s: borrow GrpcSafeStatus): Int { s.retry_pushback_ms }
+
+fn _push_hdr(names: var Bytes, vals: var Bytes, k: Str, v: Str): Bool {
+    vb_push(names, bytes_from_str(k)) && vb_push(vals, bytes_from_str(v))
+}
+
+fn _encode_h2_trailers_frame(out: var Bytes, stream_id: Int, names: borrow Bytes, vals: borrow Bytes): Bool {
+    var tbl = hpack_table_new(4096, 8192);
+    var hblk = bytes_with_cap(512);
+    if !hpack_encode_headers(tbl, names, vals, hblk) { return false; }
+    h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, hblk)
+}
+
+/// Encodes gRPC trailing HEADERS (`grpc-status`, sanitized `grpc-message`, optional pushback & APM hex).
+pub fn grpc_safe_encode_trailers(out: var Bytes, stream_id: Int, s: borrow GrpcSafeStatus, apm_hex: Str): Bool {
+    if stream_id <= 0 || stream_id % 2 == 0 { return false; }
+    if s.retry_pushback_ms <= 0 {
+        return grpc_ipc_encode_trailers(out, stream_id, s.code, s.public_msg, apm_hex);
+    }
+    var names = vb_new(512);
+    var vals = vb_new(512);
+    var ok = _push_hdr(names, vals, "grpc-status", int_str(grpc_status_code(s.code)));
+    if len(s.public_msg) > 0 { ok = ok && _push_hdr(names, vals, "grpc-message", s.public_msg); }
+    ok = ok && _push_hdr(names, vals, "grpc-retry-pushback-ms", int_str(s.retry_pushback_ms));
+    if len(apm_hex) > 0 { ok = ok && _push_hdr(names, vals, "x-caiman-apm", apm_hex); }
+    ok && _encode_h2_trailers_frame(out, stream_id, names, vals)
+}
+
+/// Encodes a Trailers-Only gRPC HTTP/2 response (`:status 200`, `grpc-status`, sanitized `grpc-message`, optional pushback & APM hex).
+pub fn grpc_safe_encode_trailers_only(out: var Bytes, stream_id: Int, s: borrow GrpcSafeStatus, apm_hex: Str): Bool {
+    if stream_id <= 0 || stream_id % 2 == 0 { return false; }
+    if s.retry_pushback_ms <= 0 {
+        return grpc_ipc_encode_trailers_only(out, stream_id, s.code, s.public_msg, apm_hex);
+    }
+    var names = vb_new(512);
+    var vals = vb_new(512);
+    var ok = _push_hdr(names, vals, ":status", "200") && _push_hdr(names, vals, "content-type", "application/grpc+proto");
+    ok = ok && _push_hdr(names, vals, "grpc-status", int_str(grpc_status_code(s.code)));
+    if len(s.public_msg) > 0 { ok = ok && _push_hdr(names, vals, "grpc-message", s.public_msg); }
+    ok = ok && _push_hdr(names, vals, "grpc-retry-pushback-ms", int_str(s.retry_pushback_ms));
+    if len(apm_hex) > 0 { ok = ok && _push_hdr(names, vals, "x-caiman-apm", apm_hex); }
+    ok && _encode_h2_trailers_frame(out, stream_id, names, vals)
+}
+
+test "grpc_safe_from_net_err strips arbitrary internal messages and maps catalog codes" {
+    var log = bytes_with_cap(256);
+    let raw_err = GrpcNetError::Status(GrpcStatus::Internal, "secret db password leaked");
+    let safe = grpc_safe_from_net_err(raw_err, log);
+    check grpc_safe_code(safe) is Internal;
+    check grpc_safe_message(safe) == "internal error";
+    check bytes_len(log) > 0;
+    check bd_find(log, bytes_from_str("secret"), 0) < 0;
+
+    let bh = grpc_safe_from_net_err(GrpcNetError::BulkheadFull, log);
+    check grpc_safe_code(bh) is ResourceExhausted;
+    check grpc_safe_retry_ms(bh) == 25;
+
+    var wire = bytes_with_cap(256);
+    check grpc_safe_encode_trailers_only(wire, 1, bh, "");
+    let dec = grpc_ipc_decode_unary(wire, 0, 4096, 0);
+    check dec is Ok(_);
+    match dec {
+        Ok(r) => {
+            check r.grpc_status is ResourceExhausted;
+            check r.grpc_message == "resource exhausted";
+        },
+        Err(_) => { check false; },
+    }
+}

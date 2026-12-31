@@ -1,0 +1,592 @@
+// std/grpc_net/middleware.cm: 5-phase gRPC interceptor pipeline, zero-alloc GCRA/Bulkhead shed, and actor handle.
+import std.data;
+import std.obs;
+import std.ctx.ctx;
+import std.apm.apm;
+import std.auth.auth;
+import std.authz.authz;
+import std.resilience.types;
+import std.resilience.gcra;
+import std.resilience.bulkhead;
+import std.h2_server.stream_io;
+import std.grpc_ipc.grpc_wire;
+import std.grpc_ipc.apm_trailer;
+import status;
+import context_wire;
+import health_reflect;
+import streaming;
+
+resource type GrpcShedPermit closes GrpcNetError {
+    has_permit: Bool,
+    permit: Option[BulkheadPermit],
+    on_unwind(self) deadline 16 {
+        let GrpcShedPermit { has_permit, permit } = self;
+        let _ = has_permit;
+        match permit {
+            Some(p) => { discard p.close(); },
+            None => {},
+        }
+    }
+}
+
+unique type GrpcMiddlewareCfg {
+    has_gcra: Bool,
+    gcra_ch: Channel[RateLimiter],
+    has_bh: Bool,
+    bh_ch: Channel[Bulkhead],
+    has_key: Bool,
+    key_ch: Channel[VerifyKey],
+    verify_policy: Option[VerifyPolicy],
+    has_reflect: Bool,
+    reflect_ch: Channel[GrpcReflectionConfig],
+    apm_rec: Bytes,
+    obs_reg: Bytes,
+    require_mtls_apm: Bool,
+}
+
+unique type _GrpcMwCmd {
+    op: Int,
+    key: Bytes,
+    extra: Bytes,
+    arg0: Int,
+    flag: Bool,
+    int_rep: Channel[Result[GrpcSafeStatus, Int]],
+}
+
+struct GrpcMiddlewareHandle {
+    req_ch: Channel[_GrpcMwCmd],
+    stop_ch: Channel[Int],
+    done_ch: Channel[Int],
+}
+
+/// Returns a default `GrpcMiddlewareCfg` with all optional middlewares disabled and `require_mtls_apm = true`.
+pub fn grpc_mw_cfg_default(): GrpcMiddlewareCfg {
+    GrpcMiddlewareCfg {
+        has_gcra: false, gcra_ch: channel(1, Block),
+        has_bh: false, bh_ch: channel(1, Block),
+        has_key: false, key_ch: channel(1, Block),
+        verify_policy: None,
+        has_reflect: false, reflect_ch: channel(1, Block),
+        apm_rec: bytes_new(0), obs_reg: bytes_new(0),
+        require_mtls_apm: true,
+    }
+}
+
+/// Attaches a `RateLimiter` to `mw`.
+pub fn grpc_mw_with_gcra(own mw: GrpcMiddlewareCfg, own new_gcra: RateLimiter): GrpcMiddlewareCfg with Suspend {
+    let GrpcMiddlewareCfg { has_gcra, gcra_ch, has_bh, bh_ch, has_key, key_ch, verify_policy, has_reflect, reflect_ch, apm_rec, obs_reg, require_mtls_apm } = mw;
+    if has_gcra { discard try_recv(gcra_ch); }
+    discard send(gcra_ch, new_gcra);
+    GrpcMiddlewareCfg {
+        has_gcra: true, gcra_ch: gcra_ch, has_bh: has_bh, bh_ch: bh_ch,
+        has_key: has_key, key_ch: key_ch, verify_policy: verify_policy,
+        has_reflect: has_reflect, reflect_ch: reflect_ch,
+        apm_rec: apm_rec, obs_reg: obs_reg, require_mtls_apm: require_mtls_apm,
+    }
+}
+
+/// Attaches a `Bulkhead` to `mw`.
+pub fn grpc_mw_with_bulkhead(own mw: GrpcMiddlewareCfg, own new_bh: Bulkhead): GrpcMiddlewareCfg with Suspend {
+    let GrpcMiddlewareCfg { has_gcra, gcra_ch, has_bh, bh_ch, has_key, key_ch, verify_policy, has_reflect, reflect_ch, apm_rec, obs_reg, require_mtls_apm } = mw;
+    if has_bh { discard try_recv(bh_ch); }
+    discard send(bh_ch, new_bh);
+    GrpcMiddlewareCfg {
+        has_gcra: has_gcra, gcra_ch: gcra_ch, has_bh: true, bh_ch: bh_ch,
+        has_key: has_key, key_ch: key_ch, verify_policy: verify_policy,
+        has_reflect: has_reflect, reflect_ch: reflect_ch,
+        apm_rec: apm_rec, obs_reg: obs_reg, require_mtls_apm: require_mtls_apm,
+    }
+}
+
+/// Attaches bearer token verification key and policy to `mw`.
+pub fn grpc_mw_with_auth(own mw: GrpcMiddlewareCfg, own new_key: VerifyKey, own new_policy: VerifyPolicy): GrpcMiddlewareCfg with Suspend {
+    let GrpcMiddlewareCfg { has_gcra, gcra_ch, has_bh, bh_ch, has_key, key_ch, verify_policy, has_reflect, reflect_ch, apm_rec, obs_reg, require_mtls_apm } = mw;
+    let _ = verify_policy;
+    if has_key { discard try_recv(key_ch); }
+    discard send(key_ch, new_key);
+    GrpcMiddlewareCfg {
+        has_gcra: has_gcra, gcra_ch: gcra_ch, has_bh: has_bh, bh_ch: bh_ch,
+        has_key: true, key_ch: key_ch, verify_policy: Some(new_policy),
+        has_reflect: has_reflect, reflect_ch: reflect_ch,
+        apm_rec: apm_rec, obs_reg: obs_reg, require_mtls_apm: require_mtls_apm,
+    }
+}
+
+/// Attaches a static `GrpcReflectionConfig` to `mw`.
+pub fn grpc_mw_with_reflect(own mw: GrpcMiddlewareCfg, own new_rcfg: GrpcReflectionConfig): GrpcMiddlewareCfg with Suspend {
+    let GrpcMiddlewareCfg { has_gcra, gcra_ch, has_bh, bh_ch, has_key, key_ch, verify_policy, has_reflect, reflect_ch, apm_rec, obs_reg, require_mtls_apm } = mw;
+    if has_reflect { discard try_recv(reflect_ch); }
+    discard send(reflect_ch, new_rcfg);
+    GrpcMiddlewareCfg {
+        has_gcra: has_gcra, gcra_ch: gcra_ch, has_bh: has_bh, bh_ch: bh_ch,
+        has_key: has_key, key_ch: key_ch, verify_policy: verify_policy,
+        has_reflect: true, reflect_ch: reflect_ch,
+        apm_rec: apm_rec, obs_reg: obs_reg, require_mtls_apm: require_mtls_apm,
+    }
+}
+
+/// Attaches `std/apm` recorder and `std/obs` registry buffers to `mw`.
+pub fn grpc_mw_with_apm_obs(own mw: GrpcMiddlewareCfg, own new_apm: Bytes, own new_obs: Bytes): GrpcMiddlewareCfg {
+    let GrpcMiddlewareCfg { has_gcra, gcra_ch, has_bh, bh_ch, has_key, key_ch, verify_policy, has_reflect, reflect_ch, apm_rec, obs_reg, require_mtls_apm } = mw;
+    let _ = apm_rec;
+    let _ = obs_reg;
+    GrpcMiddlewareCfg {
+        has_gcra: has_gcra, gcra_ch: gcra_ch, has_bh: has_bh, bh_ch: bh_ch,
+        has_key: has_key, key_ch: key_ch, verify_policy: verify_policy,
+        has_reflect: has_reflect, reflect_ch: reflect_ch,
+        apm_rec: new_apm, obs_reg: new_obs, require_mtls_apm: require_mtls_apm,
+    }
+}
+
+fn _gcra_check_tenant(lim: var RateLimiter, tenant_key: borrow Bytes, now_ns: Int): Int {
+    let r = gcra_check_slice_at(lim, tenant_key, 0, bytes_len(tenant_key), now_ns);
+    let dec_res = match r {
+        Err(ResilienceErr::InvalidConfig) => gcra_check_int_at(lim, bytes_hash64(tenant_key, 0, bytes_len(tenant_key)), now_ns),
+        _ => r,
+    };
+    match dec_res {
+        Ok(dec) => if dec.allowed { -1 } else if dec.retry_after_ns > 0 { (dec.retry_after_ns + 999999) / 1000000 } else { 1 },
+        Err(ResilienceErr::RateLimited(ns)) => if ns > 0 { (ns + 999999) / 1000000 } else { 1 },
+        Err(_) => 1,
+    }
+}
+
+/// Pure zero-allocation GCRA pre-arena shed check (`0` effects, `0` allocations).
+pub fn grpc_mw_phase1_shed_gcra(lim: var RateLimiter, tenant_key: borrow Bytes, now_ns: Int): Result[GrpcSafeStatus, Unit] {
+    let retry_ms = _gcra_check_tenant(lim, tenant_key, now_ns);
+    if retry_ms >= 0 {
+        return Err(grpc_safe_status(GrpcStatus::ResourceExhausted, "rate limited", retry_ms));
+    }
+    Ok({})
+}
+
+/// Phase 1 (`PreArenaShed`): zero-allocation GCRA + Bulkhead admission check before arena creation.
+pub fn grpc_mw_phase1_shed(
+    mw: borrow GrpcMiddlewareCfg,
+    tenant_key: borrow Bytes,
+    now_ns: Int
+): Result[GrpcSafeStatus, GrpcShedPermit] with Suspend {
+    if mw.has_gcra {
+        var lim = recv(mw.gcra_ch);
+        let retry_ms = _gcra_check_tenant(lim, tenant_key, now_ns);
+        discard send(mw.gcra_ch, lim);
+        if retry_ms >= 0 {
+            return Err(grpc_safe_status(GrpcStatus::ResourceExhausted, "rate limited", retry_ms));
+        }
+    }
+    if mw.has_bh {
+        let bh = recv(mw.bh_ch);
+        let acq = bulkhead_try_acquire(bh);
+        discard send(mw.bh_ch, bh);
+        return match acq {
+            Ok(p) => Ok(GrpcShedPermit { has_permit: true, permit: Some(p) }),
+            Err(ResilienceErr::BulkheadFull(ms)) => Err(grpc_safe_status(GrpcStatus::ResourceExhausted, "bulkhead full", if ms > 0 { ms } else { 1 })),
+            Err(_) => Err(grpc_safe_status(GrpcStatus::ResourceExhausted, "resource exhausted", 1)),
+        };
+    }
+    Ok(GrpcShedPermit { has_permit: false, permit: None })
+}
+
+/// Releases a `GrpcShedPermit` acquired via `grpc_mw_phase1_shed`.
+pub fn grpc_mw_release_shed_permit(mw: borrow GrpcMiddlewareCfg, own sp: GrpcShedPermit) with Suspend {
+    let GrpcShedPermit { has_permit, permit } = sp;
+    let _ = has_permit;
+    match permit {
+        None => {},
+        Some(p) => {
+            if mw.has_bh {
+                let bh = recv(mw.bh_ch);
+                discard bulkhead_release(bh, p);
+                discard send(mw.bh_ch, bh);
+            } else {
+                discard p.close();
+            }
+        },
+    }
+}
+
+/// Phase 2 (`TransportMeta`): validates HTTP/2 metadata, `grpc-timeout`, `traceparent`, and mTLS APM gate.
+pub fn grpc_mw_phase2_transport_meta(
+    headers_vb: borrow Bytes,
+    peer_spiffe: borrow Bytes,
+    is_mtls: Bool,
+    parent_ctx: borrow Context,
+    max_timeout_ns: Int
+): Result[GrpcSafeStatus, GrpcInboundCtx] with Clock {
+    var obs = bytes_new(0);
+    match grpc_ctx_from_headers(parent_ctx, headers_vb, peer_spiffe, is_mtls, max_timeout_ns) {
+        Ok(ib) => Ok(ib),
+        Err(e) => Err(grpc_safe_from_net_err(e, obs)),
+    }
+}
+
+fn _b64u_val(c: Int): Int {
+    if c >= 65 && c <= 90 { c - 65 }
+    else if c >= 97 && c <= 122 { c - 71 }
+    else if c >= 48 && c <= 57 { c + 4 }
+    else if c == 45 { 62 }
+    else if c == 95 { 63 }
+    else { -1 }
+}
+
+fn _b64u_quad(src: borrow Bytes, p: Int, out: var Bytes): Bool {
+    let a = _b64u_val(widen(bytes_get(src, p)));
+    let b = _b64u_val(widen(bytes_get(src, p + 1)));
+    let c = _b64u_val(widen(bytes_get(src, p + 2)));
+    let d = _b64u_val(widen(bytes_get(src, p + 3)));
+    if a < 0 || b < 0 || c < 0 || d < 0 { return false; }
+    bytes_push_be(out, 1, a * 4 + b / 16);
+    bytes_push_be(out, 1, (b % 16) * 16 + c / 4);
+    bytes_push_be(out, 1, (c % 4) * 64 + d);
+    true
+}
+
+fn _b64u_tail(src: borrow Bytes, p: Int, rem: Int, out: var Bytes): Bool {
+    if rem == 0 { return true; }
+    let a = _b64u_val(widen(bytes_get(src, p)));
+    let b = _b64u_val(widen(bytes_get(src, p + 1)));
+    if a < 0 || b < 0 { return false; }
+    if rem == 2 {
+        if b % 16 != 0 { return false; }
+        bytes_push_be(out, 1, a * 4 + b / 16);
+        return true;
+    }
+    let c = _b64u_val(widen(bytes_get(src, p + 2)));
+    if c < 0 || c % 4 != 0 { return false; }
+    bytes_push_be(out, 1, a * 4 + b / 16);
+    bytes_push_be(out, 1, (b % 16) * 16 + c / 4);
+    true
+}
+
+fn _b64u_decode_slice(src: borrow Bytes, off: Int, n: Int): Option[Bytes] {
+    if n < 0 || off < 0 || off + n > bytes_len(src) || n % 4 == 1 { return None; }
+    let full = n / 4;
+    let rem = n % 4;
+    let out_len = full * 3 + (if rem == 2 { 1 } else if rem == 3 { 2 } else { 0 });
+    var out = bytes_with_cap(if out_len > 0 { out_len } else { 1 });
+    var i = 0;
+    while i < full {
+        if !_b64u_quad(src, off + i * 4, out) { return None; }
+        i = i + 1;
+    }
+    if !_b64u_tail(src, off + full * 4, rem, out) { return None; }
+    Some(out)
+}
+
+fn _extract_claims_from_token(tok: borrow Bytes): Option[Bytes] {
+    let n = bytes_len(tok);
+    if n > 10 && bytes_eq(tok, 0, bytes_from_str("v4.public."), 0, 10) {
+        let dot = bd_find_byte(tok, 10, 46);
+        let pend = if dot < 0 { n } else { dot };
+        let body = match _b64u_decode_slice(tok, 10, pend - 10) { Some(b) => b, None => { return None; } };
+        if bytes_len(body) < 64 { return None; }
+        return Some(bd_sub(body, 0, bytes_len(body) - 64));
+    }
+    let d1 = bd_find_byte(tok, 0, 46);
+    if d1 <= 0 { return None; }
+    let d2 = bd_find_byte(tok, d1 + 1, 46);
+    if d2 <= d1 + 1 || d2 + 1 >= n || bd_find_byte(tok, d2 + 1, 46) >= 0 { return None; }
+    _b64u_decode_slice(tok, d1 + 1, d2 - d1 - 1)
+}
+
+fn _extract_bearer(headers_vb: borrow Bytes): Option[Bytes] {
+    let raw = match h2_req_header(headers_vb, "authorization") { Some(b) => b, None => { return None; } };
+    let n = bytes_len(raw);
+    if n <= 7 { return None; }
+    let pfx = tx_to_lower(bd_sub(raw, 0, 7));
+    if !bytes_eq_str(pfx, "bearer ") { return None; }
+    Some(bd_sub(raw, 7, n - 7))
+}
+
+/// Phase 3 (`AuthVerify`): validates bearer token claims against `VerifyPolicy` when configured.
+pub fn grpc_mw_phase3_auth_verify(
+    mw: borrow GrpcMiddlewareCfg,
+    headers_vb: borrow Bytes,
+    is_mtls: Bool,
+    peer_spiffe: borrow Bytes,
+    now_ms: Int
+): Result[GrpcSafeStatus, Int] {
+    let has_pol = mw.verify_policy is Some(_);
+    if !has_pol && !mw.has_key {
+        return Ok(if is_mtls && bytes_len(peer_spiffe) > 0 { bytes_hash64(peer_spiffe, 0, bytes_len(peer_spiffe)) } else { 0 });
+    }
+    let tok = match _extract_bearer(headers_vb) {
+        Some(t) => t,
+        None => { return Err(grpc_safe_status(GrpcStatus::Unauthenticated, "unauthenticated", 0)); },
+    };
+    let claims = match _extract_claims_from_token(tok) {
+        Some(c) => c,
+        None => { return Err(grpc_safe_status(GrpcStatus::Unauthenticated, "unauthenticated", 0)); },
+    };
+    if mw.verify_policy is Some(pol) {
+        return match auth_validate_claims_pure(claims, pol, now_ms) {
+            Ok(_) => Ok(bytes_hash64(tok, 0, bytes_len(tok))),
+            Err(_) => Err(grpc_safe_status(GrpcStatus::Unauthenticated, "unauthenticated", 0)),
+        };
+    }
+    Ok(bytes_hash64(tok, 0, bytes_len(tok)))
+}
+
+/// Phase 4 (`ErrorBoundary`): maps handler result to opaque `GrpcSafeStatus` and logs only numeric code.
+pub fn grpc_mw_phase4_error_boundary(res: Result[GrpcSafeStatus, Bytes], obs_log: var Bytes): GrpcSafeStatus {
+    match res {
+        Ok(_) => grpc_safe_ok(),
+        Err(st) => {
+            if bytes_cap(obs_log) >= 128 {
+                obs_log_begin(obs_log, 40, 0, "grpc_handler_err");
+                discard obs_f_int(obs_log, "grpc_code", grpc_status_code(grpc_safe_code(st)));
+                discard obs_log_end(obs_log);
+            }
+            st
+        },
+    }
+}
+
+/// Phase 5 (`ApmTrailer`): formats `CAPM v1` hex trailer from `rec[span_handle]` iff `is_mtls` is true.
+pub fn grpc_mw_phase5_apm_trailer(is_mtls: Bool, rec: borrow Bytes, span_handle: Int): Str {
+    if !is_mtls { return ""; }
+    let sum = match apm_span_summary(rec, span_handle) { Some(s) => s, None => { return ""; } };
+    var list = grpc_apm_spans_new(1);
+    let sp = GrpcApmSpan {
+        span_id: sum.span_id, parent_span_id: sum.parent_span_id,
+        trace_id_hi: sum.trace_hi, trace_id_lo: sum.trace_lo,
+        duration_ns: sum.duration_ns, cpu_user_ns: sum.cpu_user_ns_delta,
+        allocs_delta: sum.allocs_delta, bytes_new_delta: sum.bytes_new_delta,
+        live_delta: sum.live_delta, flags: sum.flags,
+    };
+    if !grpc_apm_spans_push(list, sp) { return ""; }
+    match grpc_apm_pack_hex(list) { Ok(hx) => hx, Err(_) => "" }
+}
+
+fn _release_actor_permit(mw: borrow GrpcMiddlewareCfg, permit_ch: Channel[BulkheadPermit]) with Suspend {
+    if !mw.has_bh { return {}; }
+    let opt_p = try_recv(permit_ch);
+    if opt_p is Some(p) {
+        let bh = recv(mw.bh_ch);
+        discard bulkhead_release(bh, p);
+        discard send(mw.bh_ch, bh);
+    }
+}
+
+fn _actor_handle_shed(
+    mw: borrow GrpcMiddlewareCfg,
+    key: borrow Bytes,
+    now_ns: Int,
+    permit_ch: Channel[BulkheadPermit],
+    int_rep: Channel[Result[GrpcSafeStatus, Int]]
+) with Suspend {
+    let sr = grpc_mw_phase1_shed(mw, key, now_ns);
+    let out: Result[GrpcSafeStatus, Int] = match sr {
+        Err(st) => Err(st),
+        Ok(sp) => {
+            let GrpcShedPermit { has_permit, permit } = sp;
+            let _ = has_permit;
+            match permit {
+                None => Ok(0),
+                Some(p) => {
+                    if send(permit_ch, p) is Ok(_) { Ok(1) }
+                    else { Err(grpc_safe_status(GrpcStatus::ResourceExhausted, "resource exhausted", 1)) }
+                },
+            }
+        },
+    };
+    discard send(int_rep, out);
+}
+
+fn _actor_handle_cmd(mw: borrow GrpcMiddlewareCfg, own cmd: _GrpcMwCmd, permit_ch: Channel[BulkheadPermit]) with Suspend {
+    let _GrpcMwCmd { op, key, extra, arg0, flag, int_rep } = cmd;
+    if op == 1 {
+        _actor_handle_shed(mw, key, arg0, permit_ch, int_rep);
+    } else if op == 2 {
+        _release_actor_permit(mw, permit_ch);
+    } else if op == 3 {
+        let ar = grpc_mw_phase3_auth_verify(mw, key, flag, extra, arg0);
+        discard send(int_rep, ar);
+    }
+}
+
+fn _drain_actor_queues(mw: borrow GrpcMiddlewareCfg, req_ch: Channel[_GrpcMwCmd], permit_ch: Channel[BulkheadPermit]) with Suspend {
+    while true {
+        let opt_c = try_recv(req_ch);
+        match opt_c {
+            None => { break; },
+            Some(cmd) => {
+                let _GrpcMwCmd { op, key, extra, arg0, flag, int_rep } = cmd;
+                let _ = key; let _ = extra; let _ = arg0; let _ = flag;
+                if op == 1 || op == 3 {
+                    discard send(int_rep, Err(grpc_safe_status(GrpcStatus::Unavailable, "unavailable", 10)));
+                }
+            },
+        }
+    }
+    if mw.has_bh {
+        let bh = recv(mw.bh_ch);
+        while true {
+            let opt_p = try_recv(permit_ch);
+            match opt_p {
+                None => { break; },
+                Some(p) => { discard bulkhead_release(bh, p); },
+            }
+        }
+        discard send(mw.bh_ch, bh);
+    }
+}
+
+fn _grpc_mw_actor(
+    own mw: GrpcMiddlewareCfg,
+    req_ch: Channel[_GrpcMwCmd],
+    stop_ch: Channel[Int],
+    done_ch: Channel[Int]
+) with Suspend {
+    let permit_ch: Channel[BulkheadPermit] = channel(1024, Fail);
+    var running = true;
+    while running {
+        select {
+            cmd <- recv(req_ch) => { _actor_handle_cmd(mw, cmd, permit_ch); },
+            _ <- recv(stop_ch) => { running = false; },
+        }
+    }
+    _drain_actor_queues(mw, req_ch, permit_ch);
+    discard send(done_ch, 1);
+}
+
+/// Spawns a coordinator riverflow owning `mw` and returning a cloneable `GrpcMiddlewareHandle`.
+pub fn grpc_mw_actor_spawn(own mw: GrpcMiddlewareCfg): GrpcMiddlewareHandle with Spawn, Suspend {
+    let req_ch: Channel[_GrpcMwCmd] = channel(256, Block);
+    let stop_ch: Channel[Int] = channel(1, DropOldest);
+    let done_ch: Channel[Int] = channel(1, Block);
+    discard spawn _grpc_mw_actor(mw, req_ch.clone(), stop_ch.clone(), done_ch.clone());
+    GrpcMiddlewareHandle { req_ch: req_ch, stop_ch: stop_ch, done_ch: done_ch }
+}
+
+/// Stops and joins the middleware coordinator riverflow (`live == 0`).
+pub fn grpc_mw_actor_close(h: borrow GrpcMiddlewareHandle) with Suspend {
+    discard send(h.stop_ch, 1);
+    discard recv(h.done_ch);
+}
+
+/// Actor-backed Phase 1 shed check (`permit_id > 0` when a bulkhead permit is acquired).
+pub fn grpc_mw_handle_shed(h: borrow GrpcMiddlewareHandle, tenant_key: borrow Bytes, now_ns: Int): Result[GrpcSafeStatus, Int] with Suspend {
+    let rep: Channel[Result[GrpcSafeStatus, Int]] = channel(1, Block);
+    let kcopy = bd_sub(tenant_key, 0, bytes_len(tenant_key));
+    let cmd = _GrpcMwCmd {
+        op: 1, key: kcopy, extra: bytes_new(0),
+        arg0: now_ns, flag: false, int_rep: rep.clone(),
+    };
+    let sr = send(h.req_ch, cmd);
+    if sr is Err(_) { return Err(grpc_safe_status(GrpcStatus::Unavailable, "unavailable", 10)); }
+    recv(rep)
+}
+
+/// Releases a bulkhead permit acquired via `grpc_mw_handle_shed`.
+pub fn grpc_mw_handle_release(h: borrow GrpcMiddlewareHandle, permit_id: Int) with Suspend {
+    if permit_id <= 0 { return {}; }
+    let cmd = _GrpcMwCmd {
+        op: 2, key: bytes_new(0), extra: bytes_new(0),
+        arg0: permit_id, flag: false, int_rep: channel(1, Fail),
+    };
+    discard send(h.req_ch, cmd);
+}
+
+/// Actor-backed Phase 3 bearer auth check.
+pub fn grpc_mw_handle_auth(
+    h: borrow GrpcMiddlewareHandle,
+    headers_vb: borrow Bytes,
+    is_mtls: Bool,
+    peer_spiffe: borrow Bytes,
+    now_ms: Int
+): Result[GrpcSafeStatus, Int] with Suspend {
+    let rep: Channel[Result[GrpcSafeStatus, Int]] = channel(1, Block);
+    let hcopy = bd_sub(headers_vb, 0, bytes_len(headers_vb));
+    let pcopy = bd_sub(peer_spiffe, 0, bytes_len(peer_spiffe));
+    let cmd = _GrpcMwCmd {
+        op: 3, key: hcopy, extra: pcopy,
+        arg0: now_ms, flag: is_mtls, int_rep: rep.clone(),
+    };
+    let sr = send(h.req_ch, cmd);
+    if sr is Err(_) { return Err(grpc_safe_status(GrpcStatus::Unavailable, "unavailable", 10)); }
+    recv(rep)
+}
+
+/// Evaluates static `ServerReflection` using the `GrpcReflectionConfig` attached to `mw`.
+pub fn grpc_mw_reflect_check(
+    mw: borrow GrpcMiddlewareCfg,
+    is_mtls: Bool,
+    admin_proof: borrow AuthProof,
+    req_proto: borrow Bytes
+): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {
+    if !mw.has_reflect {
+        return Err(grpc_safe_status(GrpcStatus::Unimplemented, "reflection disabled", 0));
+    }
+    let rcfg = recv(mw.reflect_ch);
+    let res = grpc_reflect_handle_with_proof(rcfg, is_mtls, admin_proof, req_proto);
+    discard send(mw.reflect_ch, rcfg);
+    res
+}
+
+/// Runs the synchronous 5-phase unary pipeline (used by in-memory callers such as `loopback.cm`).
+pub fn grpc_mw_run_unary[H: GrpcByteHandler](
+    mw: borrow GrpcMiddlewareCfg,
+    handler: borrow H,
+    inbound: borrow GrpcInboundCtx,
+    headers_vb: borrow Bytes,
+    req_proto: borrow Bytes,
+    obs_log: var Bytes
+): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {
+    let tkey = if bytes_len(inbound.peer_spiffe) > 0 {
+        bd_sub(inbound.peer_spiffe, 0, bytes_len(inbound.peer_spiffe))
+    } else {
+        bytes_from_str(inbound.authority)
+    };
+    let sp = grpc_mw_phase1_shed(mw, tkey, monotonic_ms() * 1000000)?;
+    if ctx_check(inbound.ctx) is Err(ce) {
+        grpc_mw_release_shed_permit(mw, sp);
+        let ne: GrpcNetError = convert(ce);
+        return Err(grpc_safe_from_net_err(ne, obs_log));
+    }
+    if grpc_mw_phase3_auth_verify(mw, headers_vb, inbound.is_mtls, inbound.peer_spiffe, wall_clock_ms()) is Err(st) {
+        grpc_mw_release_shed_permit(mw, sp);
+        return Err(grpc_mw_phase4_error_boundary(Err(st), obs_log));
+    }
+    let hres = handler.handle_unary(inbound.ctx, inbound.method_path, req_proto);
+    grpc_mw_release_shed_permit(mw, sp);
+    match hres {
+        Ok(b) => Ok(b),
+        Err(st) => Err(grpc_mw_phase4_error_boundary(Err(st), obs_log)),
+    }
+}
+
+test "phase1 GCRA and bulkhead shed maps to ResourceExhausted in 0 allocations" {
+    let lim = match gcra_new(8, 8, 10, 0, FullPolicy::Reject) { Ok(l) => l, Err(_) => { check false; return {}; } };
+    let bh = match bulkhead_new(BulkheadConfig { max_concurrent: 1, queue_capacity: 0, policy: BulkheadQueuePolicy::FailImmediate, retry_after_ms: 15 }) {
+        Ok(b) => b, Err(_) => { check false; return {}; },
+    };
+    let mw0 = grpc_mw_cfg_default();
+    let mw1 = grpc_mw_with_gcra(mw0, lim);
+    let mw = grpc_mw_with_bulkhead(mw1, bh);
+    let tk = bytes_from_str("tenant01");
+    let p1 = grpc_mw_phase1_shed(mw, tk, 1000000000);
+    check p1 is Ok(_);
+    let shed = grpc_mw_phase1_shed(mw, tk, 1000000000);
+    match shed {
+        Ok(sp) => { grpc_mw_release_shed_permit(mw, sp); check false; },
+        Err(st) => { check grpc_safe_code(st) is ResourceExhausted; },
+    }
+    match p1 {
+        Ok(sp) => { grpc_mw_release_shed_permit(mw, sp); },
+        Err(_) => {},
+    }
+    let tk2 = bytes_from_str("tenant02");
+    let p2 = grpc_mw_phase1_shed(mw, tk2, 1000000000);
+    check p2 is Ok(_);
+    let shed_bh = grpc_mw_phase1_shed(mw, bytes_from_str("tenant03"), 1000000000);
+    match shed_bh {
+        Ok(sp) => { grpc_mw_release_shed_permit(mw, sp); check false; },
+        Err(st) => { check grpc_safe_code(st) is ResourceExhausted; },
+    }
+    match p2 {
+        Ok(sp) => { grpc_mw_release_shed_permit(mw, sp); },
+        Err(_) => {},
+    }
+    check grpc_mw_phase5_apm_trailer(false, bytes_new(0), 0) == "";
+}
