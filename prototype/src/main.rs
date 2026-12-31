@@ -16,10 +16,17 @@ mod each;
 mod fix_modes;
 mod fix_snippets;
 mod frame_live;
+mod ide_ast;
+mod ide_complete;
+mod index;
 mod cgen;
 mod changed_reach;
 mod checker;
 mod interp;
+mod lsp;
+mod lsp_audit;
+mod mcp;
+mod sdk_new;
 mod tailcall;
 mod templower;
 mod layout;
@@ -120,8 +127,20 @@ pub(crate) fn set_w1612_pkgs(loaded: &loader::Loaded) {
 
 /// Loads the program of a command-line file. A problem with the files exits 2 (`error: ...`); diagnostics are printed as
 /// the front end prints them, and the exit status is 1.
-fn load_or_exit(path: &str) -> Result<loader::Loaded, ExitCode> {
+pub(crate) fn load_or_exit(path: &str) -> Result<loader::Loaded, ExitCode> {
+    if diag::json_on() {
+        if let Ok(src) = std::fs::read_to_string(path) {
+            diag::set_source_text(path, &src);
+        }
+    }
     let loaded = loader::load_program(path).map_err(|e| load_error_exit(e, path))?;
+    if diag::json_on() {
+        for f in &loaded.world.files {
+            let raw = std::fs::read_to_string(&f.path).unwrap_or_else(|_| f.text.clone());
+            diag::set_source_text(&f.shown, &raw);
+            diag::set_source_text(&f.path, &raw);
+        }
+    }
     // The entry package's `stack_mb` goes to cgen inside `loader::load_program` (lane 560, DECISIONS 117.560 D3; lane 393 set it here).
     // The opt-in lint W1612 (B-479, B-1449): on only for functions whose package manifest sets `warn_non_tail_self_call` under `[limits]`.
     set_w1612_pkgs(&loaded);
@@ -134,7 +153,7 @@ fn front_end_prog(prog: parser::Program) -> Result<(parser::Program, Vec<String>
 }
 
 /// `front_end_prog` for a loaded program: the package rules that need the types run after the type check (lane 447).
-fn front_end_loaded(prog: parser::Program, typed: &pkg::TypedCtx) -> Result<(parser::Program, Vec<String>), Vec<String>> {
+pub(crate) fn front_end_loaded(prog: parser::Program, typed: &pkg::TypedCtx) -> Result<(parser::Program, Vec<String>), Vec<String>> {
     front_end_typed(prog, Some(typed)).map(|(prog, notes, _)| (prog, notes))
 }
 
@@ -214,7 +233,7 @@ fn front_end_checks(prog: &mut parser::Program, typed: Option<&pkg::TypedCtx>) -
 }
 
 /// `front_end_mono`, and the typed package rules (`pkg::typed_checks`) when the context of a loaded program is given.
-fn front_end_typed(mut prog: parser::Program, typed: Option<&pkg::TypedCtx>) -> Result<(parser::Program, Vec<String>, mono::MonoStats), Vec<String>> {
+pub(crate) fn front_end_typed(mut prog: parser::Program, typed: Option<&pkg::TypedCtx>) -> Result<(parser::Program, Vec<String>, mono::MonoStats), Vec<String>> {
     let (report, lint, rets, temps) = front_end_checks(&mut prog, typed)?;
     // Lane 576 (ruling 118.38, DECISIONS 117.576 D3): every temporary becomes a hidden `let` (the normal form) before anything moves a
     // node, since the facts are node addresses; the program is checked again when the pass changed a function.
@@ -849,7 +868,7 @@ fn cc_accepts_hardening(dir: &std::path::Path, cflags: &[String], hardening: &[S
 }
 
 /// The one-file C of `prog`: from the AST (the default) or, after the `--from-mir` modifier, from the verified MIR (lane 352).
-fn emit_one(prog: &parser::Program) -> Result<String, ExitCode> {
+pub(crate) fn emit_one(prog: &parser::Program) -> Result<String, ExitCode> {
     let r = if cgen::cgen_mir::from_mir() {
         match mir_cli::lower_checked(prog) {
             Ok(mir) => cgen::cgen_mir::emit(prog, &mir),
@@ -862,7 +881,7 @@ fn emit_one(prog: &parser::Program) -> Result<String, ExitCode> {
 }
 
 /// Library C + header of `prog` (`--emit-lib` / `--emit-c-lib`, `B-2389`), from AST or verified MIR (`--from-mir`).
-fn emit_lib_one(prog: &parser::Program, stem: &str, file_hint: &str) -> Result<(String, String), ExitCode> {
+pub(crate) fn emit_lib_one(prog: &parser::Program, stem: &str, file_hint: &str) -> Result<(String, String), ExitCode> {
     let (prepared, plan) = rodata_lib::prepare_lib(prog);
     let _ro_guard = rodata_lib::install_plan(plan);
     let prog = prepared.as_ref().unwrap_or(prog);
@@ -1632,7 +1651,14 @@ fn real_main() -> ExitCode {
         lint_size::set_force_deny(true);
         args.remove(2);
     }
+    if args.len() >= 3 && args[1] == "--lint-deny" && matches!(args[2].as_str(), "check" | "build") {
+        lint_size::set_force_deny(true);
+        args.remove(1);
+    }
     if args.len() >= 2 && args[1] == "fix" {
+        if args[2..].iter().any(|a| a == "--fill-match" || a == "--fill-struct") {
+            return fix_snippets::fill_cli(&args[2..]);
+        }
         return fix_modes::main(&args[2..]);
     }
     if args.len() >= 2 && args[1] == "bind" {
@@ -1640,6 +1666,33 @@ fn real_main() -> ExitCode {
     }
     if args.len() >= 2 && args[1] == "proto" {
         return proto_gen::main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "lsp" {
+        return lsp::main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "complete" {
+        return ide_complete::complete_cli(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "new" {
+        return sdk_new::main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "index" {
+        return index::index_cli(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "explain" {
+        return index::explain_cli(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "search" {
+        return index::search_cli(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "mcp" {
+        return mcp::main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "check" {
+        return sdk_new::check_cli(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "build" {
+        return sdk_new::build_cli(&args[2..]);
     }
     if args.len() >= 2 && args[1] == "--lint-report" {
         return lint_cli::report_cli(&args[2..]);
