@@ -1,0 +1,370 @@
+// std/grpc_net/loopback.cm: Zero-socket deterministic in-memory gRPC transport with 5-phase middleware and fault injection.
+import std.data;
+import std.io;
+import std.ctx.ctx;
+import std.resilience.bulkhead;
+import std.h2.frame;
+import std.h2.hpack;
+import std.h2_server.stream_io;
+import std.grpc_ipc.grpc_wire;
+import status;
+import context_wire;
+import streaming;
+import middleware;
+
+struct GrpcLoopbackSimConfig {
+    seed: Int,
+    chunk_split: Int,
+    drop_rate_ppm: Int,
+    inject_rst_at_msg: Int,
+    rtt_ms: Int,
+    deadline_ms: Int,
+    is_mtls: Bool,
+}
+
+unique type GrpcLoopbackTransport {
+    sim: GrpcLoopbackSimConfig,
+    trace_hash: Int,
+    calls: Int,
+    rsts: Int,
+}
+
+resource type GrpcLoopbackCall closes GrpcNetError {
+    permit: GrpcShedPermit,
+    inbound: GrpcInboundCtx,
+    on_unwind(self) deadline 16 {
+        let GrpcLoopbackCall { permit, inbound } = self;
+        let _ = inbound;
+        discard permit.close();
+    }
+}
+
+/// Creates a deterministic zero-socket `GrpcLoopbackTransport` configured with `sim`.
+pub fn grpc_loopback_new(sim: GrpcLoopbackSimConfig): GrpcLoopbackTransport {
+    let h = ((sim.seed & 2147483647) * 1103515245 + 12345) & 2147483647;
+    GrpcLoopbackTransport { sim: sim, trace_hash: h, calls: 0, rsts: 0 }
+}
+
+/// Returns the deterministic trace hash accumulated across calls on `lb`.
+pub fn grpc_loopback_trace_hash(lb: borrow GrpcLoopbackTransport): Int { lb.trace_hash }
+
+fn _lb_mix(h: Int, v: Int): Int {
+    (((h & 2147483647) * 1103515245) + (v & 2147483647) + 12345) & 2147483647
+}
+
+fn _lb_hash_bytes(h0: Int, b: borrow Bytes): Int {
+    var h = _lb_mix(h0, bytes_len(b));
+    let n = bytes_len(b);
+    var i = 0;
+    while i < n { h = _lb_mix(h, widen(bytes_get(b, i))); i = i + 1; }
+    h
+}
+
+fn _lb_make_headers_vb(method_path: Str, ctx: borrow Context, is_mtls: Bool): Bytes {
+    var vb = vb_new(256);
+    discard vb_push(vb, bytes_from_str(":method")); discard vb_push(vb, bytes_from_str("POST"));
+    discard vb_push(vb, bytes_from_str(":path")); discard vb_push(vb, bytes_from_str(method_path));
+    discard vb_push(vb, bytes_from_str(":authority")); discard vb_push(vb, bytes_from_str("127.0.0.1"));
+    discard vb_push(vb, bytes_from_str("content-type")); discard vb_push(vb, bytes_from_str("application/grpc+proto"));
+    let tp = grpc_ctx_format_traceparent(ctx);
+    if len(tp) > 0 { discard vb_push(vb, bytes_from_str("traceparent")); discard vb_push(vb, bytes_from_str(tp)); }
+    match ctx_remaining_ms(ctx) {
+        Some(ms) => { if ms > 0 { discard vb_push(vb, bytes_from_str("grpc-timeout")); discard vb_push(vb, bytes_from_str(grpc_format_timeout(ms * 1000000))); } },
+        None => {},
+    }
+    if is_mtls { discard vb_push(vb, bytes_from_str("x-caiman-apm")); discard vb_push(vb, bytes_from_str("01")); }
+    vb
+}
+
+fn _lb_safe_to_err(s: borrow GrpcSafeStatus): GrpcNetError {
+    GrpcNetError::Status(grpc_safe_code(s), grpc_safe_message(s))
+}
+
+fn _lb_check_sim_faults(lb: var GrpcLoopbackTransport, ctx: borrow Context, msg_idx: Int): Result[GrpcNetError, Unit] with Clock {
+    lb.calls = lb.calls + 1;
+    let rng = _lb_mix(lb.trace_hash, lb.calls + msg_idx * 31);
+    lb.trace_hash = rng;
+    if lb.sim.deadline_ms > 0 && lb.sim.rtt_ms > lb.sim.deadline_ms {
+        lb.trace_hash = _lb_mix(lb.trace_hash, 4);
+        return Err(GrpcNetError::DeadlineExceeded);
+    }
+    match ctx_remaining_ms(ctx) {
+        Some(rem) => { if rem <= 0 || (lb.sim.rtt_ms > 0 && lb.sim.rtt_ms > rem) { lb.trace_hash = _lb_mix(lb.trace_hash, 4); return Err(GrpcNetError::DeadlineExceeded); } },
+        None => {},
+    }
+    if lb.sim.drop_rate_ppm > 0 && (rng % 1000000) < lb.sim.drop_rate_ppm {
+        lb.trace_hash = _lb_mix(lb.trace_hash, 14);
+        return Err(GrpcNetError::WireError(GrpcError::WireTruncated));
+    }
+    if lb.sim.inject_rst_at_msg > 0 && msg_idx == lb.sim.inject_rst_at_msg {
+        lb.rsts = lb.rsts + 1;
+        lb.trace_hash = _lb_mix(lb.trace_hash, 1);
+        return Err(GrpcNetError::Canceled);
+    }
+    Ok({})
+}
+
+/// Executes Phase 1-3 middleware and simulated transport faults before invoking a service handler.
+pub fn grpc_loopback_begin(
+    lb: var GrpcLoopbackTransport,
+    mw: borrow GrpcMiddlewareCfg,
+    ctx: borrow Context,
+    method_path: Str
+): Result[GrpcNetError, GrpcLoopbackCall] with Suspend, Clock {
+    ctx_check(ctx)?;
+    _lb_check_sim_faults(lb, ctx, 1)?;
+    let tenant = bytes_from_str("loopback");
+    let now_ms = monotonic_ms();
+    let perm = match grpc_mw_phase1_shed(mw, tenant, (now_ms + 1) * 1000000) {
+        Ok(p) => p,
+        Err(st) => { lb.trace_hash = _lb_mix(lb.trace_hash, 8); return Err(_lb_safe_to_err(st)); },
+    };
+    let hvb = _lb_make_headers_vb(method_path, ctx, lb.sim.is_mtls);
+    let spiffe = if lb.sim.is_mtls { bytes_from_str("spiffe://local/loopback") } else { bytes_new(0) };
+    let ic = match grpc_mw_phase2_transport_meta(hvb, spiffe, lb.sim.is_mtls, ctx, 30000000000) {
+        Ok(v) => v,
+        Err(st) => { grpc_mw_release_shed_permit(mw, perm); return Err(_lb_safe_to_err(st)); },
+    };
+    match grpc_mw_phase3_auth_verify(mw, hvb, lb.sim.is_mtls, spiffe, now_ms) {
+        Ok(_) => {},
+        Err(st) => { grpc_mw_release_shed_permit(mw, perm); return Err(_lb_safe_to_err(st)); },
+    }
+    Ok(GrpcLoopbackCall { permit: perm, inbound: ic })
+}
+
+/// Completes a loopback call, releasing permits, running Phase 4/5 middleware, and updating `trace_hash`.
+pub fn grpc_loopback_end(
+    lb: var GrpcLoopbackTransport,
+    mw: borrow GrpcMiddlewareCfg,
+    own st: GrpcLoopbackCall,
+    own res: Result[GrpcSafeStatus, Bytes]
+): Result[GrpcNetError, Bytes] with Suspend {
+    let GrpcLoopbackCall { permit, inbound } = st;
+    grpc_mw_release_shed_permit(mw, permit);
+    var obs = bytes_new(0);
+    let is_mtls = inbound.is_mtls;
+    match res {
+        Err(s) => {
+            let safe = grpc_mw_phase4_error_boundary(Err(s), obs);
+            lb.trace_hash = _lb_mix(lb.trace_hash, grpc_status_code(grpc_safe_code(safe)));
+            Err(_lb_safe_to_err(safe))
+        },
+        Ok(payload) => {
+            let _apm = grpc_ctx_filter_apm_trailer(is_mtls, "4341504d");
+            lb.trace_hash = _lb_hash_bytes(lb.trace_hash, payload);
+            Ok(payload)
+        },
+    }
+}
+
+/// Round-trips `req_proto` through gRPC + H2 framing split at `lb.sim.chunk_split` boundaries in memory.
+pub fn grpc_loopback_wire_roundtrip(lb: borrow GrpcLoopbackTransport, method_path: Str, req_proto: borrow Bytes): Result[GrpcNetError, Bytes] {
+    var wire = bytes_with_cap(bytes_len(req_proto) + 128);
+    let meta = GrpcCallMeta { method_path: method_path, authority: "127.0.0.1", traceparent: "", timeout_ns: 30000000000, max_msg_len: 4194304 };
+    if grpc_ipc_encode_unary(wire, 1, meta, req_proto) is Err(st) { return Err(GrpcNetError::Status(st, "encode")); }
+    let split = if lb.sim.chunk_split > 0 { lb.sim.chunk_split } else { 1024 };
+    var reasm = bytes_with_cap(bytes_len(wire));
+    var off = 0;
+    let total = bytes_len(wire);
+    while off < total {
+        let take = if total - off > split { split } else { total - off };
+        bytes_push_copy(reasm, wire, off, take);
+        off = off + take;
+    }
+    match grpc_ipc_decode_request(reasm, 0, 4194304, lb.sim.rtt_ms * 1000000) {
+        Err(st) => Err(GrpcNetError::Status(st, "decode")),
+        Ok(dec) => {
+            var out = bytes_with_cap(dec.msg_len);
+            if dec.msg_len > 0 { bytes_push_copy(out, reasm, dec.msg_off, dec.msg_len); }
+            Ok(out)
+        },
+    }
+}
+
+fn _lb_feed_rx_worker(data_ch: Channel[Bytes], reqs_vb: Bytes, chunk_split: Int, rst_at: Int) with Suspend {
+    let split = if chunk_split > 0 { chunk_split } else { 1024 };
+    let n = if bytes_len(reqs_vb) >= 8 { vb_len(reqs_vb) } else { 0 };
+    var idx = 0;
+    while idx < n {
+        if rst_at > 0 && idx + 1 == rst_at { break; }
+        let msg = vb_get(reqs_vb, idx);
+        var framed = bytes_with_cap(5 + bytes_len(msg));
+        discard grpc_frame_encode(framed, false, msg, 4194304);
+        var off = 0; let total = bytes_len(framed);
+        while off < total {
+            let take = if total - off > split { split } else { total - off };
+            discard send(data_ch, bd_sub(framed, off, take));
+            off = off + take;
+        }
+        idx = idx + 1;
+    }
+    discard send(data_ch, bytes_new(0));
+}
+
+fn _lb_collect_tx_worker(tx_ch: Channel[Bytes], done_ch: Channel[Bytes], max_msg: Int) with Suspend {
+    var slab = vb_new(256);
+    var buf = bytes_with_cap(256);
+    while true {
+        let pkt = recv(tx_ch);
+        if bytes_len(pkt) == 0 { break; }
+        var pos = 0; let total = bytes_len(pkt);
+        while pos + 9 <= total {
+            let hdr = match h2_frame_decode_header(pkt, pos, H2_MAX_FRAME_SIZE_CAP) { Ok(h) => h, Err(_) => { break; } };
+            if pos + 9 + hdr.length > total { break; }
+            if hdr.frame_type == H2_DATA && hdr.length > 0 { bytes_push_copy(buf, pkt, pos + 9, hdr.length); }
+            pos = pos + 9 + hdr.length;
+        }
+        while true {
+            match grpc_reassemble_next_frame(buf, max_msg) {
+                Ok(it) => { if !it.has_msg { break; } discard vb_push(slab, it.msg); },
+                Err(_) => { break; },
+            }
+        }
+    }
+    discard send(done_ch, slab);
+}
+
+unique type GrpcLoopbackTx {
+    tx: GrpcServerSendStream,
+    raw_tx_ch: Channel[Bytes],
+    done_ch: Channel[Bytes],
+}
+
+/// Opens a loopback `GrpcServerRecvStream` pre-loaded from `reqs_vb` across `chunk_split` boundaries.
+pub fn grpc_loopback_open_rx(lb: borrow GrpcLoopbackTransport, reqs_vb: borrow Bytes): GrpcServerRecvStream with Suspend {
+    let rx = h2_stream_rx_new(1, 128, 65535);
+    let n = if bytes_len(reqs_vb) >= 8 { vb_len(reqs_vb) } else { 0 };
+    var framed = bytes_with_cap(bytes_len(reqs_vb) + 64);
+    var idx = 0;
+    while idx < n {
+        if lb.sim.inject_rst_at_msg > 0 && idx + 1 == lb.sim.inject_rst_at_msg { break; }
+        let msg = vb_get(reqs_vb, idx);
+        discard grpc_frame_encode(framed, false, msg, 4194304);
+        idx = idx + 1;
+    }
+    let split = if lb.sim.chunk_split > 0 { lb.sim.chunk_split } else { 1024 };
+    var chunked = bytes_with_cap(bytes_len(framed));
+    var off = 0; let total = bytes_len(framed);
+    while off < total {
+        let take = if total - off > split { split } else { total - off };
+        bytes_push_copy(chunked, framed, off, take);
+        off = off + take;
+    }
+    let buf_ch: Channel[Bytes] = channel(1, Block);
+    discard send(buf_ch, chunked);
+    let eof_ch: Channel[Bool] = channel(1, Block);
+    discard send(eof_ch, true);
+    GrpcServerRecvStream { stream_id: 1, rx: rx, max_msg_bytes: 4194304, buf_ch: buf_ch, eof_ch: eof_ch }
+}
+
+/// Opens a loopback `GrpcLoopbackTx` collecting streamed server frames into a `vb_` slab.
+pub fn grpc_loopback_open_tx(): GrpcLoopbackTx with Spawn, Suspend {
+    let tx_ch: Channel[Bytes] = channel(128, Block);
+    let done_ch: Channel[Bytes] = channel(1, Block);
+    discard spawn _lb_collect_tx_worker(tx_ch.clone(), done_ch.clone(), 4194304);
+    let meta_ch: Channel[_GrpcTxMeta] = channel(1, Block);
+    discard send(meta_ch, _GrpcTxMeta { sent_n: 0, sent_b: 0, headers_sent: false });
+    let tx = GrpcServerSendStream { stream_id: 1, tx: h2_stream_tx_new(1, tx_ch.clone()), max_msg_bytes: 4194304, meta_ch: meta_ch };
+    GrpcLoopbackTx { tx: tx, raw_tx_ch: tx_ch, done_ch: done_ch }
+}
+
+/// Finishes a loopback `GrpcLoopbackTx` and returns the collected `vb_` response slab.
+pub fn grpc_loopback_finish_tx(lb: var GrpcLoopbackTransport, own tp: GrpcLoopbackTx, sum_res: Result[GrpcSafeStatus, GrpcStreamSummary]): Result[GrpcNetError, Bytes] with Suspend {
+    let GrpcLoopbackTx { tx, raw_tx_ch, done_ch } = tp;
+    let _ = tx;
+    discard send(raw_tx_ch, bytes_new(0));
+    let slab = recv(done_ch);
+    match sum_res {
+        Err(s) => { lb.trace_hash = _lb_mix(lb.trace_hash, grpc_status_code(grpc_safe_code(s))); Err(_lb_safe_to_err(s)) },
+        Ok(_) => { lb.trace_hash = _lb_hash_bytes(lb.trace_hash, slab); Ok(slab) },
+    }
+}
+
+/// Releases the middleware shed permit inside `st` and finishes `tp`, returning the `vb_` response slab.
+pub fn grpc_loopback_end_stream(
+    lb: var GrpcLoopbackTransport,
+    mw: borrow GrpcMiddlewareCfg,
+    own st: GrpcLoopbackCall,
+    own tp: GrpcLoopbackTx,
+    sum_res: Result[GrpcSafeStatus, GrpcStreamSummary]
+): Result[GrpcNetError, Bytes] with Suspend {
+    let GrpcLoopbackCall { permit, inbound } = st;
+    let _ = inbound;
+    grpc_mw_release_shed_permit(mw, permit);
+    grpc_loopback_finish_tx(lb, tp, sum_res)
+}
+
+fn _lb_unary_dispatch[H: GrpcByteHandler](
+    lb: borrow GrpcLoopbackTransport, handler: borrow H,
+    ctx: borrow Context, method_path: Str, req_proto: borrow Bytes
+): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {
+    match grpc_loopback_wire_roundtrip(lb, method_path, req_proto) {
+        Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, "bad request", 0)),
+        Ok(wire_req) => handler.handle_unary(ctx, method_path, wire_req),
+    }
+}
+
+/// Executes a unary RPC in memory via `handler` and 5-phase middleware (`0` OS sockets).
+pub fn grpc_loopback_unary[H: GrpcByteHandler](
+    lb: var GrpcLoopbackTransport, handler: borrow H, mw: borrow GrpcMiddlewareCfg,
+    ctx: borrow Context, method_path: Str, req_proto: borrow Bytes
+): Result[GrpcNetError, Bytes] with Suspend, Clock {
+    let st = grpc_loopback_begin(lb, mw, ctx, method_path)?;
+    let res = _lb_unary_dispatch(lb, handler, st.inbound.ctx, method_path, req_proto);
+    grpc_loopback_end(lb, mw, st, res)
+}
+
+/// Executes a server-streaming RPC in memory via `handler`, returning a `vb_`-packed `Bytes` slab.
+pub fn grpc_loopback_server_stream[H: GrpcByteHandler](
+    lb: var GrpcLoopbackTransport, handler: borrow H, mw: borrow GrpcMiddlewareCfg,
+    ctx: borrow Context, method_path: Str, req_proto: borrow Bytes
+): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock {
+    let st = grpc_loopback_begin(lb, mw, ctx, method_path)?;
+    let GrpcLoopbackCall { permit, inbound } = st;
+    let tp = grpc_loopback_open_tx();
+    var sum_res: Result[GrpcSafeStatus, GrpcStreamSummary] = Err(grpc_safe_status(GrpcStatus::Internal, "internal", 0));
+    arena msg_arena budget 65536 {
+        match grpc_loopback_wire_roundtrip(lb, method_path, req_proto) {
+            Err(_) => { sum_res = Err(grpc_safe_status(GrpcStatus::InvalidArgument, "bad request", 0)); },
+            Ok(w) => { sum_res = handler.handle_server_stream(inbound.ctx, method_path, w, tp.tx); },
+        }
+    }
+    grpc_mw_release_shed_permit(mw, permit);
+    grpc_loopback_finish_tx(lb, tp, sum_res)
+}
+
+/// Executes a client-streaming RPC in memory via `handler` over a `vb_`-packed `reqs_vb` slab.
+pub fn grpc_loopback_client_stream[H: GrpcByteHandler](
+    lb: var GrpcLoopbackTransport, handler: borrow H, mw: borrow GrpcMiddlewareCfg,
+    ctx: borrow Context, method_path: Str, reqs_vb: borrow Bytes
+): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock {
+    let st = grpc_loopback_begin(lb, mw, ctx, method_path)?;
+    let rx = grpc_loopback_open_rx(lb, reqs_vb);
+    let res = handler.handle_client_stream(st.inbound.ctx, method_path, rx);
+    grpc_loopback_end(lb, mw, st, res)
+}
+
+/// Executes a bidirectional-streaming RPC in memory via `handler`, taking and returning `vb_`-packed `Bytes` slabs.
+pub fn grpc_loopback_bidi_stream[H: GrpcByteHandler](
+    lb: var GrpcLoopbackTransport, handler: borrow H, mw: borrow GrpcMiddlewareCfg,
+    ctx: borrow Context, method_path: Str, reqs_vb: borrow Bytes
+): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock {
+    let st = grpc_loopback_begin(lb, mw, ctx, method_path)?;
+    let rx = grpc_loopback_open_rx(lb, reqs_vb);
+    let tp = grpc_loopback_open_tx();
+    let sum_res = handler.handle_bidi_stream(st.inbound.ctx, method_path, rx, tp.tx);
+    grpc_loopback_end_stream(lb, mw, st, tp, sum_res)
+}
+
+test "loopback determinism across 32 seeds" {
+    var i = 0;
+    while i < 32 {
+        let sim = GrpcLoopbackSimConfig { seed: 100 + i, chunk_split: 3, drop_rate_ppm: 100000, inject_rst_at_msg: 0, rtt_ms: 5, deadline_ms: 50, is_mtls: true };
+        var lb1 = grpc_loopback_new(sim);
+        var lb2 = grpc_loopback_new(sim);
+        discard _lb_check_sim_faults(lb1, ctx_background(), 1);
+        discard _lb_check_sim_faults(lb2, ctx_background(), 1);
+        check grpc_loopback_trace_hash(lb1) == grpc_loopback_trace_hash(lb2);
+        i = i + 1;
+    }
+}

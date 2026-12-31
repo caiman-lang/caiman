@@ -180,6 +180,7 @@ Covers: README.md, DECISIONS.md, DECISIONS_INDEX.md, docs/README.md
 | `docs/spec/STD_EMBED_INT8.md` | current |
 | `docs/spec/STD_EXPORT_C_LIB.md` | current |
 | `docs/spec/STD_GRPC_IPC.md` | current |
+| `docs/spec/STD_GRPC_NET.md` | current |
 | `docs/spec/STD_H2_SERVER.md` | current |
 | `docs/spec/STD_HTTP.md` | current |
 | `docs/spec/STD_HTTPSCLIENT.md` | current |
