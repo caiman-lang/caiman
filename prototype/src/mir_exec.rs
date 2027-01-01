@@ -472,7 +472,32 @@ fn run_check(f: &mut Frame, func: &FFn, c: &Check) -> Result<(), String> {
                     BoundsOp::Get | BoundsOp::Slice => span("", b.data.len(), off, n).map(|_| ()),
                     BoundsOp::Set => write_check(b, off, n).map(|_| ()),
                 },
-                Value::Vec(items) if *op == BoundsOp::Slice => span("", items.len(), off, n).map(|_| ()),
+                Value::Vec(items) if matches!(op, BoundsOp::Get | BoundsOp::Slice) => {
+                    if *op == BoundsOp::Get {
+                        let vname = func.ops[f.pc..]
+                            .iter()
+                            .take_while(|fop| matches!(fop, FOp::S(_) | FOp::Clear(_)))
+                            .find_map(|fop| match fop {
+                                FOp::S(StmtKind::Assign(_, Rvalue::Builtin { name, args, .. })) if name == "vec_index" => {
+                                    match args.get(2) {
+                                        Some(Operand::Const(Const::Str(s))) => Some(s.as_str()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| match buf {
+                                Operand::Copy(l) | Operand::Move(l) => {
+                                    let n = func.names[*l].as_str();
+                                    if n.is_empty() || n.contains('#') { "Vec" } else { n }
+                                }
+                                _ => "Vec",
+                            });
+                        vec_index(slot, &Value::Int(off), vname).map(|_| ())
+                    } else {
+                        span("", items.len(), off, n).map(|_| ())
+                    }
+                }
                 other => return Err(format!("`bytes access` expects a Bytes buffer, got {}", other)),
             }
         }
@@ -496,6 +521,13 @@ fn binary_unchecked(op: crate::parser::BinOp, ty: crate::parser::IntTy, l: Value
 fn unchecked_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
     if name == "slice" && matches!(args.first(), Some(Value::Vec(_))) {
         return internal(vec_slice(args));
+    }
+    if name == "vec_index" {
+        let (base, idx, vname) = match args {
+            [base, idx, Value::Str(vname)] => (base, idx, vname.as_str()),
+            _ => return Err("internal: vec_index expects (base, idx, name)".to_string()),
+        };
+        return internal(vec_index(base, idx, vname));
     }
     internal(bytes_value(name, args))
 }
@@ -818,7 +850,25 @@ impl Sched {
                 self.check_live(std::slice::from_ref(&f.env[*local]))?;
                 let slot = crate::interp::mut_field_path(&mut f.env[*local], path)
                     .ok_or_else(|| format!("`{}` has no field `{}`", name, path.join(".")))?;
-                let result = if !*checked {
+                let result = if name == "__arvec_push_in" {
+                    let a = match args.first() {
+                        Some(Value::Arena(a)) => *a,
+                        Some(other) => return Err(format!("`__arvec_push_in` expects an arena, got {}", other)),
+                        None => return Err("`__arvec_push_in` expects an arena and a value".to_string()),
+                    };
+                    let elem = args.get(1).cloned().ok_or_else(|| "`__arvec_push_in` expects a value".to_string())?;
+                    let cur_len = match slot {
+                        Value::Vec(items) => items.len(),
+                        other => return Err(format!("`__arvec_push_in` expects a Vec, got {}", other)),
+                    };
+                    if cur_len == 0 || (cur_len >= 4 && cur_len.is_power_of_two()) {
+                        let next_cap = if cur_len == 0 { 4 } else { cur_len * 2 };
+                        self.charge(a, (next_cap as u64) * crate::interp::arvec_elem_bytes(&elem))?;
+                    }
+                    let slot2 = crate::interp::mut_field_path(&mut top(frames).env[*local], path)
+                        .ok_or_else(|| format!("`{}` has no field `{}`", name, path.join(".")))?;
+                    vec_mutate(slot2, "vec_push", vec![elem])
+                } else if !*checked {
                     unchecked_mutate(slot, name, args).map(|()| Value::Unit)
                 } else if crate::checker::is_host_builtin(name) {
                     self.host_mutate(me, name, args, slot)
@@ -1020,6 +1070,9 @@ impl Sched {
                 if name == "vec_lit" {
                     return Ok(Some(Value::vec(a)));
                 }
+                if !*checked {
+                    return unchecked_builtin(name, &a).map(Some);
+                }
                 if name == "vec_index" {
                     let (base, idx, vname) = match a.as_slice() {
                         [base, idx, Value::Str(vname)] => (base, idx, vname.as_str()),
@@ -1040,9 +1093,6 @@ impl Sched {
                 }
                 if name.starts_with("__select_take_") {
                     return Ok(Some(self.tasks[me].select_val.take().unwrap_or(Value::Unit)));
-                }
-                if !*checked {
-                    return unchecked_builtin(name, &a).map(Some);
                 }
                 match self.builtin(me, name, a)? {
                     Builtin::Value(v) => v,

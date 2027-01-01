@@ -130,7 +130,13 @@ pub fn expr_text(e: &Expr) -> String {
         ExprKind::Str(s) => format!("{:?}", s),
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Var(n) => n.clone(),
-        ExprKind::Call { name, args, .. } => format!("{}({})", name, list(args)),
+        ExprKind::Call { name, args, .. } => {
+            if name.starts_with("__lam#") {
+                "(<lambda>)".to_string()
+            } else {
+                format!("{}({})", name, list(args))
+            }
+        }
         ExprKind::Spawn { name, args } => format!("spawn {}({})", name, list(args)),
         ExprKind::Binary { op, lhs, rhs, .. } => format!("{} {} {}", expr_text(lhs), op_text(*op), expr_text(rhs)),
         ExprKind::Neg(x, _) => format!("-{}", expr_text(x)),
@@ -307,7 +313,9 @@ impl Visit for Facts {
     fn expr(&mut self, e: &mut Expr) {
         match &e.kind {
             ExprKind::Try(..) => self.has_try = true,
-            ExprKind::Call { name, .. } | ExprKind::Spawn { name, .. } if name != "check#" => {
+            ExprKind::Call { name, .. } | ExprKind::Spawn { name, .. }
+                if name != "check#" && !name.starts_with("__lam#") && !name.starts_with("__lam_param#") =>
+            {
                 self.calls.insert(name.clone());
             }
             _ => {}

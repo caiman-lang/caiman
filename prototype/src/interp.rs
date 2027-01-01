@@ -2813,7 +2813,7 @@ impl Sched {
 
     /// Charges `raw` bytes (rounded up to the allocation unit) to an arena. Over its budget, the allocation fails
     /// with the same message as the C backend (R-REG-6).
-    fn charge(&mut self, arena: usize, raw: u64) -> Result<(), String> {
+    pub(crate) fn charge(&mut self, arena: usize, raw: u64) -> Result<(), String> {
         let size = crate::layout::round(raw);
         let st = &mut self.arenas[arena];
         if let Some(b) = st.budget {
@@ -3107,6 +3107,15 @@ impl Sched {
                 self.tc_off += ms;
                 Builtin::Value(Value::Unit)
             }
+            "_par_threads" => {
+                want_arity(name, &args, 0)?;
+                let n = std::env::var("CAIMAN_PAR_THREADS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .filter(|&v| v >= 1)
+                    .unwrap_or(4);
+                Builtin::Value(Value::Int(n as i128))
+            }
             // Lane 373 (B-1053): the interpreter keeps no counters, so every index of the record reads 0 and any other -1.
             "runtime_stat" => {
                 want_arity(name, &args, 1)?;
@@ -3169,6 +3178,39 @@ impl Sched {
                     }
                     other => Builtin::Value(other),
                 }
+            }
+            "__arvec_new_in" => {
+                let a = match &args[0] {
+                    Value::Arena(a) => *a,
+                    other => return Err(format!("`__arvec_new_in` expects an arena, got {}", other)),
+                };
+                self.charge(a, 0)?;
+                Builtin::Value(Value::Vec(std::rc::Rc::new(TaggedVals::empty())))
+            }
+            "__arvec_charge" => {
+                let a = match &args[0] {
+                    Value::Arena(a) => *a,
+                    other => return Err(format!("`__arvec_charge` expects an arena, got {}", other)),
+                };
+                let n = match &args[1] {
+                    Value::Int(n) => *n,
+                    other => return Err(format!("`__arvec_charge` expects an Int size, got {}", other)),
+                };
+                self.charge(a, n.max(0) as u64)?;
+                Builtin::Value(Value::Unit)
+            }
+            "__arvec_fill_in" => {
+                let a = match &args[0] {
+                    Value::Arena(a) => *a,
+                    other => return Err(format!("`__arvec_fill_in` expects an arena, got {}", other)),
+                };
+                let n = int_of_vec("__arvec_fill_in", &args[1])?;
+                if !(0..=VEC_MAX).contains(&n) {
+                    return Err("vec size out of range".to_string());
+                }
+                let raw = if n > 0 { (n as u64) * arvec_elem_bytes(&args[2]) } else { 0 };
+                self.charge(a, raw)?;
+                Builtin::Value(vec_value("vec_fill", &args[1..])?)
             }
             "slice" if matches!(args.first(), Some(Value::Vec(_))) => Builtin::Value(vec_slice(&args)?),
             n if crate::checker::is_vec_builtin(n) => Builtin::Value(vec_value(n, &args)?),
@@ -5197,7 +5239,32 @@ impl Sched {
                         Some(b) => b,
                         None => return Step::Failed(format!("`{}` has no field `{}`", name, path.join("."))),
                     };
-                    let result = if crate::checker::is_host_builtin(name) {
+                    let result = if name == "__arvec_push_in" {
+                        let a = match args.first() {
+                            Some(Value::Arena(a)) => *a,
+                            Some(other) => return Step::Failed(format!("`__arvec_push_in` expects an arena, got {}", other)),
+                            None => return Step::Failed("`__arvec_push_in` expects an arena and a value".to_string()),
+                        };
+                        let elem = match args.get(1) {
+                            Some(v) => v.clone(),
+                            None => return Step::Failed("`__arvec_push_in` expects a value".to_string()),
+                        };
+                        let cur_len = match buf {
+                            Value::Vec(items) => items.len(),
+                            other => return Step::Failed(format!("`__arvec_push_in` expects a Vec, got {}", other)),
+                        };
+                        if cur_len == 0 || (cur_len >= 4 && cur_len.is_power_of_two()) {
+                            let next_cap = if cur_len == 0 { 4 } else { cur_len * 2 };
+                            if let Err(msg) = self.charge(a, (next_cap as u64) * arvec_elem_bytes(&elem)) {
+                                return Step::Failed(msg);
+                            }
+                        }
+                        let buf2 = match mut_field_path(&mut top(frames).env[*slot], path) {
+                            Some(b) => b,
+                            None => return Step::Failed(format!("`{}` has no field `{}`", name, path.join("."))),
+                        };
+                        vec_mutate(buf2, "vec_push", vec![elem])
+                    } else if crate::checker::is_host_builtin(name) {
                         self.host_mutate(me, name, args, buf)
                     } else if name == "bytes_put_text_int" {
                         bytes_put_text_int(buf, args)
@@ -6625,7 +6692,17 @@ pub(crate) fn mutator_buffer(name: &str) -> Option<usize> {
         "tcp_read" => Some(1),
         "stdin_read" => Some(0),
         "vec_push" | "vec_pop" | "vec_swap" | "vec_clear" => Some(0),
+        "__arvec_push_in" => Some(1),
         _ => None,
+    }
+}
+
+pub(crate) fn arvec_elem_bytes(v: &Value) -> u64 {
+    match v {
+        Value::Str(_) | Value::Bytes(_) => crate::layout::TEXT_HEADER + crate::layout::REF,
+        Value::Record(_, fs) => ((fs.len().max(1) * 8) as u64).max(8),
+        Value::Variant(_, _, ps) => ((ps.len().max(1) * 8 + 8) as u64).max(16),
+        _ => 8,
     }
 }
 

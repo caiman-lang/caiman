@@ -233,6 +233,49 @@ pub type InstSite = Rc<RefCell<Option<Vec<Type>>>>;
 /// same tree (the checks run twice before `mono.rs`) reads an inferred call as inferred and an explicit one as explicit.
 pub const EXPLICIT_TYPE_ARG: &str = "#explicit";
 
+/// Marks `t` as an explicit type argument while preserving any `with:...` effect list stored in `t.source`.
+pub fn mark_explicit_type_arg(t: &mut Type) {
+    match &t.source {
+        Some(s) if s == EXPLICIT_TYPE_ARG || s.starts_with("#explicit|") => {}
+        Some(s) => t.source = Some(format!("{}|{}", EXPLICIT_TYPE_ARG, s)),
+        None => t.source = Some(EXPLICIT_TYPE_ARG.to_string()),
+    }
+}
+
+/// Whether `t` carries the `#explicit` type-argument marker.
+pub fn is_explicit_type_arg(t: &Type) -> bool {
+    t.source.as_deref().is_some_and(|s| s == EXPLICIT_TYPE_ARG || s.starts_with("#explicit|"))
+}
+
+/// Strips `#explicit|` and `#idempotent|` markers from `Type.source`, returning the underlying tag.
+pub fn strip_explicit_marker(source: Option<&str>) -> Option<String> {
+    match source {
+        Some(s) if s == EXPLICIT_TYPE_ARG => None,
+        Some(s) => s.strip_prefix("#explicit|").map(str::to_string).or_else(|| Some(s.to_string())),
+        None => None,
+    }
+}
+
+/// Whether a `fn(...)` AST `Type` carries the `idempotent` modifier.
+pub fn fn_type_is_idempotent(t: &Type) -> bool {
+    let raw = strip_explicit_marker(t.source.as_deref());
+    raw.as_deref().is_some_and(|s| s == "#idempotent" || s.starts_with("#idempotent|"))
+}
+
+/// Extracts the `with` effect names stored on a `fn(...)` AST `Type`.
+pub fn fn_type_effects(t: &Type) -> Vec<String> {
+    let raw = strip_explicit_marker(t.source.as_deref());
+    let after_idemp = match raw.as_deref() {
+        Some("#idempotent") => None,
+        Some(s) => s.strip_prefix("#idempotent|").or(Some(s)),
+        None => None,
+    };
+    match after_idemp.and_then(|s| s.strip_prefix("with:")) {
+        Some("") | None => Vec::new(),
+        Some(rest) => rest.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect(),
+    }
+}
+
 /// A new, unresolved `InstSite`.
 pub fn inst_site() -> InstSite {
     Rc::new(RefCell::new(None))
@@ -787,6 +830,9 @@ fn parse_core(src: &str, first_line: usize, for_start: usize) -> Result<(Program
         sites: Vec::new(),
         impl_trait: None,
         tparams_in_scope: Vec::new(),
+        lam_count: 0,
+        in_lambda: false,
+        in_lambda_loop: false,
     };
     let prog = p.program()?;
     Ok((prog, p.for_count, p.sites))
@@ -837,6 +883,12 @@ struct Parser {
     impl_trait: Option<String>,
     /// The type parameters of the function being parsed: `T::m(...)` names a trait method, not a variant (lane 283).
     tparams_in_scope: Vec<String>,
+    /// Counts Scala-form lambdas parsed in the file so each gets a unique synthetic id.
+    lam_count: usize,
+    /// True inside a lambda body: `return` is refused everywhere, and `break`/`continue` unless inside a nested loop.
+    in_lambda: bool,
+    /// True inside a `while` or `for` nested inside a lambda body.
+    in_lambda_loop: bool,
 }
 
 /// The deepest nesting the parser accepts (blocks, parentheses, prefix operators, types), and the longest chain of one
@@ -2110,6 +2162,20 @@ impl Parser {
     }
 
     fn ty_inner(&mut self) -> Result<Type, String> {
+        if self.eat_kw("idempotent") {
+            if !self.eat_kw("fn") {
+                return self.err("`fn(...)` after `idempotent`");
+            }
+            let mut t = self.fn_ty()?;
+            t.source = Some(match t.source {
+                Some(prev) => format!("#idempotent|{}", prev),
+                None => "#idempotent".to_string(),
+            });
+            return Ok(t);
+        }
+        if self.eat_kw("fn") {
+            return self.fn_ty();
+        }
         // `dyn Shape`: a trait object of a sealed trait (lane 035 S3, R-TRT-9). The mode goes outside: `unique dyn T`.
         if self.eat_kw("dyn") {
             let inner = self.ty()?;
@@ -2166,6 +2232,79 @@ impl Parser {
             None
         };
         Ok(Type { name, args, source: None, region })
+    }
+
+    fn is_fn_type_effect_next(&self) -> bool {
+        if *self.peek() != Tok::Comma {
+            return false;
+        }
+        let Some(t1) = self.toks.get(self.pos + 1).map(|t| &t.tok) else {
+            return false;
+        };
+        if matches!(t1, Tok::RParen | Tok::RBracket | Tok::Eq | Tok::LBrace) {
+            return false;
+        }
+        let Tok::Ident(s) = t1 else {
+            return false;
+        };
+        let t2 = self.toks.get(self.pos + 2).map(|t| &t.tok);
+        let t3 = self.toks.get(self.pos + 3).map(|t| &t.tok);
+        if matches!(s.as_str(), "own" | "var") && matches!(t2, Some(Tok::Ident(_))) && matches!(t3, Some(Tok::Colon)) {
+            return false;
+        }
+        if matches!(t2, Some(Tok::Colon)) {
+            return false;
+        }
+        const KNOWN_EFFS: &[&str] = &["Net", "Disk", "Clock", "Rand", "Suspend", "Spawn"];
+        KNOWN_EFFS.contains(&s.as_str())
+            || (s == "Foreign" && matches!(t2, Some(Tok::LBracket)))
+            || self.tparams_in_scope.iter().any(|tp| tp == s)
+    }
+
+    fn fn_ty(&mut self) -> Result<Type, String> {
+        self.expect(Tok::LParen, "`(`")?;
+        let mut args = Vec::new();
+        if *self.peek() != Tok::RParen {
+            loop {
+                let pty = if self.own_prefix() {
+                    self.advance();
+                    let inner = self.ty()?;
+                    Type { name: "own".to_string(), args: vec![inner], source: None, region: None }
+                } else if self.eat_kw("var") {
+                    let inner = self.ty()?;
+                    Type { name: "var".to_string(), args: vec![inner], source: None, region: None }
+                } else {
+                    self.ty()?
+                };
+                args.push(pty);
+                if *self.peek() == Tok::Comma {
+                    self.advance();
+                    if *self.peek() == Tok::RParen {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(Tok::RParen, "`)`")?;
+        let ret = if *self.peek() == Tok::Colon {
+            self.advance();
+            self.ty()?
+        } else {
+            Type { name: "Unit".to_string(), args: Vec::new(), source: None, region: None }
+        };
+        args.push(ret);
+        let mut effects = Vec::new();
+        if self.eat_kw("with") {
+            effects.push(self.effect_name()?);
+            while self.is_fn_type_effect_next() {
+                self.advance();
+                effects.push(self.effect_name()?);
+            }
+        }
+        let source = if effects.is_empty() { None } else { Some(format!("with:{}", effects.join(","))) };
+        Ok(Type { name: "fn".to_string(), args, source, region: None })
     }
 
     fn block(&mut self) -> Result<Block, String> {
@@ -2254,61 +2393,137 @@ impl Parser {
             }
             if self.eat_kw("while") {
                 let cond = self.expr()?;
+                let prev_loop = self.in_lambda_loop;
+                self.in_lambda_loop = true;
                 let body = self.block()?;
+                self.in_lambda_loop = prev_loop;
                 stmts.push(Stmt::While { cond, body, line });
                 continue;
             }
             if self.eat_kw("break") {
+                if self.in_lambda && !self.in_lambda_loop {
+                    return Err(format!(
+                        "error: parse error at line {}: `break` cannot be used inside a lambda\nhelp: a lambda returns its last expression; use a loop to stop early",
+                        line
+                    ));
+                }
                 self.expect(Tok::Semi, "`;`")?;
                 stmts.push(Stmt::Break(line));
                 continue;
             }
             if self.eat_kw("continue") {
+                if self.in_lambda && !self.in_lambda_loop {
+                    return Err(format!(
+                        "error: parse error at line {}: `continue` cannot be used inside a lambda\nhelp: a lambda returns its last expression; use a loop to stop early",
+                        line
+                    ));
+                }
                 self.expect(Tok::Semi, "`;`")?;
                 stmts.push(Stmt::Continue(line));
                 continue;
             }
             if self.eat_kw("for") {
-                // `for i in a..b { body }` (R-LOP-4) is the `while` of R-LOP-1 with two hidden variables:
-                //   { var for#hi = b; var for#idx = a; while for#idx < for#hi { let i = for#idx; for#idx = for#idx + 1; body } }
-                // The index moves on before the body, so `continue` only has to jump to the test. The names
-                // contain `#`, which no program can write, so they never clash with user bindings.
-                let var = self.ident("loop variable")?;
+                // `for i in a..b { body }` (R-LOP-4) keeps the `for#idx` / `for#hi` `while` lowering when `src` is `a..b`
+                // with a single loop variable. Any other iterable `src` or `(i, x)` binding encodes as:
+                //   { let __for_src#N = src; while __for_cond#N(__for_src#N) { let x = __for_elem#N(__for_src#N); ... } }
+                let (idx_var, elem_var) = if *self.peek() == Tok::LParen {
+                    self.advance();
+                    let iv = self.ident("index variable")?;
+                    self.expect(Tok::Comma, "`,`")?;
+                    let ev = self.ident("loop variable")?;
+                    self.expect(Tok::RParen, "`)`")?;
+                    (Some(iv), ev)
+                } else {
+                    (None, self.ident("loop variable")?)
+                };
                 if !self.eat_kw("in") {
                     return Err(format!("error: expected `in` after the loop variable at line {}", line));
                 }
-                let lo = self.expr()?;
-                self.expect(Tok::DotDot, "`..`")?;
-                let hi = self.expr()?;
+                let src = self.expr()?;
+                let prev_loop = self.in_lambda_loop;
+                self.in_lambda_loop = true;
                 let body = self.block()?;
+                self.in_lambda_loop = prev_loop;
                 let n = self.for_count;
                 self.for_count += 1;
-                let (idx, hid) = (format!("for#idx{}", n), format!("for#hi{}", n));
                 let v = |name: &str| Expr { line, kind: ExprKind::Var(name.to_string()) };
-                let one = Expr { line, kind: ExprKind::Int(1, int_site()) };
-                let step = Expr {
-                    line,
-                    kind: ExprKind::Binary { op: BinOp::Add, lhs: Box::new(v(&idx)), rhs: Box::new(one), ty: int_site() },
+                let range_pair = if idx_var.is_none() {
+                    if let ExprKind::Call { name, args, .. } = &src.kind {
+                        if name == "__range" && args.len() == 2 {
+                            Some((args[0].clone(), args[1].clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
-                let test = Expr {
-                    line,
-                    kind: ExprKind::Binary { op: BinOp::Lt, lhs: Box::new(v(&idx)), rhs: Box::new(v(&hid)), ty: int_site() },
-                };
-                let mut inner = vec![
-                    Stmt::Let { name: var, ty: None, value: v(&idx), line },
-                    Stmt::SetVar { name: idx.clone(), value: step, line },
-                ];
-                inner.extend(body.stmts);
-                let looped = Stmt::While { cond: test, body: Block { stmts: inner, tail: body.tail }, line };
-                let outer = Block {
-                    stmts: vec![
-                        Stmt::Var { name: idx.clone(), ty: None, value: lo, line },
-                        Stmt::Var { name: hid, ty: None, value: hi, line },
-                        looped,
-                    ],
-                    tail: None,
-                };
-                stmts.push(Stmt::Expr(Expr { line, kind: ExprKind::Block(outer) }));
+                if let Some((lo, hi)) = range_pair {
+                    let (idx, hid) = (format!("for#idx{}", n), format!("for#hi{}", n));
+                    let one = Expr { line, kind: ExprKind::Int(1, int_site()) };
+                    let step = Expr {
+                        line,
+                        kind: ExprKind::Binary { op: BinOp::Add, lhs: Box::new(v(&idx)), rhs: Box::new(one), ty: int_site() },
+                    };
+                    let test = Expr {
+                        line,
+                        kind: ExprKind::Binary { op: BinOp::Lt, lhs: Box::new(v(&idx)), rhs: Box::new(v(&hid)), ty: int_site() },
+                    };
+                    let mut inner = vec![
+                        Stmt::Let { name: elem_var, ty: None, value: v(&idx), line },
+                        Stmt::SetVar { name: idx.clone(), value: step, line },
+                    ];
+                    inner.extend(body.stmts);
+                    let looped = Stmt::While { cond: test, body: Block { stmts: inner, tail: body.tail }, line };
+                    let outer = Block {
+                        stmts: vec![
+                            Stmt::Var { name: idx.clone(), ty: None, value: lo, line },
+                            Stmt::Var { name: hid, ty: None, value: hi, line },
+                            looped,
+                        ],
+                        tail: None,
+                    };
+                    stmts.push(Stmt::Expr(Expr { line, kind: ExprKind::Block(outer) }));
+                } else {
+                    let src_name = format!("__for_src#{}", n);
+                    let cond = Expr {
+                        line,
+                        kind: ExprKind::Call { name: format!("__for_cond#{}", n), args: vec![v(&src_name)], inst: inst_site() },
+                    };
+                    let mut inner = Vec::new();
+                    if let Some(ivar) = idx_var {
+                        inner.push(Stmt::Let {
+                            name: ivar,
+                            ty: None,
+                            value: Expr {
+                                line,
+                                kind: ExprKind::Call { name: format!("__for_idx#{}", n), args: vec![v(&src_name)], inst: inst_site() },
+                            },
+                            line,
+                        });
+                    }
+                    inner.push(Stmt::Let {
+                        name: elem_var,
+                        ty: None,
+                        value: Expr {
+                            line,
+                            kind: ExprKind::Call { name: format!("__for_elem#{}", n), args: vec![v(&src_name)], inst: inst_site() },
+                        },
+                        line,
+                    });
+                    inner.extend(body.stmts);
+                    let looped = Stmt::While { cond, body: Block { stmts: inner, tail: body.tail }, line };
+                    let outer = Block {
+                        stmts: vec![
+                            Stmt::Let { name: src_name, ty: None, value: src, line },
+                            looped,
+                        ],
+                        tail: None,
+                    };
+                    stmts.push(Stmt::Expr(Expr { line, kind: ExprKind::Block(outer) }));
+                }
                 continue;
             }
             if self.in_test && self.is_kw("check") {
@@ -2320,6 +2535,12 @@ impl Parser {
                 continue;
             }
             if self.eat_kw("return") {
+                if self.in_lambda {
+                    return Err(format!(
+                        "error: parse error at line {}: `return` cannot be used inside a lambda\nhelp: a lambda returns its last expression; use a loop to stop early",
+                        line
+                    ));
+                }
                 let value = self.expr()?;
                 self.expect(Tok::Semi, "`;`")?;
                 stmts.push(Stmt::Return(value, line));
@@ -2553,7 +2774,21 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Result<Expr, String> {
-        self.binary_at(0)
+        let lhs = self.binary_at(0)?;
+        if *self.peek() == Tok::DotDot {
+            let line = self.line();
+            self.advance();
+            let rhs = self.binary_at(0)?;
+            return Ok(Expr {
+                line,
+                kind: ExprKind::Call {
+                    name: "__range".to_string(),
+                    args: vec![lhs, rhs],
+                    inst: inst_site(),
+                },
+            });
+        }
+        Ok(lhs)
     }
 
     /// The binary operators by precedence, lowest first (Rust order, DECISIONS.md 70.5):
@@ -2767,6 +3002,51 @@ impl Parser {
                 Ok(Expr { line, kind: ExprKind::Str(s) })
             }
             Tok::LParen => {
+                if self.paren_then_fat_arrow() {
+                    self.advance();
+                    let mut params = Vec::new();
+                    if *self.peek() != Tok::RParen {
+                        loop {
+                            let pline = self.line();
+                            let mode = if (self.is_kw("own") || self.is_kw("var") || self.is_kw("borrow"))
+                                && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(w)) if !KEYWORDS.contains(&w.as_str()))
+                            {
+                                let Tok::Ident(m) = self.advance() else { unreachable!() };
+                                Some(m)
+                            } else {
+                                None
+                            };
+                            let pname = self.ident("lambda parameter name")?;
+                            let ty = if *self.peek() == Tok::Colon {
+                                self.advance();
+                                let t = if self.eat_kw("var") {
+                                    let inner = self.ty()?;
+                                    Type { name: "var".to_string(), args: vec![inner], source: None, region: None }
+                                } else {
+                                    self.ty()?
+                                };
+                                Some(match mode {
+                                    Some(m) => Type { name: m, args: vec![t], source: None, region: None },
+                                    None => t,
+                                })
+                            } else {
+                                mode.map(|m| Type { name: m, args: Vec::new(), source: None, region: None })
+                            };
+                            params.push((pname, ty, pline));
+                            if *self.peek() == Tok::Comma {
+                                self.advance();
+                                if *self.peek() == Tok::RParen {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(Tok::RParen, "`)`")?;
+                    self.expect(Tok::FatArrow, "`=>`")?;
+                    return self.parse_lambda(line, params);
+                }
                 self.advance();
                 let e = self.expr()?;
                 self.expect(Tok::RParen, "`)`")?;
@@ -2895,6 +3175,10 @@ impl Parser {
                 _ if KEYWORDS.contains(&word.as_str()) => self.err("an expression"),
                 _ => {
                     self.advance();
+                    if *self.peek() == Tok::FatArrow {
+                        self.advance();
+                        return self.parse_lambda(line, vec![(word, None, line)]);
+                    }
                     if *self.peek() == Tok::Dot
                         && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(m)) if m == "new_in")
                         && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::LParen))
@@ -2936,7 +3220,7 @@ impl Parser {
                         }
                         self.expect(Tok::RBracket, "`]`")?;
                         for t in types.iter_mut() {
-                            t.source = Some(EXPLICIT_TYPE_ARG.to_string());
+                            mark_explicit_type_arg(t);
                         }
                         let args = self.args()?;
                         let inst: InstSite = Rc::new(RefCell::new(Some(types)));
@@ -2973,6 +3257,69 @@ impl Parser {
             },
             _ => self.err("an expression"),
         }
+    }
+
+    fn paren_then_fat_arrow(&self) -> bool {
+        const SCAN_LIMIT: usize = 512;
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while let Some(t) = self.toks.get(i).filter(|_| i - self.pos < SCAN_LIMIT) {
+            match t.tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::FatArrow));
+                    }
+                }
+                Tok::Semi | Tok::LBrace | Tok::RBrace | Tok::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn parse_lambda(&mut self, line: usize, params: Vec<(String, Option<Type>, usize)>) -> Result<Expr, String> {
+        let id = format!("{}#{}", line, self.lam_count);
+        self.lam_count += 1;
+        let prev_lambda = self.in_lambda;
+        let prev_loop = self.in_lambda_loop;
+        self.in_lambda = true;
+        self.in_lambda_loop = false;
+        let body = if *self.peek() == Tok::LBrace {
+            let bline = self.line();
+            let b = self.block()?;
+            Expr { line: bline, kind: ExprKind::Block(b) }
+        } else {
+            self.expr()?
+        };
+        self.in_lambda = prev_lambda;
+        self.in_lambda_loop = prev_loop;
+        let stmts = params
+            .into_iter()
+            .enumerate()
+            .map(|(i, (pname, pty, pline))| Stmt::Let {
+                name: pname,
+                ty: pty,
+                value: Expr {
+                    line: pline,
+                    kind: ExprKind::Call { name: format!("__lam_param#{}", i), args: Vec::new(), inst: inst_site() },
+                },
+                line: pline,
+            })
+            .collect();
+        Ok(Expr {
+            line,
+            kind: ExprKind::Call {
+                name: format!("__lam#{}", id),
+                args: vec![Expr {
+                    line,
+                    kind: ExprKind::Block(Block { stmts, tail: Some(Box::new(body)) }),
+                }],
+                inst: inst_site(),
+            },
+        })
     }
 }
 

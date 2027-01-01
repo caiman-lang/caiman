@@ -475,12 +475,18 @@ struct FlowState {
     facts: Facts,
     /// Locals currently known to be `>= 0`.
     nonneg: Vec<bool>,
-    /// Locals currently known to equal `bytes_len(b)`.
+    /// Locals currently known to equal `bytes_len(b)` / `vec_len(b)` / `slice_len(b)`.
     len_of: Vec<Option<LocalId>>,
     /// Locals currently known to equal the `n` argument passed to `bytes_new(n)` for `buf` (allocated only when `has_bounds`).
     new_of: Vec<Option<LocalId>>,
     /// Locals currently known to equal `base + k` (`k >= 0`, exact non-wrapping `Int` sum; allocated only when `has_bounds`).
     add_const: Vec<Option<(LocalId, i64)>>,
+    /// Locals currently known to hold integer constant `k` (`has_bounds`).
+    const_val: Vec<Option<i64>>,
+    /// Proven `k <= local` facts (`has_bounds`).
+    const_le: Vec<(i64, LocalId)>,
+    /// Root buffer local if this local was copied/moved from another buffer local (`has_bounds`).
+    buf_root: Vec<Option<LocalId>>,
 }
 
 impl FlowState {
@@ -491,6 +497,9 @@ impl FlowState {
             len_of: if has_bounds { vec![None; nl] } else { Vec::new() },
             new_of: if has_bounds { vec![None; nl] } else { Vec::new() },
             add_const: if has_bounds { vec![None; nl] } else { Vec::new() },
+            const_val: if has_bounds { vec![None; nl] } else { Vec::new() },
+            const_le: Vec::new(),
+            buf_root: if has_bounds { vec![None; nl] } else { Vec::new() },
         }
     }
 
@@ -500,16 +509,11 @@ impl FlowState {
         let len_of = self.len_of.iter().zip(&other.len_of).map(|(&a, &b)| if a == b { a } else { None }).collect();
         let new_of = self.new_of.iter().zip(&other.new_of).map(|(&a, &b)| if a == b { a } else { None }).collect();
         let add_const = self.add_const.iter().zip(&other.add_const).map(|(&a, &b)| if a == b { a } else { None }).collect();
-        Self { facts, nonneg, len_of, new_of, add_const }
+        let const_val = self.const_val.iter().zip(&other.const_val).map(|(&a, &b)| if a == b { a } else { None }).collect();
+        let const_le = self.const_le.iter().filter(|x| other.const_le.contains(x)).cloned().collect();
+        let buf_root = self.buf_root.iter().zip(&other.buf_root).map(|(&a, &b)| if a == b { a } else { None }).collect();
+        Self { facts, nonneg, len_of, new_of, add_const, const_val, const_le, buf_root }
     }
-}
-
-struct Info {
-    def_count: Vec<usize>,
-    /// Mutating `TakeVar`ed, or read as a `Move` operand, somewhere in the function.
-    escapes: Vec<bool>,
-    /// A `Mutate` other than `bytes_set` names it.
-    reshaped: Vec<bool>,
 }
 
 /// For each `(bi, si)` statement `t = take_var l`, returns `(callee, arg_idx)` when `t` has one definition and its
@@ -665,52 +669,9 @@ fn non_shrinking_bytes_mutate(name: &str) -> bool {
             | "bytes_copy"
             | "bytes_push_be"
             | "bytes_push_copy"
+            | "vec_set"
+            | "vec_swap"
     )
-}
-
-fn analyse(f: &MirFn, ro_take_vars: &std::collections::HashSet<(usize, usize)>) -> Info {
-    let nl = f.locals.len();
-    let mut def_count = vec![0usize; nl];
-    for d in def_count.iter_mut().take(f.nparams) {
-        *d += 1;
-    }
-    let mut escapes = vec![false; nl];
-    let mut reshaped = vec![false; nl];
-    // The root events of mir.rs (lane 165, shared with the view check of the verifier): a local read as a `Move` operand
-    // or taken as a mutating `var` leaves its buffer to someone else; a `Mutate` that can shrink or overwrite unpredictably
-    // marks the buffer reshaped (`bytes_set`, `bytes_put_be`, etc. only write/extend).
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for (si, s) in b.stmts.iter().enumerate() {
-            match &s.kind {
-                StmtKind::Assign(d, _) | StmtKind::Mutate { dest: d, .. } => def_count[*d] += 1,
-                _ => {}
-            }
-            let ro_take = ro_take_vars.contains(&(bi, si));
-            s.kind.root_events(&mut |l, _, e| match e {
-                RootEvent::Moved => escapes[l] = true,
-                RootEvent::Var if !ro_take => escapes[l] = true,
-                RootEvent::Changed(name) if !non_shrinking_bytes_mutate(name) => reshaped[l] = true,
-                _ => {}
-            });
-        }
-        if let Terminator::Call { dest, .. } | Terminator::Suspend { dest, .. } = &b.term {
-            def_count[*dest] += 1;
-        }
-        b.term.root_events(&mut |l, _, e| match e {
-            RootEvent::Moved | RootEvent::Var => escapes[l] = true,
-            RootEvent::Changed(name) if !non_shrinking_bytes_mutate(name) => reshaped[l] = true,
-            _ => {}
-        });
-    }
-    Info { def_count, escapes, reshaped }
-}
-
-impl Info {
-    /// `b` keeps its identity and never shrinks in the function: at most one definition (a parameter counts), never
-    /// moved or taken as a mutating `var`, and the only `Mutate` that names it is `bytes_set`, which can only grow it.
-    fn stable(&self, b: LocalId) -> bool {
-        self.def_count[b] <= 1 && !self.escapes[b] && !self.reshaped[b]
-    }
 }
 
 fn rhs_nonneg(r: &Rvalue, nonneg: &[bool]) -> bool {
@@ -731,8 +692,8 @@ fn rhs_nonneg(r: &Rvalue, nonneg: &[bool]) -> bool {
             (Operand::Copy(y) | Operand::Move(y), Operand::Copy(z) | Operand::Move(z)) => nonneg[*y] && nonneg[*z],
             _ => false,
         },
-        // `bytes_len` is never negative.
-        Rvalue::Builtin { name, args, .. } if name == "bytes_len" && args.len() == 1 => true,
+        // `bytes_len`, `vec_len`, and `slice_len` are never negative.
+        Rvalue::Builtin { name, args, .. } if matches!(name.as_str(), "bytes_len" | "vec_len" | "slice_len") && args.len() == 1 => true,
         _ => false,
     }
 }
@@ -740,7 +701,7 @@ fn rhs_nonneg(r: &Rvalue, nonneg: &[bool]) -> bool {
 fn rhs_len(r: &Rvalue, len_of: &[Option<LocalId>]) -> Option<LocalId> {
     match r {
         Rvalue::Use(Operand::Copy(y) | Operand::Move(y)) => len_of[*y],
-        Rvalue::Builtin { name, args, .. } if name == "bytes_len" => match args.as_slice() {
+        Rvalue::Builtin { name, args, .. } if matches!(name.as_str(), "bytes_len" | "vec_len" | "slice_len") => match args.as_slice() {
             [Operand::Copy(b) | Operand::Move(b)] => Some(*b),
             _ => None,
         },
@@ -752,8 +713,32 @@ fn mentions_fact(fact: &(LocalId, i64, CmpKind, Rhs), d: LocalId) -> bool {
     fact.0 == d || fact.3 == Rhs::Local(d)
 }
 
+fn kill_buf_refs(b: LocalId, state: &mut FlowState) {
+    let root = state.buf_root.get(b).copied().flatten().unwrap_or(b);
+    let mut clear_set = vec![b];
+    if root != b {
+        clear_set.push(root);
+    }
+    for (idx, r) in state.buf_root.iter().enumerate() {
+        if *r == Some(root) || *r == Some(b) {
+            clear_set.push(idx);
+        }
+    }
+    for slot in &mut state.len_of {
+        if matches!(slot, Some(x) if clear_set.contains(x)) {
+            *slot = None;
+        }
+    }
+    for slot in &mut state.new_of {
+        if matches!(slot, Some(x) if clear_set.contains(x)) {
+            *slot = None;
+        }
+    }
+}
+
 fn kill_local(d: LocalId, state: &mut FlowState) {
     state.facts.retain(|f| !mentions_fact(f, d));
+    state.const_le.retain(|&(_, y)| y != d);
     if !state.nonneg.is_empty() {
         state.nonneg[d] = false;
     }
@@ -770,6 +755,13 @@ fn kill_local(d: LocalId, state: &mut FlowState) {
                 *slot = None;
             }
         }
+    }
+    if !state.const_val.is_empty() {
+        state.const_val[d] = None;
+    }
+    if !state.buf_root.is_empty() {
+        kill_buf_refs(d, state);
+        state.buf_root[d] = None;
     }
 }
 
@@ -802,6 +794,12 @@ fn transfer(s: &Stmt, ro_take: bool, prev_add_ovf: &mut Option<(LocalId, i64)>, 
                 if !ro_take {
                     kill_local(*l, state);
                 }
+            } else {
+                for op in r.operands() {
+                    if let Operand::Move(m) = op {
+                        kill_buf_refs(*m, state);
+                    }
+                }
             }
             let new_nonneg = !state.nonneg.is_empty() && rhs_nonneg(r, &state.nonneg);
             let new_len = if state.len_of.is_empty() { None } else { rhs_len(r, &state.len_of) };
@@ -809,6 +807,22 @@ fn transfer(s: &Stmt, ro_take: bool, prev_add_ovf: &mut Option<(LocalId, i64)>, 
                 None
             } else if let Rvalue::Use(Operand::Copy(y) | Operand::Move(y)) = r {
                 state.new_of[*y]
+            } else {
+                None
+            };
+            let new_const_val = if state.const_val.is_empty() {
+                None
+            } else {
+                match r {
+                    Rvalue::Use(Operand::Const(Const::Int(k))) => Some(*k),
+                    Rvalue::Use(Operand::Copy(y) | Operand::Move(y)) => state.const_val[*y],
+                    _ => None,
+                }
+            };
+            let new_buf_root = if state.buf_root.is_empty() {
+                None
+            } else if let Rvalue::Use(Operand::Copy(y) | Operand::Move(y)) = r {
+                Some(state.buf_root[*y].unwrap_or(*y))
             } else {
                 None
             };
@@ -842,6 +856,16 @@ fn transfer(s: &Stmt, ro_take: bool, prev_add_ovf: &mut Option<(LocalId, i64)>, 
                         .filter(|f| f.0 == *x && f.3 != Rhs::Local(*d))
                         .map(|f| (*d, f.1, f.2, f.3))
                         .collect();
+                    if !state.len_of.is_empty() {
+                        inherit.push((*d, 0, CmpKind::Le, Rhs::Local(*x)));
+                    }
+                }
+            }
+            if let Some(c) = new_const_val {
+                for &(k, y) in &state.const_le {
+                    if c <= k && y != *d {
+                        inherit.push((*d, 0, CmpKind::Le, Rhs::Local(y)));
+                    }
                 }
             }
             kill_local(*d, state);
@@ -856,11 +880,29 @@ fn transfer(s: &Stmt, ro_take: bool, prev_add_ovf: &mut Option<(LocalId, i64)>, 
             if !state.len_of.is_empty() {
                 state.len_of[*d] = new_len;
             }
+            if !state.const_val.is_empty() {
+                state.const_val[*d] = new_const_val;
+            }
+            if !state.buf_root.is_empty() {
+                state.buf_root[*d] = new_buf_root;
+            }
             if !state.new_of.is_empty() {
                 state.new_of[*d] = new_new_of;
                 if let Rvalue::Builtin { name, args, .. } = r {
                     if name == "bytes_new" {
                         if let [Operand::Copy(n) | Operand::Move(n)] = args.as_slice() {
+                            if *n != *d {
+                                state.new_of[*n] = Some(*d);
+                            }
+                        }
+                    } else if name == "vec_fill" {
+                        if let [Operand::Copy(n) | Operand::Move(n), _] = args.as_slice() {
+                            if *n != *d {
+                                state.new_of[*n] = Some(*d);
+                            }
+                        }
+                    } else if name == "slice" {
+                        if let [_, _, Operand::Copy(n) | Operand::Move(n)] = args.as_slice() {
                             if *n != *d {
                                 state.new_of[*n] = Some(*d);
                             }
@@ -876,7 +918,13 @@ fn transfer(s: &Stmt, ro_take: bool, prev_add_ovf: &mut Option<(LocalId, i64)>, 
                 }
             }
         }
-        StmtKind::Mutate { dest, .. } => kill_local(*dest, state),
+        StmtKind::Mutate { dest, local, name, .. } => {
+            kill_local(*dest, state);
+            if !non_shrinking_bytes_mutate(name) {
+                kill_buf_refs(*local, state);
+            }
+        }
+        StmtKind::Drop(l) => kill_buf_refs(*l, state),
         _ => {}
     }
 }
@@ -885,6 +933,7 @@ fn transfer(s: &Stmt, ro_take: bool, prev_add_ovf: &mut Option<(LocalId, i64)>, 
 struct EdgeGen {
     facts: Facts,
     nonneg: Vec<LocalId>,
+    const_le: Vec<(i64, LocalId)>,
 }
 
 /// The facts a conditional branch adds on its two edges, from the comparison that computed its condition in this block.
@@ -960,6 +1009,17 @@ fn branch_facts(b: &Block, f: &MirFn, cur: &FlowState, has_bounds: bool) -> Opti
             }
         }
         if has_bounds {
+            let const_lhs = match a {
+                Rhs::Const(v) => Some(v),
+                Rhs::Local(x) => cur.const_val.get(x).copied().flatten(),
+            };
+            if let (Some(v), Rhs::Local(y)) = (const_lhs, rhs) {
+                match cmp {
+                    CmpKind::Le => g.const_le.push((v, y)),
+                    CmpKind::Lt if v < i64::MAX => g.const_le.push((v + 1, y)),
+                    _ => {}
+                }
+            }
             if let Rhs::Local(y) = rhs {
                 let is_nonneg = match a {
                     Rhs::Const(v) => (cmp == CmpKind::Le && v >= 0) || (cmp == CmpKind::Lt && v >= -1),
@@ -991,8 +1051,20 @@ fn guard_facts(f: &MirFn, ro_take_vars: &std::collections::HashSet<(usize, usize
             transfer(s, ro_take_vars.contains(&(bi, si)), &mut prev_add_ovf, &mut cur);
         }
         match &blk.term {
-            Terminator::Call { dest, .. } => kill_local(*dest, &mut cur),
+            Terminator::Call { dest, args, .. } => {
+                for o in args {
+                    if let Operand::Move(m) = o {
+                        kill_buf_refs(*m, &mut cur);
+                    }
+                }
+                kill_local(*dest, &mut cur);
+            }
             Terminator::Suspend { kind, dest, callee, args, .. } => {
+                for o in args {
+                    if let Operand::Move(m) = o {
+                        kill_buf_refs(*m, &mut cur);
+                    }
+                }
                 kill_local(*dest, &mut cur);
                 if *kind == SuspendKind::Io {
                     if let Some(bi) = crate::interp::mutator_buffer(callee) {
@@ -1020,6 +1092,11 @@ fn guard_facts(f: &MirFn, ro_take_vars: &std::collections::HashSet<(usize, usize
                     out.facts.sort();
                     out.facts.dedup();
                 }
+                if !g.const_le.is_empty() {
+                    out.const_le.extend(g.const_le);
+                    out.const_le.sort();
+                    out.const_le.dedup();
+                }
             }
             let new = match &inn[to] {
                 None => out,
@@ -1041,8 +1118,8 @@ pub fn eliminate_checks(f: &mut MirFn) -> (usize, usize) {
     eliminate_checks_with(f, None)
 }
 
-fn bounds_proved(state: &FlowState, info: &Info, b: LocalId, idx: LocalId, w: i64) -> bool {
-    if w < 0 || !info.stable(b) {
+fn bounds_proved(state: &FlowState, b: LocalId, idx: LocalId, w: i64) -> bool {
+    if w < 0 {
         return false;
     }
     let w128 = w as i128;
@@ -1059,15 +1136,21 @@ fn bounds_proved(state: &FlowState, info: &Info, b: LocalId, idx: LocalId, w: i6
                 return false;
             }
             let Rhs::Local(h) = rhs else { return false };
-            let matches_buf = state.len_of[h] == Some(b) || (!state.new_of.is_empty() && state.new_of[h] == Some(b));
-            if !matches_buf {
-                return false;
-            }
             let slack = match cmp {
                 CmpKind::Le => cap_k as i128,
                 CmpKind::Lt => (cap_k as i128) + 1,
             };
-            need <= slack
+            if need > slack {
+                return false;
+            }
+            let is_buf_len = |lid: LocalId| state.len_of[lid] == Some(b) || (!state.new_of.is_empty() && state.new_of[lid] == Some(b));
+            if is_buf_len(h) {
+                return true;
+            }
+            // One-hop transitivity: `base + need <= u` and `u <= len(b)` (e.g. `min(len, k)` tightened bounds).
+            state.facts.iter().any(|&(u2, cap_h, _, rhs_h)| {
+                u2 == h && cap_h >= 0 && matches!(rhs_h, Rhs::Local(len_id) if is_buf_len(len_id))
+            })
         })
     };
     if check_base(idx, 0) {
@@ -1107,7 +1190,6 @@ fn eliminate_checks_with(f: &mut MirFn, ro: Option<&HashMap<String, Vec<bool>>>)
         return (0, 0);
     }
     let ro_take_vars = readonly_take_vars(f, ro);
-    let info = analyse(f, &ro_take_vars);
     let inn = guard_facts(f, &ro_take_vars, has_bounds);
     let (mut nb, mut no) = (0, 0);
     for bi in 0..f.blocks.len() {
@@ -1143,7 +1225,7 @@ fn eliminate_checks_with(f: &mut MirFn, ro: Option<&HashMap<String, Vec<bool>>>)
                         Some(Operand::Const(Const::Int(w))) => Some(*w),
                         _ => None,
                     };
-                    let ok = w.is_some_and(|w| bounds_proved(&state, &info, *b, *i, w));
+                    let ok = w.is_some_and(|w| bounds_proved(&state, *b, *i, w));
                     if ok {
                         nb += 1;
                     }
@@ -1218,5 +1300,191 @@ mod tests {
                 assert!(t < f.blocks.len());
             }
         }
+    }
+
+    #[test]
+    fn pv1_eliminates_bytes_get_bounds_in_canonical_and_clamped_loops() {
+        let cases = [
+            "pub fn main() { var b = bytes_new(8); var i = 0; var s = 0; while i < bytes_len(b) { s = s + widen(bytes_get(b, i)); i = i + 1; } print(s) }",
+            "pub fn main() { var b = bytes_new(8); let n = bytes_len(b); var i = 0; var s = 0; while i < n { s = s + widen(bytes_get(b, i)); i = i + 1; } print(s) }",
+            "pub fn main() { var b = bytes_new(8); let n = bytes_len(b); let end = if n < 4 { n } else { 4 }; var i = 0; var s = 0; while i < end { s = s + widen(bytes_get(b, i)); i = i + 1; } print(s) }",
+        ];
+        for src in cases {
+            let mut m = lower_src(src);
+            assert!(
+                m.fns[0].facts.ranges.iter().any(|r| matches!(r, crate::mir_hir::RangeFact::LoopBound { .. })),
+                "expected LoopBound in {}",
+                src
+            );
+            assert!(
+                m.fns[0].facts.ranges.iter().any(|r| matches!(r, crate::mir_hir::RangeFact::ByteIndex { .. })),
+                "expected ByteIndex in {}",
+                src
+            );
+            let (b0, _) = count_checks(&m);
+            assert!(b0 > 0, "expected initial Check::Bounds in {}", src);
+            let st = optimize(&mut m);
+            assert_eq!(st.bounds_removed, b0, "expected all bounds checks eliminated in {}: {:?}", src, st);
+            assert_eq!(count_checks(&m).0, 0);
+            assert_eq!(crate::mir_verify::verify(&m), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn pv1_eliminates_vec_and_slice_len_bounds_and_keeps_mutated_vec_checks() {
+        fn synth_len_loop(len_builtin: &str, shrink_with: Option<&str>) -> MirFn {
+            let mk_local = |name: &str, ty_name: &str, class: Class, user: bool| Local {
+                name: name.to_string(),
+                ty: Some(std::rc::Rc::new(crate::parser::Type {
+                    name: ty_name.to_string(),
+                    args: Vec::new(),
+                    source: None,
+                    region: None,
+                })),
+                class,
+                user,
+            };
+            let locals = vec![
+                mk_local("src", "Vec", Class::Unique, true),      // 0
+                mk_local("n", "Int", Class::Plain, true),         // 1
+                mk_local("i", "Int", Class::Plain, true),         // 2
+                mk_local("cond", "Bool", Class::Plain, false),    // 3
+                mk_local("next", "Int", Class::Plain, false),     // 4
+                mk_local("elem", "Int", Class::Plain, false),     // 5
+                mk_local("sink", "Unit", Class::Plain, false),    // 6
+            ];
+            let mut body_stmts = Vec::new();
+            if let Some(mname) = shrink_with {
+                body_stmts.push(Stmt {
+                    kind: StmtKind::Mutate {
+                        dest: 6,
+                        local: 0,
+                        path: Vec::new(),
+                        name: mname.to_string(),
+                        args: Vec::new(),
+                        checked: false,
+                    },
+                    line: 3,
+                    ticks: 1,
+                });
+            }
+            body_stmts.push(Stmt {
+                kind: StmtKind::Check(Check::Bounds {
+                    op: BoundsOp::Get,
+                    buf: Operand::Copy(0),
+                    idx: Operand::Copy(2),
+                    n: None,
+                }),
+                line: 4,
+                ticks: 1,
+            });
+            body_stmts.push(Stmt {
+                kind: StmtKind::Assign(
+                    5,
+                    Rvalue::Builtin {
+                        name: "vec_index".to_string(),
+                        args: vec![Operand::Copy(0), Operand::Copy(2)],
+                        checked: false,
+                    },
+                ),
+                line: 4,
+                ticks: 1,
+            });
+            body_stmts.push(Stmt {
+                kind: StmtKind::Assign(
+                    4,
+                    Rvalue::Bin {
+                        op: crate::parser::BinOp::Add,
+                        ty: crate::parser::IntTy::Int,
+                        l: Operand::Copy(2),
+                        r: Operand::Const(Const::Int(1)),
+                        checked: false,
+                    },
+                ),
+                line: 5,
+                ticks: 1,
+            });
+            body_stmts.push(Stmt {
+                kind: StmtKind::Assign(2, Rvalue::Use(Operand::Copy(4))),
+                line: 5,
+                ticks: 1,
+            });
+            let blocks = vec![
+                Block {
+                    stmts: vec![
+                        Stmt {
+                            kind: StmtKind::Assign(
+                                1,
+                                Rvalue::Builtin {
+                                    name: len_builtin.to_string(),
+                                    args: vec![Operand::Copy(0)],
+                                    checked: false,
+                                },
+                            ),
+                            line: 1,
+                            ticks: 1,
+                        },
+                        Stmt {
+                            kind: StmtKind::Assign(2, Rvalue::Use(Operand::Const(Const::Int(0)))),
+                            line: 2,
+                            ticks: 1,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                    line: 1,
+                    ticks: 0,
+                },
+                Block {
+                    stmts: vec![Stmt {
+                        kind: StmtKind::Assign(
+                            3,
+                            Rvalue::Bin {
+                                op: crate::parser::BinOp::Lt,
+                                ty: crate::parser::IntTy::Int,
+                                l: Operand::Copy(2),
+                                r: Operand::Copy(1),
+                                checked: false,
+                            },
+                        ),
+                        line: 2,
+                        ticks: 1,
+                    }],
+                    term: Terminator::Branch { cond: Operand::Copy(3), then: 2, els: 3 },
+                    line: 2,
+                    ticks: 1,
+                },
+                Block {
+                    stmts: body_stmts,
+                    term: Terminator::Goto(1),
+                    line: 4,
+                    ticks: 1,
+                },
+                Block {
+                    stmts: Vec::new(),
+                    term: Terminator::Return(Operand::Const(Const::Unit)),
+                    line: 6,
+                    ticks: 1,
+                },
+            ];
+            MirFn {
+                name: "f".to_string(),
+                nparams: 1,
+                borrowed: vec![true],
+                locals,
+                blocks,
+                facts: crate::mir_hir::FnFacts::default(),
+                selects: Vec::new(),
+            }
+        }
+
+        for len_fn in ["vec_len", "slice_len"] {
+            let mut f = synth_len_loop(len_fn, None);
+            let (nb, _) = eliminate_checks(&mut f);
+            assert_eq!(nb, 1, "{} loop should eliminate Check::Bounds", len_fn);
+        }
+
+        let mut mutated = synth_len_loop("vec_len", Some("vec_clear"));
+        let (nb_mut, _) = eliminate_checks(&mut mutated);
+        assert_eq!(nb_mut, 0, "vec_clear in loop must retain Check::Bounds");
     }
 }

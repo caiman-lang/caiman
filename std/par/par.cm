@@ -1,0 +1,506 @@
+// std/par/par.cm: Deterministic pure data-parallel combinators and bounded Context-aware I/O scatter-gather.
+import std.ctx.ctx;
+import std.syncx.types;
+import std.syncx.errgroup;
+
+static _PAR_CHUNK_SIZE: Int = 1024;
+
+struct RetryPolicy {
+    max_attempts: Int,
+    initial_backoff_ms: Int,
+    max_backoff_ms: Int,
+}
+
+fn _par_min_int(a: Int, b: Int): Int {
+    if a < b { a } else { b }
+}
+
+fn _par_slice_chunk[A: Send](xs: borrow Vec[A], start: Int, end: Int): Vec[A] {
+    var chunk: Vec[A] = vec_new();
+    var i = start;
+    while i < end {
+        vec_push(chunk, xs[i]);
+        i = i + 1;
+    }
+    chunk
+}
+
+fn _par_copy_at[T: Send](dst: var Vec[T], base: Int, src: borrow Vec[T]) {
+    let m = vec_len(src);
+    var j = 0;
+    while j < m {
+        dst[base + j] = src[j];
+        j = j + 1;
+    }
+}
+
+fn _par_sem_init(w: Int): Channel[Int] with Suspend {
+    let sem: Channel[Int] = channel(w, Block);
+    var i = 0;
+    while i < w {
+        discard send(sem, 1);
+        i = i + 1;
+    }
+    sem
+}
+
+fn _par_map_worker[A: Send, B: Send](
+    cid: Int,
+    chunk: Vec[A],
+    f: fn(A): B,
+    done_ch: Channel[Pair[Int, Vec[B]]],
+    sem: Channel[Int]
+) with Suspend {
+    let m = vec_len(chunk);
+    var out: Vec[B] = vec_new();
+    if m > 0 {
+        out = vec_fill(m, f(chunk[0]));
+        var i = 1;
+        while i < m {
+            out[i] = f(chunk[i]);
+            i = i + 1;
+        }
+    }
+    discard send(sem, 1);
+    discard send(done_ch, Pair(cid, out));
+}
+
+pub fn par_map[A: Send, B: Send](xs: borrow Vec[A], f: fn(A): B): Vec[B] with Spawn, Suspend {
+    let n = vec_len(xs);
+    if n == 0 {
+        let empty: Vec[B] = vec_new();
+        return empty;
+    }
+    let threads = _par_threads();
+    if n <= _PAR_CHUNK_SIZE || threads <= 1 {
+        var out: Vec[B] = vec_fill(n, f(xs[0]));
+        var i = 1;
+        while i < n { out[i] = f(xs[i]); i = i + 1; }
+        return out;
+    }
+    let k = (n + _PAR_CHUNK_SIZE - 1) / _PAR_CHUNK_SIZE;
+    let sem = _par_sem_init(_par_min_int(threads, k));
+    let done_ch: Channel[Pair[Int, Vec[B]]] = channel(k, Block);
+    var cid = 0;
+    while cid < k {
+        let start = cid * _PAR_CHUNK_SIZE;
+        discard recv(sem);
+        let chunk = _par_slice_chunk(xs, start, _par_min_int(start + _PAR_CHUNK_SIZE, n));
+        discard spawn _par_map_worker(cid, chunk, f, done_ch.clone(), sem.clone());
+        cid = cid + 1;
+    }
+    let first_p = recv(done_ch);
+    var out: Vec[B] = vec_fill(n, first_p.second[0]);
+    _par_copy_at(out, first_p.first * _PAR_CHUNK_SIZE, first_p.second);
+    var got = 1;
+    while got < k {
+        let p = recv(done_ch);
+        _par_copy_at(out, p.first * _PAR_CHUNK_SIZE, p.second);
+        got = got + 1;
+    }
+    out
+}
+
+fn _par_filter_worker[A: Send](
+    cid: Int,
+    chunk: Vec[A],
+    pred: fn(A): Bool,
+    done_ch: Channel[Pair[Int, Vec[Bool]]],
+    sem: Channel[Int]
+) with Suspend {
+    let m = vec_len(chunk);
+    var mask: Vec[Bool] = vec_fill(m, false);
+    var i = 0;
+    while i < m {
+        mask[i] = pred(chunk[i]);
+        i = i + 1;
+    }
+    discard send(sem, 1);
+    discard send(done_ch, Pair(cid, mask));
+}
+
+pub fn par_filter[A: Send](xs: borrow Vec[A], pred: fn(A): Bool): Vec[A] with Spawn, Suspend {
+    let n = vec_len(xs);
+    if n == 0 {
+        let empty: Vec[A] = vec_new();
+        return empty;
+    }
+    let threads = _par_threads();
+    if n <= _PAR_CHUNK_SIZE || threads <= 1 {
+        var out: Vec[A] = vec_new();
+        var i = 0;
+        while i < n {
+            let item = xs[i];
+            if pred(item) { vec_push(out, item); }
+            i = i + 1;
+        }
+        return out;
+    }
+    let k = (n + _PAR_CHUNK_SIZE - 1) / _PAR_CHUNK_SIZE;
+    let sem = _par_sem_init(_par_min_int(threads, k));
+    let done_ch: Channel[Pair[Int, Vec[Bool]]] = channel(k, Block);
+    var cid = 0;
+    while cid < k {
+        let start = cid * _PAR_CHUNK_SIZE;
+        discard recv(sem);
+        let chunk = _par_slice_chunk(xs, start, _par_min_int(start + _PAR_CHUNK_SIZE, n));
+        discard spawn _par_filter_worker(cid, chunk, pred, done_ch.clone(), sem.clone());
+        cid = cid + 1;
+    }
+    var keep: Vec[Bool] = vec_fill(n, false);
+    var got = 0;
+    while got < k {
+        let p = recv(done_ch);
+        _par_copy_at(keep, p.first * _PAR_CHUNK_SIZE, p.second);
+        got = got + 1;
+    }
+    var out: Vec[A] = vec_new();
+    var i = 0;
+    while i < n {
+        if keep[i] { vec_push(out, xs[i]); }
+        i = i + 1;
+    }
+    out
+}
+
+fn _par_fold_worker[A: Send, Acc: Send](
+    cid: Int,
+    chunk: Vec[A],
+    identity: fn(): Acc,
+    seq_fold: fn(own Acc, A): Acc,
+    done_ch: Channel[Pair[Int, Acc]],
+    sem: Channel[Int]
+) with Suspend {
+    var acc = identity();
+    let m = vec_len(chunk);
+    var i = 0;
+    while i < m {
+        acc = seq_fold(acc, chunk[i]);
+        i = i + 1;
+    }
+    discard send(sem, 1);
+    discard send(done_ch, Pair(cid, acc));
+}
+
+fn _par_fold_tree[Acc: Send](
+    partials: var Vec[Acc],
+    count: Int,
+    combine: fn(own Acc, own Acc): Acc
+): Acc {
+    var len = count;
+    while len > 1 {
+        let next_len = (len + 1) / 2;
+        var j = 0;
+        while j * 2 + 1 < len {
+            partials[j] = combine(partials[j * 2], partials[j * 2 + 1]);
+            j = j + 1;
+        }
+        if len % 2 == 1 { partials[j] = partials[len - 1]; }
+        len = next_len;
+    }
+    partials[0]
+}
+
+pub fn par_fold[A: Send, Acc: Send](
+    xs: borrow Vec[A],
+    identity: fn(): Acc,
+    seq_fold: fn(own Acc, A): Acc,
+    combine: fn(own Acc, own Acc): Acc
+): Acc with Spawn, Suspend {
+    let n = vec_len(xs);
+    if n == 0 { return identity(); }
+    if n <= _PAR_CHUNK_SIZE {
+        var acc = identity();
+        var i = 0;
+        while i < n { acc = seq_fold(acc, xs[i]); i = i + 1; }
+        return acc;
+    }
+    let k = (n + _PAR_CHUNK_SIZE - 1) / _PAR_CHUNK_SIZE;
+    let threads = _par_threads();
+    var partials: Vec[Acc] = vec_fill(k, identity());
+    if threads <= 1 {
+        var cid = 0;
+        while cid < k {
+            let start = cid * _PAR_CHUNK_SIZE;
+            let end = _par_min_int(start + _PAR_CHUNK_SIZE, n);
+            var acc = identity();
+            var i = start;
+            while i < end { acc = seq_fold(acc, xs[i]); i = i + 1; }
+            partials[cid] = acc;
+            cid = cid + 1;
+        }
+        return _par_fold_tree(partials, k, combine);
+    }
+    let sem = _par_sem_init(_par_min_int(threads, k));
+    let done_ch: Channel[Pair[Int, Acc]] = channel(k, Block);
+    var cid = 0;
+    while cid < k {
+        let start = cid * _PAR_CHUNK_SIZE;
+        discard recv(sem);
+        let chunk = _par_slice_chunk(xs, start, _par_min_int(start + _PAR_CHUNK_SIZE, n));
+        discard spawn _par_fold_worker(cid, chunk, identity, seq_fold, done_ch.clone(), sem.clone());
+        cid = cid + 1;
+    }
+    var got = 0;
+    while got < k {
+        let p = recv(done_ch);
+        partials[p.first] = p.second;
+        got = got + 1;
+    }
+    _par_fold_tree(partials, k, combine)
+}
+
+fn _par_reduce_worker[A: Send](
+    cid: Int,
+    chunk: Vec[A],
+    f: fn(A, A): A,
+    done_ch: Channel[Pair[Int, A]],
+    sem: Channel[Int]
+) with Suspend {
+    var acc = chunk[0];
+    let m = vec_len(chunk);
+    var i = 1;
+    while i < m {
+        acc = f(acc, chunk[i]);
+        i = i + 1;
+    }
+    discard send(sem, 1);
+    discard send(done_ch, Pair(cid, acc));
+}
+
+fn _par_reduce_tree[A: Send](partials: var Vec[A], count: Int, f: fn(A, A): A): A {
+    var len = count;
+    while len > 1 {
+        let next_len = (len + 1) / 2;
+        var j = 0;
+        while j * 2 + 1 < len {
+            partials[j] = f(partials[j * 2], partials[j * 2 + 1]);
+            j = j + 1;
+        }
+        if len % 2 == 1 { partials[j] = partials[len - 1]; }
+        len = next_len;
+    }
+    partials[0]
+}
+
+pub fn par_reduce[A: Send](xs: borrow Vec[A], f: fn(A, A): A): Option[A] with Spawn, Suspend {
+    let n = vec_len(xs);
+    if n == 0 { return None; }
+    if n <= _PAR_CHUNK_SIZE {
+        var acc = xs[0];
+        var i = 1;
+        while i < n { acc = f(acc, xs[i]); i = i + 1; }
+        return Some(acc);
+    }
+    let k = (n + _PAR_CHUNK_SIZE - 1) / _PAR_CHUNK_SIZE;
+    let threads = _par_threads();
+    var partials: Vec[A] = vec_fill(k, xs[0]);
+    if threads <= 1 {
+        var cid = 0;
+        while cid < k {
+            let start = cid * _PAR_CHUNK_SIZE;
+            let end = _par_min_int(start + _PAR_CHUNK_SIZE, n);
+            var acc = xs[start];
+            var i = start + 1;
+            while i < end { acc = f(acc, xs[i]); i = i + 1; }
+            partials[cid] = acc;
+            cid = cid + 1;
+        }
+        return Some(_par_reduce_tree(partials, k, f));
+    }
+    let sem = _par_sem_init(_par_min_int(threads, k));
+    let done_ch: Channel[Pair[Int, A]] = channel(k, Block);
+    var cid = 0;
+    while cid < k {
+        let start = cid * _PAR_CHUNK_SIZE;
+        discard recv(sem);
+        let chunk = _par_slice_chunk(xs, start, _par_min_int(start + _PAR_CHUNK_SIZE, n));
+        discard spawn _par_reduce_worker(cid, chunk, f, done_ch.clone(), sem.clone());
+        cid = cid + 1;
+    }
+    var got = 0;
+    while got < k {
+        let p = recv(done_ch);
+        partials[p.first] = p.second;
+        got = got + 1;
+    }
+    Some(_par_reduce_tree(partials, k, f))
+}
+
+fn _par_sleep_ctx(ctx: borrow Context, ms: Int) with Suspend, Clock {
+    if ms <= 0 { return {}; }
+    let target = monotonic_ms() + ms;
+    while monotonic_ms() < target {
+        if ctx_is_done(ctx) { return {}; }
+        yield();
+    }
+}
+
+fn _par_ctx_check_syncx(ctx: borrow Context): Result[SyncxErr, Unit] with Clock {
+    match ctx_check(ctx) {
+        Ok(_) => Ok({}),
+        Err(ce) => {
+            let se: SyncxErr = convert(ce);
+            Err(se)
+        },
+    }
+}
+
+fn _par_collect_io_out[B: Send](n: Int, res_ch: borrow Channel[Pair[Int, B]]): Vec[B] with Suspend {
+    let first_p = recv(res_ch);
+    var out: Vec[B] = vec_fill(n, first_p.second);
+    out[first_p.first] = first_p.second;
+    var got = 1;
+    while got < n {
+        let p = recv(res_ch);
+        out[p.first] = p.second;
+        got = got + 1;
+    }
+    out
+}
+
+fn _par_io_worker[A: Send, B: Send, ErrT: Send, E](
+    own w: EgWorker[ErrT],
+    gctx: Context,
+    idx: Int,
+    item: A,
+    f: fn(Context, A): Result[ErrT, B] with E,
+    res_ch: Channel[Pair[Int, B]]
+) with E, Suspend {
+    match f(gctx, item) {
+        Ok(val) => { discard send(res_ch, Pair(idx, val)); eg_worker_ok(w); },
+        Err(e) => { eg_worker_fail(w, e); },
+    }
+}
+
+pub fn par_map_io[A: Send, B: Send, ErrT: Send, E](
+    ctx: borrow Context,
+    max_concurrency: Int,
+    items: borrow Vec[A],
+    f: fn(Context, A): Result[ErrT, B] with E
+): Result[ErrT, Vec[B]] with E, Spawn, Suspend, Clock {
+    if max_concurrency < 1 { let ee: ErrT = convert(SyncxErr::InvalidConfig); return Err(ee); }
+    match _par_ctx_check_syncx(ctx) {
+        Ok(_) => {},
+        Err(se) => { let ee: ErrT = convert(se); return Err(ee); },
+    }
+    let n = vec_len(items);
+    if n == 0 { let empty: Vec[B] = vec_new(); return Ok(empty); }
+    let eg = match errgroup_with_limit[ErrT](ctx, max_concurrency) {
+        Ok(g) => g,
+        Err(se) => { let ee: ErrT = convert(se); return Err(ee); },
+    };
+    let gctx = errgroup_ctx(eg);
+    let res_ch: Channel[Pair[Int, B]] = channel(n, Block);
+    var checkout_err: Option[SyncxErr] = None;
+    var i = 0;
+    while i < n {
+        match errgroup_checkout(eg) {
+            Ok(w) => { discard spawn _par_io_worker(w, gctx, i, items[i], f, res_ch.clone()); },
+            Err(se) => { checkout_err = Some(se); break; },
+        }
+        i = i + 1;
+    }
+    errgroup_wait(eg)?;
+    match checkout_err {
+        Some(se) => { let ee: ErrT = convert(se); Err(ee) },
+        None => Ok(_par_collect_io_out(n, res_ch)),
+    }
+}
+
+fn _par_next_backoff(cur: Int, max_ms: Int): Int {
+    if cur <= 0 { 0 } else if cur > max_ms / 2 { max_ms } else { cur * 2 }
+}
+
+fn _par_io_retry_worker[A: Send, B: Send, ErrT: Send, E](
+    own w: EgWorker[ErrT],
+    gctx: Context,
+    entry: Pair[Int, A],
+    policy: RetryPolicy,
+    f: idempotent fn(Context, A): Result[ErrT, B] with E,
+    res_ch: Channel[Pair[Int, B]]
+) with E, Suspend, Clock {
+    var attempt = 0;
+    var backoff = _par_min_int(policy.initial_backoff_ms, policy.max_backoff_ms);
+    var ok_val: Option[B] = None;
+    var err_val: Option[ErrT] = None;
+    while attempt < policy.max_attempts {
+        match _par_ctx_check_syncx(gctx) {
+            Ok(_) => {},
+            Err(se) => {
+                let ee: ErrT = convert(se);
+                err_val = Some(ee);
+                break;
+            },
+        }
+        match f(gctx, entry.second) {
+            Ok(val) => {
+                ok_val = Some(val);
+                break;
+            },
+            Err(e) => {
+                attempt = attempt + 1;
+                if attempt >= policy.max_attempts {
+                    err_val = Some(e);
+                    break;
+                }
+                _par_sleep_ctx(gctx, backoff);
+                backoff = _par_next_backoff(backoff, policy.max_backoff_ms);
+            },
+        }
+    }
+    match ok_val {
+        Some(val) => {
+            discard send(res_ch, Pair(entry.first, val));
+            eg_worker_ok(w);
+        },
+        None => match err_val {
+            Some(e) => {
+                eg_worker_fail(w, e);
+            },
+            None => {
+                let ee: ErrT = convert(SyncxErr::InvalidConfig);
+                eg_worker_fail(w, ee);
+            },
+        },
+    }
+}
+
+pub fn par_map_io_retry[A: Send, B: Send, ErrT: Send, E](
+    ctx: borrow Context,
+    max_concurrency: Int,
+    policy: RetryPolicy,
+    items: borrow Vec[A],
+    f: idempotent fn(Context, A): Result[ErrT, B] with E
+): Result[ErrT, Vec[B]] with E, Spawn, Suspend, Clock, Rand {
+    if max_concurrency < 1 || policy.max_attempts < 1 || policy.initial_backoff_ms < 0 || policy.max_backoff_ms < 0 {
+        let ee: ErrT = convert(SyncxErr::InvalidConfig);
+        return Err(ee);
+    }
+    match _par_ctx_check_syncx(ctx) {
+        Ok(_) => {},
+        Err(se) => { let ee: ErrT = convert(se); return Err(ee); },
+    }
+    let n = vec_len(items);
+    if n == 0 { let empty: Vec[B] = vec_new(); return Ok(empty); }
+    let eg = match errgroup_with_limit[ErrT](ctx, max_concurrency) {
+        Ok(g) => g,
+        Err(se) => { let ee: ErrT = convert(se); return Err(ee); },
+    };
+    let gctx = errgroup_ctx(eg);
+    let res_ch: Channel[Pair[Int, B]] = channel(n, Block);
+    var checkout_err: Option[SyncxErr] = None;
+    var i = 0;
+    while i < n {
+        match errgroup_checkout(eg) {
+            Ok(w) => { discard spawn _par_io_retry_worker(w, gctx, Pair(i, items[i]), policy, f, res_ch.clone()); },
+            Err(se) => { checkout_err = Some(se); break; },
+        }
+        i = i + 1;
+    }
+    errgroup_wait(eg)?;
+    match checkout_err {
+        Some(se) => { let ee: ErrT = convert(se); Err(ee) },
+        None => Ok(_par_collect_io_out(n, res_ch)),
+    }
+}

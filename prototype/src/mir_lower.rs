@@ -1674,17 +1674,14 @@ impl<'a, 'c> FnLower<'a, 'c> {
                 let c = self.expr(cond, false);
                 self.later.truncate(later_mark);
                 self.drop_lent(mark);
-                if let ExprKind::Binary { op: BinOp::Lt | BinOp::Le, lhs, rhs, .. } = &cond.kind {
-                    if let ExprKind::Var(v) = &lhs.kind {
-                        self.facts.ranges.push(RangeFact::LoopBound { line: *line, var: v.clone(), bound: mir_hir::render(rhs) });
-                        self.loop_vars.push(v.as_str());
-                    }
-                }
+                let loop_vars_mark = self.loop_vars.len();
+                self.record_loop_bounds(cond, *line);
                 self.tick(1); // JumpIfNot
                 self.end_to(Terminator::Branch { cond: c, then: body_bb, els: exit }, body_bb);
                 self.loops.push(LoopCtx { head, exit, depth: self.scopes.len() });
                 self.block(body);
                 self.loops.pop();
+                self.loop_vars.truncate(loop_vars_mark);
                 self.tick(2); // Pop of the body value, Jump to the test
                 self.end_to(Terminator::Goto(head), exit);
                 self.tick(1); // LoopExit, also where `break` lands
@@ -2390,10 +2387,16 @@ impl<'a, 'c> FnLower<'a, 'c> {
                     ExprKind::Var(n) if !n.contains('#') => n.clone(),
                     _ => "Vec".to_string(),
                 };
+                if let (ExprKind::Var(buf), ExprKind::Var(idx_name)) = (&base.kind, &index.kind) {
+                    if self.loop_vars.iter().any(|v| *v == idx_name.as_str()) {
+                        self.facts.ranges.push(RangeFact::ByteIndex { line: e.line, buf: buf.clone(), index: idx_name.clone() });
+                    }
+                }
+                let checked = !(matches!(b, Operand::Copy(_) | Operand::Move(_)) && self.split_bounds(BoundsOp::Get, as_copy(&b), &i, None));
                 let r = Operand::Move(self.assign(Rvalue::Builtin {
                     name: "vec_index".into(),
                     args: vec![b, i, Operand::Const(Const::Str(vname))],
-                    checked: true,
+                    checked,
                 }));
                 if let Some(lt) = lent_temp {
                     self.push(StmtKind::Assign(lt, Rvalue::Use(Operand::Const(Const::Unit))));
@@ -3105,6 +3108,7 @@ impl<'a, 'c> FnLower<'a, 'c> {
         let mut a: Vec<Option<Operand>> = Vec::with_capacity(args.len());
         let mut first = None;
         let mut second = None;
+        let mut third = None;
         // Lane 446: the Borrow-class temps of lent owned locals; cleared after the call so they hold no second reference to the buffer.
         let mut lent_temps: Vec<LocalId> = Vec::new();
         // Lane 889 (C3, B-1895): the Counted pin temps of this call (`pin_late`), dropped after the call returns (no tick: the drop is not an AST operation).
@@ -3231,6 +3235,8 @@ impl<'a, 'c> FnLower<'a, 'c> {
                 first = self.ty.take();
             } else if i == 1 {
                 second = self.ty.take();
+            } else if i == 2 {
+                third = self.ty.take();
             }
         }
         self.pending_temps.truncate(mark);
@@ -3255,6 +3261,9 @@ impl<'a, 'c> FnLower<'a, 'c> {
             }
             None => match name {
                 "vec_fill" => second
+                    .map(|et| Rc::new(crate::parser::Type { name: "Vec".into(), args: vec![(*et).clone()], source: None, region: None }))
+                    .or_else(|| cx.hir.builtin_ret(name, first)),
+                "__arvec_fill_in" => third
                     .map(|et| Rc::new(crate::parser::Type { name: "Vec".into(), args: vec![(*et).clone()], source: None, region: None }))
                     .or_else(|| cx.hir.builtin_ret(name, first)),
                 "slice" => first
@@ -3350,11 +3359,33 @@ impl<'a, 'c> FnLower<'a, 'c> {
     }
 
     fn split_bounds(&mut self, op: BoundsOp, buf: Operand, idx: &Operand, n: Option<&Operand>) -> bool {
-        if !self.int_operand(idx) || !n.map_or(true, |n| self.int_operand(n)) {
+        if matches!(buf, Operand::Const(_)) || !self.int_operand(idx) || !n.map_or(true, |n| self.int_operand(n)) {
             return false;
         }
         self.push(StmtKind::Check(Check::Bounds { op, buf, idx: as_copy(idx), n: n.map(as_copy) }));
         true
+    }
+
+    fn record_loop_bounds(&mut self, cond: &'a Expr, line: usize) {
+        match &cond.kind {
+            ExprKind::Binary { op: BinOp::And, lhs, rhs, .. } => {
+                self.record_loop_bounds(lhs, line);
+                self.record_loop_bounds(rhs, line);
+            }
+            ExprKind::Binary { op: BinOp::Lt | BinOp::Le, lhs, rhs, .. } => {
+                if let ExprKind::Var(v) = &lhs.kind {
+                    self.facts.ranges.push(RangeFact::LoopBound { line, var: v.clone(), bound: mir_hir::render(rhs) });
+                    self.loop_vars.push(v.as_str());
+                }
+            }
+            ExprKind::Binary { op: BinOp::Gt | BinOp::Ge, lhs, rhs, .. } => {
+                if let ExprKind::Var(v) = &rhs.kind {
+                    self.facts.ranges.push(RangeFact::LoopBound { line, var: v.clone(), bound: mir_hir::render(lhs) });
+                    self.loop_vars.push(v.as_str());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether the operand may be an integer: not a non-integer constant and not a local the facts typed otherwise.

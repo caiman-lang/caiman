@@ -186,6 +186,7 @@ Covers: README.md, DECISIONS.md, DECISIONS_INDEX.md, docs/README.md
 | `docs/spec/STD_HTTP.md` | current |
 | `docs/spec/STD_HTTPSCLIENT.md` | current |
 | `docs/spec/STD_IMGPREP.md` | current |
+| `docs/spec/STD_ITER_PAR.md` | current |
 | `docs/spec/STD_JSONDECODE.md` | current |
 | `docs/spec/STD_JSON_STREAM.md` | current |
 | `docs/spec/STD_KAFKA.md` | current |

@@ -1503,11 +1503,11 @@ fn release(entry: &str) -> String {
             return k.to_string();
         }
         let d = cs_code('d', k, &format!("{}.data[i_]", place));
-        return format!("if ({p}.data != NULL) {{ for (size_t i_ = 0; i_ < {p}.len; i_++) {{ {d} }} rt_free_block({p}.data); {p}.data = NULL; }}", p = place, d = d);
+        return format!("if ({p}.data != NULL) {{ for (size_t i_ = 0; i_ < {p}.len; i_++) {{ {d} }} if ({p}.cap >= 0) rt_free_block({p}.data); {p}.data = NULL; }}", p = place, d = d);
     }
     if let Some(place) = entry.strip_prefix("vec:") {
         // A Vec buffer (lane 121): freed once, the NULL data is the drop flag a move leaves behind.
-        return format!("if ({p}.data != NULL) {{ rt_free_block({p}.data); {p}.data = NULL; }}", p = place);
+        return format!("if ({p}.data != NULL) {{ if ({p}.cap >= 0) rt_free_block({p}.data); {p}.data = NULL; }}", p = place);
     }
     if let Some(rest) = entry.strip_prefix("rc:").or_else(|| entry.strip_prefix("rct:")) {
         // A counted value (lane 120): `<release helper placeholder>:<place>`. The helper empties the place.
@@ -1547,10 +1547,10 @@ fn release(entry: &str) -> String {
         }
         // A Vec payload (lane 121): mask `O` (the Ok payload), `E` (the Err payload); its NULL data is the drop flag.
         if mask.contains('O') {
-            s.push_str(&format!("if ({p}.tag == 0 && {p}.u.ok.data != NULL) {{ rt_free_block({p}.u.ok.data); {p}.u.ok.data = NULL; }} ", p = place));
+            s.push_str(&format!("if ({p}.tag == 0 && {p}.u.ok.data != NULL) {{ if ({p}.u.ok.cap >= 0) rt_free_block({p}.u.ok.data); {p}.u.ok.data = NULL; }} ", p = place));
         }
         if mask.contains('E') {
-            s.push_str(&format!("if ({p}.tag == 1 && {p}.u.err.data != NULL) {{ rt_free_block({p}.u.err.data); {p}.u.err.data = NULL; }} ", p = place));
+            s.push_str(&format!("if ({p}.tag == 1 && {p}.u.err.data != NULL) {{ if ({p}.u.err.cap >= 0) rt_free_block({p}.u.err.data); {p}.u.err.data = NULL; }} ", p = place));
         }
         return s.trim_end().to_string();
     }
@@ -2067,6 +2067,8 @@ struct Cg<'a> {
     uses_float: bool,
     /// A `Cell` box was emitted: the box runtime (`RUNTIME_CELL`) is added (lane 445).
     uses_cell: bool,
+    /// `_par_threads()` was called: `RUNTIME_PAR_THREADS` helper is emitted.
+    pub(super) uses_par_threads: bool,
     /// Compiler-known `std/syncx` runtime helpers were used.
     uses_syncx: bool,
     /// `RT_SYNCX_C` was emitted into `tydefs`.
@@ -2821,6 +2823,17 @@ fn runner_patterns() -> Vec<(&'static str, &'static str)> {
 /// with that arena by `rt_arena_on_free` and run by `rt_arena_free` before the box is freed, so the content of a replaced box lives
 /// until its arena ends (a copy of the holder keeps reading it). `rt_cell_box_in(h, n, drop)` is the same for the arena handle `h` (the
 /// box `new_in` makes). Emitted only by a program that has a Cell (`uses_cell`).
+const RUNTIME_PAR_THREADS: &str = r#"
+static inline int64_t rt_par_threads(void) {
+    const char* s = getenv("CAIMAN_PAR_THREADS");
+    if (!s || !*s) return 1;
+    char* end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || v < 1) return 1;
+    return (int64_t)v;
+}
+"#;
+
 const RUNTIME_CELL: &str = r#"
 static inline void rt_cell_link(rt_arena* a, void* p) {
     rt_blk* b = (rt_blk*)p - 1;
@@ -3775,6 +3788,7 @@ impl<'a> Cg<'a> {
             res_param_serials: HashMap::new(),
             uses_float: false,
             uses_cell: false,
+            uses_par_threads: false,
             uses_syncx: false,
             syncx_emitted: false,
             fx: Fx::default(),
@@ -4039,11 +4053,18 @@ impl<'a> Cg<'a> {
             f.rec = rec[i] && !sm[i];
             let sc = &scans[i];
             let bytes_access = |c: &String| matches!(c.as_str(), "bytes_get_be" | "bytes_put_be");
+            let is_defun_call = f.def.name.starts_with("Fn$") && f.def.name.ends_with("$call");
+            let is_small_lam = f.def.name.contains("$lam") && sc.calls.len() <= 4;
             // The body's C name (`<cname>__body`) must not be another function's name (checked for the few roots only).
             let root = (!lib_mode && f.def.name == "main") || unwinder[i];
             f.wrap = root && qualifies_wrap(i, &scans, &sm, &rec, &callee_idx, root) && !cname_set.contains(format!("{}__body", cnames[i]).as_str());
             f.unwinder = unwinder[i];
-            f.inl = !sm[i] && !rec[i] && !sc.loops && sc.calls.len() <= 4 && sc.calls.iter().any(bytes_access) && sc.calls.iter().all(|c| !cg.fn_idx.contains_key(c));
+            f.inl = !sm[i]
+                && !rec[i]
+                && !sc.loops
+                && ((sc.calls.len() <= 4 && sc.calls.iter().any(bytes_access) && sc.calls.iter().all(|c| !cg.fn_idx.contains_key(c)))
+                    || (is_defun_call && sc.calls.len() <= 64)
+                    || is_small_lam);
         }
         // Reachability from the on_unwind functions through calls (not spawns: a spawned riverflow is not unwound
         // by this one's budget).
@@ -8348,6 +8369,87 @@ impl<'a> Cg<'a> {
             }
         };
         match name {
+            "__arvec_new_in" => {
+                arity(1)?;
+                let (av, at) = self.expr(&args[0])?;
+                self.unify(&at, &Ty::Int(IntTy::Int), line)?;
+                if at == Ty::Never {
+                    return Ok((String::new(), Ty::Never));
+                }
+                let elem = self.fresh();
+                let vt = Ty::Vec(Box::new(elem));
+                let t = self.tmp(vt.clone());
+                self.tk(1);
+                self.emit(format!("rt_arena_charge({av}, 0); {t}.data = NULL; {t}.len = 0; {t}.cap = -1;", av = av, t = t));
+                Ok((t, vt))
+            }
+            "__arvec_charge" => {
+                arity(2)?;
+                let (av, at) = self.expr(&args[0])?;
+                self.unify(&at, &Ty::Int(IntTy::Int), line)?;
+                let (nv, nt) = self.expr(&args[1])?;
+                self.unify(&nt, &Ty::Int(IntTy::Int), line)?;
+                self.tk(1);
+                self.emit(format!("rt_arena_charge({av}, (uint64_t)(({nv}) > 0 ? ({nv}) : 0));", av = av, nv = nv));
+                Ok(self.unit())
+            }
+            "__arvec_fill_in" => {
+                arity(3)?;
+                let (av, at) = self.expr(&args[0])?;
+                self.unify(&at, &Ty::Int(IntTy::Int), line)?;
+                if at == Ty::Never {
+                    return Ok((String::new(), Ty::Never));
+                }
+                let (n, nt) = self.expr(&args[1])?;
+                self.unify(&nt, &Ty::Int(IntTy::Int), line)?;
+                if nt == Ty::Never {
+                    return Ok((String::new(), Ty::Never));
+                }
+                let (x, xt) = self.expr_cs(&args[2])?;
+                if xt == Ty::Never {
+                    return Ok((String::new(), Ty::Never));
+                }
+                self.tk(1);
+                let nv = self.tmp(Ty::Int(IntTy::Int));
+                let k = self.tmp(Ty::Int(IntTy::Int));
+                let vt = Ty::Vec(Box::new(xt.clone()));
+                let t = self.tmp(vt.clone());
+                self.emit(format!("{} = {};", nv, n));
+                self.emit(format!("if ({nv} < 0 || {nv} > (1 << 26)) rt_fail_s(\"vec size out of range\");", nv = nv));
+                self.emit(format!(
+                    "if ({nv} > 0) {{ {t}.data = rt_arena_alloc_raw({av}, (size_t){nv} * sizeof *{t}.data, 16); {t}.len = {nv}; {t}.cap = ~{nv}; }} else {{ rt_arena_charge({av}, 0); {t}.data = NULL; {t}.len = 0; {t}.cap = -1; }}",
+                    nv = nv, t = t, av = av
+                ));
+                self.emit(format!("for ({k} = 0; {k} < {nv}; {k}++) {{", k = k, nv = nv));
+                self.cs_emit('r', &x, &xt);
+                self.emit(format!("{t}.data[{k}] = {x}; }}", t = t, k = k, x = x));
+                if let Some(kd) = self.cs_kind(&xt) {
+                    self.emit(cs_code('d', &kd, &x));
+                } else if self.unresolved(&xt) {
+                    self.cs_emit_late_d(&x, &xt);
+                }
+                Ok((t, vt))
+            }
+            "__arvec_push_in" => {
+                arity(3)?;
+                let (av, at) = self.expr(&args[0])?;
+                self.unify(&at, &Ty::Int(IntTy::Int), line)?;
+                if at == Ty::Never {
+                    return Ok((String::new(), Ty::Never));
+                }
+                let (p, elem) = self.vec_mut_place(&args[1], line)?;
+                let (x, xt) = self.expr_cs(&args[2])?;
+                self.unify(&xt, &elem, line)?;
+                if xt == Ty::Never {
+                    return Ok((String::new(), Ty::Never));
+                }
+                self.tk(1);
+                self.emit(format!(
+                    "{{ int64_t rc_ = ~{p}.cap; if ({p}.len == rc_) {{ {p}.data = rt_arena_vec_grow({av}, {p}.data, {p}.len, &rc_, sizeof *{p}.data); {p}.cap = ~rc_; }} {p}.data[{p}.len++] = {x}; }}",
+                    p = p, av = av, x = x
+                ));
+                Ok(self.unit())
+            }
             "vec_new" => {
                 arity(0)?;
                 let elem = self.fresh();
@@ -12944,6 +13046,16 @@ impl<'a> Cg<'a> {
                 self.emit(format!("{} = {}();", t, f));
                 Ok((t, Ty::Int(IntTy::Int)))
             }
+            "_par_threads" => {
+                if !args.is_empty() {
+                    return unsup("_par_threads with arguments", line);
+                }
+                self.uses_par_threads = true;
+                self.tk(1);
+                let t = self.tmp(Ty::Int(IntTy::Int));
+                self.emit(format!("{} = rt_par_threads();", t));
+                Ok((t, Ty::Int(IntTy::Int)))
+            }
             "runtime_stat" => {
                 if args.len() != 1 {
                     return unsup("runtime_stat with other than one argument", line);
@@ -13776,9 +13888,9 @@ impl<'a> Cg<'a> {
             Ty::Vec(elem) => {
                 if let Some(k) = self.cs_kind(&elem) {
                     let d = cs_code('d', &k, &format!("{}.data[i_]", e));
-                    out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e, d = d));
+                    out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e, d = d));
                 } else {
-                    out.push_str(&format!("    if ({e}.data != NULL) {{ rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e));
+                    out.push_str(&format!("    if ({e}.data != NULL) {{ if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e));
                 }
             }
             Ty::Opt(a) => {
@@ -13865,9 +13977,9 @@ impl<'a> Cg<'a> {
                 if mode == 'B' {
                     if let Some(k) = self.cs_kind(&elem) {
                         let d = cs_code('d', &k, &format!("{}.data[i_]", e));
-                        out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e, d = d));
+                        out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e, d = d));
                     } else {
-                        out.push_str(&format!("    if ({e}.data != NULL) {{ rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e));
+                        out.push_str(&format!("    if ({e}.data != NULL) {{ if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e));
                     }
                 }
             }
@@ -14024,9 +14136,9 @@ impl<'a> Cg<'a> {
                 if free {
                     if let Some(k) = self.cs_kind(&elem) {
                         let d = cs_code('d', &k, &format!("{}.data[i_]", e));
-                        out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} rt_free_block({e}.data); }}\n", e = e, d = d));
+                        out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} if ({e}.cap >= 0) rt_free_block({e}.data); }}\n", e = e, d = d));
                     } else {
-                        out.push_str(&format!("    if ({e}.data != NULL) {{ rt_free_block({e}.data); }}\n", e = e));
+                        out.push_str(&format!("    if ({e}.data != NULL && {e}.cap >= 0) {{ rt_free_block({e}.data); }}\n", e = e));
                     }
                 }
                 out.push_str(&format!("    {e}.data = NULL;\n", e = e));
@@ -14365,9 +14477,9 @@ impl<'a> Cg<'a> {
             Ty::Vec(elem) => {
                 if let Some(k) = self.cs_kind(&elem) {
                     let d = cs_code('d', &k, &format!("{}.data[i_]", e));
-                    out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e, d = d));
+                    out.push_str(&format!("    if ({e}.data != NULL) {{ for (size_t i_ = 0; i_ < {e}.len; i_++) {{ {d} }} if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e, d = d));
                 } else {
-                    out.push_str(&format!("    if ({e}.data != NULL) {{ rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e));
+                    out.push_str(&format!("    if ({e}.data != NULL) {{ if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL; }}\n", e = e));
                 }
             }
             Ty::Opt(ref a) => {
@@ -14484,7 +14596,7 @@ impl<'a> Cg<'a> {
             Ty::Vec(elem) => {
                 let mut inner = String::new();
                 self.result_drop_code(&elem, &format!("{e}.data[i_]"), wl, &mut inner, path)?;
-                out.push_str(&format!("    if ({e}.data != NULL) {{\n        for (size_t i_ = 0; i_ < {e}.len; i_++) {{\n{inner}        }}\n        rt_free_block({e}.data); {e}.data = NULL;\n    }}\n"));
+                out.push_str(&format!("    if ({e}.data != NULL) {{\n        for (size_t i_ = 0; i_ < {e}.len; i_++) {{\n{inner}        }}\n        if ({e}.cap >= 0) rt_free_block({e}.data); {e}.data = NULL;\n    }}\n"));
             }
             Ty::Named(n) => {
                 let (is_enum, fields, variants) = match self.types.get(&n) {
@@ -15351,7 +15463,8 @@ impl<'a> Cg<'a> {
                 protos.push_str(&proto);
                 fn_decls.insert(fi, FnDecl { sm: false, proto, frame: String::new(), new_proto: String::new(), step_proto: String::new() });
                 // Rule R (lane 065g): a self-loop is always out of line; a musttail function only if a plain call reaches it.
-                let noinline = o.has_goto || (o.has_musttail && self.plain_called.contains(&fi)) || (o.has_loop && loop_reached.contains(&fi));
+                let is_defun_call = self.fns[fi].def.name.starts_with("Fn$") && self.fns[fi].def.name.ends_with("$call");
+                let noinline = (!is_defun_call && o.has_goto) || (o.has_musttail && self.plain_called.contains(&fi)) || (o.has_loop && loop_reached.contains(&fi));
                 let attr = if noinline {
                     "__attribute__((noinline)) "
                 } else if self.fns[fi].inl {
@@ -15665,7 +15778,7 @@ impl<'a> Cg<'a> {
             foreign,
             uses_blocking,
             chan_flags,
-            tydefs: format!("{}{}{}{}{}", if self.group.is_empty() { "" } else { RUNTIME_RC }, if need_float_rt { RUNTIME_FLOAT } else { "" }, if self.uses_cell { RUNTIME_CELL } else { "" }, self.fwds.concat(), self.tydefs.concat()),
+            tydefs: format!("{}{}{}{}{}{}", if self.group.is_empty() { "" } else { RUNTIME_RC }, if need_float_rt { RUNTIME_FLOAT } else { "" }, if self.uses_cell { RUNTIME_CELL } else { "" }, if self.uses_par_threads { RUNTIME_PAR_THREADS } else { "" }, self.fwds.concat(), self.tydefs.concat()),
             statics,
             helper_protos,
             helper_defs,
@@ -16300,7 +16413,14 @@ impl Parts {
         text.push_str(&self.protos);
         text.push_str(&self.helper_defs);
         for (_, d) in &self.fn_defs {
-            text.push_str(d);
+            if d.contains("inline __attribute__((always_inline)) ") {
+                text.push_str(d);
+            }
+        }
+        for (_, d) in &self.fn_defs {
+            if !d.contains("inline __attribute__((always_inline)) ") {
+                text.push_str(d);
+            }
         }
         if include_dispatch {
             text.push_str(&self.dispatch);

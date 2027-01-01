@@ -5,11 +5,17 @@
    block's exit. The charge rounds up to 8 and fails with the message the interpreter gives. */
 /* Lane 887 / B-2184: a drop stored inline in the block header (`rt_blk.has_drop` / `rt_blk.drop`) so registering a drop
    makes zero extra allocations and `rt_arena_free` runs every drop before releasing any block. */
+typedef struct rt_arena_slab {
+    struct rt_arena_slab* next;
+    size_t used;
+    size_t cap;
+    uint64_t _align_pad;
+} rt_arena_slab;
 #ifdef RT_ARENA_GUARD
 /* dead is set when the block ends: the handle is then a dead arena (ARENA_SOUNDNESS_DESIGN.md section 4). */
-typedef struct rt_arena { int budgeted; uint64_t budget; uint64_t used; rt_blk* blocks; int dead; } rt_arena;
+typedef struct rt_arena { int budgeted; uint64_t budget; uint64_t used; rt_blk* blocks; int dead; rt_arena_slab* slabs; uint32_t inline_off; uint8_t inline_buf[4096]; } rt_arena;
 #else
-typedef struct rt_arena { int budgeted; uint64_t budget; uint64_t used; rt_blk* blocks; } rt_arena;
+typedef struct rt_arena { int budgeted; uint64_t budget; uint64_t used; rt_blk* blocks; rt_arena_slab* slabs; uint32_t inline_off; uint8_t inline_buf[4096]; } rt_arena;
 #endif
 #ifdef RT_ARENA_GUARD
 /* The guard's quarantine: a freed arena buffer, or a dead arena object, waits here for up to RT_ARENA_QUAR frees,
@@ -90,6 +96,8 @@ static inline int64_t rt_arena_new(int budgeted, int64_t budget) {
     a->budgeted = budgeted;
     a->budget = budgeted ? (uint64_t)budget : 0;
     a->blocks = NULL;
+    a->slabs = NULL;
+    a->inline_off = 0;
 #ifdef RT_ARENA_GUARD
     a->dead = 0;
 #endif
@@ -113,6 +121,72 @@ static inline void rt_arena_charge(int64_t h, uint64_t raw) {
         rt_fail_s(msg);
     }
     a->used += size;
+}
+/* Bump-allocates n zeroed bytes aligned to align from the arena's 4 KiB inline buffer (0 OS malloc calls),
+   linking an overflow slab only when the inline buffer is full or n > 4 KiB. Charges budget first. */
+// core: id=runtime.rt_arena.rt_arena_alloc_raw cost=On alloc=bounded syscalls=0 hot=none tune=4 KiB inline bump slab; overflow malloc slab only when > 4 KiB
+static inline void* rt_arena_alloc_raw(int64_t h, size_t n, size_t align) {
+    rt_arena* a = (rt_arena*)(intptr_t)h;
+    uintptr_t base, cur, aligned;
+    size_t pad, slab_cap;
+    rt_arena_slab* s;
+    if (align == 0 || (align & (align - 1)) != 0) align = 16;
+    if ((uint64_t)n > UINT64_MAX - 7) rt_fail_s("arena allocation failed");
+    rt_arena_charge(h, (uint64_t)n);
+    if (n == 0) return (void*)a->inline_buf;
+    base = (uintptr_t)a->inline_buf;
+    cur = base + (uintptr_t)a->inline_off;
+    aligned = (cur + (uintptr_t)(align - 1)) & ~(uintptr_t)(align - 1);
+    pad = (size_t)(aligned - cur);
+    if (pad <= 4096 - (size_t)a->inline_off && n <= 4096 - (size_t)a->inline_off - pad) {
+        a->inline_off = (uint32_t)((aligned - base) + n);
+        memset((void*)aligned, 0, n);
+        return (void*)aligned;
+    }
+    s = a->slabs;
+    if (s != NULL) {
+        uintptr_t sbase = (uintptr_t)(s + 1);
+        uintptr_t scur = sbase + s->used;
+        uintptr_t saligned = (scur + (uintptr_t)(align - 1)) & ~(uintptr_t)(align - 1);
+        size_t spad = (size_t)(saligned - scur);
+        if (spad <= s->cap - s->used && n <= s->cap - s->used - spad) {
+            s->used = (size_t)(saligned - sbase) + n;
+            memset((void*)saligned, 0, n);
+            return (void*)saligned;
+        }
+    }
+    slab_cap = n + (align > 16 ? align : 0);
+    if (slab_cap < 4096) slab_cap = 4096;
+    if (slab_cap > SIZE_MAX - sizeof(rt_arena_slab)) rt_fail_s("arena allocation failed");
+    s = (rt_arena_slab*)malloc(sizeof(rt_arena_slab) + slab_cap);
+    if (s == NULL) rt_fail_s("arena allocation failed");
+    s->next = a->slabs;
+    s->cap = slab_cap;
+    a->slabs = s;
+    {
+        uintptr_t sbase = (uintptr_t)(s + 1);
+        uintptr_t saligned = (sbase + (uintptr_t)(align - 1)) & ~(uintptr_t)(align - 1);
+        s->used = (size_t)(saligned - sbase) + n;
+        memset((void*)saligned, 0, n);
+        return (void*)saligned;
+    }
+}
+/* Grows an arena-backed Vec buffer by doubling capacity (4 initially) via rt_arena_alloc_raw. */
+// core: id=runtime.rt_arena.rt_arena_vec_grow cost=On alloc=bounded syscalls=0 hot=none tune=doubles cap via rt_arena_alloc_raw
+static inline void* rt_arena_vec_grow(int64_t h, void* data, int64_t len, int64_t* cap, size_t esz) {
+    int64_t nc = *cap > 0 ? (*cap > INT64_MAX / 2 ? INT64_MAX : *cap * 2) : 4;
+    size_t bytes;
+    void* nd;
+    if (nc <= 0 || esz == 0) {
+        bytes = 0;
+    } else {
+        if ((uint64_t)nc > SIZE_MAX / esz) rt_fail_s("arena allocation failed");
+        bytes = (size_t)nc * esz;
+    }
+    nd = rt_arena_alloc_raw(h, bytes, 16);
+    if (len > 0 && data != NULL) memcpy(nd, data, (size_t)len * esz);
+    *cap = nc;
+    return nd;
 }
 // core: id=runtime.rt_arena.rt_bytes_new_in cost=alloc alloc=yes syscalls=0 hot=none tune=none
 static inline rt_bytes rt_bytes_new_in(int64_t h, int64_t n) {
@@ -192,6 +266,15 @@ static inline void rt_arena_free(int64_t h) {
         rt_blk_release(b);
 #endif
         b = n;
+    }
+    {
+        rt_arena_slab* s = a->slabs;
+        a->slabs = NULL;
+        while (s != NULL) {
+            rt_arena_slab* sn = s->next;
+            free(s);
+            s = sn;
+        }
     }
 #ifdef RT_ALLOC_PROFILE
     rt_prof_arena_end((rt_blk*)a - 1, a->used);
