@@ -1,0 +1,487 @@
+import std.num;
+
+enum OcrCtcError { Shape, InvalidParam, NonFinite, TooShort, BadHash, BadFormat }
+impl Error for OcrCtcError { code: "ocr_ctc", retryable: false, personal: false }
+
+struct OcrShape { w: Int, h: Int, filters: Int, classes: Int }
+unique type OcrTape {
+    conv: Vec[Float], relu: Vec[Float], pool: Vec[Float], winner: Vec[Int],
+    col: Vec[Float], seq: Vec[Float], logits: Vec[Float],
+    dc: Vec[Float], dx: Vec[Float], dp: Vec[Float], ds: Vec[Float], da: Vec[Float],
+}
+
+fn _ocr_valid(s: OcrShape): Bool {
+    s.w >= 2 && s.w <= 8192 && s.h >= 2 && s.h <= 256
+        && s.filters >= 1 && s.filters <= 64 && s.classes >= 2 && s.classes <= 256
+}
+
+fn _ocr_count(s: OcrShape): Int { 14 * s.filters + s.classes * (s.filters + 1) }
+fn _ocr_base(s: OcrShape): Int { 10 * s.filters + (s.w + 2) * (s.h + 2) }
+
+fn _ocr_finite(v: borrow Vec[Float]): Bool {
+    var i = 0;
+    while i < vec_len(v) { if v[i] - v[i] != 0.0 { return false; } i = i + 1; }
+    true
+}
+
+/// Allocate activations and gradients once for the given input shape.
+pub fn ocr_ctc_tape(s: OcrShape): Result[OcrCtcError, OcrTape] {
+    if !_ocr_valid(s) { return Err(OcrCtcError::Shape); }
+    let n = s.w * s.h * s.filters;
+    let m = s.filters * (s.w / 2);
+    let k = m * (s.h / 2);
+    Ok(OcrTape {
+        conv: vec_fill(n, 0.0), relu: vec_fill(n, 0.0),
+        pool: vec_fill(k, 0.0), winner: vec_fill(k, 0), col: vec_fill(m, 0.0), seq: vec_fill(m, 0.0),
+        logits: vec_fill((s.w / 2) * s.classes, 0.0), dc: vec_fill(n, 0.0), dx: vec_fill(s.w * s.h, 0.0),
+        dp: vec_fill(_ocr_count(s), 0.0), ds: vec_fill(m, 0.0), da: vec_fill(m, 0.0),
+    })
+}
+
+fn _ocr_fits(s: OcrShape, p: borrow Vec[Float], x: borrow Vec[Float], a: borrow OcrTape): Bool {
+    if !_ocr_valid(s) { return false; }
+    let n = s.w * s.h * s.filters;
+    let m = s.filters * (s.w / 2);
+    let k = m * (s.h / 2);
+    vec_len(x) == s.w * s.h && vec_len(p) == _ocr_count(s)
+        && vec_len(a.conv) == n && vec_len(a.relu) == n && vec_len(a.dc) == n
+        && vec_len(a.pool) == k && vec_len(a.winner) == k && vec_len(a.col) == m && vec_len(a.seq) == m
+        && vec_len(a.ds) == m && vec_len(a.da) == m && vec_len(a.logits) == (s.w / 2) * s.classes
+        && vec_len(a.dx) == vec_len(x) && vec_len(a.dp) == vec_len(p)
+}
+
+@foreign(lib: OcrSimd, reason: "reads packed weights and padded f64 input, writes disjoint bounded output, retains nothing", symbol: "cm_ocr_conv")
+fn _ocr_conv(buf: var Bytes, w: Int, h: Int, filters: Int): Int with Foreign[OcrSimd] {
+    let s = OcrShape { w: w, h: h, filters: filters, classes: 2 };
+    if !_ocr_valid(s) { return -1; }
+    let base = _ocr_base(s);
+    let n = w * h * filters;
+    if bytes_len(buf) < (base + n) * 8 { return -1; }
+    var i = 0;
+    while i < n {
+        let f = i / (w * h);
+        let start = 10 * filters + ((i / w) % h) * (w + 2) + i % w;
+        var sum = float_from_bits(bytes_get_be(buf, 8 * (9 * filters + f), 8));
+        var k = 0;
+        while k < 9 {
+            let j = start + (k / 3) * (w + 2) + k % 3;
+            let tap = float_from_bits(bytes_get_be(buf, 8 * (9 * f + k), 8));
+            sum = sum + tap * float_from_bits(bytes_get_be(buf, 8 * j, 8));
+            k = k + 1;
+        }
+        bytes_put_be(buf, 8 * (base + i), 8, float_bits(sum));
+        i = i + 1;
+    }
+    0
+}
+
+pub fn ocr_ctc_scratch(s: OcrShape): Bytes {
+    if !_ocr_valid(s) { return bytes_new(0); }
+    bytes_new(8 * (_ocr_base(s) + s.w * s.h * s.filters))
+}
+
+/// Single grayscale plane to F output maps. The zero halo persists across calls.
+pub fn ocr_conv2d_3x3_forward(s: OcrShape, p: borrow Vec[Float], x: borrow Vec[Float], a: var OcrTape, slab: var Bytes): Result[OcrCtcError, Int] with Foreign[OcrSimd] {
+    if !_ocr_fits(s, p, x, a) { return Err(OcrCtcError::Shape); }
+    if bytes_len(slab) != 8 * (_ocr_base(s) + vec_len(a.conv)) { return Err(OcrCtcError::Shape); }
+    if !_ocr_finite(x) || !_ocr_finite(p) { return Err(OcrCtcError::NonFinite); }
+    var i = 0;
+    while i < 10 * s.filters { bytes_put_be(slab, 8 * i, 8, float_bits(p[i])); i = i + 1; }
+    i = 0;
+    while i < vec_len(x) {
+        let j = 10 * s.filters + (1 + i / s.w) * (s.w + 2) + 1 + i % s.w;
+        bytes_put_be(slab, 8 * j, 8, float_bits(x[i]));
+        i = i + 1;
+    }
+    if _ocr_conv(slab, s.w, s.h, s.filters) != 0 { return Err(OcrCtcError::Shape); }
+    i = 0;
+    while i < vec_len(a.conv) {
+        let v = float_from_bits(bytes_get_be(slab, 8 * (_ocr_base(s) + i), 8));
+        if v - v != 0.0 { return Err(OcrCtcError::NonFinite); }
+        a.conv[i] = v;
+        a.relu[i] = if v > 0.0 { v } else { 0.0 };
+        i = i + 1;
+    }
+    Ok(i)
+}
+
+fn _ocr_zero_grad(a: var OcrTape) {
+    var i = 0;
+    while i < vec_len(a.dx) { a.dx[i] = 0.0; i = i + 1; }
+    i = 0;
+    while i < vec_len(a.dc) { a.dc[i] = 0.0; i = i + 1; }
+    i = 0;
+    while i < vec_len(a.dp) { a.dp[i] = 0.0; i = i + 1; }
+    i = 0;
+    while i < vec_len(a.ds) { a.ds[i] = 0.0; a.da[i] = 0.0; i = i + 1; }
+}
+
+fn _ocr_pool(s: OcrShape, a: var OcrTape) {
+    let t = s.w / 2;
+    let rows = s.h / 2;
+    var z = 0;
+    while z < vec_len(a.col) { a.col[z] = 0.0; z = z + 1; }
+    var i = 0;
+    while i < vec_len(a.pool) {
+        let f = i / (rows * t);
+        let j = (f * s.h + 2 * ((i / t) % rows)) * s.w + 2 * (i % t);
+        var best = j;
+        var k = 1;
+        while k < 4 {
+            let q = j + (k / 2) * s.w + k % 2;
+            if a.relu[q] > a.relu[best] { best = q; }
+            k = k + 1;
+        }
+        a.winner[i] = best;
+        a.pool[i] = a.relu[best];
+        let u = f * t + i % t;
+        a.col[u] = a.col[u] + a.pool[i] / float(rows);
+        i = i + 1;
+    }
+}
+
+/// Max pool, vertical mean, depthwise temporal convolution and linear readout.
+pub fn ocr_ctc_forward(s: OcrShape, p: borrow Vec[Float], x: borrow Vec[Float], a: var OcrTape, slab: var Bytes): Result[OcrCtcError, Int] with Foreign[OcrSimd] {
+    discard ocr_conv2d_3x3_forward(s, p, x, a, slab)?;
+    _ocr_pool(s, a);
+    let t = s.w / 2;
+    let n = s.filters;
+    var i = 0;
+    while i < n * t {
+        let f = i / t;
+        var v = p[13 * n + f];
+        var k = 0;
+        while k < 3 {
+            let u = i % t + k - 1;
+            if u >= 0 && u < t { v = v + p[10 * n + f * 3 + k] * a.col[f * t + u]; }
+            k = k + 1;
+        }
+        a.seq[i] = v;
+        i = i + 1;
+    }
+    i = 0;
+    while i < vec_len(a.logits) {
+        let c = i % s.classes;
+        var v = p[(14 + s.classes) * n + c];
+        var f = 0;
+        while f < n {
+            v = v + p[(14 + c) * n + f] * a.seq[f * t + i / s.classes];
+            f = f + 1;
+        }
+        a.logits[i] = v;
+        i = i + 1;
+    }
+    if !_ocr_finite(a.logits) { return Err(OcrCtcError::NonFinite); }
+    Ok(t)
+}
+
+fn _ocr_seq_grad(s: OcrShape, p: borrow Vec[Float], dz: borrow Vec[Float], a: var OcrTape) {
+    let t = s.w / 2;
+    let n = s.filters;
+    var i = 0;
+    while i < vec_len(dz) {
+        let c = i % s.classes;
+        let b = (14 + s.classes) * n + c;
+        a.dp[b] = a.dp[b] + dz[i];
+        var f = 0;
+        while f < n {
+            let j = f * t + i / s.classes;
+            let w = (14 + c) * n + f;
+            a.dp[w] = a.dp[w] + dz[i] * a.seq[j];
+            a.ds[j] = a.ds[j] + dz[i] * p[w];
+            f = f + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < n * t {
+        let f = i / t;
+        let b = 13 * n + f;
+        a.dp[b] = a.dp[b] + a.ds[i];
+        var k = 0;
+        while k < 3 {
+            let u = i % t + k - 1;
+            if u >= 0 && u < t {
+                let w = 10 * n + 3 * f + k;
+                let j = f * t + u;
+                a.dp[w] = a.dp[w] + a.ds[i] * a.col[j];
+                a.da[j] = a.da[j] + a.ds[i] * p[w];
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn _ocr_grad_ok(a: borrow OcrTape): Bool { _ocr_finite(a.dp) && _ocr_finite(a.dx) }
+fn _ocr_inside(s: OcrShape, u: Int, v: Int): Bool { u >= 0 && u < s.w && v >= 0 && v < s.h }
+
+/// Backpropagate through the most recent forward pass, choosing the first tied maximum.
+pub fn ocr_ctc_backward(s: OcrShape, p: borrow Vec[Float], x: borrow Vec[Float], dz: borrow Vec[Float], a: var OcrTape): Result[OcrCtcError, Int] {
+    if !_ocr_fits(s, p, x, a) || vec_len(dz) != vec_len(a.logits) { return Err(OcrCtcError::Shape); }
+    _ocr_zero_grad(a);
+    _ocr_seq_grad(s, p, dz, a);
+    let t = s.w / 2;
+    let rows = s.h / 2;
+    var i = 0;
+    while i < vec_len(a.pool) {
+        let f = i / (rows * t);
+        let j = a.winner[i];
+        if j < 0 || j >= vec_len(a.conv) { return Err(OcrCtcError::Shape); }
+        let g = if a.conv[j] > 0.0 { a.da[f * t + i % t] / float(rows) } else { 0.0 };
+        a.dc[j] = g;
+        let b = 9 * s.filters + f;
+        a.dp[b] = a.dp[b] + g;
+        var k = 0;
+        while k < 9 {
+            let u = j % s.w + k % 3 - 1;
+            let v = (j / s.w) % s.h + k / 3 - 1;
+            if _ocr_inside(s, u, v) {
+                let w = 9 * f + k;
+                let q = v * s.w + u;
+                a.dp[w] = a.dp[w] + g * x[q];
+                a.dx[q] = a.dx[q] + g * p[w];
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if !_ocr_grad_ok(a) { return Err(OcrCtcError::NonFinite); }
+    Ok(vec_len(p))
+}
+
+fn _ocr_add(x: Float, y: Float): Float {
+    if x < y { return y + num_ln(1.0 + num_exp(x - y)); }
+    if y == -1.0 / 0.0 { return x; }
+    x + num_ln(1.0 + num_exp(y - x))
+}
+
+fn _ocr_log_probs(z: borrow Vec[Float], v: Int, grad: var Vec[Float]): Vec[Float] {
+    var lp = vec_fill(vec_len(z), 0.0);
+    var start = 0;
+    while start < vec_len(z) {
+        var peak = z[start];
+        var i = start;
+        while i < start + v { if z[i] > peak { peak = z[i]; } i = i + 1; }
+        var sum = 0.0;
+        i = start;
+        while i < start + v { sum = sum + num_exp(z[i] - peak); i = i + 1; }
+        let norm = num_ln(sum);
+        i = start;
+        while i < start + v {
+            lp[i] = (z[i] - peak) - norm;
+            vec_push(grad, num_exp(lp[i]));
+            i = i + 1;
+        }
+        start = start + v;
+    }
+    lp
+}
+
+// Reverse the same lattice to sum suffixes including the current emission.
+fn _ocr_scan(lp: borrow Vec[Float], v: Int, labels: borrow Vec[Int], reverse: Bool): Vec[Float] {
+    let m = vec_len(labels);
+    let steps = vec_len(lp) / v;
+    var dp = vec_fill((steps + 1) * m, -1.0 / 0.0);
+    dp[0] = 0.0;
+    var i = 0;
+    while i < steps * m {
+        let k = i % m;
+        let t = if reverse { steps - 1 - i / m } else { i / m };
+        let j = if reverse { m - 1 - k } else { k };
+        var p = dp[i];
+        if k > 0 { p = _ocr_add(p, dp[i - 1]); }
+        let delta = if reverse { 2 } else { -2 };
+        if k >= 2 && k % 2 == 1 && labels[j] != labels[j + delta] {
+            p = _ocr_add(p, dp[i - 2]);
+        }
+        dp[i + m] = p + lp[t * v + labels[j]];
+        i = i + 1;
+    }
+    dp
+}
+
+fn _ocr_labels(y: borrow Vec[Int], v: Int, blank: Int, steps: Int): Result[OcrCtcError, Vec[Int]] {
+    var labels: Vec[Int] = [blank];
+    var need = vec_len(y);
+    var i = 0;
+    while i < vec_len(y) {
+        if y[i] < 0 || y[i] >= v || y[i] == blank { return Err(OcrCtcError::InvalidParam); }
+        if i > 0 && y[i] == y[i - 1] { need = need + 1; }
+        vec_push(labels, y[i]); vec_push(labels, blank);
+        i = i + 1;
+    }
+    if need > steps { return Err(OcrCtcError::TooShort); }
+    Ok(labels)
+}
+
+/// Unreduced CTC negative log likelihood and its gradient with respect to raw logits.
+pub fn ocr_ctc_loss_and_grad(z: borrow Vec[Float], v: Int, blank: Int, y: borrow Vec[Int], grad: var Vec[Float]): Result[OcrCtcError, Float] {
+    vec_clear(grad);
+    if v < 2 || vec_len(z) % v != 0 { return Err(OcrCtcError::Shape); }
+    if blank < 0 || blank >= v { return Err(OcrCtcError::InvalidParam); }
+    if !_ocr_finite(z) { return Err(OcrCtcError::NonFinite); }
+    let steps = vec_len(z) / v;
+    let labels = _ocr_labels(y, v, blank, steps)?;
+    let m = vec_len(labels);
+    if m > 9223372036854775807 / (steps + 1) { return Err(OcrCtcError::Shape); }
+    let lp = _ocr_log_probs(z, v, grad);
+    if !_ocr_finite(lp) { vec_clear(grad); return Err(OcrCtcError::NonFinite); }
+    let alpha = _ocr_scan(lp, v, labels, false);
+    let beta = _ocr_scan(lp, v, labels, true);
+    let end = (steps + 1) * m - 1;
+    var score = alpha[end];
+    if m > 1 { score = _ocr_add(score, alpha[end - 1]); }
+    if score - score != 0.0 { vec_clear(grad); return Err(OcrCtcError::NonFinite); }
+    var i = 0;
+    while i < steps * m {
+        let q = (i / m) * v + labels[i % m];
+        let post = (alpha[m + i] - lp[q]) + beta[end - i] - score;
+        grad[q] = grad[q] - num_exp(post);
+        i = i + 1;
+    }
+    if !_ocr_finite(grad) { vec_clear(grad); return Err(OcrCtcError::NonFinite); }
+    Ok(0.0 - score)
+}
+
+struct OcrStep { step: Int, lr: Float, decay: Float }
+
+/// AdamW with beta1=0.9, beta2=0.999 and epsilon=1e-8.
+pub fn ocr_ctc_adamw_step(p: var Vec[Float], g: borrow Vec[Float], m: var Vec[Float], v: var Vec[Float], cfg: OcrStep): Result[OcrCtcError, Int] {
+    let n = vec_len(p);
+    if vec_len(g) != n || vec_len(m) != n || vec_len(v) != n { return Err(OcrCtcError::Shape); }
+    if cfg.step < 1 || cfg.lr <= 0.0 || cfg.decay < 0.0 || cfg.lr * cfg.decay - cfg.lr * cfg.decay != 0.0 { return Err(OcrCtcError::InvalidParam); }
+    let rate = cfg.lr / (1.0 - num_powi(0.9, cfg.step));
+    let scale = sqrt(1.0 - num_powi(0.999, cfg.step));
+    var i = 0;
+    while i < n {
+        let u = 0.9 * m[i] + (1.0 - 0.9) * g[i];
+        let r = 0.999 * v[i] + (1.0 - 0.999) * g[i] * g[i];
+        let next = p[i] * (1.0 - cfg.lr * cfg.decay) - rate * u / (sqrt(r) / scale + 1e-8);
+        if next - next != 0.0 || r - r != 0.0 { return Err(OcrCtcError::NonFinite); }
+        m[i] = u; v[i] = r; p[i] = next;
+        i = i + 1;
+    }
+    Ok(n)
+}
+
+static OCR_M32: Int = 4294967295;
+
+fn _ocr_rotr32(x: Int, n: Int): Int { let u = x & OCR_M32; ((u >> n) | ((u << (32 - n)) & OCR_M32)) & OCR_M32 }
+
+fn _ocr_sha_k(): Vec[Int] {
+    [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+     0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+     0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+     0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+}
+
+fn _ocr_sha_block(pad: borrow Bytes, off: Int, ktab: borrow Vec[Int], h: var Vec[Int]) {
+    var w: Vec[Int] = [];
+    var i = 0;
+    while i < 16 { vec_push(w, bytes_get_be(pad, off + i * 4, 4) & OCR_M32); i = i + 1; }
+    while i < 64 {
+        let s0 = _ocr_rotr32(w[i - 15], 7) ^ _ocr_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1 = _ocr_rotr32(w[i - 2], 17) ^ _ocr_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        let nw = (w[i - 16] + s0 + w[i - 7] + s1) & OCR_M32;
+        vec_push(w, nw);
+        i = i + 1;
+    }
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
+    var e = h[4]; var f = h[5]; var g = h[6]; var hv = h[7];
+    i = 0;
+    while i < 64 {
+        let S1 = _ocr_rotr32(e, 6) ^ _ocr_rotr32(e, 11) ^ _ocr_rotr32(e, 25);
+        let ch = (e & f) ^ ((OCR_M32 ^ e) & g);
+        let t1 = (hv + S1 + ch + ktab[i] + w[i]) & OCR_M32;
+        let S0 = _ocr_rotr32(a, 2) ^ _ocr_rotr32(a, 13) ^ _ocr_rotr32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (S0 + maj) & OCR_M32;
+        hv = g; g = f; f = e; e = (d + t1) & OCR_M32;
+        d = c; c = b; b = a; a = (t1 + t2) & OCR_M32;
+        i = i + 1;
+    }
+    h[0] = (h[0] + a) & OCR_M32; h[1] = (h[1] + b) & OCR_M32;
+    h[2] = (h[2] + c) & OCR_M32; h[3] = (h[3] + d) & OCR_M32;
+    h[4] = (h[4] + e) & OCR_M32; h[5] = (h[5] + f) & OCR_M32;
+    h[6] = (h[6] + g) & OCR_M32; h[7] = (h[7] + hv) & OCR_M32;
+}
+
+/// Pure-Caiman FIPS 180-4 SHA-256 returning a 32-byte digest.
+fn _ocr_sha256(data: borrow Bytes): Bytes {
+    let n = bytes_len(data);
+    let rem = (n + 9) % 64;
+    let pad_len = n + 9 + (if rem == 0 { 0 } else { 64 - rem });
+    var pad = bytes_new(pad_len);
+    if n > 0 { bytes_copy(pad, 0, data, 0, n); }
+    bytes_put_be(pad, n, 1, 0x80);
+    bytes_put_be(pad, pad_len - 8, 8, n * 8);
+    var h: Vec[Int] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let ktab = _ocr_sha_k();
+    var off = 0;
+    while off < pad_len { _ocr_sha_block(pad, off, ktab, h); off = off + 64; }
+    var out = bytes_new(32);
+    var i = 0;
+    while i < 8 { bytes_put_be(out, i * 4, 4, h[i]); i = i + 1; }
+    out
+}
+
+/// CMOC v1. The header and all parameters are covered by the trailing SHA-256.
+pub fn ocr_ctc_pack(s: OcrShape, p: borrow Vec[Float]): Result[OcrCtcError, Bytes] {
+    if !_ocr_valid(s) || vec_len(p) != _ocr_count(s) || vec_len(p) > 8186 { return Err(OcrCtcError::Shape); }
+    if !_ocr_finite(p) { return Err(OcrCtcError::NonFinite); }
+    var data = bytes_new(13 + 8 * vec_len(p));
+    bytes_put_be(data, 0, 4, 0x434d4f43); bytes_put_be(data, 4, 1, 1);
+    bytes_put_be(data, 5, 2, s.w); bytes_put_be(data, 7, 2, s.h);
+    bytes_put_be(data, 9, 2, s.filters); bytes_put_be(data, 11, 2, s.classes);
+    var i = 0;
+    while i < vec_len(p) { bytes_put_be(data, 13 + 8 * i, 8, float_bits(p[i])); i = i + 1; }
+    let hash = _ocr_sha256(data);
+    i = 0;
+    while i < 32 { bytes_push_be(data, 1, widen(bytes_get(hash, i))); i = i + 1; }
+    Ok(data)
+}
+
+pub fn ocr_ctc_unpack(data: borrow Bytes, p: var Vec[Float]): Result[OcrCtcError, OcrShape] {
+    vec_clear(p);
+    let n = bytes_len(data) - 32;
+    if n < 13 || n >= 65504 { return Err(OcrCtcError::BadFormat); }
+    var body = bytes_new(n);
+    bytes_copy(body, 0, data, 0, n);
+    let hash = _ocr_sha256(body);
+    if !bytes_eq(data, n, hash, 0, 32) { return Err(OcrCtcError::BadHash); }
+    if bytes_get_be(data, 0, 5) != 0x434d4f4301 { return Err(OcrCtcError::BadFormat); }
+    let s = OcrShape { w: bytes_get_be(data, 5, 2), h: bytes_get_be(data, 7, 2),
+        filters: bytes_get_be(data, 9, 2), classes: bytes_get_be(data, 11, 2) };
+    if !_ocr_valid(s) || n != 13 + 8 * _ocr_count(s) { return Err(OcrCtcError::BadFormat); }
+    var i = 13;
+    while i < n { vec_push(p, float_from_bits(bytes_get_be(data, i, 8))); i = i + 8; }
+    if !_ocr_finite(p) { vec_clear(p); return Err(OcrCtcError::NonFinite); }
+    Ok(s)
+}
+
+test "sealed parameters, SIMD tail and impossible repeats" {
+    let s = OcrShape { w: 5, h: 4, filters: 1, classes: 2 };
+    let p = vec_fill(18, 0.125);
+    var data = match ocr_ctc_pack(s, p) { Ok(b) => b, Err(_) => { check false; return {}; } };
+    var q: Vec[Float] = [];
+    check bytes_len(data) == 189;
+    let digest: Vec[Int] = [0x44a4cd30, 0xab2220c5, 0x56949c41, 0xd53c4a5b, 0xea2f5392, 0xa266b81d, 0x00ae5cc4, 0xc3dc7bea];
+    var i = 0;
+    while i < 8 { check bytes_get_be(data, 157 + 4 * i, 4) == digest[i]; i = i + 1; }
+    check ocr_ctc_unpack(data, q) is Ok(_);
+    check q[17] == 0.125;
+    bytes_put_be(data, 13, 1, 0);
+    check ocr_ctc_unpack(data, q) is Err(BadHash);
+    var a = match ocr_ctc_tape(s) { Ok(t) => t, Err(_) => { check false; return {}; } };
+    var buf = ocr_ctc_scratch(s);
+    let x = vec_fill(20, 1.0);
+    check ocr_ctc_forward(s, p, x, a, buf) == Ok(2);
+    check a.conv[19] == 0.625 && a.conv[6] == 1.25;
+    let y: Vec[Int] = [1, 1];
+    check ocr_ctc_loss_and_grad(a.logits, 2, 0, y, q) is Err(TooShort);
+}

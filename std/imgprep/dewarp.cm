@@ -1,0 +1,234 @@
+import prep_math;
+import binarize;
+
+struct DewarpConfig { strip_h: Int, ink_threshold: Int, valley_limit: Float }
+struct StripBaseline { y0: Float, a1: Float, a2: Float }
+struct MergedRowSplit { split_y: Int, valley_ratio: Float, is_merged: Bool }
+struct StripPoint { x: Float, y: Float }
+
+pub fn img_dewarp_config_default(): DewarpConfig {
+    DewarpConfig { strip_h: 32, ink_threshold: 192, valley_limit: 0.35 }
+}
+
+fn _strip_valid(c: DewarpConfig): Bool {
+    c.strip_h > 0 && c.ink_threshold > 0 && c.ink_threshold <= 255
+        && c.valley_limit >= 0.0 && c.valley_limit < 1.0
+}
+
+fn _baseline_y(b: StripBaseline, u: Float): Float {
+    b.y0 + u * (b.a1 + u * b.a2)
+}
+
+fn _ink_centroid(src: borrow Bytes, d: ImgDims, x: Int, threshold: Int): Float {
+    var total = 0.0;
+    var moment = 0.0;
+    var y = 0;
+    while y < d.h {
+        let ink = threshold - widen(bytes_get(src, y * d.stride + x));
+        if ink > 0 {
+            total = total + float(ink);
+            moment = moment + float(ink) * float(y);
+        }
+        y = y + 1;
+    }
+    if total > 0.0 { moment / total } else { -1.0 }
+}
+
+// Eliminate the intercept, then solve the centered 2x2 normal equations.
+// Fall back to a line or a constant for sparse columns.
+fn _strip_fit(ws: borrow Vec[Float], w: Int, prev: StripBaseline, limit: Float): StripBaseline {
+    var n = 0.0;
+    var u1 = 0.0;
+    var u2 = 0.0;
+    var u3 = 0.0;
+    var u4 = 0.0;
+    var y0 = 0.0;
+    var y1 = 0.0;
+    var y2 = 0.0;
+    var x = 0;
+    while x < w {
+        let u = float(x) - 0.5 * float(w - 1);
+        let y = ws[x];
+        if y >= 0.0 && abs(y - _baseline_y(prev, u)) <= limit {
+            n = n + 1.0;
+            u1 = u1 + u;
+            u2 = u2 + u * u;
+            u3 = u3 + u * u * u;
+            u4 = u4 + u * u * u * u;
+            y0 = y0 + y;
+            y1 = y1 + y * u;
+            y2 = y2 + y * u * u;
+        }
+        x = x + 1;
+    }
+    if n == 0.0 { return prev; }
+    let a = u2 - u1 * u1 / n;
+    let b = u3 - u1 * u2 / n;
+    let c = u4 - u2 * u2 / n;
+    let p = y1 - u1 * y0 / n;
+    let q = y2 - u2 * y0 / n;
+    let det = a * c - b * b;
+    let curve = if n >= 3.0 && det > 1e-12 * a * c { (a * q - b * p) / det } else { 0.0 };
+    let slope = if a > 0.0 { (p - b * curve) / a } else { 0.0 };
+    StripBaseline { y0: (y0 - u1 * slope - u2 * curve) / n, a1: slope, a2: curve }
+}
+
+/// Estimate the ink centerline, trimming large residuals on each refit.
+pub fn img_estimate_strip_baseline(src: borrow Bytes, d: ImgDims, c: DewarpConfig, ws: var Vec[Float]): Result[ImgPrepError, StripBaseline] {
+    discard img_validate_src(src, d)?;
+    if !_strip_valid(c) { return Err(ImgPrepError::InvalidParam); }
+    if d.w > PREP_MAX_INT / 2 { return Err(ImgPrepError::Overflow); }
+    prep_zero_vec_float(ws, 2 * d.w);
+    var x = 0;
+    while x < d.w {
+        ws[x] = _ink_centroid(src, d, x, c.ink_threshold);
+        x = x + 1;
+    }
+    let mid = StripBaseline { y0: float(d.h - 1) * 0.5, a1: 0.0, a2: 0.0 };
+    var fit = _strip_fit(ws, d.w, mid, float(d.h));
+    var pass = 0;
+    while pass < 3 {
+        var n = 0;
+        x = 0;
+        while x < d.w {
+            if ws[x] >= 0.0 {
+                let u = float(x) - 0.5 * float(d.w - 1);
+                ws[d.w + n] = abs(ws[x] - _baseline_y(fit, u));
+                n = n + 1;
+            }
+            x = x + 1;
+        }
+        if n < 4 { return Ok(fit); }
+        prep_sort_floats(ws, d.w, n);
+        let cutoff = 3.0 * ws[d.w + n / 2];
+        fit = _strip_fit(ws, d.w, fit, if cutoff < 0.75 { 0.75 } else { cutoff });
+        pass = pass + 1;
+    }
+    Ok(fit)
+}
+
+/// Compare each central valley to the weaker of the two flanking peaks.
+pub fn img_detect_merged_rows(src: borrow Bytes, d: ImgDims, c: DewarpConfig, ws: var Vec[Float]): Result[ImgPrepError, MergedRowSplit] {
+    discard img_validate_src(src, d)?;
+    if !_strip_valid(c) { return Err(ImgPrepError::InvalidParam); }
+    if d.h > PREP_MAX_INT / 2 { return Err(ImgPrepError::Overflow); }
+    prep_zero_vec_float(ws, 2 * d.h);
+    var y = d.h - 1;
+    var peak = 0.0;
+    while y >= 0 {
+        var x = 0;
+        while x < d.w {
+            let ink = c.ink_threshold - widen(bytes_get(src, y * d.stride + x));
+            if ink > 0 { ws[y] = ws[y] + float(ink); }
+            x = x + 1;
+        }
+        ws[d.h + y] = peak;
+        if ws[y] > peak { peak = ws[y]; }
+        y = y - 1;
+    }
+    _strip_valley(d, c, peak, ws)
+}
+
+fn _strip_candidate(weaker: Float, peak: Float, y: Int, h: Int): Bool {
+    weaker > 0.0 && weaker >= 0.2 * peak && y >= h / 4 && y < h - h / 4
+}
+
+fn _strip_valley(d: ImgDims, c: DewarpConfig, peak: Float, ws: borrow Vec[Float]): Result[ImgPrepError, MergedRowSplit] {
+    var best = 1.0;
+    var split = 0;
+    var left = 0.0;
+    var y = 0;
+    while y < d.h {
+        let right = ws[d.h + y];
+        let weaker = if left < right { left } else { right };
+        if _strip_candidate(weaker, peak, y, d.h) {
+            let ratio = ws[y] / weaker;
+            if ratio < best || (ratio == best && abs(float(y - d.h / 2)) < abs(float(split - d.h / 2))) {
+                best = ratio;
+                split = y;
+            }
+        }
+        if ws[y] > left { left = ws[y]; }
+        y = y + 1;
+    }
+    Ok(MergedRowSplit { split_y: split, valley_ratio: best, is_merged: best <= c.valley_limit })
+}
+
+/// Inverse map for a destination pixel in a validated strip.
+pub fn img_strip_source_point(d: ImgDims, dst: ImgDims, b: StripBaseline, dx: Int, dy: Int): StripPoint {
+    let x = (float(dx) + 0.5) * (float(d.w) / float(dst.w)) - 0.5;
+    let y = (float(dy) + 0.5) * (float(d.h) / float(dst.h)) - 0.5;
+    let center = _baseline_y(b, x - 0.5 * float(d.w - 1));
+    StripPoint { x: x, y: y + (center - 0.5 * float(d.h - 1)) }
+}
+
+/// Normalize height and preserve aspect ratio. Output storage must already fit.
+pub fn img_dewarp_strip_bilinear(src: borrow Bytes, d: ImgDims, b: StripBaseline, c: DewarpConfig, out: var Bytes): Result[ImgPrepError, ImgDims] {
+    discard img_validate_src(src, d)?;
+    if !_strip_valid(c) { return Err(ImgPrepError::InvalidParam); }
+    let extent = abs(b.y0) + float(d.w) * (abs(b.a1) + float(d.w) * abs(b.a2));
+    if !prep_is_finite(extent) { return Err(ImgPrepError::InvalidParam); }
+    if d.w > (PREP_MAX_INT - d.h / 2) / c.strip_h { return Err(ImgPrepError::Overflow); }
+    let scaled = (d.w * c.strip_h + d.h / 2) / d.h;
+    let w = if scaled > 0 { scaled } else { 1 };
+    if w > PREP_MAX_INT / c.strip_h { return Err(ImgPrepError::Overflow); }
+    if bytes_len(out) < w * c.strip_h { return Err(ImgPrepError::BufferTooShort); }
+    let dst = img_dims(w, c.strip_h, w);
+    var y = 0;
+    while y < dst.h {
+        var x = 0;
+        while x < dst.w {
+            let p = img_strip_source_point(d, dst, b, x, y);
+            let v = prep_sample_bilinear(src, d.w, d.h, d.stride, p.x, p.y);
+            bytes_put_be(out, y * w + x, 1, prep_clamp_byte(to_int(round(v))));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    Ok(dst)
+}
+
+test "trim an adjacent row and split only a two-peak projection" {
+    var src = bytes_new(21 * 41);
+    var ws: Vec[Float] = [];
+    let d = img_dims(21, 41, 21);
+    let cfg = img_dewarp_config_default();
+    var i = 0;
+    while i < bytes_len(src) {
+        bytes_put_be(src, i, 1, 255);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 21 {
+        let u = i - 10;
+        let y = if i == 8 || i == 15 { 38 } else { 9 + u * u / 16 };
+        bytes_put_be(src, y * 21 + i, 1, 0);
+        i = i + 1;
+    }
+    let fit = img_estimate_strip_baseline(src, d, cfg, ws);
+    match fit {
+        Ok(b) => { check abs(b.y0 - 9.0) < 0.5; check abs(b.a2 - 0.0625) < 0.006; },
+        Err(_) => { check false; },
+    }
+    var rows = bytes_new(21 * 41);
+    let one = img_detect_merged_rows(rows, d, cfg, ws);
+    match one { Ok(r) => { check !r.is_merged; }, Err(_) => { check false; }, }
+    i = 17 * 21;
+    while i < 24 * 21 { bytes_put_be(rows, i, 1, 255); i = i + 1; }
+    let two = img_detect_merged_rows(rows, d, cfg, ws);
+    match two { Ok(r) => { check r.is_merged && r.split_y == 20; }, Err(_) => { check false; }, }
+}
+
+test "reject malformed strips before writing" {
+    let src = bytes_new(4);
+    var out = bytes_new(4);
+    let d = img_dims(2, 2, 2);
+    let b = StripBaseline { y0: 0.5, a1: 0.0, a2: 0.0 };
+    let bad = StripBaseline { y0: 0.0 / 0.0, a1: 0.0, a2: 0.0 };
+    let c = img_dewarp_config_default();
+    let huge = DewarpConfig { strip_h: PREP_MAX_INT, ink_threshold: 1, valley_limit: 0.1 };
+    check img_dewarp_strip_bilinear(src, d, b, huge, out) is Err(Overflow);
+    check img_dewarp_strip_bilinear(src, d, b, c, out) is Err(BufferTooShort);
+    check img_dewarp_strip_bilinear(src, img_dims(2, 2, 1), b, c, out) is Err(InvalidStride);
+    check img_dewarp_strip_bilinear(src, d, bad, c, out) is Err(InvalidParam);
+}

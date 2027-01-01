@@ -2,7 +2,7 @@
 
 Status: current
 Area: stdlib
-Covers: std/imgprep/caiman.toml, std/imgprep/binarize.cm, std/imgprep/phash.cm, std/imgprep/prep_math.cm, prototype/tests/imgprep_pkg.rs
+Covers: std/imgprep/caiman.toml, std/imgprep/binarize.cm, std/imgprep/phash.cm, std/imgprep/prep_math.cm, prototype/tests/imgprep_pkg.rs, std/imgprep/dewarp.cm, prototype/tests/imgprep_dewarp.rs, std/ocr_ctc/conv2d_ctc.cm
 
 `std/imgprep/` is a pure-Caiman layer-2 standard package (`package = "imgprep"`, `depends = ["std"]`, `shared = ["std"]`) providing deterministic, zero-steady-state-allocation grayscale image preprocessing and 64-bit 2D-DCT perceptual hashing. All floating-point operations use only IEEE `+`, `-`, `*`, `/`, comparisons, `floor`, `round`, and `sqrt`, with deterministic pure-Caiman sine/cosine in `prep_math.cm`, so the interpreter and the `--emit-c --from-mir` C backend produce bit-identical results.
 
@@ -82,3 +82,19 @@ If a workspace is passed empty or smaller on initialization, `prep_ensure_bytes`
 - `caiman-proto test --engine both --sanitize` on `std/imgprep/prep_math.cm`, `std/imgprep/binarize.cm`, and `std/imgprep/phash.cm` with `CAIMAN_LINT=deny` and `ASAN_OPTIONS=detect_leaks=1` (0 failures, 0 engine diffs, 0 sanitizer findings).
 - `caiman-proto bench` (`--check-only` and `--source wall --rounds 1`) on `std/imgprep/binarize.cm` and `std/imgprep/phash.cm`.
 - `cargo test --test imgprep_pkg` verifies end-to-end interpreter vs `--emit-c --from-mir` bit-identical parity under ASan/UBSan/LSan and `0` steady-state allocations (`allocs(25) == allocs(1)`) via `CAIMAN_STATS=1` and `--stats-json`.
+
+## 7. Rectifying a text strip
+
+`std/imgprep/dewarp.cm` takes dark text on a light, single-channel background. Each entry point below accepts the source buffer, its `ImgDims` and a `DewarpConfig`. The default from `img_dewarp_config_default()` sets `strip_h = 32`, `ink_threshold = 192` and `valley_limit = 0.35`. Ink weight is the positive part of threshold minus intensity.
+
+1. Call `img_detect_merged_rows(src, dims, cfg, ws)` before fitting. It compares horizontal ink in the middle half of the crop with the weaker flanking peak. Each peak must reach at least one fifth of the global maximum. Ties favor the valley closest to the center. When `MergedRowSplit.is_merged` is true, split into rows `[0, split_y)` and `[split_y, h)` and fit each separately. The reported `valley_ratio` is at most the configured limit in this case.
+2. Call `img_estimate_strip_baseline(src, dims, cfg, ws)` on a single row. It fits the column ink centroids with a quadratic in `u = x - (w - 1)/2`. Three refits discard residuals above the larger of 0.75 pixels and three times the median absolute residual. Sparse inputs fall back to a line or a constant. Blank images use the geometric center.
+3. Call `img_dewarp_strip_bilinear(src, dims, baseline, cfg, out)`. It returns `Result[ImgPrepError, ImgDims]` with packed width `max(1, round(w * strip_h / h))`. For each destination pixel, `img_strip_source_point` maps both axes by `(d + 0.5) * source_size / destination_size - 0.5`. It adds `y0 + a1*u + a2*u*u - (h-1)/2` to the source y coordinate. Sampling clamps borders and rounds once to a byte.
+
+The first two calls reuse a mutable `Vec[Float]` with respectively `2*h` and `2*w` entries. They grow it on demand. Rectification requires an already sized `Bytes` output of at least `packed_width * strip_h` bytes. Short storage returns `BufferTooShort` before any write. The source guards in section 3 apply. Invalid height, threshold outside 1 through 255, valley limit outside [0, 1), or nonfinite curve bounds return `InvalidParam`. Size overflow returns `Overflow`.
+
+### Recognizer input
+
+Use the returned width and height in `OcrShape` from `std/ocr_ctc/conv2d_ctc.cm`. Convert the packed bytes to one row-major `Vec[Float]` plane with the same normalization used for training, for example `1.0 - float(widen(bytes_get(out, i))) / 255.0`. Allocate `ocr_ctc_tape(shape)` and `ocr_ctc_scratch(shape)` once. Keep the scratch bytes private to the recognizer so its zero padding remains intact. The output has one step per pair of input columns. See `docs/spec/STD_MLSEQ.md` for the parameter layout, CTC objective and decoding.
+
+`prototype/tests/imgprep_dewarp.rs` checks the inverse grid to 1e-12, compares pixels with an embedded OpenCV linear remap to one gray level, requires at least 36 dB PSNR against straight synthetic strokes and checks allocation counters and bit parity.

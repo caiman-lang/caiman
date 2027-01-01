@@ -1,0 +1,405 @@
+import std.num;
+import viterbi;
+
+unique type CtcPrefixTrie {
+    symbols: Vec[Int], first: Vec[Int], next: Vec[Int], label: Vec[Int], prior: Vec[Float],
+}
+
+struct CtcBeamConfig { beam: Int, beta: Float, grammar: Bool, temperature: Float }
+struct CtcBeamResult { log_prob: Float, calibrated_conf: Float }
+
+unique type CtcWorkspace {
+    max_steps: Int, vocab: Int, beam: Int, lp: Vec[Float],
+    tokens: Vec[Int], length: Vec[Int], lex: Vec[Int], state: Vec[Int],
+    pb: Vec[Float], pn: Vec[Float], rank: Vec[Float], order: Vec[Int],
+}
+
+struct _CtcFrame { base: Int, dest: Int, count: Int, last: Bool }
+
+fn _ctc_zero(): Float { -1.0 / 0.0 }
+
+fn _ctc_sum(a: Float, b: Float): Float {
+    if a < b { return b + num_ln(1.0 + num_exp(a - b)); }
+    if b == _ctc_zero() { return a; }
+    a + num_ln(1.0 + num_exp(b - a))
+}
+
+fn _ctc_validate_words(symbols: borrow Vec[Int], words: borrow Vec[Int], priors: borrow Vec[Float]): Result[MlSeqError, Int] {
+    var i = 1;
+    while i < vec_len(symbols) {
+        if symbols[i] < 0 || symbols[i] > 1114111 { return Err(MlSeqError::OutOfRange); }
+        i = i + 1;
+    }
+    i = 0;
+    var n = 0;
+    while i < vec_len(words) {
+        let c = words[i];
+        if c < 0 || c >= vec_len(symbols) { return Err(MlSeqError::OutOfRange); }
+        if c == 0 {
+            if i == 0 || words[i - 1] == 0 { return Err(MlSeqError::ShapeMismatch); }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if n != vec_len(priors) { return Err(MlSeqError::ShapeMismatch); }
+    Ok(n)
+}
+
+fn _ctc_insert(node: Int, c: Int, first: var Vec[Int], next: var Vec[Int], label: var Vec[Int], prior: var Vec[Float]): Int {
+    var child = first[node];
+    while child >= 0 && label[child] != c { child = next[child]; }
+    if child < 0 {
+        child = vec_len(first);
+        vec_push(next, first[node]);
+        first[node] = child;
+        vec_push(first, -1);
+        vec_push(label, c);
+        vec_push(prior, _ctc_zero());
+    }
+    child
+}
+
+/// Index zero denotes blank. Each nonempty lexicon entry ends in a zero delimiter.
+pub fn mlseq_ctc_trie(symbols: Vec[Int], words: borrow Vec[Int], priors: borrow Vec[Float]): Result[MlSeqError, CtcPrefixTrie] {
+    if vec_len(symbols) < 2 { return Err(MlSeqError::EmptyInput); }
+    discard _ctc_validate_words(symbols, words, priors)?;
+    var first: Vec[Int] = [-1];
+    var next: Vec[Int] = [-1];
+    var label: Vec[Int] = [0];
+    var prior: Vec[Float] = [0.0];
+    var node = 0;
+    var n = 0;
+    var i = 0;
+    while i < vec_len(words) {
+        let c = words[i];
+        if c == 0 {
+            if priors[n] - priors[n] != 0.0 { return Err(MlSeqError::NonFinite); }
+            prior[node] = priors[n];
+            node = 0;
+            n = n + 1;
+        } else {
+            node = _ctc_insert(node, c, first, next, label, prior);
+        }
+        i = i + 1;
+    }
+    if node != 0 { return Err(MlSeqError::ShapeMismatch); }
+    Ok(CtcPrefixTrie { symbols: symbols, first: first, next: next, label: label, prior: prior })
+}
+
+/// Two banks of surviving prefixes followed by at most beam*vocab candidates.
+pub fn mlseq_ctc_workspace(steps: Int, vocab: Int, beam: Int): Result[MlSeqError, CtcWorkspace] {
+    if steps < 1 || vocab < 2 || beam < 1 { return Err(MlSeqError::InvalidParam); }
+    if steps > 65536 || vocab > 4096 || beam > 4096 { return Err(MlSeqError::OutOfRange); }
+    let n = beam * (vocab + 2);
+    Ok(CtcWorkspace {
+        max_steps: steps, vocab: vocab, beam: beam, lp: vec_fill(vocab, 0.0),
+        tokens: vec_fill(2 * beam * steps, 0), length: vec_fill(2 * beam, 0),
+        lex: vec_fill(n, 0), state: vec_fill(n, 0), pb: vec_fill(n, 0.0), pn: vec_fill(n, 0.0),
+        rank: vec_fill(n, 0.0), order: vec_fill(beam, 0),
+    })
+}
+
+fn _ctc_child(tr: borrow CtcPrefixTrie, node: Int, c: Int): Int {
+    if node < 0 { return -1; }
+    var j = tr.first[node];
+    while j >= 0 && tr.label[j] != c { j = tr.next[j]; }
+    j
+}
+
+// 0 start, 1 number, 2 separator awaiting digit, 3 code with digit,
+// 4 letters, 5 code separator, 6 separator after letters only.
+fn _ctc_punctuation(state: Int, c: Int): Int {
+    if state == 1 && (c == 44 || c == 46) { return 2; }
+    if c == 45 || c == 47 {
+        if state == 4 { return 6; }
+        if state == 1 || state == 3 { return 5; }
+    }
+    -1
+}
+
+fn _ctc_transition(state: Int, c: Int): Int {
+    if state < 0 { return -1; }
+    if c >= 48 && c <= 57 {
+        if state >= 3 { return 3; }
+        return 1;
+    }
+    if state == 2 { return -1; }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+        if state == 0 || state == 4 || state == 6 { return 4; }
+        return 3;
+    }
+    _ctc_punctuation(state, c)
+}
+
+fn _ctc_unit(tr: borrow CtcPrefixTrie, ws: borrow CtcWorkspace, src: Int, c: Int): Bool {
+    let size = ws.length[src];
+    if size > 2 { return false; }
+    var code = 0;
+    var i = 0;
+    while i < size {
+        code = code * 256 + (tr.symbols[ws.tokens[src * ws.max_steps + i]] | 32);
+        i = i + 1;
+    }
+    if c != 0 { code = code * 256 + (tr.symbols[c] | 32); }
+    // g, l, m, kg, mg, ml, cm, mm, oz, lb
+    code == 103 || code == 108 || code == 109 || code == 0x6b67 || code == 0x6d67
+        || code == 0x6d6c || code == 0x636d || code == 0x6d6d || code == 0x6f7a || code == 0x6c62
+}
+
+fn _ctc_row(z: borrow Vec[Float], start: Int, temp: Float, w: var CtcWorkspace): Result[MlSeqError, Float] {
+    var peak = _ctc_zero();
+    var i = 0;
+    while i < w.vocab {
+        let x = z[start + i];
+        if x != x || x == 1.0 / 0.0 { return Err(MlSeqError::NonFinite); }
+        if x > peak { peak = x; }
+        i = i + 1;
+    }
+    if peak == _ctc_zero() { return Err(MlSeqError::AllForbidden); }
+    var sum = 0.0;
+    i = 0;
+    while i < w.vocab {
+        w.lp[i] = (z[start + i] - peak) / temp;
+        sum = sum + num_exp(w.lp[i]);
+        i = i + 1;
+    }
+    let norm = num_ln(sum);
+    var entropy = 0.0;
+    i = 0;
+    while i < w.vocab {
+        let lp = w.lp[i] - norm;
+        w.lp[i] = lp;
+        if lp != _ctc_zero() { entropy = entropy - num_exp(lp) * lp; }
+        i = i + 1;
+    }
+    Ok(entropy / num_ln(float(w.vocab)))
+}
+
+// The only collision is an extension equal to another surviving prefix.
+// Combine it with that prefix's unchanged mass before ranking either one.
+fn _ctc_existing(w: borrow CtcWorkspace, frame: _CtcFrame, src: Int, c: Int): Int {
+    let n = w.length[src];
+    var j = frame.base;
+    while j < frame.base + frame.count {
+        if w.length[j] == n + 1 && w.tokens[j * w.max_steps + n] == c {
+            var k = 0;
+            while k < n && w.tokens[src * w.max_steps + k] == w.tokens[j * w.max_steps + k] { k = k + 1; }
+            if k == n { return 2 * w.beam + (j - frame.base) * w.vocab; }
+        }
+        j = j + 1;
+    }
+    -1
+}
+
+fn _ctc_stay(w: var CtcWorkspace, frame: _CtcFrame) {
+    var i = 0;
+    while i < frame.count {
+        let src = frame.base + i;
+        let dst = 2 * w.beam + i * w.vocab;
+        w.lex[dst] = w.lex[src];
+        w.state[dst] = w.state[src];
+        w.pb[dst] = _ctc_sum(w.pb[src], w.pn[src]) + w.lp[0];
+        w.pn[dst] = _ctc_zero();
+        if w.length[src] > 0 {
+            let last = w.tokens[src * w.max_steps + w.length[src] - 1];
+            w.pn[dst] = w.pn[src] + w.lp[last];
+        }
+        i = i + 1;
+    }
+}
+
+fn _ctc_extend(tr: borrow CtcPrefixTrie, frame: _CtcFrame, i: Int, w: var CtcWorkspace) {
+    let src = frame.base + i;
+    let total = _ctc_sum(w.pb[src], w.pn[src]);
+    let n = w.length[src];
+    let last = if n == 0 { 0 } else { w.tokens[src * w.max_steps + n - 1] };
+    var c = 1;
+    while c < w.vocab {
+        let dst = 2 * w.beam + i * w.vocab + c;
+        w.pb[dst] = _ctc_zero();
+        w.pn[dst] = _ctc_zero();
+        let node = _ctc_child(tr, w.lex[src], c);
+        let state = _ctc_transition(w.state[src], tr.symbols[c]);
+        if node >= 0 || state >= 0 {
+            let mass = (if c == last { w.pb[src] } else { total }) + w.lp[c];
+            let hit = _ctc_existing(w, frame, src, c);
+            if hit >= 0 {
+                w.pn[hit] = _ctc_sum(w.pn[hit], mass);
+            } else {
+                w.lex[dst] = node;
+                w.state[dst] = state;
+                w.pn[dst] = mass;
+            }
+        }
+        c = c + 1;
+    }
+}
+
+fn _ctc_score(tr: borrow CtcPrefixTrie, cfg: CtcBeamConfig, frame: _CtcFrame, w: borrow CtcWorkspace, j: Int): Float {
+    let raw = _ctc_sum(w.pb[j], w.pn[j]);
+    if raw == _ctc_zero() { return raw; }
+    let node = w.lex[j];
+    if node >= 0 && tr.prior[node] != _ctc_zero() { return raw + cfg.beta * tr.prior[node]; }
+    if !frame.last || w.state[j] == 1 || w.state[j] == 3 { return raw; }
+    let src = frame.base + (j - 2 * w.beam) / w.vocab;
+    if w.state[j] == 4 && _ctc_unit(tr, w, src, (j - 2 * w.beam) % w.vocab) { return raw; }
+    _ctc_zero()
+}
+
+fn _ctc_order(w: var CtcWorkspace, j: Int, n: Int, score: Float) {
+    var pos = n;
+    while pos > 0 && w.rank[w.order[pos - 1]] < score {
+        if pos < w.beam { w.order[pos] = w.order[pos - 1]; }
+        pos = pos - 1;
+    }
+    if pos < w.beam { w.order[pos] = j; }
+}
+
+fn _ctc_top(tr: borrow CtcPrefixTrie, cfg: CtcBeamConfig, frame: _CtcFrame, w: var CtcWorkspace): Int {
+    var n = 0;
+    var j = 2 * w.beam;
+    while j < 2 * w.beam + frame.count * w.vocab {
+        let score = _ctc_score(tr, cfg, frame, w, j);
+        w.rank[j] = score;
+        if score > _ctc_zero() {
+            _ctc_order(w, j, n, score);
+            if n < w.beam { n = n + 1; }
+        }
+        j = j + 1;
+    }
+    n
+}
+
+fn _ctc_commit(frame: _CtcFrame, n: Int, w: var CtcWorkspace) {
+    var i = 0;
+    while i < n {
+        let j = w.order[i];
+        let src = frame.base + (j - 2 * w.beam) / w.vocab;
+        let c = (j - 2 * w.beam) % w.vocab;
+        let dst = frame.dest + i;
+        w.pb[dst] = w.pb[j];
+        w.pn[dst] = w.pn[j];
+        w.lex[dst] = w.lex[j];
+        w.state[dst] = w.state[j];
+        w.rank[dst] = w.rank[j];
+        var k = 0;
+        while k < w.length[src] {
+            w.tokens[dst * w.max_steps + k] = w.tokens[src * w.max_steps + k];
+            k = k + 1;
+        }
+        if c > 0 { w.tokens[dst * w.max_steps + k] = c; k = k + 1; }
+        w.length[dst] = k;
+        i = i + 1;
+    }
+}
+
+fn _ctc_conf(w: borrow CtcWorkspace, base: Int, count: Int, steps: Int, entropy: Float): Float {
+    let top = w.rank[base];
+    let gap = if count > 1 { top - w.rank[base + 1] } else { 0.0 - _ctc_sum(w.pb[base], w.pn[base]) };
+    let margin = if count > 1 { 1.0 - num_exp(-1.0 * gap / float(steps)) } else { num_exp(-1.0 * gap / float(steps)) };
+    let score = margin * (1.0 - entropy / float(steps));
+    if score < 0.0 { return 0.0; }
+    if score > 1.0 { return 1.0; }
+    score
+}
+
+fn _ctc_inputs(tr: borrow CtcPrefixTrie, cfg: CtcBeamConfig, z: borrow Vec[Float], w: borrow CtcWorkspace): Result[MlSeqError, Int] {
+    if vec_len(z) == 0 { return Err(MlSeqError::EmptyInput); }
+    if cfg.temperature <= 0.0 || cfg.temperature - cfg.temperature != 0.0 { return Err(MlSeqError::InvalidParam); }
+    if cfg.beta < 0.0 || cfg.beta - cfg.beta != 0.0 { return Err(MlSeqError::InvalidParam); }
+    if w.vocab < 2 || w.beam < 1 { return Err(MlSeqError::InvalidParam); }
+    if w.beam != cfg.beam || w.vocab != vec_len(tr.symbols) || vec_len(z) % w.vocab != 0 { return Err(MlSeqError::ShapeMismatch); }
+    let steps = vec_len(z) / w.vocab;
+    if steps > w.max_steps { return Err(MlSeqError::ShapeMismatch); }
+    Ok(steps)
+}
+
+/// Decode row-major raw logits. Return class IDs without blanks in path.
+pub fn mlseq_ctc_beam_trie_decode(tr: borrow CtcPrefixTrie, cfg: CtcBeamConfig, z: borrow Vec[Float], w: var CtcWorkspace, path: var Vec[Int]): Result[MlSeqError, CtcBeamResult] {
+    vec_clear(path);
+    let steps = _ctc_inputs(tr, cfg, z, w)?;
+    w.length[0] = 0;
+    w.lex[0] = 0;
+    w.state[0] = if cfg.grammar { 0 } else { -1 };
+    w.pb[0] = 0.0;
+    w.pn[0] = _ctc_zero();
+    var count = 1;
+    var entropy = 0.0;
+    var base = 0;
+    var t = 0;
+    while t < steps {
+        let offset = t * w.vocab;
+        let row = _ctc_row(z, offset, cfg.temperature, w)?;
+        entropy = entropy + row;
+        let frame = _CtcFrame { base: base, dest: w.beam - base, count: count, last: t == steps - 1 };
+        _ctc_stay(w, frame);
+        var i = 0;
+        while i < count { _ctc_extend(tr, frame, i, w); i = i + 1; }
+        count = _ctc_top(tr, cfg, frame, w);
+        if count == 0 { return Err(MlSeqError::AllForbidden); }
+        let top = w.rank[w.order[0]];
+        if top - top != 0.0 { return Err(MlSeqError::NonFinite); }
+        _ctc_commit(frame, count, w);
+        base = frame.dest;
+        t = t + 1;
+    }
+    let conf = _ctc_conf(w, base, count, steps, entropy);
+    var i = 0;
+    while i < w.length[base] {
+        vec_push(path, w.tokens[base * w.max_steps + i]);
+        i = i + 1;
+    }
+    Ok(CtcBeamResult { log_prob: _ctc_sum(w.pb[base], w.pn[base]), calibrated_conf: conf })
+}
+
+test "CTC repeats, lexical prior, blank and grammar" {
+    let symbols: Vec[Int] = [95, 65, 66, 48, 46];
+    let ids: Vec[Int] = [1, 0, 1, 1, 0, 2, 0];
+    let prior: Vec[Float] = [-3.0, 0.0, 0.0];
+    let tr = match mlseq_ctc_trie(symbols, ids, prior) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    var ws = match mlseq_ctc_workspace(4, 5, 8) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    let cfg = CtcBeamConfig { beam: 8, beta: 1.0, grammar: true, temperature: 1.0 };
+    let zero = _ctc_zero();
+    let ambiguous: Vec[Float] = [0.0, 4.0, 3.0, 0.0, 0.0];
+    let blank: Vec[Float] = [0.0, zero, zero, zero, zero];
+    let digit: Vec[Float] = [zero,zero,zero,0.0,zero, 0.0,zero,zero,zero,zero, zero,zero,zero,0.0,zero];
+    var path: Vec[Int] = [];
+    check mlseq_ctc_beam_trie_decode(tr, cfg, ambiguous, ws, path) is Ok(_);
+    check path[0] == 2;
+    check mlseq_ctc_beam_trie_decode(tr, cfg, blank, ws, path) is Ok(_);
+    check vec_len(path) == 0;
+    check mlseq_ctc_beam_trie_decode(tr, cfg, digit, ws, path) is Ok(_);
+    check vec_len(path) == 2 && path[0] == 3 && path[1] == 3;
+    let bad: Vec[Float] = [zero,zero,zero,zero,zero];
+    check mlseq_ctc_beam_trie_decode(tr, cfg, bad, ws, path) is Err(AllForbidden);
+    check vec_len(path) == 0;
+}
+
+test "decimal and code outside the trie, confidence tracks ambiguity" {
+    let symbols: Vec[Int] = [95, 49, 46, 53, 48, 44, 65, 45];
+    let ids: Vec[Int] = [];
+    let prior: Vec[Float] = [];
+    let tr = match mlseq_ctc_trie(symbols, ids, prior) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    var ws = match mlseq_ctc_workspace(10, 8, 8) { Ok(v) => v, Err(_) => { check false; return {}; } };
+    let cfg = CtcBeamConfig { beam: 8, beta: 0.0, grammar: true, temperature: 1.0 };
+    let amount: Vec[Int] = [1, 2, 3, 4, 0, 4, 5, 4, 0, 4];
+    var z = vec_fill(80, _ctc_zero());
+    var i = 0;
+    while i < 10 { z[8 * i + amount[i]] = 0.0; i = i + 1; }
+    var path = vec_fill(10, 0);
+    let sharp = match mlseq_ctc_beam_trie_decode(tr, cfg, z, ws, path) {
+        Ok(r) => r.calibrated_conf, Err(_) => { check false; return {}; },
+    };
+    check vec_len(path) == 8 && path[4] == 4 && path[5] == 5 && path[7] == 4;
+    let flat = vec_fill(8, 0.0);
+    match mlseq_ctc_beam_trie_decode(tr, cfg, flat, ws, path) {
+        Ok(r) => { check r.calibrated_conf < sharp && r.calibrated_conf < 0.01; },
+        Err(_) => { check false; },
+    }
+    var code = vec_fill(24, _ctc_zero());
+    code[6] = 0.0; code[15] = 0.0; code[17] = 0.0;
+    check mlseq_ctc_beam_trie_decode(tr, cfg, code, ws, path) is Ok(_);
+    check vec_len(path) == 3 && path[0] == 6 && path[1] == 7 && path[2] == 1;
+    code[17] = _ctc_zero(); code[18] = 0.0;
+    check mlseq_ctc_beam_trie_decode(tr, cfg, code, ws, path) is Err(AllForbidden);
+}
