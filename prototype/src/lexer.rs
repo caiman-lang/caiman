@@ -332,6 +332,84 @@ pub fn lex_spans(src: &str) -> Result<Vec<(Token, usize, usize)>, String> {
     Ok(scan(src, 1)?.into_iter().map(|(t, s, e)| (t, at[s], at[e])).collect())
 }
 
+/// A layout item emitted by `lex_layout` for layout-aware tooling (`scip.rs`, style analyzers).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutItem {
+    /// A token with its exact raw source slice (strings, numbers, identifiers, punctuation).
+    Tok { tok: Tok, raw: String, line: usize, col: usize },
+    /// A `// ...` comment (kept byte-for-byte, excluding the trailing newline).
+    Comment { text: String, line: usize, col: usize, inline: bool },
+    /// A line break (`\n`).
+    Newline { line: usize },
+}
+
+/// Trivia-keeping scan of `src` (DECISIONS 116.173 / docs/design/FRONT_END_DESIGN.md).
+/// Preserves every comment, raw token slice, and line break verbatim; never alters `lex()`.
+pub fn lex_layout(src: &str) -> Result<Vec<LayoutItem>, String> {
+    let toks = lex(src)?;
+    let chars: Vec<char> = src.chars().collect();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    let mut ti = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut line_has_code = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\r' {
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            items.push(LayoutItem::Newline { line });
+            line += 1;
+            col = 1;
+            line_has_code = false;
+            i += 1;
+            continue;
+        }
+        if c == ' ' || c == '\t' || c.is_whitespace() {
+            col += 1;
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            let start = i;
+            let start_col = col;
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+                col += 1;
+            }
+            let text: String = chars[start..i].iter().collect();
+            items.push(LayoutItem::Comment { text, line, col: start_col, inline: line_has_code });
+            continue;
+        }
+        if let Some(t) = toks.get(ti) {
+            if t.tok != Tok::Eof && t.start == i {
+                let raw: String = chars[t.start..t.end].iter().collect();
+                let start_col = col;
+                for ch in raw.chars() {
+                    if ch == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else if ch != '\r' {
+                        col += 1;
+                    }
+                }
+                items.push(LayoutItem::Tok { tok: t.tok.clone(), raw, line: t.line, col: start_col });
+                line_has_code = true;
+                i = t.end;
+                ti += 1;
+                continue;
+            }
+        }
+        col += 1;
+        i += 1;
+    }
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

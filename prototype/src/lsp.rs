@@ -745,6 +745,7 @@ pub struct LspServer {
     shutdown_requested: bool,
     auditor_mode: bool,
     inlay_hints_enabled: bool,
+    style_lints_enabled: bool,
     docs: HashMap<String, String>,
     cache: IdePackageCache,
 }
@@ -758,6 +759,7 @@ impl LspServer {
             shutdown_requested: false,
             auditor_mode: false,
             inlay_hints_enabled: true,
+            style_lints_enabled: false,
             docs: HashMap::new(),
             cache: IdePackageCache::default(),
         }
@@ -765,6 +767,37 @@ impl LspServer {
 
     pub fn set_auditor_mode(&mut self, on: bool) {
         self.auditor_mode = on;
+    }
+
+    pub fn set_style_lints(&mut self, on: bool) {
+        self.style_lints_enabled = on;
+    }
+
+    fn collect_publish_diagnostics(&self, uri: &str, path: &Path, text: &str) -> Vec<Json> {
+        let mut diags = self
+            .cache
+            .active
+            .get(uri)
+            .map(|s| s.diagnostics.clone())
+            .unwrap_or_default();
+        if self.style_lints_enabled {
+            let lines: Vec<&str> = text.lines().collect();
+            for v in crate::lint_style::check_source(&path.display().to_string(), text) {
+                let line0 = v.line.saturating_sub(1) as u32;
+                let end_col = lines
+                    .get(line0 as usize)
+                    .map(|l| l.encode_utf16().count() as u32)
+                    .unwrap_or(1);
+                diags.push(jobj(vec![
+                    ("range", lsp_range(line0, 0, line0, end_col)),
+                    ("severity", Json::Int(2)),
+                    ("code", Json::Str(v.rule.to_string())),
+                    ("source", Json::Str("caiman-style".to_string())),
+                    ("message", Json::Str(v.message)),
+                ]));
+            }
+        }
+        diags
     }
 
     fn uri_to_path(&self, uri: &str) -> Result<PathBuf, (i64, String)> {
@@ -1206,6 +1239,9 @@ impl LspServer {
                     if let Some(ih) = opts.get("inlayHints").and_then(|v| v.get("enabled")).and_then(Json::as_bool) {
                         self.inlay_hints_enabled = ih;
                     }
+                    if let Some(st) = opts.get("style").or_else(|| opts.get("styleLints")).and_then(Json::as_bool) {
+                        self.set_style_lints(st);
+                    }
                 }
                 self.initialized = true;
                 let res = server_capabilities();
@@ -1225,6 +1261,9 @@ impl LspServer {
                     }
                     if let Some(ih) = settings.get("inlayHints").and_then(|v| v.get("enabled")).and_then(Json::as_bool) {
                         self.inlay_hints_enabled = ih;
+                    }
+                    if let Some(st) = settings.get("style").or_else(|| settings.get("styleLints")).and_then(Json::as_bool) {
+                        self.set_style_lints(st);
                     }
                 }
                 Vec::new()
@@ -1255,12 +1294,7 @@ impl LspServer {
                     .unwrap_or_default();
                 self.docs.insert(uri.to_string(), text.clone());
                 self.refresh_active_light(uri, &path, &text, true);
-                let diags = self
-                    .cache
-                    .active
-                    .get(uri)
-                    .map(|s| s.diagnostics.clone())
-                    .unwrap_or_default();
+                let diags = self.collect_publish_diagnostics(uri, &path, &text);
                 vec![publish_diagnostics(uri, diags)]
             }
             "textDocument/didChange" => {
@@ -1284,12 +1318,7 @@ impl LspServer {
                     let run_full = !Self::has_imports_or_manifest(&text, &path)
                         || prev_info.as_ref().is_none_or(|(old_fp, deps)| *old_fp != new_imp_fp || *deps <= 10);
                     self.refresh_active_light(uri, &path, &text, run_full);
-                    let diags = self
-                        .cache
-                        .active
-                        .get(uri)
-                        .map(|s| s.diagnostics.clone())
-                        .unwrap_or_default();
+                    let diags = self.collect_publish_diagnostics(uri, &path, &text);
                     return vec![publish_diagnostics(uri, diags)];
                 }
                 Vec::new()
@@ -1314,12 +1343,7 @@ impl LspServer {
                 self.docs.insert(uri.to_string(), text.clone());
                 self.cache.active.remove(uri);
                 self.refresh_active_light(uri, &path, &text, true);
-                let diags = self
-                    .cache
-                    .active
-                    .get(uri)
-                    .map(|s| s.diagnostics.clone())
-                    .unwrap_or_default();
+                let diags = self.collect_publish_diagnostics(uri, &path, &text);
                 vec![publish_diagnostics(uri, diags)]
             }
             "textDocument/didClose" => {
@@ -3067,6 +3091,9 @@ fn is_keyword(s: &str) -> bool {
 }
 
 pub fn format_caiman_source(src: &str) -> String {
+    if let Ok(formatted) = crate::fmt::format_source(src) {
+        return formatted;
+    }
     let mut out = String::with_capacity(src.len());
     let mut indent: usize = 0;
     for raw_line in src.lines() {
@@ -3299,6 +3326,7 @@ fn write_lsp_frame<W: Write>(writer: &mut W, payload: &str) -> io::Result<()> {
 
 pub fn main(args: &[String]) -> ExitCode {
     let mut root: Option<PathBuf> = None;
+    let mut style_lints = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -3310,6 +3338,9 @@ pub fn main(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--style" => {
+                style_lints = true;
+            }
             other if other.starts_with("--") => {
                 eprintln!("error: unknown option `{}`", other);
                 return ExitCode::from(2);
@@ -3321,6 +3352,9 @@ pub fn main(args: &[String]) -> ExitCode {
     }
     let root = root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut server = LspServer::new(root);
+    if style_lints {
+        server.set_style_lints(true);
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -3358,4 +3392,41 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod style_fmt_tests {
+    use super::*;
+
+    #[test]
+    fn lsp_formatting_delegates_to_fmt_and_handles_select() {
+        let src = "fn demo(ch:Channel[Int]) with Suspend{\nselect{\nrecv(ch)=>v=>{print(v);},\n}\n}\n";
+        let got = format_caiman_source(src);
+        assert!(got.contains("fn demo(ch: Channel[Int]) with Suspend {\n"));
+        assert!(got.contains("    select {\n"));
+    }
+
+    #[test]
+    fn lsp_style_lints_emit_caiman_style_warnings_when_enabled() {
+        let root = std::env::temp_dir().join(format!("caiman_lsp_style_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.cm");
+        let src = "pub fn BadName(): Int {\n    return 1;\n}\n";
+        std::fs::write(&file, src).unwrap();
+        let uri = format!("file://{}", file.display());
+
+        let mut srv = LspServer::new(root.clone());
+        srv.set_style_lints(true);
+        let open_msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"languageId\":\"caiman\",\"version\":1,\"text\":\"pub fn BadName(): Int {{\\n    return 1;\\n}}\\n\"}}}}}}",
+            uri
+        );
+        let outs = srv.handle_message(&open_msg);
+        assert_eq!(outs.len(), 1);
+        assert!(outs[0].contains("\"source\":\"caiman-style\""), "{}", outs[0]);
+        assert!(outs[0].contains("\"code\":\"pub_doc_missing\""), "{}", outs[0]);
+        assert!(outs[0].contains("\"code\":\"naming_convention\""), "{}", outs[0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

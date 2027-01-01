@@ -206,39 +206,7 @@ pub fn check_cli(args: &[String]) -> ExitCode {
 
 /// Discovers an optional host runtime headers directory (`runtime/*.h`) for out-of-tree C builds.
 pub(crate) fn runtime_root() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("CAIMAN_RUNTIME_ROOT").filter(|s| !s.is_empty()) {
-        if let Ok(canon) = std::fs::canonicalize(v) {
-            if canon.is_dir() {
-                return Some(canon);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Ok(canon_exe) = std::fs::canonicalize(&exe) {
-            if let Some(bin_dir) = canon_exe.parent() {
-                // <prefix>/bin/caiman -> <prefix>/share/caiman/runtime
-                if let Some(prefix) = bin_dir.parent() {
-                    let share = prefix.join("share").join("caiman").join("runtime");
-                    if share.is_dir() {
-                        return Some(share);
-                    }
-                }
-                // prototype/target/{debug,release}/caiman-proto -> ../../../runtime
-                let mut cur = Some(bin_dir);
-                for _ in 0..4 {
-                    if let Some(d) = cur {
-                        let cand = d.join("runtime");
-                        if cand.is_dir() {
-                            return Some(cand);
-                        }
-                        cur = d.parent();
-                    }
-                }
-            }
-        }
-    }
-    let manifest_rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("runtime");
-    std::fs::canonicalize(manifest_rt).ok().filter(|p| p.is_dir())
+    crate::loader::resolve_runtime_root(None).ok()
 }
 
 pub fn build_cli(args: &[String]) -> ExitCode {

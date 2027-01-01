@@ -85,21 +85,234 @@ pub(crate) fn find_file(from: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Lane 351 (DECISIONS 117.351 D1, note 342a-1): the toolchain's std root, canonical. It is the directory `std/` beside the
-/// prototype directory of the checkout this compiler was built from, or the directory that the process environment variable
-/// `CAIMAN_STD_ROOT` names when the invoker sets it (a copied binary run outside its checkout; never read from a manifest or a
-/// source file). `None` when that directory does not exist. A std import resolves only under it, and only a manifest in it may
-/// say `package = "std"`.
+static STD_ROOT_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+static RUNTIME_ROOT_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Sets or clears the process-wide `--std-root` CLI override.
+pub fn set_std_root_override(path: Option<PathBuf>) {
+    if let Ok(mut guard) = STD_ROOT_OVERRIDE.write() {
+        *guard = path;
+    }
+}
+
+/// Sets or clears the process-wide `--runtime-root` CLI override.
+pub fn set_runtime_root_override(path: Option<PathBuf>) {
+    if let Ok(mut guard) = RUNTIME_ROOT_OVERRIDE.write() {
+        *guard = path;
+    }
+}
+
+/// Returns the active `--std-root` CLI override, if set.
+pub fn std_root_override() -> Option<PathBuf> {
+    STD_ROOT_OVERRIDE.read().ok().and_then(|g| g.clone())
+}
+
+/// Returns the active `--runtime-root` CLI override, if set.
+pub fn runtime_root_override() -> Option<PathBuf> {
+    RUNTIME_ROOT_OVERRIDE.read().ok().and_then(|g| g.clone())
+}
+
+fn is_std_manifest_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let mp = dir.join(pkg::MANIFEST);
+    std::fs::read_to_string(&mp)
+        .ok()
+        .and_then(|t| pkg::parse_manifest(&t).ok())
+        .is_some_and(|m| m.name == "std")
+}
+
+fn dir_has_cm_sources(dir: &Path, max_depth: usize) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("cm") {
+            return true;
+        }
+        if max_depth > 0 && p.is_dir() && dir_has_cm_sources(&p, max_depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_explicit_std_dir(dir: &Path, source: &str) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("invalid {} `{}`: {}", source, dir.display(), e))?;
+    if !canon.is_dir() {
+        return Err(format!("invalid {} `{}`: not a directory", source, dir.display()));
+    }
+    let mp = canon.join(pkg::MANIFEST);
+    if mp.is_file() {
+        let text = std::fs::read_to_string(&mp)
+            .map_err(|e| format!("invalid {} `{}`: cannot read {}: {}", source, dir.display(), mp.display(), e))?;
+        let m = pkg::parse_manifest(&text)
+            .map_err(|e| format!("invalid {} `{}`: {}: {}", source, dir.display(), mp.display(), e))?;
+        if m.name != "std" {
+            return Err(format!(
+                "invalid {} `{}`: {} declares package `{}`, expected `std`",
+                source,
+                dir.display(),
+                mp.display(),
+                m.name
+            ));
+        }
+        return Ok(canon);
+    }
+    if dir_has_cm_sources(&canon, 2) {
+        return Ok(canon);
+    }
+    Err(format!(
+        "invalid {} `{}`: missing `caiman.toml` declaring `package = \"std\"`",
+        source,
+        dir.display()
+    ))
+}
+
+fn is_runtime_dir(dir: &Path) -> bool {
+    dir.is_dir() && (dir.join("rt.h").is_file() || dir.join("rt_main.h").is_file())
+}
+
+fn validate_explicit_runtime_dir(dir: &Path, source: &str) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("invalid {} `{}`: {}", source, dir.display(), e))?;
+    if !is_runtime_dir(&canon) {
+        return Err(format!(
+            "invalid {} `{}`: expected a directory containing `rt.h` or `rt_main.h`",
+            source,
+            dir.display()
+        ));
+    }
+    Ok(canon)
+}
+
+fn canon_exe_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot determine current executable path: {}", e))?;
+    let canon = std::fs::canonicalize(&exe)
+        .map_err(|e| format!("cannot canonicalize executable path {}: {}", exe.display(), e))?;
+    canon
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "executable path has no parent directory".to_string())
+}
+
+fn is_in_checkout_build_tree(exe_dir: &Path, repo_root: &Path) -> bool {
+    exe_dir.starts_with(repo_root.join("prototype")) || exe_dir.starts_with(repo_root.join("target"))
+}
+
+fn discover_std_from_exe() -> Result<PathBuf, String> {
+    static EXE_STD: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    EXE_STD
+        .get_or_init(|| {
+            let exe_dir = canon_exe_dir()?;
+            // Tier 3: Installed SDK relative layout `<exe_dir>/../share/caiman/std`
+            let sdk_cand = exe_dir.join("..").join("share").join("caiman").join("std");
+            if is_std_manifest_dir(&sdk_cand) {
+                if let Ok(canon) = std::fs::canonicalize(&sdk_cand) {
+                    return Ok(canon);
+                }
+            }
+            // Tier 4: Monorepo developer checkout fallback (`../../../std` and `../../../../std`)
+            let mut anc = exe_dir.as_path();
+            for step in 1..=5 {
+                let Some(parent) = anc.parent() else { break };
+                anc = parent;
+                if step >= 2 {
+                    if let Ok(canon_repo) = std::fs::canonicalize(anc) {
+                        if is_in_checkout_build_tree(&exe_dir, &canon_repo) {
+                            let std_cand = canon_repo.join("std");
+                            if is_std_manifest_dir(&std_cand) {
+                                if let Ok(canon_std) = std::fs::canonicalize(&std_cand) {
+                                    return Ok(canon_std);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err("the toolchain's std directory is missing (checked --std-root, CAIMAN_STD_ROOT, ../share/caiman/std, and developer checkout)".to_string())
+        })
+        .clone()
+}
+
+fn discover_runtime_from_exe() -> Result<PathBuf, String> {
+    static EXE_RT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    EXE_RT
+        .get_or_init(|| {
+            let exe_dir = canon_exe_dir()?;
+            // Tier 3: Installed SDK relative layout `<exe_dir>/../share/caiman/runtime`
+            let sdk_cand = exe_dir.join("..").join("share").join("caiman").join("runtime");
+            if is_runtime_dir(&sdk_cand) {
+                if let Ok(canon) = std::fs::canonicalize(&sdk_cand) {
+                    return Ok(canon);
+                }
+            }
+            // Tier 4: Monorepo developer checkout fallback (`../../../runtime` and `../../../../runtime`)
+            let mut anc = exe_dir.as_path();
+            for step in 1..=5 {
+                let Some(parent) = anc.parent() else { break };
+                anc = parent;
+                if step >= 2 {
+                    if let Ok(canon_repo) = std::fs::canonicalize(anc) {
+                        if is_in_checkout_build_tree(&exe_dir, &canon_repo) {
+                            let rt_cand = canon_repo.join("runtime");
+                            if is_runtime_dir(&rt_cand) {
+                                if let Ok(canon_rt) = std::fs::canonicalize(&rt_cand) {
+                                    return Ok(canon_rt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err("the toolchain's runtime directory is missing (checked --runtime-root, CAIMAN_RUNTIME_ROOT, ../share/caiman/runtime, and developer checkout)".to_string())
+        })
+        .clone()
+}
+
+/// Deterministic 4-tier `std` root discovery (`B-2531`):
+/// 1. Explicit `cli_override` (`--std-root <dir>` CLI flag or process override).
+/// 2. `CAIMAN_STD_ROOT` environment variable (when set and non-empty).
+/// 3. Installed SDK layout `<exe_dir>/../share/caiman/std` (with `caiman.toml` declaring `package = "std"`).
+/// 4. Developer checkout fallback `<exe_dir>/../../../std` or `<exe_dir>/../../../../std` (zero compile-time path tether).
+pub fn resolve_std_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = cli_override {
+        return validate_explicit_std_dir(p, "--std-root");
+    }
+    if let Some(p) = std_root_override() {
+        return validate_explicit_std_dir(&p, "--std-root");
+    }
+    if let Some(v) = std::env::var_os("CAIMAN_STD_ROOT").filter(|v| !v.is_empty()) {
+        return validate_explicit_std_dir(Path::new(&v), "CAIMAN_STD_ROOT");
+    }
+    discover_std_from_exe()
+}
+
+/// Deterministic 4-tier `runtime` root discovery (`B-2531`):
+/// 1. Explicit `cli_override` (`--runtime-root <dir>` CLI flag or process override).
+/// 2. `CAIMAN_RUNTIME_ROOT` environment variable (when set and non-empty).
+/// 3. Installed SDK layout `<exe_dir>/../share/caiman/runtime` (containing `rt.h` or `rt_main.h`).
+/// 4. Developer checkout fallback `<exe_dir>/../../../runtime` or `<exe_dir>/../../../../runtime` (zero compile-time path tether).
+pub fn resolve_runtime_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = cli_override {
+        return validate_explicit_runtime_dir(p, "--runtime-root");
+    }
+    if let Some(p) = runtime_root_override() {
+        return validate_explicit_runtime_dir(&p, "--runtime-root");
+    }
+    if let Some(v) = std::env::var_os("CAIMAN_RUNTIME_ROOT").filter(|v| !v.is_empty()) {
+        return validate_explicit_runtime_dir(Path::new(&v), "CAIMAN_RUNTIME_ROOT");
+    }
+    discover_runtime_from_exe()
+}
+
+/// Lane 351 (DECISIONS 117.351 D1, note 342a-1; upgraded in B-2531): the toolchain's canonical std root.
+/// Dynamically respects `--std-root` (`set_std_root_override`), `CAIMAN_STD_ROOT`, `../share/caiman/std`,
+/// and the in-tree developer checkout fallback without any compile-time build-host path tether.
 pub(crate) fn std_root() -> Option<PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let dir = match std::env::var_os("CAIMAN_STD_ROOT") {
-            Some(v) if !v.is_empty() => PathBuf::from(v),
-            _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("std"),
-        };
-        std::fs::canonicalize(dir).ok().filter(|d| d.is_dir())
-    })
-    .clone()
+    resolve_std_root(None).ok()
 }
 
 /// `p` relative to `root`, with `..` steps when `p` is not under it: the manifest a claim refusal names, never absolute.
@@ -785,5 +998,17 @@ mod tests {
         assert_eq!(show_lines("error: x at line 4 of lib/h.cm"), "error: x at line 4 of lib/h.cm");
         set_display(Vec::new());
         assert_eq!(show_lines("error: x at line 4"), "error: x at line 4");
+    }
+
+    #[test]
+    fn resolve_std_and_runtime_roots_validate_explicit_overrides_and_checkout_discovery() {
+        let std_dir = resolve_std_root(None).expect("checkout std root");
+        assert!(std_dir.join("caiman.toml").is_file());
+        let rt_dir = resolve_runtime_root(None).expect("checkout runtime root");
+        assert!(rt_dir.join("rt.h").is_file() || rt_dir.join("rt_main.h").is_file());
+
+        let missing = std::env::temp_dir().join(format!("caiman_missing_root_{}", std::process::id()));
+        assert!(resolve_std_root(Some(&missing)).is_err());
+        assert!(resolve_runtime_root(Some(&missing)).is_err());
     }
 }

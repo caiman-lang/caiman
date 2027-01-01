@@ -42,6 +42,18 @@ pub fn report_cli(args: &[String]) -> ExitCode {
                     println!("{} {} {}={} (limit {}) {}:{}", v.rule.name(), v.pkg, v.item, v.value, v.limit, v.path, v.line);
                 }
             }
+            if args.iter().any(|a| a == "--style") {
+                for p in &paths {
+                    match crate::lint_style::check_file(std::path::Path::new(p)) {
+                        Ok(svs) => {
+                            for v in svs {
+                                println!("style:{} {}:{} {}", v.rule, v.path, v.line, v.message);
+                            }
+                        }
+                        Err(e) => eprintln!("warning: {}", e),
+                    }
+                }
+            }
             if dist {
                 print!("{}", lint_size::distribution(&files));
             }
