@@ -1,0 +1,257 @@
+// std/err/firewall.cm: Single fail-closed Problem factory, personal PII scrubber, and audited reveal gate.
+import std.classified;
+import std.json;
+import std.obs;
+import err;
+import grpc_status;
+import problem;
+
+/// Audit metadata supplied whenever a Classified[Str] diagnostic is revealed.
+struct RevealContext { principal: Int, kind: Int, object: Int, reason: Int }
+
+struct _FwMeta {
+    kind: ProblemKind, syn: Bool, http_status: Int, grpc_code: Int,
+    retryable: Bool, ra_sec: Int, has_v: Bool, detail_dirty: Bool,
+    pcode: Str, detail: Str
+}
+
+fn _fw_clean_header_str(s: Str): Str {
+    let n = len(s);
+    if n <= 0 { return ""; }
+    let b = bytes_from_str(s);
+    if !_w_has_crlf_nul(b, 0, n) { return s; }
+    var tmp = bytes_with_cap(n);
+    var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c != 0 && c != 10 && c != 13 { bytes_push_be(tmp, 1, c); }
+        i = i + 1;
+    }
+    if bytes_len(tmp) <= 0 { return ""; }
+    match str_from_bytes(tmp) { Ok(cs) => cs, Err(_) => "" }
+}
+
+fn _fw_pack_v_json(
+    blob: var Bytes, buf: borrow CauseBuf,
+    vf: var Vec[Str], vc: var Vec[Str], vm: var Vec[Str]
+): Int {
+    let total = vec_len(buf.v_fields);
+    let take = if total > MAX_PROBLEM_FIELDS { MAX_PROBLEM_FIELDS } else { total };
+    if take <= 0 { return 0; }
+    _w_push_str(blob, ",\"field_errors\":[");
+    var i = 0;
+    while i < take {
+        if i > 0 { bytes_push_be(blob, 1, 44); }
+        let f = buf.v_fields[i]; let c = buf.v_codes[i]; let m = buf.v_msgs[i];
+        _w_push_str(blob, "{\"field\":\""); _w_json_esc_str(blob, f);
+        _w_push_str(blob, "\",\"code\":\""); _w_json_esc_str(blob, c);
+        _w_push_str(blob, "\",\"message\":\""); _w_json_esc_str(blob, m);
+        bytes_push_be(blob, 2, 8829);
+        vec_push(vf, f); vec_push(vc, c); vec_push(vm, m);
+        i = i + 1;
+    }
+    bytes_push_be(blob, 1, 93);
+    take
+}
+
+fn _fw_encode_grpc_into(blob: var Bytes, grpc_code: Int, detail: Str, pcode: Str, tr: Str) {
+    _w_push_str(blob, "grpc-status: "); _w_push_int(blob, grpc_code);
+    _w_push_str(blob, "\r\ngrpc-message: "); _w_hdr_clean_str(blob, detail);
+    _w_push_str(blob, "\r\nx-problem-code: "); _w_hdr_clean_str(blob, pcode);
+    _w_push_str(blob, "\r\nx-trace-id: "); _w_hdr_clean_str(blob, tr);
+    bytes_push_be(blob, 2, 3338);
+}
+
+fn _fw_fail_closed_problem(trace_id_hex: Str, instance_path: Str): Problem {
+    if len(trace_id_hex) == 0 && len(instance_path) == 0 {
+        let blob = bytes_from_str("{\"type\":\"urn:caiman:problem:internal\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"An internal error occurred.\",\"instance\":\"\",\"code\":\"INTERNAL_ERROR\",\"trace_id\":\"\",\"retryable\":false}grpc-status: 13\r\ngrpc-message: An internal error occurred.\r\nx-problem-code: INTERNAL_ERROR\r\nx-trace-id: \r\n");
+        return Problem {
+            kind: ProblemKind::Internal, syntax_err: false, http_status: 500, grpc_code: GRPC_CODE_INTERNAL,
+            retryable: false, retry_after_sec: 0, field_count: 0, truncated_fields: 0,
+            detail: "An internal error occurred.", instance: "", public_code: "INTERNAL_ERROR", trace_id_hex: "",
+            wire_blob: blob, json_len: 192, grpc_len: 106, detail_dirty: false,
+            v_fields: vec_new(), v_codes: vec_new(), v_msgs: vec_new(),
+        };
+    }
+    let inst = _fw_clean_header_str(instance_path);
+    let tr = _fw_clean_header_str(trace_id_hex);
+    var blob = bytes_with_cap(320 + len(inst) * 2 + len(tr) * 2);
+    _w_push_str(blob, "{\"type\":\"urn:caiman:problem:internal\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"An internal error occurred.\",\"instance\":\"");
+    _w_json_esc_str(blob, inst);
+    _w_push_str(blob, "\",\"code\":\"INTERNAL_ERROR\",\"trace_id\":\"");
+    _w_json_esc_str(blob, tr);
+    _w_push_str(blob, "\",\"retryable\":false}");
+    let jlen = bytes_len(blob);
+    _fw_encode_grpc_into(blob, GRPC_CODE_INTERNAL, "An internal error occurred.", "INTERNAL_ERROR", tr);
+    let glen = bytes_len(blob) - jlen;
+    Problem {
+        kind: ProblemKind::Internal, syntax_err: false, http_status: 500, grpc_code: GRPC_CODE_INTERNAL,
+        retryable: false, retry_after_sec: 0, field_count: 0, truncated_fields: 0,
+        detail: "An internal error occurred.", instance: inst, public_code: "INTERNAL_ERROR", trace_id_hex: tr,
+        wire_blob: blob, json_len: jlen, grpc_len: glen, detail_dirty: false,
+        v_fields: vec_new(), v_codes: vec_new(), v_msgs: vec_new(),
+    }
+}
+
+fn _fw_resolve_meta(buf: borrow CauseBuf, err: borrow AppError): _FwMeta {
+    let kind = err_kind(err); let syn = err_is_syntax(err);
+    let retryable = err_is_retryable(err); let personal = err_is_personal(err);
+    let ms = err_retry_after(err);
+    let ra_sec = if ms > 0 { (ms + 999) / 1000 } else { 0 };
+    let raw_pc = if err.public_slot >= 1 { _fw_clean_header_str(_err_get_pub_code(buf, err.public_slot)) } else { "" };
+    let pcode = if len(raw_pc) > 0 { raw_pc } else { _prob_canonical_code(kind, syn) };
+    let raw_msg = if !personal && err.public_slot >= 1 { _err_get_pub_msg(buf, err.public_slot) } else { "" };
+    let use_canon_d = personal || len(raw_msg) == 0;
+    let detail = if use_canon_d { problem_canonical_detail(kind, syn) } else { raw_msg };
+    let dirty = !use_canon_d && _w_str_has_crlf_nul(detail);
+    _FwMeta {
+        kind: kind, syn: syn, http_status: problem_http_status(kind, syn),
+        grpc_code: problem_grpc_code(kind, retryable), retryable: retryable, ra_sec: ra_sec,
+        has_v: _err_has_violations(err), detail_dirty: dirty, pcode: pcode, detail: detail,
+    }
+}
+
+fn _fw_encode_json_head(blob: var Bytes, m: borrow _FwMeta, inst: Str, tr: Str) {
+    _w_push_str(blob, "{\"type\":\""); _w_push_str(blob, problem_canonical_type_uri(m.kind));
+    _w_push_str(blob, "\",\"title\":\""); _w_push_str(blob, problem_canonical_title(m.kind, m.syn));
+    _w_push_str(blob, "\",\"status\":"); _w_push_int(blob, m.http_status);
+    _w_push_str(blob, ",\"detail\":\""); _w_json_esc_str(blob, m.detail);
+    _w_push_str(blob, "\",\"instance\":\""); _w_json_esc_str(blob, inst);
+    _w_push_str(blob, "\",\"code\":\""); _w_json_esc_str(blob, m.pcode);
+    _w_push_str(blob, "\",\"trace_id\":\""); _w_json_esc_str(blob, tr);
+    _w_push_str(blob, "\",\"retryable\":"); _w_push_bool(blob, m.retryable);
+    if m.ra_sec > 0 { _w_push_str(blob, ",\"retry_after_sec\":"); _w_push_int(blob, m.ra_sec); }
+}
+
+/// Sole fail-closed translation gate from internal AppError to opaque public wire Problem.
+pub fn err_to_problem_firewall(
+    buf: borrow CauseBuf, err: borrow AppError, trace_id_hex: Str, instance_path: Str
+): Problem {
+    if !err_has_public(err) {
+        if len(trace_id_hex) == 0 && len(instance_path) == 0 {
+            let blob = bytes_from_str("{\"type\":\"urn:caiman:problem:internal\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"An internal error occurred.\",\"instance\":\"\",\"code\":\"INTERNAL_ERROR\",\"trace_id\":\"\",\"retryable\":false}grpc-status: 13\r\ngrpc-message: An internal error occurred.\r\nx-problem-code: INTERNAL_ERROR\r\nx-trace-id: \r\n");
+            return Problem {
+                kind: ProblemKind::Internal, syntax_err: false, http_status: 500, grpc_code: GRPC_CODE_INTERNAL,
+                retryable: false, retry_after_sec: 0, field_count: 0, truncated_fields: 0,
+                detail: "An internal error occurred.", instance: "", public_code: "INTERNAL_ERROR", trace_id_hex: "",
+                wire_blob: blob, json_len: 192, grpc_len: 106, detail_dirty: false,
+                v_fields: vec_new(), v_codes: vec_new(), v_msgs: vec_new(),
+            };
+        }
+        return _fw_fail_closed_problem(trace_id_hex, instance_path);
+    }
+    let m = _fw_resolve_meta(buf, err);
+    let inst = _fw_clean_header_str(instance_path);
+    let tr = _fw_clean_header_str(trace_id_hex);
+    let vc_est = if m.has_v { vec_len(buf.v_fields) * 112 } else { 0 };
+    var blob = bytes_with_cap(320 + len(m.detail) * 2 + len(m.pcode) * 2 + len(inst) * 2 + len(tr) * 2 + vc_est);
+    _fw_encode_json_head(blob, m, inst, tr);
+    var vf: Vec[Str] = vec_new(); var vc: Vec[Str] = vec_new(); var vm: Vec[Str] = vec_new();
+    let fcnt = if m.has_v { _fw_pack_v_json(blob, buf, vf, vc, vm) } else { 0 };
+    let trunc = if m.has_v { buf.v_trunc } else { 0 };
+    if trunc > 0 { _w_push_str(blob, ",\"truncated_fields\":"); _w_push_int(blob, trunc); }
+    bytes_push_be(blob, 1, 125);
+    let jlen = bytes_len(blob);
+    _fw_encode_grpc_into(blob, m.grpc_code, m.detail, m.pcode, tr);
+    let glen = bytes_len(blob) - jlen;
+    Problem {
+        kind: m.kind, syntax_err: m.syn, http_status: m.http_status, grpc_code: m.grpc_code,
+        retryable: m.retryable, retry_after_sec: m.ra_sec, field_count: fcnt, truncated_fields: trunc,
+        detail: m.detail, instance: inst, public_code: m.pcode, trace_id_hex: tr,
+        wire_blob: blob, json_len: jlen, grpc_len: glen, detail_dirty: m.detail_dirty,
+        v_fields: vf, v_codes: vc, v_msgs: vm,
+    }
+}
+
+fn _fw_frame_kind_str(k: CauseFrameKind): Str {
+    match k {
+        CauseFrameKind::ContextOp => "op", CauseFrameKind::KvInt => "int",
+        CauseFrameKind::KvBool => "bool", CauseFrameKind::KvCode => "code",
+        CauseFrameKind::KvMasked => "masked",
+    }
+}
+
+fn _fw_w_frame_val(out: var Bytes, f: borrow CauseFrameView, redact: Bool) {
+    if redact {
+        _w_push_str(out, "\",\"val\":\"[REDACTED]\"");
+    } else if f.kind == CauseFrameKind::KvInt {
+        _w_push_str(out, "\",\"val\":"); _w_push_int(out, f.int_val);
+    } else if f.kind == CauseFrameKind::KvBool {
+        _w_push_str(out, "\",\"val\":"); _w_push_bool(out, f.int_val != 0);
+    } else if f.kind == CauseFrameKind::KvCode || f.kind == CauseFrameKind::KvMasked {
+        _w_push_str(out, "\",\"val\":\""); _w_json_esc_str(out, f.code_val); bytes_push_be(out, 1, 34);
+    } else {
+        bytes_push_be(out, 1, 34);
+    }
+}
+
+fn _fw_w_one_frame(out: var Bytes, f: borrow CauseFrameView, redact: Bool) {
+    _w_push_str(out, "{\"kind\":\""); _w_push_str(out, _fw_frame_kind_str(f.kind));
+    _w_push_str(out, "\",\"key\":\""); _w_json_esc_str(out, f.key_or_op);
+    _fw_w_frame_val(out, f, redact);
+    _w_push_str(out, ",\"line\":"); _w_push_int(out, f.line);
+    bytes_push_be(out, 1, 125);
+}
+
+/// Writes bounded internal breadcrumbs as JSON array into out, redacting personal-tainted attributes.
+pub fn err_scrub_obs_frames(out: var Bytes, buf: borrow CauseBuf, err: borrow AppError): Int {
+    bytes_push_be(out, 1, 91);
+    let cnt = err_frame_count(err);
+    var tainted = err_is_personal(err);
+    var emitted = 0; var i = 0;
+    while i < cnt {
+        match err_frame_at(buf, err, i) {
+            Some(f) => {
+                if f.personal_tainted { tainted = true; }
+                if emitted > 0 { bytes_push_be(out, 1, 44); }
+                _fw_w_one_frame(out, f, tainted);
+                emitted = emitted + 1;
+            },
+            None => {},
+        }
+        i = i + 1;
+    }
+    bytes_push_be(out, 1, 93);
+    emitted
+}
+
+/// Emits one structured JSON observability line with [REDACTED] enforcement for personal errors.
+pub fn err_format_obs_line(
+    out: var Bytes, buf: borrow CauseBuf, err: borrow AppError, p: borrow Problem, ts_ms: Int
+): Bool {
+    let ok_lvl = obs_level_ok(40, 40);
+    bytes_clear(out);
+    _w_push_str(out, "{\"ts\":"); _w_push_int(out, ts_ms);
+    _w_push_str(out, ",\"level\":\"error\",\"trace_id\":\""); _w_json_esc_str(out, problem_trace_id(p));
+    _w_push_str(out, "\",\"http_status\":"); _w_push_int(out, problem_status(p));
+    _w_push_str(out, ",\"grpc_code\":"); _w_push_int(out, problem_grpc_status_code(p));
+    _w_push_str(out, ",\"root_code\":\""); _w_json_esc_str(out, err_root_code(err));
+    _w_push_str(out, "\",\"public_code\":\""); _w_json_esc_str(out, problem_code(p));
+    _w_push_str(out, "\",\"retryable\":"); _w_push_bool(out, problem_is_retryable(p));
+    _w_push_str(out, ",\"personal\":"); _w_push_bool(out, err_is_personal(err));
+    _w_push_str(out, ",\"frames\":"); discard err_scrub_obs_frames(out, buf, err);
+    bytes_push_be(out, 1, 125);
+    ok_lvl
+}
+
+/// Releases a Classified[Str] diagnostic exclusively via cls_reveal_str synchronous audit channel.
+pub fn err_reveal_diagnostic(
+    diag: borrow Classified[Str], audit_ch: Channel[RevealEntry], rctx: borrow RevealContext
+): Result[AuditFail, Str] with Suspend {
+    cls_reveal_str(diag, audit_ch, rctx.principal, rctx.kind, rctx.object, rctx.reason)
+}
+
+test "firewall fail-closed 500 and personal detail/frame redaction produce valid JSON" {
+    var buf = cause_buf_new();
+    let unopted = err_context(buf, err_lift[IoError]("E_SECRET_SQL", 40001), "db.exec", 10);
+    let p500 = err_to_problem_firewall(buf, unopted, "trace-1", "/v1/pay");
+    check problem_status(p500) == 500 && problem_grpc_status_code(p500) == 13 && problem_code(p500) == "INTERNAL_ERROR";
+    var jb = bytes_with_cap(512);
+    check problem_encode_json(jb, p500) && js_valid(jb);
+    let pe0 = err_with_kv_code(buf, err_lift[IoError]("E_SUBJ", 7), "k", "CANARY_1");
+    let pe = err_public(buf, err_taint_personal(pe0), ProblemKind::Forbidden, "DENIED", "CANARY_DYN");
+    let ppers = err_to_problem_firewall(buf, pe, "trace-2", "/v1/me");
+    check problem_status(ppers) == 403 && problem_detail(ppers) == "Access is forbidden.";
+    var obs = bytes_with_cap(512);
+    check err_format_obs_line(obs, buf, pe, ppers, 1700000000000) && js_valid(obs);
+}

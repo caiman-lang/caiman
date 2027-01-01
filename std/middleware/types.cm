@@ -1,0 +1,373 @@
+/// std/middleware/types.cm: Transport-unified envelopes, opaque ReqScope & SafeWireResponse witnesses, and MwStep traits.
+import std.data;
+import std.io;
+import std.http;
+import std.obs;
+import std.ctx.ctx;
+import std.err.err;
+import std.err.problem;
+import std.resilience.bulkhead;
+
+static MW_FLAG_NO_STORE: Int = 1;
+static MW_FLAG_CLOSE_CONN: Int = 2;
+static MW_FLAG_HSTS: Int = 4;
+static MW_FLAG_HAS_RETRY_AFTER: Int = 8;
+static MW_FLAG_CUSTOM_HDRS: Int = 16;
+static MW_FLAG_OUTBOUND_APPLIED: Int = 32;
+static MW_DEFAULT_ARENA_BUDGET: Int = 65536;
+
+static MW_RES_DEADLINE: Int = 1;
+static MW_RES_PERMIT: Int = 2;
+static MW_RES_POOL_LEASE: Int = 3;
+static MW_RES_PG_TX: Int = 4;
+
+enum ProtocolKind { Http1, Http2, Sse, Grpc }
+enum ResponseBodyKind { UnaryBytes, SseStream(Int), GrpcUnaryBytes, GrpcTrailersOnly }
+
+enum MwErr { Overloaded, Expired, Unauthenticated, Forbidden, InvalidHeader, Conflict, Aborted, Internal }
+impl Error for MwErr { code: "E_MW", retryable: false, personal: false }
+
+enum MwTransientErr { Overloaded, Timeout, Unavailable }
+impl Error for MwTransientErr { code: "E_MW_TRANSIENT", retryable: true, personal: false }
+
+struct MwLastMeta { lifo_ok: Bool, open_count: Int, close_count: Int, touched_sensitive: Bool, obs_valid: Bool }
+
+unique type WireRequest {
+    proto: ProtocolKind, method_code: Int, route_key: Int,
+    path: Bytes, raw_headers: Bytes, body: Bytes, peer_cert_sha256: Bytes, last_event_id: Int,
+}
+
+unique type WireResponse {
+    http_status: Int, grpc_status: Int, flags: Int, retry_after_sec: Int,
+    headers_buf: Bytes, body_kind: ResponseBodyKind, body: Bytes,
+    static_headers: Str, static_body: Str, grpc_message: Str,
+}
+
+/// Compile-time firewall witness (opaque: E0706 outside std/middleware; unique: E0102 on double-send).
+unique type SafeWireResponse { inner: WireResponse, firewall_epoch: Int, trace_id_hex: Str }
+
+/// Per-request typed scope (opaque: E0706 outside std/middleware; 0-alloc packed LIFO trace & single lazy ext_buf).
+unique type ReqScope {
+    proto: ProtocolKind, touched_sensitive: Bool, has_principal: Bool, has_capability: Bool,
+    obs_written: Bool, ext_buf: Bytes, ext_spans: Int, antifraud_score_ppm: Int,
+    trace_id_hex: Str, lifo_open_bits: Int, lifo_open_n: Int, lifo_close_bits: Int, lifo_close_n: Int,
+}
+
+/// AppScope edge bulkhead & zero-copy telemetry channels (allocated once at startup).
+unique type AppEdgeDeps {
+    edge_bulkhead: Bulkhead, route_max_timeout_ms: Int, arena_budget_bytes: Int, firewall_epoch: Int,
+    apm_ch: Channel[Bytes], obs_ch: Channel[Bytes], rid_ch: Channel[Bytes],
+    meta_ch: Channel[MwLastMeta], shed_ch: Channel[Int],
+}
+
+/// Pure dual-engine AppScope edge deps for deterministic --seed / --from-mir simulation.
+unique type SimAppDeps {
+    edge_bulkhead: Bulkhead, route_max_timeout_ms: Int, arena_budget_bytes: Int, firewall_epoch: Int,
+    obs_ch: Channel[Bytes], rid_ch: Channel[Bytes], meta_ch: Channel[MwLastMeta], shed_ch: Channel[Int],
+}
+
+/// Monomorphized middleware continuation trait (zero closures, zero delegate allocations).
+trait MwStep {
+    fn step(
+        borrow self, app: borrow AppEdgeDeps, ctx: borrow Context,
+        scope: var ReqScope, cb: var CauseBuf, req: var WireRequest
+    ): Result[AppError, WireResponse] with Net, Disk, Clock, Rand, Suspend,
+        Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth];
+}
+
+/// Pure dual-engine middleware continuation trait for deterministic --seed / --from-mir simulation.
+trait PureMwStep {
+    fn step_pure(
+        borrow self, sim: borrow SimAppDeps, ctx: borrow Context,
+        scope: var ReqScope, cb: var CauseBuf, req: var WireRequest
+    ): Result[AppError, WireResponse] with Clock, Suspend;
+}
+
+/// Zero-suspend monomorphized middleware trait (fully inlined by C -O2 for P-MW-2 <= 1.05x monolith).
+trait SyncMwStep {
+    fn step_sync(
+        borrow self, ctx: borrow Context, scope: var ReqScope,
+        cb: var CauseBuf, req: var WireRequest
+    ): Result[AppError, WireResponse] with Clock;
+}
+
+/// Constructs a transport-unified WireRequest.
+pub fn mw_req_new(proto: ProtocolKind, method_code: Int, route_key: Int, path: Str, body: Bytes): WireRequest {
+    WireRequest {
+        proto: proto, method_code: method_code, route_key: route_key,
+        path: bytes_from_str(path), raw_headers: bytes_new(0),
+        body: body, peer_cert_sha256: bytes_new(0), last_event_id: -1,
+    }
+}
+
+fn _mw_copy_bytes(src: borrow Bytes): Bytes {
+    let n = bytes_len(src);
+    if n == 0 { return bytes_new(0); }
+    var out = bytes_with_cap(n);
+    bytes_push_copy(out, src, 0, n);
+    out
+}
+
+/// Appends one validated header line to WireRequest using CR/LF/NUL-rejecting http_w_header.
+pub fn mw_req_add_header(req: var WireRequest, name: Str, value: Str): Bool {
+    let cur_n = bytes_len(req.raw_headers);
+    var h = bytes_with_cap(cur_n + len(name) + len(value) + 8);
+    if cur_n > 0 { bytes_push_copy(h, req.raw_headers, 0, cur_n); }
+    if !http_w_header(h, bytes_from_str(name), bytes_from_str(value)) { return false; }
+    req.raw_headers = h;
+    true
+}
+
+fn _mw_lo_ascii(c: Int): Int { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn _mw_ci_eq_slice(buf: borrow Bytes, off: Int, n: Int, want: borrow Bytes): Bool {
+    if n != bytes_len(want) { return false; }
+    var i = 0;
+    while i < n {
+        if _mw_lo_ascii(widen(bytes_get(buf, off + i))) != _mw_lo_ascii(widen(bytes_get(want, i))) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _mw_find_byte(buf: borrow Bytes, pos: Int, end: Int, needle: Int): Int {
+    var i = pos;
+    while i < end {
+        if widen(bytes_get(buf, i)) == needle { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn _mw_trim_val(buf: borrow Bytes, lo_in: Int, hi_in: Int): Bytes {
+    var lo = lo_in;
+    var hi = hi_in;
+    while lo < hi && (widen(bytes_get(buf, lo)) == 32 || widen(bytes_get(buf, lo)) == 9) { lo = lo + 1; }
+    while hi > lo && (widen(bytes_get(buf, hi - 1)) == 32 || widen(bytes_get(buf, hi - 1)) == 9 || widen(bytes_get(buf, hi - 1)) == 13) {
+        hi = hi - 1;
+    }
+    var out = bytes_with_cap(hi - lo);
+    if hi > lo { bytes_push_copy(out, buf, lo, hi - lo); }
+    out
+}
+
+/// Case-insensitive lookup of a header value in WireRequest.raw_headers.
+pub fn mw_req_header_get(req: borrow WireRequest, name: Str): Option[Bytes] {
+    let n = bytes_len(req.raw_headers);
+    if n == 0 { return None; }
+    let want = bytes_from_str(name);
+    var pos = 0;
+    while pos < n {
+        let nl = _mw_find_byte(req.raw_headers, pos, n, 10);
+        let lend = if nl < 0 { n } else { nl };
+        let col = _mw_find_byte(req.raw_headers, pos, lend, 58);
+        if col > pos && _mw_ci_eq_slice(req.raw_headers, pos, col - pos, want) {
+            return Some(_mw_trim_val(req.raw_headers, col + 1, lend));
+        }
+        pos = if nl < 0 { n } else { nl + 1 };
+    }
+    None
+}
+
+/// Binds a 32-byte mTLS peer certificate SHA-256 thumbprint to WireRequest.
+pub fn mw_req_set_peer_cert(req: var WireRequest, sha256_32: Bytes) { req.peer_cert_sha256 = sha256_32; }
+
+fn _mw_write_ct(hdrs: var Bytes, content_type: Str) {
+    if len(content_type) == 0 { return {}; }
+    if !http_w_header(hdrs, bytes_from_str("Content-Type"), bytes_from_str(content_type)) {
+        io_w_text(hdrs, "Content-Type: application/octet-stream\r\n");
+    }
+}
+
+/// Constructs a successful HTTP/1.1 or HTTP/2 WireResponse.
+pub fn mw_resp_ok(http_status: Int, content_type: Str, body: Bytes): WireResponse {
+    var hdrs = bytes_with_cap(288);
+    _mw_write_ct(hdrs, content_type);
+    WireResponse {
+        http_status: http_status, grpc_status: 0, flags: MW_FLAG_HSTS, retry_after_sec: 0,
+        headers_buf: hdrs, body_kind: ResponseBodyKind::UnaryBytes, body: body,
+        static_headers: "", static_body: "", grpc_message: "",
+    }
+}
+
+/// Constructs a successful unary gRPC WireResponse.
+pub fn mw_resp_grpc_ok(proto_body: Bytes): WireResponse {
+    WireResponse {
+        http_status: 200, grpc_status: 0, flags: MW_FLAG_HSTS, retry_after_sec: 0,
+        headers_buf: bytes_new(0), body_kind: ResponseBodyKind::GrpcUnaryBytes, body: proto_body,
+        static_headers: "", static_body: "", grpc_message: "",
+    }
+}
+
+/// Constructs a streaming SSE WireResponse targeting stream_id.
+pub fn mw_resp_sse_stream(stream_id: Int): WireResponse {
+    var hdrs = bytes_with_cap(128);
+    io_w_text(hdrs, "Content-Type: text/event-stream\r\n");
+    WireResponse {
+        http_status: 200, grpc_status: 0, flags: MW_FLAG_HSTS, retry_after_sec: 0,
+        headers_buf: hdrs, body_kind: ResponseBodyKind::SseStream(stream_id), body: bytes_new(0),
+        static_headers: "", static_body: "", grpc_message: "",
+    }
+}
+
+/// Appends one CR/LF/NUL-checked header to WireResponse.
+pub fn mw_resp_set_header(resp: var WireResponse, name: Str, value: Str): Bool {
+    let cur_n = bytes_len(resp.headers_buf);
+    let sh_n = if cur_n == 0 { len(resp.static_headers) } else { 0 };
+    var h = bytes_with_cap(cur_n + sh_n + len(name) + len(value) + 8);
+    if cur_n > 0 { bytes_push_copy(h, resp.headers_buf, 0, cur_n); }
+    else if sh_n > 0 { io_w_text(h, resp.static_headers); }
+    if !http_w_header(h, bytes_from_str(name), bytes_from_str(value)) { return false; }
+    resp.headers_buf = h;
+    resp.static_headers = "";
+    resp.flags = resp.flags | MW_FLAG_CUSTOM_HDRS;
+    true
+}
+
+fn _mw_ch_bytes(init: Bytes): Channel[Bytes] with Suspend { let ch: Channel[Bytes] = channel(1, Block); discard send(ch, init); ch }
+fn _mw_ch_meta(): Channel[MwLastMeta] with Suspend { let ch: Channel[MwLastMeta] = channel(1, Block); discard send(ch, MwLastMeta { lifo_ok: true, open_count: 0, close_count: 0, touched_sensitive: false, obs_valid: false }); ch }
+fn _mw_ch_zero(): Channel[Int] with Suspend { let ch: Channel[Int] = channel(1, Block); discard send(ch, 0); ch }
+
+/// Constructs AppEdgeDeps for production mw_firewall_execute.
+pub fn mw_edge_deps_new(bh: Bulkhead, apm_rec: Bytes, route_max_timeout_ms: Int, firewall_epoch: Int): AppEdgeDeps with Suspend {
+    let apm_ch = _mw_ch_bytes(apm_rec);
+    let obs_ch = _mw_ch_bytes(bytes_with_cap(256));
+    let rid_ch = _mw_ch_bytes(obs_rid_new(firewall_epoch + 1));
+    let meta_ch = _mw_ch_meta();
+    let shed_ch = _mw_ch_zero();
+    AppEdgeDeps {
+        edge_bulkhead: bh, route_max_timeout_ms: route_max_timeout_ms,
+        arena_budget_bytes: MW_DEFAULT_ARENA_BUDGET, firewall_epoch: firewall_epoch,
+        apm_ch: apm_ch, obs_ch: obs_ch, rid_ch: rid_ch, meta_ch: meta_ch, shed_ch: shed_ch,
+    }
+}
+
+/// Constructs SimAppDeps for pure dual-engine mw_firewall_execute_pure.
+pub fn mw_sim_deps_new(bh: Bulkhead, route_max_timeout_ms: Int, firewall_epoch: Int, rid_seed: Int): SimAppDeps with Suspend {
+    let obs_ch = _mw_ch_bytes(bytes_with_cap(256));
+    let rid_ch = _mw_ch_bytes(obs_rid_new(rid_seed));
+    let meta_ch = _mw_ch_meta();
+    let shed_ch = _mw_ch_zero();
+    SimAppDeps {
+        edge_bulkhead: bh, route_max_timeout_ms: route_max_timeout_ms,
+        arena_budget_bytes: MW_DEFAULT_ARENA_BUDGET, firewall_epoch: firewall_epoch,
+        obs_ch: obs_ch, rid_ch: rid_ch, meta_ch: meta_ch, shed_ch: shed_ch,
+    }
+}
+
+fn _mw_bump_shed(ch: borrow Channel[Int]) {
+    let cur = match try_recv(ch) { Some(v) => v, None => 0 };
+    select { send(ch, cur + 1) => {}, default => {} }
+}
+
+pub fn mw_edge_shed_total(app: borrow AppEdgeDeps): Int with Suspend { let v = recv(app.shed_ch); discard send(app.shed_ch, v); v }
+pub fn mw_sim_shed_total(sim: borrow SimAppDeps): Int with Suspend { let v = recv(sim.shed_ch); discard send(sim.shed_ch, v); v }
+
+pub fn mw_safe_http_status(r: borrow SafeWireResponse): Int { r.inner.http_status }
+pub fn mw_safe_status(r: var SafeWireResponse): Int { r.inner.http_status }
+pub fn mw_safe_grpc_status(r: borrow SafeWireResponse): Int { r.inner.grpc_status }
+pub fn mw_safe_retry_after(r: borrow SafeWireResponse): Int { r.inner.retry_after_sec }
+pub fn mw_safe_flags(r: borrow SafeWireResponse): Int { r.inner.flags }
+pub fn mw_safe_epoch(r: borrow SafeWireResponse): Int { r.firewall_epoch }
+pub fn mw_safe_trace_id(r: borrow SafeWireResponse): Str { r.trace_id_hex }
+pub fn mw_safe_grpc_message(r: borrow SafeWireResponse): Str { r.inner.grpc_message }
+
+pub fn mw_safe_headers_copy(r: borrow SafeWireResponse): Bytes {
+    if bytes_len(r.inner.headers_buf) > 0 { _mw_copy_bytes(r.inner.headers_buf) }
+    else if len(r.inner.static_headers) > 0 { bytes_from_str(r.inner.static_headers) }
+    else { bytes_new(0) }
+}
+
+pub fn mw_safe_body_copy(r: borrow SafeWireResponse): Bytes {
+    if bytes_len(r.inner.body) > 0 { _mw_copy_bytes(r.inner.body) }
+    else if len(r.inner.static_body) > 0 { bytes_from_str(r.inner.static_body) }
+    else { bytes_new(0) }
+}
+
+pub fn mw_scope_mark_sensitive(scope: var ReqScope) { scope.touched_sensitive = true; }
+pub fn mw_scope_is_sensitive(scope: borrow ReqScope): Bool { scope.touched_sensitive }
+pub fn mw_scope_proto(scope: borrow ReqScope): ProtocolKind { scope.proto }
+pub fn mw_scope_trace_id(scope: borrow ReqScope): Str { scope.trace_id_hex }
+pub fn mw_scope_antifraud_ppm(scope: borrow ReqScope): Int { scope.antifraud_score_ppm }
+fn _mw_ext_slice(b: borrow Bytes, off: Int, n: Int): Bytes {
+    if n <= 0 { return bytes_new(0); }
+    var out = bytes_with_cap(n);
+    bytes_push_copy(out, b, off, n);
+    out
+}
+
+fn _mw_ext_put(scope: var ReqScope, src: borrow Bytes): Int {
+    let n = bytes_len(src);
+    if n == 0 { return 0; }
+    let cur = bytes_len(scope.ext_buf);
+    var nb = bytes_with_cap(cur + n);
+    if cur > 0 { bytes_push_copy(nb, scope.ext_buf, 0, cur); }
+    bytes_push_copy(nb, src, 0, n);
+    scope.ext_buf = nb;
+    cur
+}
+
+fn _mw_ext_get(scope: borrow ReqScope, shift: Int): Bytes {
+    let packed = (scope.ext_spans >> shift) & 1048575;
+    _mw_ext_slice(scope.ext_buf, packed & 1023, (packed >> 10) & 1023)
+}
+
+fn _mw_ext_set(scope: var ReqScope, shift: Int, b: borrow Bytes) {
+    let off = _mw_ext_put(scope, b);
+    let n = bytes_len(b);
+    let packed = (off & 1023) | ((n & 1023) << 10);
+    let mask = 1048575 << shift;
+    scope.ext_spans = (scope.ext_spans & (~mask)) | (packed << shift);
+}
+
+pub fn mw_scope_tenant_digest(scope: borrow ReqScope): Bytes { _mw_ext_get(scope, 0) }
+pub fn mw_scope_idem_key(scope: borrow ReqScope): Bytes { _mw_ext_get(scope, 20) }
+pub fn mw_scope_body_sha256(scope: borrow ReqScope): Bytes { _mw_ext_get(scope, 40) }
+pub fn mw_scope_has_principal(scope: borrow ReqScope): Bool { scope.has_principal }
+pub fn mw_scope_has_capability(scope: borrow ReqScope): Bool { scope.has_capability }
+pub fn mw_scope_record_open(scope: var ReqScope, res_id: Int) {
+    if scope.lifo_open_n < 15 {
+        scope.lifo_open_bits = scope.lifo_open_bits | ((res_id & 15) << (scope.lifo_open_n * 4));
+        scope.lifo_open_n = scope.lifo_open_n + 1;
+    }
+}
+
+pub fn mw_scope_record_close(scope: var ReqScope, res_id: Int) {
+    if scope.lifo_close_n < 15 {
+        scope.lifo_close_bits = scope.lifo_close_bits | ((res_id & 15) << (scope.lifo_close_n * 4));
+        scope.lifo_close_n = scope.lifo_close_n + 1;
+    }
+}
+
+fn _mw_scope_new(proto: ProtocolKind, budget: Int, trace_id: Str): ReqScope {
+    let _ = budget;
+    ReqScope {
+        proto: proto, touched_sensitive: false, has_principal: false, has_capability: false,
+        obs_written: false, ext_buf: bytes_new(0), ext_spans: 0, antifraud_score_ppm: -1,
+        trace_id_hex: trace_id, lifo_open_bits: 0, lifo_open_n: 0, lifo_close_bits: 0, lifo_close_n: 0,
+    }
+}
+
+// Pre-baked 0-allocation Phase 1 overload shed response (0 rt_arena_new, 0 heap allocs: P-MW-1).
+fn _mw_static_503_shed(proto: ProtocolKind, epoch: Int): SafeWireResponse {
+    let bkind = if proto is ProtocolKind::Grpc { ResponseBodyKind::GrpcTrailersOnly } else { ResponseBodyKind::UnaryBytes };
+    let w = WireResponse {
+        http_status: 503, grpc_status: 14,
+        flags: MW_FLAG_NO_STORE | MW_FLAG_HSTS | MW_FLAG_HAS_RETRY_AFTER, retry_after_sec: 1,
+        headers_buf: bytes_new(0), body_kind: bkind, body: bytes_new(0),
+        static_headers: "Content-Type: application/problem+json\r\nRetry-After: 1\r\nCache-Control: no-store\r\nPragma: no-cache\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n",
+        static_body: "{\"type\":\"urn:caiman:problem:unavailable\",\"title\":\"Service Unavailable\",\"status\":503,\"detail\":\"Service temporarily overloaded.\",\"code\":\"OVERLOADED\",\"retryable\":true,\"retry_after_sec\":1}",
+        grpc_message: "Service temporarily overloaded.",
+    };
+    SafeWireResponse { inner: w, firewall_epoch: epoch, trace_id_hex: "" }
+}
+
+test "mw_types_req_and_shed_witness" {
+    var req = mw_req_new(ProtocolKind::Http1, 3, 1, "/v1/orders", bytes_new(0));
+    check mw_req_add_header(req, "X-Test", "ok");
+    check !(mw_req_add_header(req, "X-Bad", "a\r\nb"));
+    let s = _mw_static_503_shed(ProtocolKind::Http1, 7);
+    check mw_safe_http_status(s) == 503;
+    check mw_safe_grpc_status(s) == 14;
+    check mw_safe_epoch(s) == 7;
+}

@@ -622,6 +622,10 @@ struct Ck {
     widths: Vec<(IntSite, Ty)>,
     /// Type names with an explicit `impl Error` (R-RES-1). `String` is written `String`.
     error_impls: HashSet<String>,
+    /// Resolved metadata (`code`, `retryable`, `personal`, and defaulted flags) for built-in and user `Error` types (`B-2506`).
+    error_meta: HashMap<String, ErrorMeta>,
+    /// User-defined functions that shadow `error_code` / `error_retryable` / `error_personal`.
+    user_error_meta_fns: HashSet<String>,
     /// Every type name with an `impl Error` anywhere in the program, known before any signature is converted (B-740: such a
     /// name needs no struct or enum, and `error_impls` is filled only after the enum payloads are converted).
     error_impl_names: HashSet<String>,
@@ -859,8 +863,114 @@ fn int_ty(w: Width) -> IntTy {
 /// Overflow policies of `channel(capacity, policy)` (R-CHN-4).
 const OVERFLOW_POLICIES: &[&str] = &["Block", "DropNewest", "DropOldest", "Fail"];
 
-/// Required fields of `impl Error for X` (R-RES-1) and the literal kind each must have.
+/// Allowed fields of `impl Error for X` (R-RES-1) and the literal kind each must have.
+/// `code` is required; `retryable` and `personal` default to `false` when omitted (`B-2506`).
 const ERROR_FIELDS: &[(&str, &str)] = &[("code", "string"), ("retryable", "bool"), ("personal", "bool")];
+
+/// Resolved metadata of an `impl Error for X` declaration (`R-RES-1`, `B-2506`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorMeta {
+    pub code: String,
+    pub retryable: bool,
+    pub personal: bool,
+    pub defaulted_retryable: bool,
+    pub defaulted_personal: bool,
+}
+
+/// Built-in error types and their static `ErrorMeta` (`R-CHN-4`, `R-DER-7`, `R-IO-4`, `R-CNV-1`).
+pub(crate) fn builtin_error_meta() -> [(&'static str, ErrorMeta); 4] {
+    [
+        (
+            "Full",
+            ErrorMeta {
+                code: "E_FULL".to_string(),
+                retryable: false,
+                personal: false,
+                defaulted_retryable: false,
+                defaulted_personal: false,
+            },
+        ),
+        (
+            "DecodeError",
+            ErrorMeta {
+                code: "E_DECODE".to_string(),
+                retryable: false,
+                personal: false,
+                defaulted_retryable: false,
+                defaulted_personal: false,
+            },
+        ),
+        (
+            "IoError",
+            ErrorMeta {
+                code: "E_IO".to_string(),
+                retryable: false,
+                personal: false,
+                defaulted_retryable: false,
+                defaulted_personal: false,
+            },
+        ),
+        (
+            "ConvertError",
+            ErrorMeta {
+                code: "E_CONVERT".to_string(),
+                retryable: false,
+                personal: false,
+                defaulted_retryable: false,
+                defaulted_personal: false,
+            },
+        ),
+    ]
+}
+
+/// Whether `s` is a valid `impl Error` code (`[A-Za-z][A-Za-z0-9_]{0,47}`).
+pub(crate) fn is_valid_error_code(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 48
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Resolves the `ErrorMeta` of one `impl Error for X { ... }` item using `R-RES-1` defaults
+/// (`retryable = false`, `personal = false` when omitted).
+pub(crate) fn resolve_error_impl_meta(imp: &crate::parser::ErrorImpl) -> ErrorMeta {
+    let mut code = String::new();
+    let mut retryable = false;
+    let mut personal = false;
+    let mut defaulted_retryable = true;
+    let mut defaulted_personal = true;
+    for (k, v) in &imp.fields {
+        match (k.as_str(), v) {
+            ("code", Lit::Str(s)) if code.is_empty() => code = s.clone(),
+            ("retryable", Lit::Bool(b)) if defaulted_retryable => {
+                retryable = *b;
+                defaulted_retryable = false;
+            }
+            ("personal", Lit::Bool(b)) if defaulted_personal => {
+                personal = *b;
+                defaulted_personal = false;
+            }
+            _ => {}
+        }
+    }
+    ErrorMeta { code, retryable, personal, defaulted_retryable, defaulted_personal }
+}
+
+/// Normalized error type key matching `ck.error_impls` and `ck.error_meta` (`Str` -> `String`).
+pub(crate) fn norm_error_name(name: &str) -> String {
+    norm_name(name)
+}
+
+/// The three pure compile-time `ErrorMeta` intrinsics (`B-2506`).
+pub(crate) fn is_error_meta_intrinsic(name: &str) -> bool {
+    matches!(name, "error_code" | "error_retryable" | "error_personal")
+}
+
+/// Whether `f` is a synthetic generic stub inserted by `mono::insert_coercions` for an `ErrorMeta` intrinsic.
+pub(crate) fn is_synthetic_error_meta_fn(f: &FnDef) -> bool {
+    f.line == 0 && is_error_meta_intrinsic(&f.name) && f.tparams.len() == 1 && f.params.is_empty()
+}
 
 /// Type- and ownership-check a program. `inferred` is the effect checker's inferred set for each
 /// private function without a `with` clause. Returns diagnostics sorted by line. (Lane 576: `--time-front` calls `check_infer_facts`
@@ -1183,37 +1293,89 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
     // The runtime error types of `send` (Full, R-CHN-4), `decode` (DecodeError, R-DER-7),
     // host I/O (IoError, R-IO-4), text conversion (ConvertError, R-CNV-1), and user `impl Error`
     // must all be in `error_impls` before statics, struct fields, or enum payloads convert `Result[E, T]`.
-    ck.error_impls.insert("Full".to_string());
-    ck.error_impls.insert("DecodeError".to_string());
-    ck.error_impls.insert("IoError".to_string());
-    ck.error_impls.insert("ConvertError".to_string());
+    for (bname, bmeta) in builtin_error_meta() {
+        ck.error_impls.insert(bname.to_string());
+        ck.error_meta.insert(bname.to_string(), bmeta);
+    }
     for imp in &prog.impls {
         let name = norm_name(&imp.type_name);
-        for (key, kind) in ERROR_FIELDS {
-            let found = imp.fields.iter().find(|(k, _)| k == key);
-            let ok = match (found.map(|(_, v)| v), *kind) {
-                (Some(Lit::Str(_)), "string") | (Some(Lit::Bool(_)), "bool") => true,
-                _ => false,
-            };
-            if !ok {
-                ck.err(
-                    imp.line,
-                    Some("E0501"),
-                    format!("`impl Error for {}` needs a `{}: {}` field (R-RES-1)", imp.type_name, key, kind),
-                );
-            }
+        if !ck.error_impls.insert(name.clone()) {
+            ck.err(
+                imp.line,
+                Some("E0501"),
+                format!("duplicate `impl Error for {}` (R-RES-1)", imp.type_name),
+            );
+            continue;
         }
-        for (key, _) in &imp.fields {
+        let mut seen_keys: HashSet<&str> = HashSet::new();
+        let mut has_code = false;
+        for (key, val) in &imp.fields {
             if !ERROR_FIELDS.iter().any(|(k, _)| k == key) {
                 ck.err(
                     imp.line,
                     Some("E0501"),
                     format!("`impl Error for {}` has unknown field `{}` (R-RES-1)", imp.type_name, key),
                 );
+                continue;
+            }
+            if !seen_keys.insert(key.as_str()) {
+                ck.err(
+                    imp.line,
+                    Some("E0501"),
+                    format!("`impl Error for {}` declares field `{}` more than once (R-RES-1)", imp.type_name, key),
+                );
+                continue;
+            }
+            match (key.as_str(), val) {
+                ("code", Lit::Str(s)) => {
+                    has_code = true;
+                    if !is_valid_error_code(s) {
+                        ck.err(
+                            imp.line,
+                            Some("E0501"),
+                            format!(
+                                "`impl Error for {}` has invalid `code: \"{}\"` (expected non-empty ASCII identifier `[A-Za-z][A-Za-z0-9_]{{0,47}}`) (R-RES-1)",
+                                imp.type_name, s
+                            ),
+                        );
+                    }
+                }
+                ("code", _) => {
+                    has_code = true;
+                    ck.err(
+                        imp.line,
+                        Some("E0501"),
+                        format!("`impl Error for {}` needs a `code: string` field (R-RES-1)", imp.type_name),
+                    );
+                }
+                ("retryable", Lit::Bool(_)) | ("personal", Lit::Bool(_)) => {}
+                ("retryable", _) => {
+                    ck.err(
+                        imp.line,
+                        Some("E0501"),
+                        format!("`impl Error for {}` needs a `retryable: bool` field (R-RES-1)", imp.type_name),
+                    );
+                }
+                ("personal", _) => {
+                    ck.err(
+                        imp.line,
+                        Some("E0501"),
+                        format!("`impl Error for {}` needs a `personal: bool` field (R-RES-1)", imp.type_name),
+                    );
+                }
+                _ => {}
             }
         }
+        if !has_code {
+            ck.err(
+                imp.line,
+                Some("E0501"),
+                format!("`impl Error for {}` needs a `code: string` field (R-RES-1)", imp.type_name),
+            );
+        }
+        let meta = resolve_error_impl_meta(imp);
         // The impl exists even when incomplete, so one bad impl gives one error, not a cascade.
-        ck.error_impls.insert(name);
+        ck.error_meta.entry(name).or_insert(meta);
     }
     // Statics (R-SND-7): immutable, literal-valued, Send.
     for st in &prog.statics {
@@ -1395,6 +1557,21 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
     ck.trait_impls.insert(("Eq".to_string(), "Ordering".to_string()));
     ck.trait_impls.insert(("Ord".to_string(), "Ordering".to_string()));
     ck.check_traits(prog);
+    // B-2506 (R-RES-1): fail-closed Classified taint enforcement on every user `impl Error`.
+    for imp in &prog.impls {
+        let name = norm_name(&imp.type_name);
+        let personal = ck.error_meta.get(&name).map(|m| m.personal).unwrap_or(false);
+        if !personal && ck.holds_wrapper(&Ty::Named(name, Vec::new())) {
+            ck.err(
+                imp.line,
+                Some("E0501"),
+                format!(
+                    "error type '{}' holds a Classified value and must declare 'personal: true' (R-RES-1)",
+                    imp.type_name
+                ),
+            );
+        }
+    }
     // Close error types of resource types (R-OWN-7, R-RES-1) and the required on_unwind (R-OWN-9).
     // Checked after the Error impls are known.
     for s in prog.structs.iter().filter(|s| s.resource) {
@@ -1480,6 +1657,11 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
     }
     let mut seen_export_symbols: HashMap<String, String> = HashMap::new();
     for f in &prog.fns {
+        if is_error_meta_intrinsic(&f.name) && !is_synthetic_error_meta_fn(f) {
+            ck.user_error_meta_fns.insert(f.name.clone());
+        }
+    }
+    for f in &prog.fns {
         // Lane 035e (R8-B2): two parameters of one name would give an `@a` result the first and the body the second.
         let mut seen: HashSet<&str> = HashSet::new();
         for p in &f.params {
@@ -1487,7 +1669,7 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
                 ck.err(f.line, Some("E1402"), format!("`{}` has two parameters named `{}` (R-TYP-2)", f.name, p.name));
             }
         }
-        // Lane 035 S1: a type parameter is in scope in the signature, and each bound must be a user trait (E0601).
+        // Lane 035 S1: a type parameter is in scope in the signature, and each bound must be a user trait or built-in `Error` / `Send` (E0601).
         let eff_vars = fn_declared_eff_vars(f);
         ck.eff_vars_in_scope = eff_vars.clone();
         ck.tparams_in_scope = f.tparams.iter().filter(|t| !eff_vars.contains(&t.name)).map(|t| t.name.clone()).collect();
@@ -1498,7 +1680,7 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
                 continue;
             }
             for b in &tp.bounds {
-                if b != "Send" && !ck.trait_decls.contains_key(b) {
+                if b != "Send" && b != "Error" && !ck.trait_decls.contains_key(b) {
                     ck.err(f.line, Some("E0601"), format!("`{}` is bounded by `{}`, which is not a user trait (R-TRT-5)", tp.name, b));
                 }
             }
@@ -1634,6 +1816,26 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
                 needs_converts: Vec::new(),
             },
         );
+    }
+    // Register the pure compile-time `ErrorMeta` intrinsics when not already present (e.g. direct `types::check` calls).
+    for (iname, ret_ty) in [("error_code", Ty::Str), ("error_retryable", Ty::Bool), ("error_personal", Ty::Bool)] {
+        if !ck.sigs.contains_key(iname) {
+            ck.sigs.insert(
+                iname.to_string(),
+                Sig {
+                    params: Vec::new(),
+                    reads: Vec::new(),
+                    read_unique_dyn: Vec::new(),
+                    var_params: Vec::new(),
+                    ret: ret_ty,
+                    ret_src: None,
+                    tparams: vec![("E".to_string(), vec!["Error".to_string()])],
+                    idempotent_fn_params: Vec::new(),
+                    needs_converts: Vec::new(),
+                },
+            );
+            ck.idempotent.insert(iname.to_string());
+        }
     }
     // Functions whose return type is inferred are checked first, so a caller sees the type and not an open variable.
     for f in prog.fns.iter().filter(|f| f.infer_ret && !is_std_iter_stub(f)) {
@@ -3454,6 +3656,8 @@ impl Ck {
             open_vars: Vec::new(),
             widths: Vec::new(),
             error_impls: HashSet::new(),
+            error_meta: HashMap::new(),
+            user_error_meta_fns: HashSet::new(),
             error_impl_names: HashSet::new(),
             adts: HashMap::new(),
             variants: HashMap::new(),
@@ -5950,11 +6154,20 @@ impl Ck {
                     ok = false;
                     continue;
                 };
-                let known: Vec<String> = bounds.iter().filter(|b| *b != "Send" && self.trait_decls.contains_key(b.as_str())).cloned().collect();
-                for b in &known {
-                    if !self.trait_impls.contains(&(b.clone(), key.clone())) {
-                        self.err(p.line, Some("E0601"), format!("trait `{}` is not implemented for `{}` (R-TRT-1)", b, key));
-                        ok = false;
+                for b in bounds {
+                    if b == "Send" {
+                        continue;
+                    }
+                    if b == "Error" && !self.trait_decls.contains_key("Error") {
+                        if !self.error_impls.contains(&norm_name(&key)) {
+                            self.err(p.line, Some("E0601"), format!("trait `Error` is not implemented for `{}` (R-TRT-1, R-RES-1)", key));
+                            ok = false;
+                        }
+                    } else if self.trait_decls.contains_key(b.as_str()) {
+                        if !self.trait_impls.contains(&(b.clone(), key.clone())) {
+                            self.err(p.line, Some("E0601"), format!("trait `{}` is not implemented for `{}` (R-TRT-1)", b, key));
+                            ok = false;
+                        }
                     }
                 }
                 targs.push(Type { name: key, args: Vec::new(), source: mark.clone(), region: None });
@@ -14529,7 +14742,16 @@ impl Ck {
             let params: Vec<(String, Ty)> = sig.params.iter().map(|(n, t)| (n.clone(), subst_ty(t, &map))).collect();
             // Lane 459 (B-1044, D2): the types written fix the type variables before the arguments are checked, so a clash with an
             // argument is E1401 at the call, and `check_insts` applies the bound, the arena and the `unique` rules to them as to inferred ones.
-            if !explicit.is_empty() {
+            let ret = subst_ty(&sig.ret, &map);
+            if explicit.is_empty() && is_error_meta_intrinsic(name) && !self.user_error_meta_fns.contains(name) {
+                count_mismatch = true;
+                self.err_help(
+                    line,
+                    "E1403",
+                    format!("`{}` takes {} type argument(s), found 0", name, vars.len()),
+                    &format!("write `{}[MyError]()` with an error type argument", name),
+                );
+            } else if !explicit.is_empty() {
                 if explicit.len() != vars.len() {
                     count_mismatch = true;
                     self.err_help(
@@ -14543,10 +14765,13 @@ impl Ck {
                         // Lane 473 (B-1695, D1): `check_written_regions` already checked the explicit type arguments above;
                         // `conv` reads no region, and the region is not compared with the argument's region.
                         let mut ty = self.conv(&Type { source: crate::parser::strip_explicit_marker(t.source.as_deref()), ..t.clone() }, false, line);
-                        // A type parameter met only by `borrow` parameters is bound to the type under the `unique`, as inference does
-                        // (`coerce` strips it): `rd[U1](u)` names the instance `rd(u)` finds.
+                        // A type parameter met only by `borrow` parameters, or a phantom type parameter never taken by value
+                        // or returned (e.g. `error_code[E]()` / `err_lift[E](...)`), is bound to the type under `unique`.
                         let seen: Vec<&Ty> = params.iter().map(|(_, pt)| pt).filter(|pt| vars_in(pt).iter().any(|w| matches!(v, Ty::Var(i) if i == w))).collect();
-                        if !seen.is_empty() && seen.iter().all(|pt| matches!(pt, Ty::Borrow(b) if **b == *v)) {
+                        let in_ret = vars_in(&ret).iter().any(|w| matches!(v, Ty::Var(i) if i == w));
+                        let phantom_or_borrow = (seen.is_empty() && !in_ret)
+                            || (!seen.is_empty() && seen.iter().all(|pt| matches!(pt, Ty::Borrow(b) if **b == *v)));
+                        if phantom_or_borrow {
                             if let Ty::Unique(x) = ty {
                                 ty = *x;
                             }
@@ -14555,7 +14780,6 @@ impl Ck {
                     }
                 }
             }
-            let ret = subst_ty(&sig.ret, &map);
             let tparams = sig.tparams.clone();
             (Sig { params, ret, tparams: Vec::new(), ..sig }, Some((vars, tparams)))
         };
@@ -16933,7 +17157,17 @@ impl Ck {
                 self.adts.get(&n).is_some_and(|d| d.fields.iter().any(|(_, ft)| self.holds_wrapper_in(ft, seen)))
                     || self.variants.get(&n).is_some_and(|vs| vs.iter().any(|(_, ps)| ps.iter().any(|p| self.holds_wrapper_in(p, seen))))
             }
-            Ty::Unique(x) | Ty::Borrow(x) | Ty::Cell(x) | Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) | Ty::At(x, _) => self.holds_wrapper_in(&x, seen),
+            Ty::Unique(x)
+            | Ty::Borrow(x)
+            | Ty::Cell(x)
+            | Ty::Option(x)
+            | Ty::Vec(x)
+            | Ty::Slice(x)
+            | Ty::Channel(x)
+            | Ty::Sender(x)
+            | Ty::Receiver(x)
+            | Ty::Handle(x)
+            | Ty::At(x, _) => self.holds_wrapper_in(&x, seen),
             Ty::Result(e, x) => self.holds_wrapper_in(&e, seen) || self.holds_wrapper_in(&x, seen),
             // A `dyn` of a sealed trait is one of its implementors, so it holds what any implementor holds (Opus validation, B2).
             Ty::Dyn(tr) => {
@@ -18932,9 +19166,16 @@ fn take(b: borrow S): S {
     #[test]
     fn res_1_impl_missing_a_required_field_is_rejected() {
         assert_one(
-            "impl Error for ParseError { code: \"E_PARSE\", retryable: false }\nfn parse(b: borrow Bytes): Result[ParseError, Int] {\n    Ok(1)\n}",
+            "impl Error for ParseError { retryable: false }\nfn parse(b: borrow Bytes): Result[ParseError, Int] {\n    Ok(1)\n}",
             "E0501",
             1,
+        );
+    }
+
+    #[test]
+    fn res_1_impl_defaults_retryable_and_personal_to_false() {
+        assert_ok(
+            "impl Error for ParseError { code: \"E_PARSE\" }\nfn parse(b: borrow Bytes): Result[ParseError, Int] {\n    Ok(1)\n}",
         );
     }
 

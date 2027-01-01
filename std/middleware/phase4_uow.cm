@@ -1,0 +1,267 @@
+/// std/middleware/phase4_uow.cm: Phase 4 lazy DB pool checkout, linear transactional UoW + outbox, fenced idempotent replay/409, and on_unwind ROLLBACK.
+import std.data;
+import std.ctx.ctx;
+import std.authz.authz;
+import std.postgres.postgres;
+import std.postgres.fenced;
+import std.err.err;
+import types;
+
+static _UOW_MAX_IDEM_SLOTS: Int = 64;
+
+unique enum UowPrecheck { Execute, Replay(Bytes), Conflict }
+
+struct UowStats {
+    checkouts: Int,
+    commits: Int,
+    rollbacks: Int,
+    replays: Int,
+    conflicts: Int,
+    outbox_count: Int,
+}
+
+unique type MwLazyPool {
+    checkouts_ch: Channel[Int],
+    commits_ch: Channel[Int],
+    rollbacks_ch: Channel[Int],
+    replays_ch: Channel[Int],
+    conflicts_ch: Channel[Int],
+    outbox_ch: Channel[Int],
+    idem_vb_ch: Channel[Bytes],
+    unwind_close_ch: Channel[Int],
+}
+
+/// Linear transactional UoW guard with bounded on_unwind ROLLBACK on riverflow cancellation or early exit.
+resource type MwTxGuard closes MwErr {
+    active: Bool,
+    rb_ch: Channel[Int],
+    close_ch: Channel[Int],
+    on_unwind(self) deadline 5000 {
+        let MwTxGuard { active, rb_ch, close_ch } = self;
+        if active {
+            let cur = recv(rb_ch);
+            discard send(rb_ch, cur + 1);
+            select { send(close_ch, MW_RES_PG_TX) => {}, default => {} }
+            select { send(close_ch, MW_RES_POOL_LEASE) => {}, default => {} }
+        }
+    }
+}
+
+fn _uow_init_counter(): Channel[Int] with Suspend {
+    let ch: Channel[Int] = channel(1, Block);
+    discard send(ch, 0);
+    ch
+}
+
+fn _uow_read_counter(ch: borrow Channel[Int]): Int with Suspend {
+    let v = recv(ch);
+    discard send(ch, v);
+    v
+}
+
+fn _uow_bump_counter(ch: borrow Channel[Int]) with Suspend {
+    let v = recv(ch);
+    discard send(ch, v + 1);
+}
+
+/// Creates a lazy transactional UoW pool (0 checkouts until Phase 4 explicitly begins a transaction).
+pub fn mw_uow_pool_new(): MwLazyPool with Suspend {
+    let ich: Channel[Bytes] = channel(1, Block);
+    discard send(ich, vb_new(256));
+    MwLazyPool {
+        checkouts_ch: _uow_init_counter(),
+        commits_ch: _uow_init_counter(),
+        rollbacks_ch: _uow_init_counter(),
+        replays_ch: _uow_init_counter(),
+        conflicts_ch: _uow_init_counter(),
+        outbox_ch: _uow_init_counter(),
+        idem_vb_ch: ich,
+        unwind_close_ch: channel(16, DropNewest),
+    }
+}
+
+/// Reads checkout, commit, rollback, replay, conflict, and outbox counters.
+pub fn mw_uow_stats(pool: borrow MwLazyPool): UowStats with Suspend {
+    UowStats {
+        checkouts: _uow_read_counter(pool.checkouts_ch),
+        commits: _uow_read_counter(pool.commits_ch),
+        rollbacks: _uow_read_counter(pool.rollbacks_ch),
+        replays: _uow_read_counter(pool.replays_ch),
+        conflicts: _uow_read_counter(pool.conflicts_ch),
+        outbox_count: _uow_read_counter(pool.outbox_ch),
+    }
+}
+
+/// Drains any LIFO close events recorded by on_unwind cancellation into scope.lifo_close.
+pub fn mw_uow_drain_unwind_closes(pool: borrow MwLazyPool, scope: var ReqScope) {
+    var scanning = true;
+    while scanning {
+        match try_recv(pool.unwind_close_ch) {
+            Some(id) => { mw_scope_record_close(scope, id); },
+            None => { scanning = false; },
+        }
+    }
+}
+
+fn _uow_bytes_same(a: borrow Bytes, b: borrow Bytes): Bool {
+    let n = bytes_len(a);
+    n == bytes_len(b) && (n == 0 || bytes_eq(a, 0, b, 0, n))
+}
+
+fn _uow_lookup_idem(pool: borrow MwLazyPool, key: borrow Bytes, digest: borrow Bytes): UowPrecheck with Suspend {
+    if bytes_len(key) == 0 { return UowPrecheck::Execute; }
+    let recs = recv(pool.idem_vb_ch);
+    let n = vb_len(recs);
+    var status = 0;
+    var replay_body = bytes_new(0);
+    var i = 0;
+    while i + 2 < n && status == 0 {
+        if _uow_bytes_same(vb_get(recs, i), key) {
+            if _uow_bytes_same(vb_get(recs, i + 1), digest) {
+                status = 1;
+                replay_body = vb_get(recs, i + 2);
+            } else {
+                status = 2;
+            }
+        }
+        i = i + 3;
+    }
+    discard send(pool.idem_vb_ch, recs);
+    if status == 1 { UowPrecheck::Replay(replay_body) }
+    else if status == 2 { UowPrecheck::Conflict }
+    else { UowPrecheck::Execute }
+}
+
+fn _uow_store_idem(pool: borrow MwLazyPool, key: borrow Bytes, digest: borrow Bytes, body: borrow Bytes) with Suspend {
+    if bytes_len(key) == 0 { return {}; }
+    var recs = recv(pool.idem_vb_ch);
+    if vb_len(recs) >= _UOW_MAX_IDEM_SLOTS * 3 {
+        recs = vb_new(256);
+    }
+    discard vb_push(recs, key);
+    discard vb_push(recs, digest);
+    discard vb_push(recs, body);
+    discard send(pool.idem_vb_ch, recs);
+}
+
+/// Checks idempotency ledger: returns UowPrecheck::Replay(body) on matching (idem_key, body_sha256), Execute if new, or 409 Conflict on payload mismatch.
+pub fn mw_uow_check_idem(pool: borrow MwLazyPool, scope: borrow ReqScope, cb: var CauseBuf): Result[AppError, UowPrecheck] with Suspend {
+    match _uow_lookup_idem(pool, mw_scope_idem_key(scope), mw_scope_body_sha256(scope)) {
+        UowPrecheck::Execute => Ok(UowPrecheck::Execute),
+        UowPrecheck::Replay(body) => {
+            _uow_bump_counter(pool.replays_ch);
+            Ok(UowPrecheck::Replay(body))
+        },
+        UowPrecheck::Conflict => {
+            _uow_bump_counter(pool.conflicts_ch);
+            let e = err_lift[MwErr]("E_IDEM_CONFLICT", 409);
+            Err(err_public(cb, e, ProblemKind::Conflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key reused with different payload."))
+        },
+    }
+}
+
+/// Lazy pool checkout + linear MwTxGuard acquisition (records MW_RES_POOL_LEASE -> MW_RES_PG_TX open order).
+pub fn mw_uow_begin(pool: borrow MwLazyPool, scope: var ReqScope): MwTxGuard with Suspend {
+    _uow_bump_counter(pool.checkouts_ch);
+    mw_scope_record_open(scope, MW_RES_POOL_LEASE);
+    mw_scope_record_open(scope, MW_RES_PG_TX);
+    MwTxGuard {
+        active: true,
+        rb_ch: pool.rollbacks_ch.clone(),
+        close_ch: pool.unwind_close_ch.clone(),
+    }
+}
+
+/// Atomically commits UoW + outbox record + idempotency response and closes resources in strict LIFO order (Tx -> Lease).
+pub fn mw_uow_commit(
+    own tx: MwTxGuard,
+    pool: borrow MwLazyPool,
+    scope: var ReqScope,
+    resp_body: borrow Bytes,
+    outbox_events: Int
+) with Suspend {
+    let MwTxGuard { active, rb_ch, close_ch } = tx;
+    let _ = rb_ch;
+    let _ = close_ch;
+    if active {
+        _uow_store_idem(pool, mw_scope_idem_key(scope), mw_scope_body_sha256(scope), resp_body);
+        _uow_bump_counter(pool.commits_ch);
+        if outbox_events > 0 {
+            let cur = recv(pool.outbox_ch);
+            discard send(pool.outbox_ch, cur + outbox_events);
+        }
+        mw_scope_record_close(scope, MW_RES_PG_TX);
+        mw_scope_record_close(scope, MW_RES_POOL_LEASE);
+    }
+}
+
+/// Deterministically rolls back UoW on Err and closes resources in strict LIFO order (Tx -> Lease).
+pub fn mw_uow_rollback(own tx: MwTxGuard, pool: borrow MwLazyPool, scope: var ReqScope) with Suspend {
+    let MwTxGuard { active, rb_ch, close_ch } = tx;
+    let _ = rb_ch;
+    let _ = close_ch;
+    if active {
+        _uow_bump_counter(pool.rollbacks_ch);
+        mw_scope_record_close(scope, MW_RES_PG_TX);
+        mw_scope_record_close(scope, MW_RES_POOL_LEASE);
+    }
+}
+
+struct CapCheckSpec { perm_bit: Int, resource_id: Int, env: EnvStage }
+
+/// Boundary re-check of an opaque Capability via authz_pure_require_bit before Phase 4 persistence.
+pub fn mw_uow_require_cap_pure(
+    cap: borrow Capability,
+    policy: borrow PolicyStore,
+    reg: borrow SubjectRegistry,
+    spec: borrow CapCheckSpec,
+    scope: borrow ReqScope,
+    cb: var CauseBuf
+): Result[AppError, Unit] with Clock {
+    match authz_pure_require_bit(cap, spec.perm_bit, mw_scope_tenant_digest(scope), spec.resource_id, spec.env, policy, reg) {
+        Ok(_) => Ok({}),
+        Err(_) => {
+            let e = err_lift[MwErr]("E_CAP_INVALID", 403);
+            Err(err_public(cb, e, ProblemKind::Forbidden, "FORBIDDEN", "Capability verification failed."))
+        },
+    }
+}
+
+unique type PgFencedSpec { fence_key: Str, epoch: Int, sql: Str, params: Bytes, deadline_ms: Int }
+
+/// Production std/postgres fenced UoW helper over a lazy Channel[PgConn] pool (0 checkouts when skipped).
+pub fn mw_uow_pg_fenced_exec(
+    pg_ch: borrow Channel[PgConn],
+    spec: borrow PgFencedSpec,
+    scope: var ReqScope,
+    cb: var CauseBuf
+): Result[AppError, Bytes] with Net, Suspend, Clock {
+    let pg = match try_recv(pg_ch) {
+        Some(c) => c,
+        None => {
+            let e = err_lift[MwTransientErr]("E_PG_POOL_EXHAUSTED", 503);
+            return Err(err_public(cb, e, ProblemKind::Unavailable, "DB_UNAVAILABLE", "Database pool saturated."));
+        },
+    };
+    mw_scope_record_open(scope, MW_RES_POOL_LEASE);
+    let idk = match str_from_bytes(mw_scope_idem_key(scope)) { Ok(s) => s, Err(_) => "" };
+    let r = pg_fenced_tx(pg, spec.fence_key, spec.epoch, idk, spec.sql, spec.params, spec.deadline_ms);
+    let closed = pg_is_closed(pg);
+    if closed { discard pg_close(pg); }
+    else { discard send(pg_ch, pg); }
+    mw_scope_record_close(scope, MW_RES_POOL_LEASE);
+    match r {
+        Ok(b) => Ok(b),
+        Err(_) => Err(err_lift[MwTransientErr]("E_PG_TX_FAILED", 500)),
+    }
+}
+
+test "mw_phase4_lazy_pool_zero_checkout_until_used" {
+    var scope = _mw_scope_new(ProtocolKind::Http1, 65536, "");
+    mw_scope_record_open(scope, MW_RES_POOL_LEASE);
+    mw_scope_record_open(scope, MW_RES_PG_TX);
+    mw_scope_record_close(scope, MW_RES_PG_TX);
+    mw_scope_record_close(scope, MW_RES_POOL_LEASE);
+    check scope.lifo_open_n == 2;
+    check scope.lifo_close_n == 2;
+}

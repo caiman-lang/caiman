@@ -50,27 +50,213 @@ fn finish<T>(r: R<T>, refused: Refusals) -> R<T> {
     }
 }
 
+fn proof_check_on() -> bool {
+    std::env::var("CAIMAN_PROOF_CHECK").as_deref() == Ok("1")
+}
+
+fn collect_mir_fn_refs(mf: &m::MirFn) -> (Vec<String>, Vec<String>, bool, bool) {
+    let mut calls: Vec<String> = Vec::new();
+    let mut statics: Vec<String> = Vec::new();
+    let mut has_check = false;
+    let mut push_call = |name: &str| {
+        if !calls.iter().any(|c| c == name) {
+            calls.push(name.to_string());
+        }
+    };
+    let mut push_static = |name: &str| {
+        if !statics.iter().any(|s| s == name) {
+            statics.push(name.to_string());
+        }
+    };
+    for bl in &mf.blocks {
+        for st in &bl.stmts {
+            match &st.kind {
+                m::StmtKind::Assign(_, rv) => match rv {
+                    m::Rvalue::Builtin { name, .. } => push_call(name),
+                    m::Rvalue::Static(s) => push_static(s),
+                    m::Rvalue::Bin { checked: true, .. } | m::Rvalue::Neg(_, _, true) => {
+                        has_check = true;
+                    }
+                    _ => {}
+                },
+                m::StmtKind::Mutate { name, .. } => push_call(name),
+                m::StmtKind::Check(_) => has_check = true,
+                _ => {}
+            }
+        }
+        if let m::Terminator::Call { callee, .. } = &bl.term {
+            push_call(callee);
+        }
+    }
+    (calls, statics, has_back_edge(mf), has_check)
+}
+
+fn augment_prog_for_mir<'a>(prog: &'a Program, mir: &m::MirProgram) -> std::borrow::Cow<'a, Program> {
+    let existing: HashSet<&str> = prog.fns.iter().map(|f| f.name.as_str()).collect();
+    if mir.fns.iter().all(|mf| existing.contains(mf.name.as_str())) {
+        return std::borrow::Cow::Borrowed(prog);
+    }
+    let mut p = prog.clone();
+    let mir_by_name: HashMap<&str, &m::MirFn> = mir.fns.iter().map(|mf| (mf.name.as_str(), mf)).collect();
+    let mut parent_line_by_helper: HashMap<String, usize> = HashMap::new();
+    for f in &mut p.fns {
+        if let Some(&mf) = mir_by_name.get(f.name.as_str()) {
+            let (calls, _, _, _) = collect_mir_fn_refs(mf);
+            for callee in calls {
+                if !existing.contains(callee.as_str()) && mir_by_name.contains_key(callee.as_str()) {
+                    parent_line_by_helper.entry(callee.clone()).or_insert(f.line);
+                    f.body.stmts.push(Stmt::Expr(Expr {
+                        line: f.line,
+                        kind: ExprKind::Call {
+                            name: callee,
+                            args: Vec::new(),
+                            inst: crate::parser::inst_site(),
+                        },
+                    }));
+                }
+            }
+        }
+    }
+    for mf in &mir.fns {
+        if existing.contains(mf.name.as_str()) {
+            continue;
+        }
+        let fn_line = parent_line_by_helper.get(&mf.name).copied().unwrap_or(1);
+        let mut params = Vec::with_capacity(mf.nparams);
+        for i in 0..mf.nparams {
+            let mut inner = (**mf.locals[i]
+                .ty
+                .as_ref()
+                .expect("synthesized MirFn param must have ty"))
+            .clone();
+            while matches!(inner.name.as_str(), "borrow" | "var") && inner.args.len() == 1 {
+                inner = inner.args.into_iter().next().unwrap();
+            }
+            let param_ty = if mf.locals[i].class == m::Class::Borrow && mf.borrowed.get(i).copied().unwrap_or(false) {
+                Type { name: "borrow".into(), args: vec![inner], source: None, region: None }
+            } else if mf.locals[i].class == m::Class::Borrow {
+                Type { name: "var".into(), args: vec![inner], source: None, region: None }
+            } else {
+                inner
+            };
+            params.push(crate::parser::Param { name: format!("p{i}"), ty: param_ty, read: false });
+        }
+        let ret = mf.facts.ret.as_ref().map(|t| (**t).clone()).filter(|t| t.name != "Unit");
+        let (calls, statics, has_loop, has_check) = collect_mir_fn_refs(mf);
+        let mut stmts = Vec::new();
+        for (li, loc) in mf.locals.iter().enumerate() {
+            if let Some(t) = &loc.ty {
+                if t.name != "?" && t.name != "_" {
+                    stmts.push(Stmt::Let {
+                        name: format!("_ty{li}"),
+                        ty: Some((**t).clone()),
+                        value: Expr { line: fn_line, kind: ExprKind::Bool(false) },
+                        line: fn_line,
+                    });
+                }
+            }
+        }
+        let needs_mut_buf = calls
+            .iter()
+            .any(|c| !existing.contains(c.as_str()) && crate::interp::mutator_buffer(c).is_some());
+        if needs_mut_buf {
+            stmts.push(Stmt::Let {
+                name: "_mut_buf".to_string(),
+                ty: None,
+                value: Expr { line: fn_line, kind: ExprKind::Bool(false) },
+                line: fn_line,
+            });
+        }
+        for callee in calls {
+            let args = match (!existing.contains(callee.as_str()), crate::interp::mutator_buffer(&callee)) {
+                (true, Some(bi)) => vec![
+                    Expr {
+                        line: fn_line,
+                        kind: ExprKind::Var("_mut_buf".to_string()),
+                    };
+                    bi + 1
+                ],
+                _ => Vec::new(),
+            };
+            stmts.push(Stmt::Expr(Expr {
+                line: fn_line,
+                kind: ExprKind::Call {
+                    name: callee,
+                    args,
+                    inst: crate::parser::inst_site(),
+                },
+            }));
+        }
+        for sname in statics {
+            stmts.push(Stmt::Expr(Expr {
+                line: fn_line,
+                kind: ExprKind::Var(sname),
+            }));
+        }
+        if has_loop {
+            stmts.push(Stmt::While {
+                cond: Expr { line: fn_line, kind: ExprKind::Bool(false) },
+                body: Block { stmts: Vec::new(), tail: None },
+                line: fn_line,
+            });
+        }
+        if has_check {
+            stmts.push(Stmt::Expr(Expr {
+                line: fn_line,
+                kind: ExprKind::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr { line: fn_line, kind: ExprKind::Int(0, crate::parser::int_site()) }),
+                    rhs: Box::new(Expr { line: fn_line, kind: ExprKind::Int(0, crate::parser::int_site()) }),
+                    ty: crate::parser::int_site(),
+                },
+            }));
+        }
+        p.fns.push(FnDef {
+            name: mf.name.clone(),
+            pkg: String::new(),
+            read_default: false,
+            tparams: Vec::new(),
+            is_pub: false,
+            idempotent: false,
+            nocancel: false,
+            params,
+            ret,
+            infer_ret: false,
+            effects: Some(Vec::new()),
+            body: Block { stmts, tail: None },
+            attrs: Vec::new(),
+            bodyless: false,
+            impl_method: false,
+            line: fn_line,
+        });
+    }
+    std::borrow::Cow::Owned(p)
+}
+
 /// `--emit-c --from-mir`: the one-file emission over `mir` (the verified program lowered from `prog`).
 pub fn emit(prog: &Program, mir: &m::MirProgram) -> R<String> {
+    let prog = augment_prog_for_mir(prog, mir);
     let refused: Refusals = RefCell::new(Vec::new());
     let by_name = index(mir);
-    let r = emit_with(prog, |cg, i| gen_fn(cg, i, &by_name, &refused));
+    let r = emit_with(&prog, |cg, i| gen_fn(cg, i, &by_name, &refused));
     finish(r, refused)
 }
 
 /// `--emit-lib --from-mir` / `--emit-c-lib --from-mir`: freestanding library C + header over `mir`.
 pub fn emit_lib(prog: &Program, mir: &m::MirProgram, stem: &str, file_hint: &str) -> R<(String, String)> {
+    let prog = augment_prog_for_mir(prog, mir);
     let refused: Refusals = RefCell::new(Vec::new());
     let by_name = index(mir);
-    let r = emit_lib_with(prog, stem, file_hint, |cg, i| gen_fn(cg, i, &by_name, &refused));
+    let r = emit_lib_with(&prog, stem, file_hint, |cg, i| gen_fn(cg, i, &by_name, &refused));
     finish(r, refused)
 }
 
 /// `--emit-c-split --from-mir`: `rt.h`, `m0.c ..`, `main.c` over `mir`.
 pub fn emit_split(prog: &Program, mir: &m::MirProgram, chunk_fns: usize) -> R<Vec<(String, String)>> {
+    let prog = augment_prog_for_mir(prog, mir);
     let refused: Refusals = RefCell::new(Vec::new());
     let by_name = index(mir);
-    let r = emit_split_with(prog, chunk_fns, |cg, i| gen_fn(cg, i, &by_name, &refused));
+    let r = emit_split_with(&prog, chunk_fns, |cg, i| gen_fn(cg, i, &by_name, &refused));
     finish(r, refused)
 }
 
@@ -4302,8 +4488,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.push(&format!("{} = {};", place, v));
                 }
             }
-            m::StmtKind::Mutate { dest, local, path, name, args, .. } => {
-                self.mutate(b, *dest, *local, path, name, args, line);
+            m::StmtKind::Mutate { dest, local, path, name, args, checked } => {
+                self.mutate(b, *dest, *local, path, name, args, *checked, line);
                 self.emit_own_set(*dest, "1");
             }
             m::StmtKind::Check(c) => self.check(c, line),
@@ -5426,6 +5612,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 format!("{{ {ct} r_; {} {dn} = r_; }}", ovf_stmt(&format!("__builtin_{f}_overflow({a}, {b}, &r_)")))
             }
+            BinOp::Add | BinOp::Sub | BinOp::Mul if proof_check_on() => {
+                let f = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    _ => "mul",
+                };
+                format!("{{ {ct} r_; if (__builtin_{f}_overflow({a}, {b}, &r_)) rt_fail_s(\"rt_unsound: overflow\"); {dn} = r_; }}")
+            }
             // A literal zero divisor: gcc would warn on the dead division, so the guard stands alone (it always fails).
             BinOp::Div | BinOp::Rem if matches!(r, m::Operand::Const(m::Const::Int(0))) => format!("{} (void)({a}); {dn} = 0;", div_guard(ty, &a, &b)),
             BinOp::Div | BinOp::Rem if checked => format!("{{ {} {dn} = ({ct})({a} {} {b}); }}", div_guard(ty, &a, &b), sym(op)),
@@ -5441,6 +5635,60 @@ impl<'c, 'a> FnGen<'c, 'a> {
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => unreachable!("comparisons are handled above"),
         };
         self.push(&text);
+    }
+
+    fn is_all_zero_const_operand(&self, op: &m::Operand, elem: &Ty) -> bool {
+        if !matches!(elem, Ty::Int(_) | Ty::Bool | Ty::Float | Ty::Unit) {
+            return false;
+        }
+        let is_zero_const = |c: &m::Const| -> bool {
+            match (c, elem) {
+                (m::Const::Int(0), Ty::Int(_)) => true,
+                (m::Const::Bool(false), Ty::Bool) => true,
+                (m::Const::Float(f), Ty::Float) => f.to_bits() == 0,
+                (m::Const::Unit, Ty::Unit) => true,
+                _ => false,
+            }
+        };
+        match op {
+            m::Operand::Const(c) => is_zero_const(c),
+            m::Operand::Copy(l) | m::Operand::Move(l) => {
+                let l = *l;
+                if l < self.mf.nparams || self.mf.locals[l].user || self.def_count.get(l).copied() != Some(1) {
+                    return false;
+                }
+                let mut single_const: Option<&m::Const> = None;
+                for bl in &self.mf.blocks {
+                    for st in &bl.stmts {
+                        match &st.kind {
+                            m::StmtKind::Assign(d, m::Rvalue::Use(m::Operand::Const(c))) if *d == l => {
+                                single_const = Some(c);
+                            }
+                            m::StmtKind::Assign(d, m::Rvalue::Neg(ity, m::Operand::Const(m::Const::Int(0)), _))
+                                if *d == l && *ity != IntTy::Float && matches!(elem, Ty::Int(_)) =>
+                            {
+                                return true;
+                            }
+                            m::StmtKind::Assign(d, m::Rvalue::Builtin { name, args, .. })
+                                if *d == l && name == "widen" && args.len() == 1 && matches!(elem, Ty::Int(_)) =>
+                            {
+                                if matches!(args[0], m::Operand::Const(m::Const::Int(0))) {
+                                    return true;
+                                }
+                            }
+                            m::StmtKind::SetPath { local, .. } | m::StmtKind::Mutate { local, .. } if *local == l => {
+                                return false;
+                            }
+                            m::StmtKind::Assign(_, m::Rvalue::TakeVar(tv)) if *tv == l => {
+                                return false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                single_const.is_some_and(is_zero_const)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5703,6 +5951,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 let elem = (**elem_box).clone();
                 let elem_cs = self.cg.has_chan(&elem) || self.cg.cs_kind(&elem).is_some();
+                let is_zero = !elem_cs && self.is_all_zero_const_operand(x, &elem);
                 let Some(nv_op) = self.operand(n, Some(&Ty::Int(IntTy::Int)), line) else { return };
                 let Some(xv) = (if elem_cs {
                     self.ensure_owned_operand(b, Some(si), x, Some(&elem), line)
@@ -5710,10 +5959,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.operand(x, Some(&elem), line)
                 }) else { return };
                 let nv = self.scratch(Ty::Int(IntTy::Int));
-                let k = self.scratch(Ty::Int(IntTy::Int));
                 self.push(&format!("{nv} = {nv_op};"));
                 self.push(&format!("if ({nv} < 0 || {nv} > (1 << 26)) rt_fail_s(\"vec size out of range\");"));
                 if elem_cs {
+                    let k = self.scratch(Ty::Int(IntTy::Int));
                     let xp = self.scratch(elem.clone());
                     self.push(&format!("{xp} = {xv};"));
                     self.push(&format!("{dn}.data = {nv} > 0 ? rt_alloc((size_t){nv} * sizeof *{dn}.data) : NULL; {dn}.len = {nv}; {dn}.cap = {nv};"));
@@ -5723,7 +5972,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     if !d.is_empty() {
                         self.push(&d);
                     }
+                } else if is_zero {
+                    self.push(&format!(
+                        "{dn}.data = {nv} > 0 ? rt_calloc_zeroed((size_t){nv}, sizeof *{dn}.data) : NULL; {dn}.len = {nv}; {dn}.cap = {nv};"
+                    ));
                 } else {
+                    let k = self.scratch(Ty::Int(IntTy::Int));
                     let pin = self.pin_cs_code(&elem, &xv);
                     if !pin.is_empty() {
                         self.push(&pin);
@@ -5781,6 +6035,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.push(&format!("{iv} = {ix};"));
                 if checked {
                     self.push(&format!("if ((uint64_t){iv} >= (uint64_t){bp}.len) rt_vec_oob(\"{}\", {bp}.len, {iv});", c_escape(name)));
+                } else if proof_check_on() {
+                    self.push(&format!("if ((uint64_t){iv} >= (uint64_t){bp}.len) rt_fail_s(\"rt_unsound: vec_index\");"));
                 }
                 self.push(&format!("{dn} = {bp}.data[{iv}];"));
                 if (self.rc_own[d] || self.var_param[d]) && self.is_rc(dt) {
@@ -6686,7 +6942,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
     /// An in-place builtin (`Mutate`): Bytes mutators (`BYTES_MUTATING`) pass `&local`; Vec mutators (`vec_push`, `vec_pop`,
     /// `vec_swap`, `vec_clear`, `vec_set`) mutate the `Vec` slot (directly or at `path`) directly; `tcp_read`, `stdin_read`, and
     /// `file_read_at` lower as I/O host calls (`tcp_read` and `stdin_read` suspend; `file_read_at` does not).
-    fn mutate(&mut self, b: usize, dest: usize, local: usize, path: &[String], name: &str, args: &[m::Operand], line: u32) {
+    #[allow(clippy::too_many_arguments)]
+    fn mutate(&mut self, b: usize, dest: usize, local: usize, path: &[String], name: &str, args: &[m::Operand], checked: bool, line: u32) {
         let is_bytes = bytes_fn(name).filter(|_| BYTES_MUTATING.contains(&name));
         let is_vec = matches!(name, "vec_push" | "vec_pop" | "vec_swap" | "vec_clear" | "vec_set" | "__arvec_push_in");
         let is_io = matches!(name, "tcp_read" | "stdin_read" | "file_read_at");
@@ -6890,11 +7147,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     } else {
                         self.operand(a_val, Some(&at), line)
                     }) else { return };
-                    let base_name = match args.get(2) {
-                        Some(m::Operand::Const(m::Const::Str(s))) => s.as_str(),
-                        _ => "Vec",
+                    let (vec_proved, base_name) = match args.get(2) {
+                        Some(m::Operand::Const(m::Const::Str(s))) => match s.strip_prefix('\0') {
+                            Some(orig) => (true, orig),
+                            None => (false, s.as_str()),
+                        },
+                        _ => (false, "Vec"),
                     };
-                    self.push(&format!("if ((uint64_t){iv} >= (uint64_t){p}.len) rt_vec_oob(\"{}\", {p}.len, {iv});", c_escape(base_name)));
+                    if checked && !vec_proved {
+                        self.push(&format!("if ((uint64_t){iv} >= (uint64_t){p}.len) rt_vec_oob(\"{}\", {p}.len, {iv});", c_escape(base_name)));
+                    } else if proof_check_on() {
+                        self.push(&format!("if ((uint64_t){iv} >= (uint64_t){p}.len) rt_fail_s(\"rt_unsound: vec_set\");"));
+                    }
                     if count_cs {
                         let rel = self.release_rc_code(&at, &lhs);
                         if !rel.is_empty() {
@@ -9534,5 +9798,208 @@ mod tests {
             );
             assert!(user_fns.contains("for (size_t i_ = 0;"), "MIR-O{}: expected element loop in clear/drop:\n{user_fns}", opt as u8);
         }
+    }
+
+    #[test]
+    fn synthesized_outline_mir_fn_emits_restrict_var_param_and_compiles_c11() {
+        let src = "pub fn main() with Suspend {\n\
+                let src_v = [10, 20, 30];\n\
+                var dst_v = vec_fill(3, 0);\n\
+                yield();\n\
+                print(dst_v[0], dst_v[1], dst_v[2], vec_len(src_v));\n\
+            }\n";
+        let (prog, mut mir) = lowered_src(src);
+
+        let ty_int = std::rc::Rc::new(Type { name: "Int".into(), args: Vec::new(), source: None, region: None });
+        let ty_bool = std::rc::Rc::new(Type { name: "Bool".into(), args: Vec::new(), source: None, region: None });
+        let ty_unit = std::rc::Rc::new(Type { name: "Unit".into(), args: Vec::new(), source: None, region: None });
+        let ty_vec_int = std::rc::Rc::new(Type {
+            name: "Vec".into(),
+            args: vec![(*ty_int).clone()],
+            source: None,
+            region: None,
+        });
+
+        let helper_name = "__cm_outline_main_0".to_string();
+        let helper = m::MirFn {
+            name: helper_name.clone(),
+            nparams: 3,
+            borrowed: vec![true, false, false],
+            locals: vec![
+                m::Local { name: "p_src".into(), ty: Some(ty_vec_int.clone()), class: m::Class::Borrow, user: true },
+                m::Local { name: "p_dst".into(), ty: Some(ty_vec_int.clone()), class: m::Class::Borrow, user: true },
+                m::Local { name: "p_n".into(), ty: Some(ty_int.clone()), class: m::Class::Plain, user: true },
+                m::Local { name: "i".into(), ty: Some(ty_int.clone()), class: m::Class::Plain, user: false },
+                m::Local { name: "cond".into(), ty: Some(ty_bool), class: m::Class::Plain, user: false },
+                m::Local { name: "val".into(), ty: Some(ty_int.clone()), class: m::Class::Plain, user: false },
+                m::Local { name: "u".into(), ty: Some(ty_unit.clone()), class: m::Class::Plain, user: false },
+            ],
+            blocks: vec![
+                m::Block {
+                    stmts: vec![m::Stmt {
+                        line: 1,
+                        ticks: 0,
+                        kind: m::StmtKind::Assign(3, m::Rvalue::Use(m::Operand::Const(m::Const::Int(0)))),
+                    }],
+                    term: m::Terminator::Goto(1),
+                    line: 1,
+                    ticks: 0,
+                },
+                m::Block {
+                    stmts: vec![m::Stmt {
+                        line: 1,
+                        ticks: 0,
+                        kind: m::StmtKind::Assign(
+                            4,
+                            m::Rvalue::Bin {
+                                op: BinOp::Lt,
+                                ty: IntTy::Int,
+                                l: m::Operand::Copy(3),
+                                r: m::Operand::Copy(2),
+                                checked: false,
+                            },
+                        ),
+                    }],
+                    term: m::Terminator::Branch { cond: m::Operand::Copy(4), then: 2, els: 3 },
+                    line: 1,
+                    ticks: 0,
+                },
+                m::Block {
+                    stmts: vec![
+                        m::Stmt {
+                            line: 1,
+                            ticks: 0,
+                            kind: m::StmtKind::Assign(
+                                5,
+                                m::Rvalue::Builtin {
+                                    name: "vec_index".into(),
+                                    args: vec![
+                                        m::Operand::Copy(0),
+                                        m::Operand::Copy(3),
+                                        m::Operand::Const(m::Const::Str("src_v".into())),
+                                    ],
+                                    checked: false,
+                                },
+                            ),
+                        },
+                        m::Stmt {
+                            line: 1,
+                            ticks: 0,
+                            kind: m::StmtKind::Mutate {
+                                dest: 6,
+                                local: 1,
+                                path: Vec::new(),
+                                name: "vec_set".into(),
+                                args: vec![
+                                    m::Operand::Copy(3),
+                                    m::Operand::Copy(5),
+                                    m::Operand::Const(m::Const::Str("\0dst_v".into())),
+                                ],
+                                checked: true,
+                            },
+                        },
+                        m::Stmt {
+                            line: 1,
+                            ticks: 0,
+                            kind: m::StmtKind::Assign(
+                                3,
+                                m::Rvalue::Bin {
+                                    op: BinOp::Add,
+                                    ty: IntTy::Int,
+                                    l: m::Operand::Copy(3),
+                                    r: m::Operand::Const(m::Const::Int(1)),
+                                    checked: false,
+                                },
+                            ),
+                        },
+                    ],
+                    term: m::Terminator::Goto(1),
+                    line: 1,
+                    ticks: 0,
+                },
+                m::Block {
+                    stmts: Vec::new(),
+                    term: m::Terminator::Return(m::Operand::Const(m::Const::Unit)),
+                    line: 1,
+                    ticks: 0,
+                },
+            ],
+            facts: crate::mir_hir::FnFacts::default(),
+            selects: Vec::new(),
+        };
+
+        let main_fn = mir.fns.iter_mut().find(|f| f.name == "main").expect("main MirFn");
+        let src_loc = main_fn.locals.iter().position(|l| l.name == "src_v").expect("src_v local");
+        let dst_loc = main_fn.locals.iter().position(|l| l.name == "dst_v").expect("dst_v local");
+        let tv_dst = main_fn.locals.len();
+        main_fn.locals.push(m::Local { name: String::new(), ty: Some(ty_vec_int), class: m::Class::Unique, user: false });
+        let call_ret = main_fn.locals.len();
+        main_fn.locals.push(m::Local { name: String::new(), ty: Some(ty_unit), class: m::Class::Plain, user: false });
+        let yield_target = main_fn
+            .blocks
+            .iter()
+            .find_map(|bl| match &bl.term {
+                m::Terminator::Suspend { kind: m::SuspendKind::Yield, target, .. } => Some(*target),
+                _ => None,
+            })
+            .expect("yield suspend target");
+        let cont_blk = main_fn.blocks.len();
+        let moved_block = std::mem::replace(
+            &mut main_fn.blocks[yield_target],
+            m::Block {
+                stmts: vec![m::Stmt {
+                    line: 4,
+                    ticks: 0,
+                    kind: m::StmtKind::Assign(tv_dst, m::Rvalue::TakeVar(dst_loc)),
+                }],
+                term: m::Terminator::Call {
+                    dest: call_ret,
+                    callee: helper_name.clone(),
+                    args: vec![
+                        m::Operand::Copy(src_loc),
+                        m::Operand::Move(tv_dst),
+                        m::Operand::Const(m::Const::Int(3)),
+                    ],
+                    target: cont_blk,
+                    tail: false,
+                },
+                line: 4,
+                ticks: 0,
+            },
+        );
+        main_fn.blocks.push(moved_block);
+        mir.fns.push(helper);
+
+        let c = emit(&prog, &mir).expect("emit with synthesized helper must succeed");
+        assert!(c.contains("rt_calloc_zeroed("), "expected rt_calloc_zeroed for vec_fill(3, 0)");
+        let hstart = c.rfind("__cm_outline_main_0(").expect("helper definition in emitted C");
+        let hend = c[hstart..].find("\n}\n").expect("end of helper definition");
+        let htext = &c[hstart..hstart + hend + 3];
+        assert!(htext.contains("* restrict v2"), "expected restrict on var Vec[Int] parameter:\n{htext}");
+        assert!(!htext.contains("rt_vec_oob("), "expected unchecked vec_index/vec_set inside helper:\n{htext}");
+
+        let dir = std::env::temp_dir().join(format!("caiman_synth_outline_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let c_path = dir.join("synth_outline.c");
+        let bin_path = dir.join("synth_outline_bin");
+        std::fs::write(&c_path, &c).expect("write C");
+        let cc = std::process::Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Werror", "-O2", "-o"])
+            .arg(&bin_path)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("invoke cc");
+        let cc_err = String::from_utf8_lossy(&cc.stderr).to_string();
+        let run = if cc.status.success() {
+            Some(std::process::Command::new(&bin_path).output().expect("run compiled binary"))
+        } else {
+            None
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cc.status.success(), "cc -std=c11 -Wall -Werror failed:\n{cc_err}");
+        let run = run.unwrap();
+        assert!(run.status.success(), "binary failed: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "10 20 30 3\n");
     }
 }

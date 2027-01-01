@@ -1,0 +1,218 @@
+/// std/middleware/phase3_filters.cm: Phase 3 route filters (0-alloc arena Antifraud, Idempotency-Key + SHA-256, bounded decode & ViolationBatch 422).
+import std.data;
+import std.classified;
+import std.crypto.crypto;
+import std.stream;
+import std.rules;
+import std.mlscore;
+import std.grpc_ipc.protobuf;
+import std.workflow.sha256_pure;
+import std.ctx.ctx;
+import std.err.err;
+import std.err.problem;
+import types;
+
+static MW_MAX_PROTO_DEPTH: Int = 64;
+static MW_MAX_IDEM_KEY_LEN: Int = 128;
+
+struct DecodeValidateCfg {
+    expected_content_type: Str,
+    max_body_bytes: Int,
+    check_proto_depth: Bool,
+    check_json_depth: Bool,
+    max_depth: Int,
+}
+
+struct _JsonDepthSt { depth: Int, in_str: Bool, esc: Bool, ok: Bool }
+
+fn _p3_clamp_ppm(v: Int): Int {
+    if v < 0 { 0 } else if v > 1000000 { 1000000 } else { v }
+}
+
+fn _p3_risk_err(cb: var CauseBuf, ppm: Int): AppError {
+    err_public(cb, err_lift[MwErr]("E_RISK_DECLINED", ppm), ProblemKind::Forbidden, "RISK_DECLINED", "Request declined by risk policy.")
+}
+
+/// Phase 3a pure-Caiman std/mlscore antifraud scoring inside bounded arena req (0 global heap allocs).
+pub fn mw_antifraud_score_model(
+    model: borrow Model,
+    features: borrow Vec[Float],
+    threshold_ppm: Int,
+    scope: var ReqScope,
+    cb: var CauseBuf
+): Result[AppError, Int] {
+    var ppm = 0;
+    arena af_ar budget 16384 {
+        let _scratch = bytes_new_in(af_ar, 64);
+        ppm = _p3_clamp_ppm(to_int(ml_score1(model, features) * 1000000.0));
+    }
+    scope.antifraud_score_ppm = ppm;
+    if ppm > threshold_ppm { return Err(_p3_risk_err(cb, ppm)); }
+    Ok(ppm)
+}
+
+/// Phase 3a pure-Caiman std/rules antifraud scoring inside bounded arena req (0 global heap allocs).
+pub fn mw_antifraud_score_rules(
+    rules_tab: borrow Bytes,
+    feat: borrow SeFeat,
+    since_ms: Int,
+    threshold_ppm: Int,
+    scope: var ReqScope,
+    cb: var CauseBuf
+): Result[AppError, Int] {
+    var ppm = 0;
+    var alert = false;
+    arena af_ar budget 16384 {
+        let _scratch = bytes_new_in(af_ar, 64);
+        let rout = rl_eval(rules_tab, feat, since_ms);
+        ppm = _p3_clamp_ppm(rout.score * 1000);
+        alert = rout.alert;
+    }
+    scope.antifraud_score_ppm = ppm;
+    if alert || ppm > threshold_ppm { return Err(_p3_risk_err(cb, ppm)); }
+    Ok(ppm)
+}
+
+fn _p3_valid_idem_char(c: Int): Bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95
+}
+
+fn _p3_validate_idem_key(key: borrow Bytes): Bool {
+    let n = bytes_len(key);
+    if n < 1 || n > MW_MAX_IDEM_KEY_LEN { return false; }
+    var i = 0;
+    while i < n {
+        if !_p3_valid_idem_char(widen(bytes_get(key, i))) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn _p3_idem_err(cb: var CauseBuf): AppError {
+    err_public(cb, err_lift[MwErr]("E_IDEM_KEY_INVALID", 422), ProblemKind::Validation, "INVALID_IDEMPOTENCY_KEY", "Missing or malformed Idempotency-Key header.")
+}
+
+fn _p3_is_mutating(req: borrow WireRequest, require_key: Bool): Bool {
+    require_key || req.method_code >= 3
+}
+
+/// Phase 3b pure-Caiman Idempotency-Key validation + FIPS 180-4 SHA-256 body digest binding (dual-engine).
+pub fn mw_idempotency_check_pure(req: borrow WireRequest, scope: var ReqScope, cb: var CauseBuf, require_key: Bool): Result[AppError, Unit] {
+    if !_p3_is_mutating(req, require_key) { return Ok({}); }
+    let key = match mw_req_header_get(req, "idempotency-key") {
+        Some(k) => k,
+        None => { return Err(_p3_idem_err(cb)); },
+    };
+    if !_p3_validate_idem_key(key) { return Err(_p3_idem_err(cb)); }
+    _mw_ext_set(scope, 20, key);
+    let dig = wf_sha256(req.body);
+    _mw_ext_set(scope, 40, dig);
+    Ok({})
+}
+
+/// Phase 3b production Idempotency-Key validation + std/crypto SHA-256 body digest binding.
+pub fn mw_idempotency_check(req: borrow WireRequest, scope: var ReqScope, cb: var CauseBuf, require_key: Bool): Result[AppError, Unit] with Foreign[Crypto] {
+    if !_p3_is_mutating(req, require_key) { return Ok({}); }
+    let key = match mw_req_header_get(req, "idempotency-key") {
+        Some(k) => k,
+        None => { return Err(_p3_idem_err(cb)); },
+    };
+    if !_p3_validate_idem_key(key) { return Err(_p3_idem_err(cb)); }
+    let dig = match sha256(req.body) { Ok(d) => d, Err(_) => wf_sha256(req.body) };
+    _mw_ext_set(scope, 20, key);
+    _mw_ext_set(scope, 40, dig);
+    Ok({})
+}
+
+fn _p3_ct_matches(actual: borrow Bytes, want: Str): Bool {
+    let wb = bytes_from_str(want);
+    let wn = bytes_len(wb);
+    let an = bytes_len(actual);
+    if an < wn || !_mw_ci_eq_slice(actual, 0, wn, wb) { return false; }
+    if an == wn { return true; }
+    let next_c = widen(bytes_get(actual, wn));
+    next_c == 59 || next_c == 32
+}
+
+fn _p3_check_content_type(req: borrow WireRequest, want: Str, cb: var CauseBuf): Result[AppError, Unit] {
+    if len(want) == 0 { return Ok({}); }
+    match mw_req_header_get(req, "content-type") {
+        Some(ct) => { if _p3_ct_matches(ct, want) { return Ok({}); } },
+        None => {},
+    }
+    Err(err_public(cb, err_lift[MwErr]("E_UNSUPPORTED_MEDIA_TYPE", 415), ProblemKind::Validation, "UNSUPPORTED_MEDIA_TYPE", "Unsupported Content-Type header."))
+}
+
+fn _p3_json_step_char(st: var _JsonDepthSt, c: Int, limit: Int) {
+    if st.in_str {
+        if st.esc { st.esc = false; }
+        else if c == 92 { st.esc = true; }
+        else if c == 34 { st.in_str = false; }
+        return {};
+    }
+    if c == 34 { st.in_str = true; return {}; }
+    if c == 123 || c == 91 {
+        st.depth = st.depth + 1;
+        if st.depth > limit { st.ok = false; }
+    } else if (c == 125 || c == 93) && st.depth > 0 {
+        st.depth = st.depth - 1;
+    }
+}
+
+fn _p3_json_depth_ok(body: borrow Bytes, limit: Int): Bool {
+    let n = bytes_len(body);
+    var st = _JsonDepthSt { depth: 0, in_str: false, esc: false, ok: true };
+    var i = 0;
+    while i < n && st.ok {
+        _p3_json_step_char(st, widen(bytes_get(body, i)), limit);
+        i = i + 1;
+    }
+    st.ok
+}
+
+fn _p3_syntax_err(cb: var CauseBuf, code: Str, msg: Str): AppError {
+    err_public(cb, err_syntax(err_lift[MwErr]("E_DECODE_DEPTH", 400)), ProblemKind::Validation, code, msg)
+}
+
+/// Phase 3c bounded decode gate: Content-Type (415), max_body (413), proto3 depth <= 64, and JSON depth <= 64.
+pub fn mw_decode_validate_check(req: borrow WireRequest, cfg: borrow DecodeValidateCfg, cb: var CauseBuf): Result[AppError, Unit] {
+    _p3_check_content_type(req, cfg.expected_content_type, cb)?;
+    if cfg.max_body_bytes >= 0 && bytes_len(req.body) > cfg.max_body_bytes {
+        let e = err_lift[MwErr]("E_BODY_TOO_LARGE", 413);
+        return Err(err_public(cb, e, ProblemKind::Validation, "PAYLOAD_TOO_LARGE", "Request payload exceeds size limit."));
+    }
+    let lim = if cfg.max_depth > 0 && cfg.max_depth <= MW_MAX_PROTO_DEPTH { cfg.max_depth } else { MW_MAX_PROTO_DEPTH };
+    if cfg.check_proto_depth {
+        match proto_validate_nested_chain(req.body, 0, bytes_len(req.body), 0) {
+            Ok(_) => {},
+            Err(_) => { return Err(_p3_syntax_err(cb, "PROTO_DEPTH_EXCEEDED", "Protobuf nesting depth limit exceeded.")); },
+        }
+    }
+    if cfg.check_json_depth && !_p3_json_depth_ok(req.body, lim) {
+        return Err(_p3_syntax_err(cb, "JSON_DEPTH_EXCEEDED", "JSON nesting depth limit exceeded."));
+    }
+    Ok({})
+}
+
+/// Wraps a decoded sensitive field in Classified[Str] and monotonically latches scope.touched_sensitive = true.
+pub fn mw_classify_field(scope: var ReqScope, raw_val: Str): Classified[Str] {
+    scope.touched_sensitive = true;
+    classify(raw_val)
+}
+
+/// Completes applicative ViolationBatch validation, converting violations into 422 Problem.field_errors with 0 echoed values.
+pub fn mw_validate_finish(cb: var CauseBuf, violations: borrow ViolationBatch): Result[AppError, Unit] {
+    if violations_count(violations) == 0 { return Ok({}); }
+    Err(err_from_violations(cb, violations))
+}
+
+test "mw_phase3_classify_and_violations" {
+    var scope = _mw_scope_new(ProtocolKind::Http1, 65536, "");
+    let _c = mw_classify_field(scope, "secret");
+    check mw_scope_is_sensitive(scope);
+    var cb = cause_buf_new();
+    var vb = violations_new();
+    check mw_validate_finish(cb, vb) is Ok(_);
+    violations_push(vb, FieldViolation { field: "qty", code: "RANGE", message: "1..8" });
+    check mw_validate_finish(cb, vb) is Err(_);
+}

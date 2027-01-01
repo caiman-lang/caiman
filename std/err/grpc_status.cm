@@ -1,0 +1,243 @@
+// std/err/grpc_status.cm: Bijective ProblemKind <-> gRPC status codes (0..16) and wire formatting helpers.
+import err;
+
+static GRPC_CODE_OK: Int = 0;
+static GRPC_CODE_CANCELED: Int = 1;
+static GRPC_CODE_UNKNOWN: Int = 2;
+static GRPC_CODE_INVALID_ARGUMENT: Int = 3;
+static GRPC_CODE_DEADLINE_EXCEEDED: Int = 4;
+static GRPC_CODE_NOT_FOUND: Int = 5;
+static GRPC_CODE_ALREADY_EXISTS: Int = 6;
+static GRPC_CODE_PERMISSION_DENIED: Int = 7;
+static GRPC_CODE_RESOURCE_EXHAUSTED: Int = 8;
+static GRPC_CODE_FAILED_PRECONDITION: Int = 9;
+static GRPC_CODE_ABORTED: Int = 10;
+static GRPC_CODE_OUT_OF_RANGE: Int = 11;
+static GRPC_CODE_UNIMPLEMENTED: Int = 12;
+static GRPC_CODE_INTERNAL: Int = 13;
+static GRPC_CODE_UNAVAILABLE: Int = 14;
+static GRPC_CODE_DATA_LOSS: Int = 15;
+static GRPC_CODE_UNAUTHENTICATED: Int = 16;
+
+/// Sanitized gRPC status summary returned alongside encoded gRPC error trailers.
+struct GrpcSafeStatus { code: Int, name: Str, message: Str, retryable: Bool }
+
+/// Maps closed ProblemKind + retryable flag to canonical gRPC status code (0..16).
+pub fn problem_grpc_code(kind: ProblemKind, retryable: Bool): Int {
+    match kind {
+        ProblemKind::Validation => GRPC_CODE_INVALID_ARGUMENT,
+        ProblemKind::Unauthenticated => GRPC_CODE_UNAUTHENTICATED,
+        ProblemKind::Forbidden => GRPC_CODE_PERMISSION_DENIED,
+        ProblemKind::NotFound => GRPC_CODE_NOT_FOUND,
+        ProblemKind::Conflict => if retryable { GRPC_CODE_ABORTED } else { GRPC_CODE_ALREADY_EXISTS },
+        ProblemKind::RateLimited => GRPC_CODE_RESOURCE_EXHAUSTED,
+        ProblemKind::PreconditionFailed => GRPC_CODE_FAILED_PRECONDITION,
+        ProblemKind::Timeout => GRPC_CODE_DEADLINE_EXCEEDED,
+        ProblemKind::Unavailable => GRPC_CODE_UNAVAILABLE,
+        ProblemKind::Internal => GRPC_CODE_INTERNAL,
+    }
+}
+
+/// Returns the canonical uppercase gRPC status name for numeric codes 0..16.
+pub fn problem_grpc_name(code: Int): Str {
+    match code {
+        0 => "OK", 1 => "CANCELED", 2 => "UNKNOWN", 3 => "INVALID_ARGUMENT",
+        4 => "DEADLINE_EXCEEDED", 5 => "NOT_FOUND", 6 => "ALREADY_EXISTS",
+        7 => "PERMISSION_DENIED", 8 => "RESOURCE_EXHAUSTED", 9 => "FAILED_PRECONDITION",
+        10 => "ABORTED", 11 => "OUT_OF_RANGE", 12 => "UNIMPLEMENTED",
+        13 => "INTERNAL", 14 => "UNAVAILABLE", 15 => "DATA_LOSS",
+        16 => "UNAUTHENTICATED", _ => "UNKNOWN",
+    }
+}
+
+/// Reverse-maps any numeric gRPC status code (0..16) to canonical ProblemKind.
+pub fn problem_kind_from_grpc(grpc_code: Int): ProblemKind {
+    match grpc_code {
+        3 => ProblemKind::Validation, 11 => ProblemKind::Validation,
+        16 => ProblemKind::Unauthenticated, 7 => ProblemKind::Forbidden,
+        5 => ProblemKind::NotFound, 6 => ProblemKind::Conflict, 10 => ProblemKind::Conflict,
+        8 => ProblemKind::RateLimited, 9 => ProblemKind::PreconditionFailed,
+        4 => ProblemKind::Timeout, 14 => ProblemKind::Unavailable,
+        _ => ProblemKind::Internal,
+    }
+}
+
+// ---------- Package-internal wire formatting & escaping primitives ----------
+
+fn _w_push_str(w: var Bytes, s: Str) {
+    let n = len(s);
+    if n > 0 { let b = bytes_from_str(s); bytes_push_copy(w, b, 0, n); }
+}
+
+fn _w_push_int_big(w: var Bytes, n: Int) {
+    let at = bytes_len(w);
+    bytes_push_be(w, 8, 0); bytes_push_be(w, 8, 0); bytes_push_be(w, 8, 0);
+    let end = bytes_put_text_int(w, at, n);
+    bytes_truncate(w, end);
+}
+
+fn _w_push_int(w: var Bytes, n: Int) {
+    if n >= 0 && n < 10 { bytes_push_be(w, 1, 48 + n); return {}; }
+    if n >= 10 && n < 100 {
+        let d0 = n / 10;
+        bytes_push_be(w, 2, ((48 + d0) << 8) | (48 + n - d0 * 10));
+        return {};
+    }
+    if n >= 100 && n < 1000 {
+        let d0 = n / 100; let rem = n - d0 * 100; let d1 = rem / 10;
+        bytes_push_be(w, 3, ((48 + d0) << 16) | ((48 + d1) << 8) | (48 + rem - d1 * 10));
+        return {};
+    }
+    _w_push_int_big(w, n);
+}
+
+fn _w_push_bool(w: var Bytes, v: Bool) {
+    if v { bytes_push_be(w, 4, 1953658213); }
+    else { bytes_push_be(w, 4, 1717660787); bytes_push_be(w, 1, 101); }
+}
+
+fn _w_hex_lc(v: Int): Int { if v < 10 { 48 + v } else { 87 + v } }
+fn _w_ascii_safe(c: Int): Bool { c >= 32 && c < 128 && c != 34 && c != 92 }
+
+fn _w_u8_cont(src: borrow Bytes, i: Int, n: Int, lo: Int, hi: Int): Int {
+    let c1 = widen(bytes_get(src, i + 1));
+    if c1 < lo || c1 > hi { return -1; }
+    var k = 2;
+    while k < n {
+        let ck = widen(bytes_get(src, i + k));
+        if ck < 128 || ck > 191 { return -1; }
+        k = k + 1;
+    }
+    n
+}
+
+fn _w_u8_3(src: borrow Bytes, i: Int, c: Int): Int {
+    let lo = if c == 224 { 160 } else { 128 };
+    let hi = if c == 237 { 159 } else { 191 };
+    _w_u8_cont(src, i, 3, lo, hi)
+}
+
+fn _w_u8_4(src: borrow Bytes, i: Int, c: Int): Int {
+    let lo = if c == 240 { 144 } else { 128 };
+    let hi = if c == 244 { 143 } else { 191 };
+    _w_u8_cont(src, i, 4, lo, hi)
+}
+
+fn _w_u8_len(src: borrow Bytes, i: Int, end: Int): Int {
+    let c = widen(bytes_get(src, i));
+    if c >= 194 && c <= 223 && i + 2 <= end { return _w_u8_cont(src, i, 2, 128, 191); }
+    if c >= 224 && c <= 239 && i + 3 <= end { return _w_u8_3(src, i, c); }
+    if c >= 240 && c <= 244 && i + 4 <= end { return _w_u8_4(src, i, c); }
+    -1
+}
+
+fn _w_json_esc_byte(w: var Bytes, c: Int) {
+    match c {
+        34 => { bytes_push_be(w, 2, 23586); }, 92 => { bytes_push_be(w, 2, 23644); },
+        8 => { bytes_push_be(w, 2, 23650); }, 9 => { bytes_push_be(w, 2, 23668); },
+        10 => { bytes_push_be(w, 2, 23662); }, 12 => { bytes_push_be(w, 2, 23654); },
+        13 => { bytes_push_be(w, 2, 23666); },
+        _ => {
+            bytes_push_be(w, 4, 1551183920);
+            bytes_push_be(w, 1, _w_hex_lc(c >> 4));
+            bytes_push_be(w, 1, _w_hex_lc(c & 15));
+        },
+    }
+}
+
+fn _w_json_esc_one(w: var Bytes, src: borrow Bytes, i: Int, end: Int): Int {
+    let c = widen(bytes_get(src, i));
+    if c < 128 { _w_json_esc_byte(w, c); return i + 1; }
+    let u = _w_u8_len(src, i, end);
+    if u > 0 { bytes_push_copy(w, src, i, u); return i + u; }
+    bytes_push_be(w, 3, 15712189);
+    i + 1
+}
+
+fn _w_json_esc_span(w: var Bytes, src: borrow Bytes, off: Int, n: Int) {
+    let end = off + n;
+    var i = off;
+    while i < end {
+        let run = i;
+        while i < end && _w_ascii_safe(widen(bytes_get(src, i))) { i = i + 1; }
+        if i > run { bytes_push_copy(w, src, run, i - run); }
+        if i < end { i = _w_json_esc_one(w, src, i, end); }
+    }
+}
+
+fn _w_json_esc_str(w: var Bytes, s: Str) {
+    let n = len(s);
+    if n <= 0 { return {}; }
+    let b = bytes_from_str(s);
+    _w_json_esc_span(w, b, 0, n);
+}
+
+fn _w_hdr_safe(c: Int): Bool { c >= 32 && c != 127 }
+
+fn _w_hdr_clean_span(w: var Bytes, src: borrow Bytes, off: Int, n: Int) {
+    let end = off + n;
+    var i = off;
+    while i < end {
+        let run = i;
+        while i < end && _w_hdr_safe(widen(bytes_get(src, i))) { i = i + 1; }
+        if i > run { bytes_push_copy(w, src, run, i - run); }
+        if i < end {
+            let c = widen(bytes_get(src, i));
+            if c != 0 && c != 10 && c != 13 { bytes_push_be(w, 1, 32); }
+            i = i + 1;
+        }
+    }
+}
+
+fn _w_hdr_clean_str(w: var Bytes, s: Str) {
+    let n = len(s);
+    if n <= 0 { return {}; }
+    let b = bytes_from_str(s);
+    _w_hdr_clean_span(w, b, 0, n);
+}
+
+fn _w_has_crlf_nul(src: borrow Bytes, off: Int, n: Int): Bool {
+    let end = off + n;
+    var i = off;
+    while i < end {
+        let c = widen(bytes_get(src, i));
+        if c == 0 || c == 10 || c == 13 { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn _w_str_has_crlf_nul(s: Str): Bool {
+    let n = len(s);
+    if n <= 0 { return false; }
+    _w_has_crlf_nul(bytes_from_str(s), 0, n)
+}
+
+examples problem_grpc_code {
+    (ProblemKind::Validation, false) => 3;
+    (ProblemKind::Unauthenticated, false) => 16;
+    (ProblemKind::Forbidden, false) => 7;
+    (ProblemKind::NotFound, false) => 5;
+    (ProblemKind::Conflict, false) => 6;
+    (ProblemKind::Conflict, true) => 10;
+    (ProblemKind::RateLimited, true) => 8;
+    (ProblemKind::PreconditionFailed, false) => 9;
+    (ProblemKind::Timeout, true) => 4;
+    (ProblemKind::Unavailable, true) => 14;
+    (ProblemKind::Internal, false) => 13;
+}
+
+examples problem_kind_from_grpc {
+    (3) => ProblemKind::Validation;
+    (11) => ProblemKind::Validation;
+    (16) => ProblemKind::Unauthenticated;
+    (7) => ProblemKind::Forbidden;
+    (5) => ProblemKind::NotFound;
+    (6) => ProblemKind::Conflict;
+    (10) => ProblemKind::Conflict;
+    (8) => ProblemKind::RateLimited;
+    (9) => ProblemKind::PreconditionFailed;
+    (4) => ProblemKind::Timeout;
+    (14) => ProblemKind::Unavailable;
+    (13) => ProblemKind::Internal;
+}
