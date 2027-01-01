@@ -2,7 +2,7 @@
 
 Status: current
 Area: stdlib
-Covers: std/mlseq/caiman.toml, std/mlseq/viterbi.cm, std/mlseq/rankers.cm, std/mlseq/conformal.cm, prototype/tests/mlseq_pkg.rs
+Covers: std/mlseq/caiman.toml, std/mlseq/viterbi.cm, std/mlseq/rankers.cm, std/mlseq/conformal.cm, prototype/tests/mlseq_pkg.rs, std/mlseq/ctc_trie.cm, std/ocr_ctc/caiman.toml, std/ocr_ctc/caiman.lock, std/ocr_ctc/conv2d_ctc.cm, std/ocr_ctc/cm_ocr_ctc_simd.c, std/ocr_ctc/vendor/cm_ocr_ctc_simd.h, prototype/tests/ocr_ctc_twin_oracle.rs
 
 `std/mlseq` is a layer-2 nested standard package (`depends = ["std"]`, `shared = ["std"]`) providing pure-Caiman sequence decoding (Linear-Chain CRF + Viterbi in IEEE-754 `Float` log-domain and integer `milliLog2` fixed-point), dense/residual/factorization rankers (`MLP2`, `Wide-and-Deep`, `O(k * d)` `FM2`), and Split Conformal Risk Control prediction sets and abstention. It uses only deterministic IEEE-754 operations and `std.num`, runs identically on the interpreter and `--emit-c --from-mir` (`-ffp-contract=off`), performs zero heap allocations after caller workspace warmup, and returns typed `Result[MlSeqError, ...]` on every malformed or out-of-range input with zero panics.
 
@@ -10,7 +10,7 @@ Package limits (`std/mlseq/caiman.toml`): `max_exposed = 200`, `max_fn_lines = 6
 
 ## 1. Error Type (`std/mlseq/viterbi.cm`)
 
-All three modules import `viterbi` and return `Result[MlSeqError, ...]`:
+The other sequence modules import `viterbi` and return `Result[MlSeqError, ...]`:
 
 ```
 enum MlSeqError {
@@ -114,3 +114,46 @@ Verified on `aarch64-macos` with `caiman-proto` (`--lint-report`, `test --engine
 - `cargo test --test mlseq_pkg`: 3/3 tests passed (`package_tests_and_benches_pass_both_engines`, `bit_identical_interp_and_from_mir_sanitizers`, `zero_alloc_after_warmup_stats`).
 - Bit-identity: interpreter stdout and `f64::to_bits()` match MIR-C (`MIR-O0`/`MIR-O1`, `cc -O0`/`-O2`) and independent Rust IEEE-754 references across all normal, masked, tie-breaking, fixed-point overflow, and NaN/Inf/malformed cases.
 - Post-warmup heap allocations (`CAIMAN_STATS=1`, `cc -O2 -ffp-contract=off`): `n=5` and `n=2000` iterations across all 9 inference APIs yield identical `allocs=42`, `live=6`, `peak_live_bytes=2200`, `alloc_grow=0` (0 heap allocations per call after warmup).
+
+## 7. Compact strip recognition
+
+`std/ocr_ctc` is a separate layer-2 package. Import `std.ocr_ctc.conv2d_ctc`. See `docs/spec/STD_IMGPREP.md` for rectification and grayscale input preparation. All shapes describe one strip. The class alphabet is supplied by the caller.
+
+| OcrShape field | Range | Meaning |
+| --- | --- | --- |
+| w | 2–8192 | input width |
+| h | 2–256 | input height |
+| filters | 1–64 | feature planes F |
+| classes | 2–256 | output classes V, including blank |
+
+Allocate `ocr_ctc_tape(s)` and a zeroed `ocr_ctc_scratch(s)` once per shape. Pass these as separate mutable arguments. `ocr_conv2d_3x3_forward(s, p, x, tape, scratch)` performs stride-one cross-correlation with one pixel of zero padding and ReLU. The native kernel processes adjacent pixels in parallel with NEON or AVX2 when enabled at build time. Scalar tails and the interpreter use the same order of nine multiply-add pairs with contraction disabled. Callers declare `with Foreign[OcrSimd]`.
+
+`ocr_ctc_forward` takes the same arguments and runs the complete network. A 2×2 max pool with stride two discards incomplete windows. Vertical averaging yields F columns of length T = floor(w/2). A depthwise temporal convolution with width three and one zero on each side feeds a linear classifier. `tape.logits[t*V+c]` contains raw class scores.
+
+Pack the following arrays consecutively in `p`, last index fastest.
+
+| Array | Shape |
+| --- | --- |
+| Image kernels and biases | [F,3,3], [F] |
+| Temporal kernels and biases | [F,3], [F] |
+| Classifier weights and biases | [V,F], [V] |
+
+`ocr_ctc_loss_and_grad(logits, V, blank, target, grad)` returns the unreduced negative log likelihood. It normalizes each row by subtracting its maximum before exponentiation. Two log-domain scans of the blank-interleaved target include the current emission. The posterior subtracts one copy of that emission before normalization. The raw logit gradient is softmax minus class occupancy. An empty target admits only the all-blank path. Adjacent identical targets need a separating blank. Insufficient frames return `TooShort`. Invalid IDs, malformed tensors and nonfinite scores return `InvalidParam`, `Shape` or `NonFinite`. Training uses O(TV + T times target length) temporary storage.
+
+After a successful forward pass, call `ocr_ctc_backward(s, p, x, grad, tape)` with unchanged inputs. It writes input and packed parameter derivatives to `tape.dx` and `tape.dp`. Max pooling chooses the first tied maximum. `ocr_ctc_adamw_step(p, tape.dp, m, v, cfg)` takes zero-initialized moments of parameter length and `OcrStep { step, lr, decay }` with one-based step. The moment coefficients are 0.9 and 0.999, epsilon is 1e-8 and weight decay is decoupled.
+
+`ocr_ctc_pack(s, p)` writes ASCII `CMOC`, version byte 1, four big-endian unsigned 16-bit dimensions in table order, at most 8186 big-endian binary64 parameters and the 32-byte SHA-256 of all preceding bytes. The entire bundle is smaller than 65536 bytes. `ocr_ctc_unpack(data, p)` verifies the digest before decoding and returns the shape. A checksum mismatch yields `BadHash`. The digest detects corruption and provides no sender authentication.
+
+## 8. Prefix beam decoding
+
+Import `std.mlseq.ctc_trie`. Build `mlseq_ctc_trie(symbols, words, priors)` once. `symbols` maps class IDs to character codes with index 0 reserved for blank. Concatenate nonempty word ID sequences in `words`, terminating each with 0. Provide one finite log prior per word. An empty lexicon supports grammar-only decoding. The root always allows the empty transcript.
+
+Allocate `mlseq_ctc_workspace(max_steps, V, beam)` and reserve `max_steps` integers for `path`. The workspace holds two prefix banks and up to beam × V candidates. Its limits are 65536 frames, 4096 classes and 4096 beam entries. Select sizes for the actual model. Storage scales with beam × (max_steps + V).
+
+`mlseq_ctc_beam_trie_decode(trie, cfg, tape.logits, ws, path)` writes the winning class IDs into `path`. A blank carries both ending masses. A repeated label can stay on its prefix from the nonblank mass and extend it only from the blank mass. Other labels extend both masses. Equal prefixes merge by log-sum-exp before pruning. The beam is exact when all reachable prefixes survive. A narrower beam can lose probability mass.
+
+`CtcBeamConfig` selects the workspace beam width, a nonnegative prior weight `beta`, positive logit temperature and a `grammar` flag. Ranking adds beta times the terminal log prior once to the acoustic score. The returned `log_prob` excludes that prior. The optional grammar accepts digit groups separated by dots or commas, alphanumeric codes containing a digit with optional hyphen or slash separators, and common units such as kg and ml. It rejects trailing separators. Negative infinity masks a class. A fully masked row or no surviving valid final transcript returns `AllForbidden`.
+
+`calibrated_conf` multiplies one minus mean normalized frame entropy by one minus the exponential of the negative per-step top-two score gap. A single survivor uses the geometric mean acoustic probability as the margin factor. Fit temperature on held-out data before interpreting the score as a confidence measure.
+
+`prototype/tests/ocr_ctc_twin_oracle.rs` embeds CPU PyTorch tensors for forward and backward checks, central differences at 1e-5, and a 20-step AdamW reference. An independent probability-domain trellis compares the winning transcript and log probability on 520 strips, including repeated letters, digits and blank-only outputs.
