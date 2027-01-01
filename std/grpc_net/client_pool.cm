@@ -1,0 +1,565 @@
+// std/grpc_net/client_pool.cm: Multiplexed TLS 1.3 / h2c gRPC channel pool with P2C, GOAWAY drain, keepalive, and hedged reads.
+import std.data;
+import std.io;
+import std.ctx.ctx;
+import std.dns.dns_types;
+import std.dns.cache;
+import std.dns.resolve;
+import std.tls.tls;
+import std.h2.frame;
+import std.h2.fsm;
+import std.h2.hpack;
+import std.resilience.types;
+import std.resilience.breaker;
+import std.resilience.bulkhead;
+import std.grpc_ipc.grpc_wire;
+import std.h2_server.stream_io;
+import std.h2_server.h2_server;
+import status;
+import context_wire;
+import streaming;
+
+struct GrpcPoolConfig {
+    target_host: Str, target_port: Int, authority_override: Str, transport_mode: H2TransportMode,
+    tls_ctx: Int, conns_per_endpoint: Int, max_streams_per_conn: Int, keepalive_ping_ms: Int,
+    keepalive_timeout_ms: Int, connect_timeout_ms: Int, max_send_msg_bytes: Int,
+    max_recv_msg_bytes: Int, seed: Int,
+}
+unique type _GpPoolState { healthy: Vec[Int], draining: Vec[Int], active: Vec[Int], max_streams: Int, rng: Int, closing: Bool }
+struct _GpConnRef { idx: Int, cmd_ch: Channel[_GpConnCmd] }
+unique type _GpConnCmd {
+    op: Int, method_path: Str, authority: Str, timeout_ns: Int, traceparent: Str, req_proto: Bytes,
+    unary_ch: Channel[Result[GrpcNetError, Bytes]], stream_ch: Channel[Result[GrpcNetError, Bytes]],
+    bidi_tx_ch: Channel[Bytes], cancel_ch: Channel[Int],
+}
+unique type _GpStreamEntry {
+    sid: Int, is_unary: Bool, unary_ch: Channel[Result[GrpcNetError, Bytes]],
+    stream_ch: Channel[Result[GrpcNetError, Bytes]], bidi_tx_ch: Channel[Bytes], cancel_ch: Channel[Int],
+    http_status: Int, grpc_status: Int, grpc_msg: Str, saw_status: Bool, hdr_buf: Bytes, body_buf: Bytes,
+}
+struct _GpConnMeta { n_act: Int, next_sid: Int, draining: Bool, last_rx: Int, ping_in: Bool, ping_at: Int }
+struct _GpConnRt { idx: Int, max_recv: Int, streams_ch: Channel[_GpStreamEntry], state_ch: Channel[_GpPoolState] }
+unique type _GpFrameSlice { hdr: H2FrameHeader, pay: Bytes }
+unique type _GpDriverEnv {
+    idx: Int, cfg: GrpcPoolConfig, ip_addr: Str, cmd_ch: Channel[_GpConnCmd], stop_ch: Channel[Int],
+    done_ch: Channel[Int], ready_ch: Channel[Result[GrpcNetError, Int]], state_ch: Channel[_GpPoolState],
+}
+struct GrpcChannelPool {
+    cfg: GrpcPoolConfig, authority: Str, state_ch: Channel[_GpPoolState], refs_ch: Channel[_GpConnRef],
+    refs_lk: Channel[Int], stop_ch: Channel[Int], done_ch: Channel[Int], cb_ch: Channel[CircuitBreaker], bh_ch: Channel[Bulkhead], closed_ch: Channel[Int],
+}
+unique type _GpHedgeSpec {
+    ctx: Context, cmd_ch: Channel[_GpConnCmd], auth: Str, method_path: Str, req: Bytes,
+    cch: Channel[Int], out_ch: Channel[Result[GrpcNetError, Bytes]],
+}
+
+/// Returns a production-default `GrpcPoolConfig` with `N = 4`, `100` streams/conn, and `30 s` keepalive.
+pub fn grpc_pool_cfg_default(host: Str, port: Int, mode: H2TransportMode, tls_ctx: Int): GrpcPoolConfig {
+    GrpcPoolConfig {
+        target_host: host, target_port: port, authority_override: "", transport_mode: mode,
+        tls_ctx: tls_ctx, conns_per_endpoint: 4, max_streams_per_conn: 100, keepalive_ping_ms: 30000,
+        keepalive_timeout_ms: 5000, connect_timeout_ms: 2000, max_send_msg_bytes: 4194304,
+        max_recv_msg_bytes: 4194304, seed: 1,
+    }
+}
+
+/// Computes deterministic jittered reconnect backoff clamped to `50..2,000 ms`.
+pub fn grpc_pool_backoff_ms(attempt: Int, seed: Int): Int {
+    let raw_b = 50 << cv_clamp(attempt, 0, 6);
+    let base = if raw_b > 2000 { 2000 } else { raw_b };
+    let mix = ((seed * 1103515245 + 12345) ^ (attempt * 2654435761)) & 2147483647;
+    let half = base / 2;
+    let jit = if half > 0 { mix % (half + 1) } else { 0 };
+    cv_clamp(half + jit, 50, 2000)
+}
+
+/// Selects a healthy non-draining connection slot using Power-of-Two-Choices (`P2C`) least-active-stream selection.
+pub fn grpc_pool_p2c_pick(healthy: borrow Vec[Int], draining: borrow Vec[Int], active: borrow Vec[Int], max_streams: Int, rng: var Int): Int {
+    let n = vec_len(healthy); var cand: Vec[Int] = []; var i = 0;
+    while i < n { if healthy[i] != 0 && draining[i] == 0 && active[i] < max_streams { vec_push(cand, i); } i = i + 1; }
+    let k = vec_len(cand);
+    if k == 0 { return -1; }
+    if k == 1 { return cand[0]; }
+    rng = ((rng * 1103515245) + 12345) & 2147483647; let p1 = rng % k;
+    rng = ((rng * 1103515245) + 12345) & 2147483647; let p2 = (p1 + 1 + (rng % (k - 1))) % k;
+    if active[cand[p1]] <= active[cand[p2]] { cand[p1] } else { cand[p2] }
+}
+
+fn _gp_is_ipv4(host: borrow Str): Bool {
+    let b = bytes_from_str(host); let n = bytes_len(b);
+    if n < 7 || n > 15 { return false; }
+    var dots = 0; var i = 0;
+    while i < n { let c = widen(bytes_get(b, i)); if c == 46 { dots = dots + 1; } else if c < 48 || c > 57 { return false; } i = i + 1; }
+    dots == 3
+}
+
+fn _gp_resolve_ip(host: borrow Str, port: Int, dns_cache: var DnsCache, dl_ms: Int): Result[GrpcNetError, Str] with Foreign[Dns], Suspend, Clock {
+    if _gp_is_ipv4(host) { return Ok(host + ""); }
+    let r = if dns_has_override_servers() { dns_lookup_a_cached(dns_cache, host, dl_ms) } else { dns_resolve_host(host, port, dl_ms) };
+    match r { Err(_) => Err(GrpcNetError::ConnectFailed), Ok(a) => if vec_len(a) > 0 { Ok(a[0]) } else { Err(GrpcNetError::ConnectFailed) } }
+}
+
+fn _gp_state_mark(state_ch: Channel[_GpPoolState], idx: Int, h: Int, d: Int) with Suspend {
+    var st = recv(state_ch); st.healthy[idx] = h; st.draining[idx] = d; discard send(state_ch, st);
+}
+fn _gp_state_dec(state_ch: Channel[_GpPoolState], idx: Int) with Suspend {
+    var st = recv(state_ch); if st.active[idx] > 0 { st.active[idx] = st.active[idx] - 1; } discard send(state_ch, st);
+}
+fn _gp_is_closing(state_ch: Channel[_GpPoolState]): Bool with Suspend {
+    let st = recv(state_ch); let res = st.closing; discard send(state_ch, st); res
+}
+
+fn _gp_is_closed(closed_ch: Channel[Int]): Bool with Suspend {
+    match try_recv(closed_ch) { Some(_) => { discard send(closed_ch, 1); true }, None => false }
+}
+fn _gp_checkout_cmd(pool: borrow GrpcChannelPool): Result[GrpcNetError, Channel[_GpConnCmd]] with Suspend {
+    if _gp_is_closed(pool.closed_ch) { return Err(GrpcNetError::PoolClosed); }
+    var st = recv(pool.state_ch);
+    if st.closing { discard send(pool.state_ch, st); return Err(GrpcNetError::PoolClosed); }
+    var rng = st.rng;
+    let idx = grpc_pool_p2c_pick(st.healthy, st.draining, st.active, st.max_streams, rng);
+    st.rng = rng;
+    if idx < 0 { discard send(pool.state_ch, st); return Err(GrpcNetError::ConnectFailed); }
+    st.active[idx] = st.active[idx] + 1; let n = vec_len(st.healthy); discard send(pool.state_ch, st);
+    discard recv(pool.refs_lk);
+    let hit_ch: Channel[Channel[_GpConnCmd]] = channel(1, Fail); var i = 0;
+    while i < n {
+        let r = recv(pool.refs_ch);
+        if r.idx == idx { discard send(hit_ch, r.cmd_ch.clone()); }
+        discard send(pool.refs_ch, r); i = i + 1;
+    }
+    discard send(pool.refs_lk, 1);
+    match try_recv(hit_ch) { Some(ch) => Ok(ch), None => Err(GrpcNetError::ConnectFailed) }
+}
+
+fn _gp_write_plain(c: borrow Conn, b: borrow Bytes, dl_ms: Int): Bool with Net, Suspend, Clock {
+    let n = bytes_len(b); var off = 0;
+    while off < n {
+        net_deadline(dl_ms); let wr = tcp_write(c, b, off, n - off); net_deadline(0);
+        match wr { Ok(w) => { if w <= 0 { return false; } off = off + w; }, Err(_) => { return false; } }
+    }
+    true
+}
+
+fn _gp_fail_entry(own ent: _GpStreamEntry, err: GrpcNetError) with Suspend {
+    if ent.is_unary { discard send(ent.unary_ch, Err(err)); } else { discard send(ent.stream_ch, Err(err)); }
+}
+fn _gp_fail_all(streams_ch: Channel[_GpStreamEntry], meta: var _GpConnMeta, env: borrow _GpDriverEnv, err: GrpcNetError) with Suspend {
+    while meta.n_act > 0 { let ent = recv(streams_ch); meta.n_act = meta.n_act - 1; _gp_fail_entry(ent, err); _gp_state_dec(env.state_ch, env.idx); }
+}
+fn _gp_fail_above(rt: borrow _GpConnRt, meta: var _GpConnMeta, last_sid: Int) with Suspend {
+    let total = meta.n_act + 0; var i = 0;
+    while i < total {
+        let ent = recv(rt.streams_ch);
+        if ent.sid > last_sid { meta.n_act = meta.n_act - 1; _gp_fail_entry(ent, GrpcNetError::ConnectFailed); _gp_state_dec(rt.state_ch, rt.idx); }
+        else { discard send(rt.streams_ch, ent); }
+        i = i + 1;
+    }
+}
+
+fn _gp_push_hv(ns: var Bytes, vs: var Bytes, k: Str, v: Str): Bool { vb_push(ns, bytes_from_str(k)) && vb_push(vs, bytes_from_str(v)) }
+
+fn _gp_encode_open(cmd: borrow _GpConnCmd, sid: Int, fsm: var Bytes, henc: var Bytes, out: var Bytes, max_send: Int): Bool {
+    if h2_stream_open_local(fsm, sid, cmd.op != 2) is Err(_) { return false; }
+    var ns = vb_new(512); var vs = vb_new(512);
+    var ok = _gp_push_hv(ns, vs, ":method", "POST") && _gp_push_hv(ns, vs, ":scheme", "https");
+    ok = ok && _gp_push_hv(ns, vs, ":authority", cmd.authority) && _gp_push_hv(ns, vs, ":path", cmd.method_path);
+    ok = ok && _gp_push_hv(ns, vs, "content-type", "application/grpc+proto") && _gp_push_hv(ns, vs, "te", "trailers");
+    if len(cmd.traceparent) > 0 { ok = ok && _gp_push_hv(ns, vs, "traceparent", cmd.traceparent); }
+    if cmd.timeout_ns > 0 { ok = ok && _gp_push_hv(ns, vs, "grpc-timeout", grpc_format_timeout(cmd.timeout_ns)); }
+    var hblk = bytes_with_cap(512);
+    if !ok || !hpack_encode_headers(henc, ns, vs, hblk) || !h2_encode_frame(out, H2_HEADERS, H2_FLAG_END_HEADERS, sid, hblk) { return false; }
+    if cmd.op == 2 { return true; }
+    var framed = bytes_with_cap(5 + bytes_len(cmd.req_proto));
+    if grpc_frame_encode(framed, false, cmd.req_proto, max_send) is Err(_) { return false; }
+    h2_encode_frame(out, H2_DATA, H2_FLAG_END_STREAM, sid, framed)
+}
+
+fn _gp_pair_str(pairs: borrow Bytes, idx: Int): Str { match str_from_bytes(vb_get(pairs, idx)) { Ok(s) => s, Err(_) => "" } }
+
+fn _gp_apply_pairs(pairs: borrow Bytes, cnt: Int, hs: var Int, gs: var Int, gm: var Str, saw: var Bool) {
+    var i = 0;
+    while i < cnt {
+        let nm = vb_get(pairs, i * 2);
+        if bytes_eq_str(nm, ":status") { match parse_int(_gp_pair_str(pairs, i * 2 + 1)) { Ok(v) => { hs = v; }, Err(_) => {} } }
+        else if bytes_eq_str(nm, "grpc-status") { match parse_int(_gp_pair_str(pairs, i * 2 + 1)) { Ok(v) => { gs = v; saw = true; }, Err(_) => {} } }
+        else if bytes_eq_str(nm, "grpc-message") { gm = _gp_pair_str(pairs, i * 2 + 1); }
+        i = i + 1;
+    }
+}
+
+fn _gp_finish_entry(own ent: _GpStreamEntry, max_recv: Int) with Suspend {
+    if !ent.saw_status || ent.http_status != 200 { _gp_fail_entry(ent, GrpcNetError::WireError(GrpcError::MissingStatus)); return {}; }
+    if ent.grpc_status != 0 { let gs = ent.grpc_status; let gm = ent.grpc_msg; _gp_fail_entry(ent, GrpcNetError::Status(grpc_status_from_code(gs), gm)); return {}; }
+    if !ent.is_unary { discard send(ent.stream_ch, Ok(bytes_new(0))); return {}; }
+    match grpc_frame_decode(ent.body_buf, 0, max_recv) {
+        Err(st) => { _gp_fail_entry(ent, GrpcNetError::Status(st, "bad frame")); },
+        Ok(gf) => {
+            var out = bytes_with_cap(gf.msg_len);
+            if gf.msg_len > 0 { bytes_push_copy(out, ent.body_buf, gf.msg_off, gf.msg_len); }
+            discard send(ent.unary_ch, Ok(out));
+        },
+    }
+}
+
+fn _gp_update_stream_hdr(own ent: _GpStreamEntry, hdec: var Bytes, hdr: borrow H2FrameHeader, pay: borrow Bytes, max_recv: Int, streams_ch: Channel[_GpStreamEntry]): Int with Suspend {
+    let _GpStreamEntry { sid, is_unary, unary_ch, stream_ch, bidi_tx_ch, cancel_ch, http_status, grpc_status, grpc_msg, saw_status, hdr_buf, body_buf } = ent;
+    var hb = hdr_buf; var hs = http_status; var gs = grpc_status; var gm = grpc_msg; var saw = saw_status;
+    if bytes_len(pay) > 0 { bytes_push_copy(hb, pay, 0, bytes_len(pay)); }
+    if (hdr.flags & H2_FLAG_END_HEADERS) != 0 {
+        var pairs = vb_new(512);
+        if hpack_decode_block(hdec, hb, pairs) is Ok(cnt) { _gp_apply_pairs(pairs, cnt, hs, gs, gm, saw); }
+        bytes_clear(hb);
+    }
+    let next = _GpStreamEntry { sid: sid, is_unary: is_unary, unary_ch: unary_ch, stream_ch: stream_ch, bidi_tx_ch: bidi_tx_ch, cancel_ch: cancel_ch, http_status: hs, grpc_status: gs, grpc_msg: gm, saw_status: saw, hdr_buf: hb, body_buf: body_buf };
+    if (hdr.flags & H2_FLAG_END_STREAM) != 0 { _gp_finish_entry(next, max_recv); 1 } else { discard send(streams_ch, next); 0 }
+}
+
+fn _gp_update_stream_data(own ent: _GpStreamEntry, hdr: borrow H2FrameHeader, pay: borrow Bytes, out: var Bytes, max_recv: Int, streams_ch: Channel[_GpStreamEntry]): Int with Suspend {
+    let _GpStreamEntry { sid, is_unary, unary_ch, stream_ch, bidi_tx_ch, cancel_ch, http_status, grpc_status, grpc_msg, saw_status, hdr_buf, body_buf } = ent;
+    var bb = body_buf; let plen = bytes_len(pay);
+    if plen > 0 {
+        discard h2_encode_window_update(out, sid, plen); discard h2_encode_window_update(out, 0, plen);
+        if is_unary { bytes_push_copy(bb, pay, 0, plen); } else { discard send(stream_ch, Ok(bd_sub(pay, 0, plen))); }
+    }
+    let next = _GpStreamEntry { sid: sid, is_unary: is_unary, unary_ch: unary_ch, stream_ch: stream_ch, bidi_tx_ch: bidi_tx_ch, cancel_ch: cancel_ch, http_status: http_status, grpc_status: grpc_status, grpc_msg: grpc_msg, saw_status: saw_status, hdr_buf: hdr_buf, body_buf: bb };
+    if (hdr.flags & H2_FLAG_END_STREAM) != 0 { _gp_finish_entry(next, max_recv); 1 } else { discard send(streams_ch, next); 0 }
+}
+
+fn _gp_dispatch_stream(rt: borrow _GpConnRt, meta: var _GpConnMeta, hdec: var Bytes, out: var Bytes, fr: borrow _GpFrameSlice) with Suspend {
+    let total = meta.n_act + 0; var i = 0;
+    while i < total {
+        let ent = recv(rt.streams_ch);
+        if ent.sid != fr.hdr.stream_id { discard send(rt.streams_ch, ent); i = i + 1; continue; }
+        let removed = if fr.hdr.frame_type == H2_RST_STREAM { _gp_fail_entry(ent, GrpcNetError::Canceled); 1 }
+            else if fr.hdr.frame_type == H2_DATA { _gp_update_stream_data(ent, fr.hdr, fr.pay, out, rt.max_recv, rt.streams_ch) }
+            else if fr.hdr.frame_type == H2_HEADERS || fr.hdr.frame_type == H2_CONTINUATION { _gp_update_stream_hdr(ent, hdec, fr.hdr, fr.pay, rt.max_recv, rt.streams_ch) }
+            else { discard send(rt.streams_ch, ent); 0 };
+        if removed != 0 { meta.n_act = meta.n_act - 1; _gp_state_dec(rt.state_ch, rt.idx); }
+        i = i + 1;
+    }
+}
+fn _gp_step_rx_frame(rt: borrow _GpConnRt, meta: var _GpConnMeta, fsm: var Bytes, hdec: var Bytes, out: var Bytes, fr: borrow _GpFrameSlice): Bool with Suspend {
+    let act = match h2_fsm_on_frame(fsm, fr.hdr, fr.pay) { Ok(a) => a, Err(_) => { return false; } };
+    if act == 1 { discard h2_conn_clear_settings_ack(fsm); discard h2_encode_settings_ack(out); }
+    else if act == 2 { var op = bytes_with_cap(8); if h2_conn_take_ping_ack(fsm, op) { discard h2_encode_ping(out, true, op); } }
+    else if fr.hdr.frame_type == H2_PING && (fr.hdr.flags & H2_FLAG_ACK) != 0 { meta.ping_in = false; }
+    else if fr.hdr.frame_type == H2_GOAWAY { meta.draining = true; _gp_state_mark(rt.state_ch, rt.idx, 0, 1); _gp_fail_above(rt, meta, bytes_get_be(fr.pay, 0, 4) & H2_MAX_WINDOW); }
+    else if fr.hdr.stream_id > 0 { _gp_dispatch_stream(rt, meta, hdec, out, fr); }
+    true
+}
+fn _gp_process_rx(rt: borrow _GpConnRt, meta: var _GpConnMeta, fsm: var Bytes, hdec: var Bytes, rx: var Bytes, out: var Bytes): Bool with Suspend {
+    var pos = 0; let total = bytes_len(rx);
+    while pos + 9 <= total {
+        let hdr = match h2_frame_decode_header(rx, pos, H2_MAX_FRAME_SIZE_CAP) { Ok(h) => h, Err(_) => { return false; } };
+        if pos + 9 + hdr.length > total { break; }
+        let fr = _GpFrameSlice { hdr: hdr, pay: bd_sub(rx, pos + 9, hdr.length) }; pos = pos + 9 + hdr.length;
+        if !_gp_step_rx_frame(rt, meta, fsm, hdec, out, fr) { return false; }
+    }
+    if pos > 0 { io_compact(rx, pos); }
+    true
+}
+
+fn _gp_flush_bidi(ent: borrow _GpStreamEntry, fsm: var Bytes, out: var Bytes) with Suspend {
+    if ent.is_unary { return {}; }
+    while true {
+        match try_recv(ent.bidi_tx_ch) {
+            None => { break; },
+            Some(msg) => { discard h2_window_consume(fsm, ent.sid, bytes_len(msg)); discard h2_encode_frame(out, H2_DATA, if bytes_len(msg) == 0 { H2_FLAG_END_STREAM } else { 0 }, ent.sid, msg); },
+        }
+    }
+}
+fn _gp_poll_streams(streams_ch: Channel[_GpStreamEntry], meta: var _GpConnMeta, fsm: var Bytes, out: var Bytes, env: borrow _GpDriverEnv) with Suspend {
+    let total = meta.n_act + 0; var i = 0;
+    while i < total {
+        let ent = recv(streams_ch);
+        if try_recv(ent.cancel_ch) is Some(_) { discard h2_encode_rst_stream(out, ent.sid, H2_ERR_CANCEL); meta.n_act = meta.n_act - 1; _gp_fail_entry(ent, GrpcNetError::Canceled); _gp_state_dec(env.state_ch, env.idx); }
+        else { _gp_flush_bidi(ent, fsm, out); discard send(streams_ch, ent); }
+        i = i + 1;
+    }
+}
+fn _gp_reject_cmd(own cmd: _GpConnCmd, env: borrow _GpDriverEnv, err: GrpcNetError) with Suspend {
+    if cmd.op == 0 { discard send(cmd.unary_ch, Err(err)); } else { discard send(cmd.stream_ch, Err(err)); }
+    _gp_state_dec(env.state_ch, env.idx);
+}
+fn _gp_accept_cmds(streams_ch: Channel[_GpStreamEntry], meta: var _GpConnMeta, fsm: var Bytes, henc: var Bytes, out: var Bytes, env: borrow _GpDriverEnv) with Suspend {
+    while true {
+        let cmd = match try_recv(env.cmd_ch) { Some(c) => c, None => { return {}; } };
+        if meta.draining || meta.next_sid > 1073741823 { _gp_reject_cmd(cmd, env, GrpcNetError::ConnectFailed); continue; }
+        let sid = meta.next_sid; meta.next_sid = meta.next_sid + 2;
+        if !_gp_encode_open(cmd, sid, fsm, henc, out, env.cfg.max_send_msg_bytes) { _gp_reject_cmd(cmd, env, GrpcNetError::Internal); continue; }
+        if meta.next_sid > 1073741823 { meta.draining = true; _gp_state_mark(env.state_ch, env.idx, 0, 1); }
+        discard send(streams_ch, _GpStreamEntry { sid: sid, is_unary: cmd.op == 0, unary_ch: cmd.unary_ch, stream_ch: cmd.stream_ch, bidi_tx_ch: cmd.bidi_tx_ch, cancel_ch: cmd.cancel_ch, http_status: 0, grpc_status: 0, grpc_msg: "", saw_status: false, hdr_buf: bytes_with_cap(256), body_buf: bytes_with_cap(256) });
+        meta.n_act = meta.n_act + 1;
+    }
+}
+fn _gp_keepalive_ok(meta: var _GpConnMeta, out: var Bytes, cfg: borrow GrpcPoolConfig): Bool with Clock {
+    if meta.draining { return true; }
+    let now = monotonic_ms();
+    if meta.ping_in { return now - meta.ping_at < cfg.keepalive_timeout_ms; }
+    if now - meta.last_rx >= cfg.keepalive_ping_ms { discard h2_encode_ping(out, false, bytes_from_str("GRPCKA01")); meta.ping_in = true; meta.ping_at = now; }
+    true
+}
+
+fn _gp_flush_tls_out(c: borrow Conn, s: borrow TlsSession, out: var Bytes): Bool with Foreign[Tls], Net, Suspend, Clock {
+    if bytes_len(out) == 0 { return true; }
+    let ok = h2_flush_tls_record(c, s, out, 2000) is Ok(_); bytes_clear(out); ok
+}
+fn _gp_end_err(stop: Bool): GrpcNetError { if stop { GrpcNetError::PoolClosed } else { GrpcNetError::ConnectFailed } }
+fn _gp_send_goaway_tls(c: borrow Conn, s: borrow TlsSession, stop: Bool) with Foreign[Tls], Net, Suspend, Clock {
+    if stop { var go = bytes_with_cap(32); discard h2_encode_goaway(go, 0, H2_ERR_NO_ERROR); discard h2_flush_tls_record(c, s, go, 200); }
+}
+fn _gp_poll_and_ka(streams_ch: Channel[_GpStreamEntry], meta: var _GpConnMeta, fsm: var Bytes, out: var Bytes, env: borrow _GpDriverEnv): Bool with Suspend, Clock {
+    _gp_poll_streams(streams_ch, meta, fsm, out, env);
+    !_gp_keepalive_ok(meta, out, env.cfg) || (meta.draining && meta.n_act == 0)
+}
+fn _gp_poll_tls(c: borrow Conn, s: borrow TlsSession, tmp: var Bytes, rx: var Bytes, n_act: Int): Int with Foreign[Tls], Net, Suspend, Clock {
+    match tls_recv(c, s, tmp, if n_act > 0 { 2 } else { 5 }) {
+        Ok(k) => { bytes_push_copy(rx, tmp, 0, k); 1 }, Err(TlsError::Timeout) => 0, Err(_) => -1,
+    }
+}
+fn _gp_serve_tls(env: borrow _GpDriverEnv, c: borrow Conn, s: borrow TlsSession): Bool with Foreign[Tls], Net, Suspend, Clock {
+    var fsm = h2_conn_new(true, env.cfg.max_streams_per_conn, H2_DEFAULT_INIT_WINDOW);
+    var henc = hpack_table_new(4096, 8192); var hdec = hpack_table_new(4096, 8192);
+    var rx = bytes_with_cap(16384); var out = bytes_with_cap(1024); var tmp = bytes_new(16384);
+    let streams_ch: Channel[_GpStreamEntry] = channel(env.cfg.max_streams_per_conn + 4, Block);
+    let rt = _GpConnRt { idx: env.idx, max_recv: env.cfg.max_recv_msg_bytes, streams_ch: streams_ch.clone(), state_ch: env.state_ch.clone() };
+    var meta = _GpConnMeta { n_act: 0, next_sid: 1, draining: false, last_rx: monotonic_ms(), ping_in: false, ping_at: 0 };
+    var stop = false; discard grpc_h2_client_preface(out);
+    while true {
+        if try_recv(env.stop_ch) is Some(_) { stop = true; break; }
+        _gp_accept_cmds(streams_ch, meta, fsm, henc, out, env);
+        let done = _gp_poll_and_ka(streams_ch, meta, fsm, out, env);
+        if !_gp_flush_tls_out(c, s, out) || done { break; }
+        let got = _gp_poll_tls(c, s, tmp, rx, meta.n_act);
+        if got < 0 { break; }
+        if got > 0 { meta.last_rx = monotonic_ms(); if !_gp_process_rx(rt, meta, fsm, hdec, rx, out) { break; } }
+    }
+    _gp_send_goaway_tls(c, s, stop);
+    _gp_fail_all(streams_ch, meta, env, _gp_end_err(stop)); stop
+}
+
+fn _gp_flush_plain_out(c: borrow Conn, out: var Bytes): Bool with Net, Suspend, Clock {
+    if bytes_len(out) == 0 { return true; }
+    let ok = _gp_write_plain(c, out, 2000); bytes_clear(out); ok
+}
+fn _gp_send_goaway_plain(c: borrow Conn, stop: Bool) with Net, Suspend, Clock {
+    if stop { var go = bytes_with_cap(32); discard h2_encode_goaway(go, 0, H2_ERR_NO_ERROR); discard _gp_write_plain(c, go, 200); }
+}
+fn _gp_poll_plain(c: borrow Conn, tmp: var Bytes, rx: var Bytes, n_act: Int): Int with Net, Suspend, Clock {
+    net_deadline(if n_act > 0 { 2 } else { 5 }); let rr = tcp_read(c, tmp, 0, 16384); net_deadline(0);
+    match rr { Ok(k) => { if k <= 0 { -1 } else { bytes_push_copy(rx, tmp, 0, k); 1 } }, Err(IoError::TimedOut) => 0, Err(_) => -1 }
+}
+fn _gp_serve_plain(env: borrow _GpDriverEnv, c: borrow Conn): Bool with Net, Suspend, Clock {
+    var fsm = h2_conn_new(true, env.cfg.max_streams_per_conn, H2_DEFAULT_INIT_WINDOW);
+    var henc = hpack_table_new(4096, 8192); var hdec = hpack_table_new(4096, 8192);
+    var rx = bytes_with_cap(16384); var out = bytes_with_cap(1024); var tmp = bytes_new(16384);
+    let streams_ch: Channel[_GpStreamEntry] = channel(env.cfg.max_streams_per_conn + 4, Block);
+    let rt = _GpConnRt { idx: env.idx, max_recv: env.cfg.max_recv_msg_bytes, streams_ch: streams_ch.clone(), state_ch: env.state_ch.clone() };
+    var meta = _GpConnMeta { n_act: 0, next_sid: 1, draining: false, last_rx: monotonic_ms(), ping_in: false, ping_at: 0 };
+    var stop = false; discard grpc_h2_client_preface(out);
+    while true {
+        if try_recv(env.stop_ch) is Some(_) { stop = true; break; }
+        _gp_accept_cmds(streams_ch, meta, fsm, henc, out, env);
+        let done = _gp_poll_and_ka(streams_ch, meta, fsm, out, env);
+        if !_gp_flush_plain_out(c, out) || done { break; }
+        let got = _gp_poll_plain(c, tmp, rx, meta.n_act);
+        if got < 0 { break; }
+        if got > 0 { meta.last_rx = monotonic_ms(); if !_gp_process_rx(rt, meta, fsm, hdec, rx, out) { break; } }
+    }
+    _gp_send_goaway_plain(c, stop);
+    _gp_fail_all(streams_ch, meta, env, _gp_end_err(stop)); stop
+}
+
+fn _gp_dial_tls(env: borrow _GpDriverEnv, c: borrow Conn, first: Bool): Bool with Foreign[Tls], Net, Suspend, Clock {
+    let sni = if len(env.cfg.authority_override) > 0 { env.cfg.authority_override } else { env.cfg.target_host };
+    let s = match tls_session_new(env.cfg.tls_ctx, sni) { Some(x) => x, None => { if first { discard send(env.ready_ch, Err(GrpcNetError::TlsVerifyFailed)); } return false; } };
+    if tls_connect(c, s, env.cfg.connect_timeout_ms) is Err(_) || h2_server_verify_tls_alpn(s) is Err(_) {
+        discard s.close(); if first { discard send(env.ready_ch, Err(GrpcNetError::TlsVerifyFailed)); } return false;
+    }
+    _gp_state_mark(env.state_ch, env.idx, 1, 0); if first { discard send(env.ready_ch, Ok(1)); }
+    let stopped = _gp_serve_tls(env, c, s);
+    _gp_state_mark(env.state_ch, env.idx, 0, 0); discard tls_shutdown_send(c, s, 150); discard s.close(); stopped
+}
+
+fn _gp_dial_once(env: borrow _GpDriverEnv, first: Bool): Bool with Foreign[Tls], Net, Suspend, Clock {
+    net_deadline(env.cfg.connect_timeout_ms); let cr = tcp_connect_to(env.ip_addr, env.cfg.target_port); net_deadline(0);
+    let c = match cr { Ok(x) => x, Err(_) => { if first { discard send(env.ready_ch, Err(GrpcNetError::ConnectFailed)); } return false; } };
+    let use_tls = match env.cfg.transport_mode { H2TransportMode::CleartextTrustedMesh => false, _ => true };
+    if !use_tls {
+        _gp_state_mark(env.state_ch, env.idx, 1, 0); if first { discard send(env.ready_ch, Ok(1)); }
+        let stopped = _gp_serve_plain(env, c); _gp_state_mark(env.state_ch, env.idx, 0, 0); discard c.close(); return stopped;
+    }
+    let stopped = _gp_dial_tls(env, c, first); discard c.close(); stopped
+}
+
+fn _gp_conn_driver(env: _GpDriverEnv) with Foreign[Tls], Net, Suspend, Clock {
+    var first = true; var att = 0;
+    while try_recv(env.stop_ch) is None && !_gp_is_closing(env.state_ch) {
+        let stopped = _gp_dial_once(env, first); first = false;
+        if stopped || try_recv(env.stop_ch) is Some(_) || _gp_is_closing(env.state_ch) { break; }
+        let wait_ms = grpc_pool_backoff_ms(att, env.cfg.seed ^ env.idx); att = att + 1;
+        let t0 = monotonic_ms(); while monotonic_ms() - t0 < wait_ms { if try_recv(env.stop_ch) is Some(_) { break; } yield(); }
+    }
+    discard send(env.done_ch, 1);
+}
+
+fn _gp_norm_cfg(cfg: GrpcPoolConfig): GrpcPoolConfig {
+    GrpcPoolConfig {
+        target_host: cfg.target_host, target_port: cfg.target_port, authority_override: cfg.authority_override,
+        transport_mode: cfg.transport_mode, tls_ctx: cfg.tls_ctx,
+        conns_per_endpoint: cv_clamp(if cfg.conns_per_endpoint <= 0 { 4 } else { cfg.conns_per_endpoint }, 1, 64),
+        max_streams_per_conn: cv_clamp(if cfg.max_streams_per_conn <= 0 { 100 } else { cfg.max_streams_per_conn }, 1, 4096),
+        keepalive_ping_ms: if cfg.keepalive_ping_ms <= 0 { 30000 } else { cfg.keepalive_ping_ms },
+        keepalive_timeout_ms: if cfg.keepalive_timeout_ms <= 0 { 5000 } else { cfg.keepalive_timeout_ms },
+        connect_timeout_ms: if cfg.connect_timeout_ms <= 0 { 2000 } else { cfg.connect_timeout_ms },
+        max_send_msg_bytes: if cfg.max_send_msg_bytes <= 0 { 4194304 } else { cfg.max_send_msg_bytes },
+        max_recv_msg_bytes: if cfg.max_recv_msg_bytes <= 0 { 4194304 } else { cfg.max_recv_msg_bytes }, seed: cfg.seed,
+    }
+}
+
+/// Connects a warm `N`-connection HTTP/2 TLS 1.3 channel pool using `dns_cache`, `breaker`, and `bulkhead`.
+pub fn grpc_pool_connect(cfg: GrpcPoolConfig, dns_cache: var DnsCache, own breaker: CircuitBreaker, own bulkhead: Bulkhead): Result[GrpcNetError, GrpcChannelPool] with Net, Suspend, Spawn, Clock, Foreign[Dns], Foreign[Tls] {
+    let nc = _gp_norm_cfg(cfg); let ip = _gp_resolve_ip(nc.target_host, nc.target_port, dns_cache, nc.connect_timeout_ms)?;
+    let n = nc.conns_per_endpoint; var hv: Vec[Int] = []; var dv: Vec[Int] = []; var av: Vec[Int] = [];
+    var i = 0; while i < n { vec_push(hv, 0); vec_push(dv, 0); vec_push(av, 0); i = i + 1; }
+    let state_ch: Channel[_GpPoolState] = channel(1, Block);
+    discard send(state_ch, _GpPoolState { healthy: hv, draining: dv, active: av, max_streams: nc.max_streams_per_conn, rng: if nc.seed == 0 { 1 } else { nc.seed }, closing: false });
+    let refs_ch: Channel[_GpConnRef] = channel(n + 2, Block); let refs_lk: Channel[Int] = channel(1, Block); discard send(refs_lk, 1);
+    let stop_ch: Channel[Int] = channel(n + 4, Block); let done_ch: Channel[Int] = channel(n + 4, Block);
+    let ready_ch: Channel[Result[GrpcNetError, Int]] = channel(n + 2, Block);
+    i = 0;
+    while i < n {
+        let cmd_ch: Channel[_GpConnCmd] = channel(nc.max_streams_per_conn + 4, Block);
+        discard send(refs_ch, _GpConnRef { idx: i, cmd_ch: cmd_ch.clone() });
+        discard spawn _gp_conn_driver(_GpDriverEnv { idx: i, cfg: nc, ip_addr: ip, cmd_ch: cmd_ch, stop_ch: stop_ch.clone(), done_ch: done_ch.clone(), ready_ch: ready_ch.clone(), state_ch: state_ch.clone() });
+        i = i + 1;
+    }
+    let auth = if len(nc.authority_override) > 0 { nc.authority_override } else { nc.target_host + ":" + int_str(nc.target_port) };
+    let cb_ch: Channel[CircuitBreaker] = channel(1, Block); discard send(cb_ch, breaker);
+    let bh_ch: Channel[Bulkhead] = channel(1, Block); discard send(bh_ch, bulkhead);
+    let closed_ch: Channel[Int] = channel(1, Block);
+    let pool = GrpcChannelPool { cfg: nc, authority: auth, state_ch: state_ch, refs_ch: refs_ch, refs_lk: refs_lk, stop_ch: stop_ch, done_ch: done_ch, cb_ch: cb_ch, bh_ch: bh_ch, closed_ch: closed_ch };
+    var ok_n = 0; var last_err = GrpcNetError::ConnectFailed; var j = 0;
+    while j < n { match recv(ready_ch) { Ok(_) => { ok_n = ok_n + 1; }, Err(e) => { last_err = e; } } j = j + 1; }
+    if ok_n == 0 { discard grpc_pool_close(pool); return Err(last_err); }
+    Ok(pool)
+}
+
+/// Returns the number of currently healthy, non-draining connections in `pool`.
+pub fn grpc_pool_active_conns(pool: borrow GrpcChannelPool): Int with Suspend {
+    if _gp_is_closed(pool.closed_ch) { return 0; }
+    let st = recv(pool.state_ch); var cnt = 0; var i = 0;
+    while i < vec_len(st.healthy) { if st.healthy[i] != 0 && st.draining[i] == 0 { cnt = cnt + 1; } i = i + 1; }
+    discard send(pool.state_ch, st); cnt
+}
+fn _gp_err_trips(e: borrow GrpcNetError): Bool {
+    match e { GrpcNetError::Status(GrpcStatus::Unavailable, _) => true, GrpcNetError::Status(GrpcStatus::Internal, _) => true, GrpcNetError::DeadlineExceeded => true, GrpcNetError::ConnectFailed => true, GrpcNetError::TlsVerifyFailed => true, GrpcNetError::WireError(_) => true, _ => false }
+}
+fn _gp_breaker_try(pool: borrow GrpcChannelPool): Result[GrpcNetError, ProbePermit] with Suspend, Clock {
+    if _gp_is_closed(pool.closed_ch) { return Err(GrpcNetError::PoolClosed); }
+    var cb = recv(pool.cb_ch); let pr = breaker_allow(cb); discard send(pool.cb_ch, cb);
+    match pr { Ok(p) => Ok(p), Err(re) => { let ge: GrpcNetError = convert(re); Err(ge) } }
+}
+fn _gp_breaker_done(pool: borrow GrpcChannelPool, own pp: ProbePermit, trip: Bool) with Suspend, Clock {
+    if _gp_is_closed(pool.closed_ch) { discard pp.close(); return {}; }
+    var cb = recv(pool.cb_ch); if trip { discard breaker_finish_err(cb, pp); } else { discard breaker_finish_ok(cb, pp); } discard send(pool.cb_ch, cb);
+}
+fn _gp_copy_bytes(src: borrow Bytes): Bytes {
+    var b = bytes_with_cap(bytes_len(src)); if bytes_len(src) > 0 { bytes_push_copy(b, src, 0, bytes_len(src)); } b
+}
+fn _gp_await_unary(rch: Channel[Result[GrpcNetError, Bytes]], ctx: borrow Context, cch: Channel[Int]): Result[GrpcNetError, Bytes] with Suspend, Clock {
+    let out = select { r <- recv(rch) => r, ce <- ctx_done(ctx) => { let ge: GrpcNetError = convert(ce); Err(ge) } };
+    if out is Err(_) { discard send(cch, 1); }
+    out
+}
+fn _gp_finish_unary(pool: borrow GrpcChannelPool, own pp: ProbePermit, own r: Result[GrpcNetError, Bytes]): Result[GrpcNetError, Bytes] with Suspend, Clock {
+    match r { Ok(b) => { _gp_breaker_done(pool, pp, false); Ok(b) }, Err(e) => { _gp_breaker_done(pool, pp, _gp_err_trips(e)); Err(e) } }
+}
+fn _gp_bh_acq(pool: borrow GrpcChannelPool): Result[GrpcNetError, BulkheadPermit] with Suspend {
+    if _gp_is_closed(pool.closed_ch) { return Err(GrpcNetError::PoolClosed); }
+    let bh = recv(pool.bh_ch); let r = bulkhead_try_acquire(bh); discard send(pool.bh_ch, bh);
+    match r { Ok(p) => Ok(p), Err(re) => { let ge: GrpcNetError = convert(re); Err(ge) } }
+}
+fn _gp_bh_rel(pool: borrow GrpcChannelPool, own bhp: BulkheadPermit) with Suspend {
+    if _gp_is_closed(pool.closed_ch) { discard bhp.close(); return {}; }
+    let bh = recv(pool.bh_ch); discard bulkhead_release(bh, bhp); discard send(pool.bh_ch, bh);
+}
+/// Executes a unary RPC over `pool`, enforcing `Context` deadlines, `CircuitBreaker`, and `Bulkhead`.
+pub fn grpc_pool_call_unary(pool: borrow GrpcChannelPool, ctx: borrow Context, method_path: Str, req_proto: borrow Bytes): Result[GrpcNetError, Bytes] with Net, Suspend, Clock, Foreign[Tls] {
+    ctx_check(ctx)?; let _t = grpc_ctx_encode_timeout(ctx)?;
+    let tns = match ctx_remaining_ms(ctx) { Some(ms) => ms * 1000000, None => -1 };
+    let bhp = _gp_bh_acq(pool)?;
+    let pp = match _gp_breaker_try(pool) { Ok(p) => p, Err(e) => { _gp_bh_rel(pool, bhp); return Err(e); } };
+    let cmd_ch = match _gp_checkout_cmd(pool) { Ok(c) => c, Err(e) => { _gp_bh_rel(pool, bhp); _gp_breaker_done(pool, pp, true); return Err(e); } };
+    let rch: Channel[Result[GrpcNetError, Bytes]] = channel(1, Block); let cch: Channel[Int] = channel(1, DropNewest);
+    discard send(cmd_ch, _GpConnCmd { op: 0, method_path: method_path, authority: pool.authority, timeout_ns: tns, traceparent: grpc_ctx_format_traceparent(ctx), req_proto: _gp_copy_bytes(req_proto), unary_ch: rch.clone(), stream_ch: channel(1, Fail), bidi_tx_ch: channel(1, Fail), cancel_ch: cch.clone() });
+    let res = _gp_await_unary(rch, ctx, cch);
+    _gp_bh_rel(pool, bhp);
+    _gp_finish_unary(pool, pp, res)
+}
+fn _gp_hedge_leg(own sp: _GpHedgeSpec) with Suspend, Clock {
+    let _GpHedgeSpec { ctx, cmd_ch, auth, method_path, req, cch, out_ch } = sp;
+    let rch: Channel[Result[GrpcNetError, Bytes]] = channel(1, Block);
+    let tns = match ctx_remaining_ms(ctx) { Some(ms) => ms * 1000000, None => -1 };
+    discard send(cmd_ch, _GpConnCmd { op: 0, method_path: method_path, authority: auth, timeout_ns: tns, traceparent: grpc_ctx_format_traceparent(ctx), req_proto: req, unary_ch: rch.clone(), stream_ch: channel(1, Fail), bidi_tx_ch: channel(1, Fail), cancel_ch: cch.clone() });
+    discard send(out_ch, _gp_await_unary(rch, ctx, cch));
+}
+/// Executes a hedged unary RPC requiring an unforgeable `IdempotentReadWitness` (`E0706`/`E0408`).
+pub fn grpc_pool_call_unary_hedged(pool: borrow GrpcChannelPool, ctx: borrow Context, witness: borrow IdempotentReadWitness, stagger_ms: Int, method_path: Str, req_proto: borrow Bytes): Result[GrpcNetError, Bytes] with Net, Suspend, Spawn, Clock, Foreign[Tls] {
+    discard hedge_witness_digest(witness); ctx_check(ctx)?; let _t = grpc_ctx_encode_timeout(ctx)?;
+    let c1 = _gp_checkout_cmd(pool)?; let out_ch: Channel[Result[GrpcNetError, Bytes]] = channel(2, Block); let cc1: Channel[Int] = channel(1, DropNewest);
+    let h1 = spawn _gp_hedge_leg(_GpHedgeSpec { ctx: ctx_with_child_span(ctx, 1), cmd_ch: c1, auth: pool.authority, method_path: method_path, req: _gp_copy_bytes(req_proto), cch: cc1.clone(), out_ch: out_ch.clone() });
+    let wait = if stagger_ms <= 0 { 1 } else { stagger_ms }; let t0 = monotonic_ms(); var pend = 1; var last_err = GrpcNetError::ConnectFailed;
+    var ok_buf = bytes_new(0); var got_ok = false;
+    while monotonic_ms() - t0 < wait { match try_recv(out_ch) { Some(Ok(b)) => { ok_buf = b; got_ok = true; break; }, Some(Err(e)) => { pend = 0; last_err = e; break; }, None => { yield(); } } }
+    if got_ok { cancel(h1); return Ok(ok_buf); }
+    let c2 = match _gp_checkout_cmd(pool) { Ok(c) => c, Err(_) => { return if pend > 0 { recv(out_ch) } else { Err(last_err) }; } };
+    let cc2: Channel[Int] = channel(1, DropNewest);
+    let h2 = spawn _gp_hedge_leg(_GpHedgeSpec { ctx: ctx_with_child_span(ctx, 2), cmd_ch: c2, auth: pool.authority, method_path: method_path, req: _gp_copy_bytes(req_proto), cch: cc2.clone(), out_ch: out_ch.clone() });
+    pend = pend + 1;
+    while pend > 0 { let r = recv(out_ch); pend = pend - 1; match r { Ok(b) => { ok_buf = b; got_ok = true; break; }, Err(e) => { last_err = e; } } }
+    discard send(cc1, 1); discard send(cc2, 1); cancel(h1); cancel(h2);
+    if got_ok { Ok(ok_buf) } else { Err(last_err) }
+}
+
+fn _gp_send_stream_cmd(pool: borrow GrpcChannelPool, ctx: borrow Context, own cmd: _GpConnCmd): Result[GrpcNetError, Unit] with Suspend, Clock {
+    ctx_check(ctx)?; let _t = grpc_ctx_encode_timeout(ctx)?; let cmd_ch = _gp_checkout_cmd(pool)?; discard send(cmd_ch, cmd); Ok({})
+}
+
+/// Opens a server-streaming RPC on `pool` using `P2C` selection and returns `GrpcClientRecvStream`.
+pub fn grpc_pool_open_server_stream(pool: borrow GrpcChannelPool, ctx: borrow Context, method_path: Str, req_proto: borrow Bytes): Result[GrpcNetError, GrpcClientRecvStream] with Net, Suspend, Clock, Foreign[Tls] {
+    let tns = match ctx_remaining_ms(ctx) { Some(ms) => ms * 1000000, None => -1 };
+    let sch: Channel[Result[GrpcNetError, Bytes]] = channel(32, Block); let cch: Channel[Int] = channel(1, DropNewest);
+    _gp_send_stream_cmd(pool, ctx, _GpConnCmd { op: 1, method_path: method_path, authority: pool.authority, timeout_ns: tns, traceparent: grpc_ctx_format_traceparent(ctx), req_proto: _gp_copy_bytes(req_proto), unary_ch: channel(1, Fail), stream_ch: sch.clone(), bidi_tx_ch: channel(1, Fail), cancel_ch: cch.clone() })?;
+    Ok(grpc_client_recv_stream_new(sch, cch, pool.cfg.max_recv_msg_bytes))
+}
+
+/// Opens a bidirectional-streaming RPC on `pool` using `P2C` selection and returns `GrpcBidiStream`.
+pub fn grpc_pool_open_bidi_stream(pool: borrow GrpcChannelPool, ctx: borrow Context, method_path: Str): Result[GrpcNetError, GrpcBidiStream] with Net, Suspend, Clock, Foreign[Tls] {
+    let tns = match ctx_remaining_ms(ctx) { Some(ms) => ms * 1000000, None => -1 };
+    let tx_ch: Channel[Bytes] = channel(32, Block); let sch: Channel[Result[GrpcNetError, Bytes]] = channel(32, Block); let cch: Channel[Int] = channel(1, DropNewest);
+    _gp_send_stream_cmd(pool, ctx, _GpConnCmd { op: 2, method_path: method_path, authority: pool.authority, timeout_ns: tns, traceparent: grpc_ctx_format_traceparent(ctx), req_proto: bytes_new(0), unary_ch: channel(1, Fail), stream_ch: sch.clone(), bidi_tx_ch: tx_ch.clone(), cancel_ch: cch.clone() })?;
+    Ok(grpc_bidi_stream_new(tx_ch, sch, cch, pool.cfg.max_send_msg_bytes, pool.cfg.max_recv_msg_bytes))
+}
+
+/// Closes all connection driver riverflows in `pool` cleanly (`tls_sessions_live() == 0`, `live == 0`).
+pub fn grpc_pool_close(pool: GrpcChannelPool): Result[GrpcNetError, Unit] with Suspend, Clock {
+    if _gp_is_closed(pool.closed_ch) { return Ok({}); }
+    discard send(pool.closed_ch, 1);
+    var st = recv(pool.state_ch); st.closing = true; discard send(pool.state_ch, st);
+    var i = 0; while i < pool.cfg.conns_per_endpoint { discard send(pool.stop_ch, 1); i = i + 1; }
+    i = 0; while i < pool.cfg.conns_per_endpoint { discard recv(pool.done_ch); i = i + 1; }
+    discard try_recv(pool.cb_ch); discard try_recv(pool.bh_ch); discard try_recv(pool.state_ch);
+    while try_recv(pool.refs_ch) is Some(_) {}
+    discard try_recv(pool.refs_lk);
+    Ok({})
+}
+
+test "grpc_pool_p2c_pick selects least-active non-draining and backoff stays in 50..2000 ms" {
+    let h = [1, 1, 1, 1]; let d = [0, 1, 0, 0]; let a = [20, 0, 15, 2]; var rng = 42; var picked_3 = 0; var i = 0;
+    while i < 64 { let idx = grpc_pool_p2c_pick(h, d, a, 100, rng); check idx != 1; if idx == 3 { picked_3 = picked_3 + 1; } i = i + 1; }
+    check picked_3 > 20;
+    check grpc_pool_p2c_pick([0, 1], [0, 1], [0, 0], 100, rng) == -1;
+    var att = 0; while att < 12 { let ms = grpc_pool_backoff_ms(att, 99); check ms >= 50 && ms <= 2000; att = att + 1; }
+}

@@ -999,8 +999,8 @@ impl<'a> Parser<'a> {
                     if let Some((name, nl, nc)) = self.parse_option_name() {
                         self.expect_sym('=');
                         let _ = self.skip_option_value();
-                        if name == "(caiman.idempotent)" {
-                            self.err(nl, nc, "P0012", "`(caiman.idempotent)` is only valid on an `rpc` method");
+                        if is_idempotent_opt(&name) {
+                            self.err(nl, nc, "P0012", format!("`{name}` is only valid on an `rpc` method"));
                         }
                     }
                     self.expect_sym(';');
@@ -1118,8 +1118,8 @@ impl<'a> Parser<'a> {
                         if let Some(OptVal::Bool(b)) = val {
                             allow_alias = b;
                         }
-                    } else if oname == "(caiman.idempotent)" {
-                        self.err(ol, oc, "P0012", "`(caiman.idempotent)` is only valid on an `rpc` method");
+                    } else if is_idempotent_opt(&oname) {
+                        self.err(ol, oc, "P0012", format!("`{oname}` is only valid on an `rpc` method"));
                     }
                 }
                 self.expect_sym(';');
@@ -1326,8 +1326,8 @@ impl<'a> Parser<'a> {
                 if let Some((oname, ol, oc)) = self.parse_option_name() {
                     self.expect_sym('=');
                     let _ = self.skip_option_value();
-                    if oname == "(caiman.idempotent)" {
-                        self.err(ol, oc, "P0012", "`(caiman.idempotent)` is only valid on an `rpc` method");
+                    if is_idempotent_opt(&oname) {
+                        self.err(ol, oc, "P0012", format!("`{oname}` is only valid on an `rpc` method"));
                     }
                 }
                 self.expect_sym(';');
@@ -1410,8 +1410,8 @@ impl<'a> Parser<'a> {
                 if let Some((oname, l, c)) = self.parse_option_name() {
                     self.expect_sym('=');
                     let _ = self.skip_option_value();
-                    if oname == "(caiman.idempotent)" {
-                        self.err(l, c, "P0012", "`(caiman.idempotent)` is only valid on an `rpc` method");
+                    if is_idempotent_opt(&oname) {
+                        self.err(l, c, "P0012", format!("`{oname}` is only valid on an `rpc` method"));
                     }
                 }
                 self.expect_sym(';');
@@ -1576,8 +1576,8 @@ impl<'a> Parser<'a> {
                     OptVal::Int(n) if n > 0 && n <= u32::MAX as i128 => out.max_repeated = Some(n as u32),
                     _ => self.err(ol, oc, "P0004", "`(caiman.max_repeated)` requires a positive uint32"),
                 }
-            } else if oname == "(caiman.idempotent)" {
-                self.err(ol, oc, "P0012", "`(caiman.idempotent)` is only valid on an `rpc` method");
+            } else if is_idempotent_opt(&oname) {
+                self.err(ol, oc, "P0012", format!("`{oname}` is only valid on an `rpc` method"));
             }
             if self.peek_sym(',') {
                 self.bump();
@@ -1608,8 +1608,8 @@ impl<'a> Parser<'a> {
                 if let Some((oname, ol, oc)) = self.parse_option_name() {
                     self.expect_sym('=');
                     let _ = self.skip_option_value();
-                    if oname == "(caiman.idempotent)" {
-                        self.err(ol, oc, "P0012", "`(caiman.idempotent)` is only valid inside an `rpc` method");
+                    if is_idempotent_opt(&oname) {
+                        self.err(ol, oc, "P0012", format!("`{oname}` is only valid inside an `rpc` method"));
                     }
                 }
                 self.expect_sym(';');
@@ -1676,10 +1676,10 @@ impl<'a> Parser<'a> {
                     if let Some((oname, ol, oc)) = self.parse_option_name() {
                         self.expect_sym('=');
                         let val = self.skip_option_value();
-                        if oname == "(caiman.idempotent)" {
+                        if is_idempotent_opt(&oname) {
                             match val {
                                 Some(OptVal::Bool(b)) => idempotent = b,
-                                _ => self.err(ol, oc, "P0012", "`(caiman.idempotent)` requires a boolean value"),
+                                _ => self.err(ol, oc, "P0012", format!("`{oname}` requires a boolean value")),
                             }
                         }
                     }
@@ -2654,7 +2654,8 @@ fn emit_package(schema: &SchemaIr, pkg_name: &str, emit_descriptors: bool) -> Re
     let mut files = BTreeMap::<String, String>::new();
 
     // 1. caiman.toml
-    files.insert("caiman.toml".to_string(), emit_manifest(pkg_name, &classified_bare));
+    let has_services = !schema.services.is_empty();
+    files.insert("caiman.toml".to_string(), emit_manifest(pkg_name, &classified_bare, has_services));
 
     // 2. Shared pure-Caiman wire helper module `<pkg>_pb_rt.cm`
     let has_any_classified = !classified_bare.is_empty();
@@ -2706,7 +2707,25 @@ fn emit_package(schema: &SchemaIr, pkg_name: &str, emit_descriptors: bool) -> Re
         for (mname, content) in codec_shards {
             files.insert(format!("{mname}.cm"), content);
         }
-        file_codec_mods.insert(pf.display_path.clone(), my_codec_mods);
+        file_codec_mods.insert(pf.display_path.clone(), my_codec_mods.clone());
+
+        if !pf.services.is_empty() {
+            let grpc_shards = emit_grpc_for_file(
+                schema,
+                &names,
+                pf,
+                &stem,
+                has_any_classified,
+                &rt_mods,
+                &my_type_mods,
+                &imported_type_mods,
+                &my_codec_mods,
+                &imported_codec_mods,
+            );
+            for (mname, content) in grpc_shards {
+                files.insert(format!("{mname}.cm"), content);
+            }
+        }
 
         if emit_descriptors {
             let desc_body = emit_descriptor_file(schema, pf, &stem);
@@ -2746,12 +2765,22 @@ fn topo_order_files<'a>(files: &'a [ProtoFileIr]) -> Vec<&'a ProtoFileIr> {
     out
 }
 
-fn emit_manifest(pkg_name: &str, classified_bare: &BTreeSet<String>) -> String {
+fn is_idempotent_opt(name: &str) -> bool {
+    name == "(caiman.idempotent)" || name == "(caiman.method).idempotent"
+}
+
+fn emit_manifest(pkg_name: &str, classified_bare: &BTreeSet<String>, has_services: bool) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "package = \"{pkg_name}\"");
-    let _ = writeln!(s, "layer = 4");
-    let _ = writeln!(s, "depends = [\"std\", \"grpc_ipc\"]");
-    let _ = writeln!(s, "shared = [\"std\", \"grpc_ipc\"]");
+    if has_services {
+        let _ = writeln!(s, "layer = 6");
+        let _ = writeln!(s, "depends = [\"std\", \"ctx\", \"resilience\", \"grpc_ipc\", \"grpc_net\"]");
+        let _ = writeln!(s, "shared = [\"std\", \"ctx\", \"resilience\", \"grpc_ipc\", \"grpc_net\"]");
+    } else {
+        let _ = writeln!(s, "layer = 4");
+        let _ = writeln!(s, "depends = [\"std\", \"grpc_ipc\"]");
+        let _ = writeln!(s, "shared = [\"std\", \"grpc_ipc\"]");
+    }
     let _ = writeln!(s, "exposes = [\"*\"]");
     if !classified_bare.is_empty() {
         let items: Vec<String> = classified_bare.iter().map(|f| format!("\"{f}\"")).collect();
@@ -5798,6 +5827,365 @@ fn encode_msg_descriptor(schema: &SchemaIr, msg: &MessageIr) -> Vec<u8> {
         push_len_field(&mut mb, 8, &ob);
     }
     mb
+}
+
+// ---------- gRPC Service / Client / Loopback Emission (<stem>_grpc*.cm) ----------
+
+#[allow(clippy::too_many_arguments)]
+fn emit_grpc_for_file(
+    schema: &SchemaIr,
+    names: &CodegenNames,
+    pf: &ProtoFileIr,
+    stem: &str,
+    has_any_classified: bool,
+    rt_mods: &[String],
+    my_type_mods: &[String],
+    imported_type_mods: &[String],
+    my_codec_mods: &[String],
+    imported_codec_mods: &[String],
+) -> Vec<(String, String)> {
+    let mut hdr = String::from(
+        "import std.data;\nimport std.ctx.ctx;\nimport std.resilience.types;\nimport std.grpc_ipc.protobuf;\nimport std.grpc_ipc.grpc_wire;\nimport std.grpc_net.status;\nimport std.grpc_net.context_wire;\nimport std.grpc_net.streaming;\nimport std.grpc_net.middleware;\nimport std.grpc_net.client_pool;\nimport std.grpc_net.loopback;\n",
+    );
+    if has_any_classified {
+        hdr.push_str("import std.classified;\n");
+    }
+    let mut seen_imp = BTreeSet::new();
+    for m in rt_mods
+        .iter()
+        .chain(imported_type_mods.iter())
+        .chain(my_type_mods.iter())
+        .chain(imported_codec_mods.iter())
+        .chain(my_codec_mods.iter())
+    {
+        if seen_imp.insert(m.clone()) {
+            let _ = writeln!(hdr, "import {m};");
+        }
+    }
+
+    let mut blocks = Vec::new();
+    let mut sfqns = pf.services.clone();
+    sfqns.sort();
+    for sfqn in sfqns {
+        if let Some(svc) = schema.services.get(&sfqn) {
+            blocks.extend(emit_grpc_service_blocks(names, pf, svc));
+        }
+    }
+    shard_blocks(&format!("{stem}_grpc"), &hdr, blocks)
+}
+
+fn rpc_grpc_path(pf: &ProtoFileIr, svc: &ServiceIr, rpc: &RpcIr) -> String {
+    if pf.package.is_empty() {
+        format!("/{}/{}", svc.name, rpc.name)
+    } else {
+        format!("/{}.{}/{}", pf.package, svc.name, rpc.name)
+    }
+}
+
+fn emit_grpc_enc_helpers(names: &CodegenNames, svc_fn: &str, svc: &ServiceIr) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut seen_msg = BTreeSet::new();
+    let mut seen_vb = BTreeSet::new();
+    for rpc in &svc.rpcs {
+        for fqn in [&rpc.req_type, &rpc.resp_type] {
+            if !seen_msg.insert(fqn.clone()) {
+                continue;
+            }
+            let ty = &names.msg_ty[fqn];
+            let pfx = &names.msg_fn[fqn];
+            let has_cls = names.has_classified_msg.get(fqn).copied().unwrap_or(false);
+            if has_cls {
+                blocks.push(format!(
+                    "fn _{svc_fn}_enc_{pfx}(m: borrow {ty}): Result[GrpcNetError, Bytes] with Suspend {{\n    let aud: Channel[RevealEntry] = channel(16, DropNewest);\n    var out = bytes_with_cap({pfx}_size(m) + 16);\n    match {pfx}_encode_audited(m, aud, 0, 0, out) {{ Ok(_) => Ok(out), Err(_) => Err(GrpcNetError::Internal) }}\n}}\nfn _{svc_fn}_enc_safe_{pfx}(m: borrow {ty}): Result[GrpcSafeStatus, Bytes] with Suspend {{\n    match _{svc_fn}_enc_{pfx}(m) {{ Ok(b) => Ok(b), Err(_) => Err(grpc_safe_status(GrpcStatus::Internal, \"internal error\", 0)) }}\n}}\n"
+                ));
+            } else {
+                blocks.push(format!(
+                    "fn _{svc_fn}_enc_{pfx}(m: borrow {ty}): Result[GrpcNetError, Bytes] {{ match {pfx}_encode(m) {{ Ok(b) => Ok(b), Err(pe) => Err(convert(pe)) }} }}\nfn _{svc_fn}_enc_safe_{pfx}(m: borrow {ty}): Result[GrpcSafeStatus, Bytes] {{ match {pfx}_encode(m) {{ Ok(b) => Ok(b), Err(_) => Err(grpc_safe_status(GrpcStatus::Internal, \"internal error\", 0)) }} }}\n"
+                ));
+            }
+        }
+        if rpc.req_stream && seen_vb.insert(rpc.req_type.clone()) {
+            let rpfx = &names.msg_fn[&rpc.req_type];
+            let has_cls = names.has_classified_msg.get(&rpc.req_type).copied().unwrap_or(false);
+            let eff = if has_cls { " with Suspend" } else { "" };
+            blocks.push(format!(
+                "fn _{svc_fn}_def_vb_{rpfx}(): Bytes{eff} {{ var slab = vb_new(32); let m = {rpfx}_default(); if _{svc_fn}_enc_{rpfx}(m) is Ok(b) {{ discard vb_push(slab, b); }} slab }}\n"
+            ));
+        }
+    }
+    blocks
+}
+
+fn emit_grpc_service_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &ServiceIr) -> Vec<String> {
+    let svc_ty = to_pascal_ident(&svc.name);
+    let svc_fn = to_snake_ident(&svc_ty);
+    let mut blocks = emit_grpc_enc_helpers(names, &svc_fn, svc);
+
+    // 1. Service trait (no `pub`, `borrow self` receiver)
+    let mut tr = format!("trait {svc_ty} {{\n");
+    for rpc in &svc.rpcs {
+        let rfn = to_snake_ident(&rpc.name);
+        let req_ty = &names.msg_ty[&rpc.req_type];
+        let resp_ty = &names.msg_ty[&rpc.resp_type];
+        match (rpc.req_stream, rpc.resp_stream) {
+            (false, false) => {
+                let _ = writeln!(tr, "    fn {rfn}(borrow self, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcSafeStatus, {resp_ty}] with Suspend, Clock;");
+            }
+            (false, true) => {
+                let _ = writeln!(tr, "    fn {rfn}(borrow self, ctx: borrow Context, req: borrow {req_ty}, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock;");
+            }
+            (true, false) => {
+                let _ = writeln!(tr, "    fn {rfn}(borrow self, ctx: borrow Context, rx: borrow GrpcServerRecvStream): Result[GrpcSafeStatus, {resp_ty}] with Suspend, Clock;");
+            }
+            (true, true) => {
+                let _ = writeln!(tr, "    fn {rfn}(borrow self, ctx: borrow Context, rx: borrow GrpcServerRecvStream, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock;");
+            }
+        }
+    }
+    tr.push_str("}\n");
+    blocks.push(tr);
+
+    // 2. Router metadata (`<svc>_method_routes`, `<svc>_method_shape`)
+    blocks.extend(emit_grpc_router_blocks(pf, svc, &svc_fn));
+
+    // 3. Dispatchers (`<svc>_dispatch_unary` .. `<svc>_dispatch_bidi_stream`)
+    blocks.extend(emit_grpc_dispatch_blocks(names, pf, svc, &svc_ty, &svc_fn));
+
+    // 4. Typed Client (`<Service>Client`, `<svc>_client_from_pool`, `<svc>_client_close`, RPC methods + witness/hedged)
+    blocks.extend(emit_grpc_client_blocks(names, pf, svc, &svc_ty, &svc_fn));
+
+    // 5. Zero-socket loopback helpers (`<svc>_loopback_<rpc>`, `<svc>_client_loopback`)
+    blocks.extend(emit_grpc_loopback_blocks(names, pf, svc, &svc_ty, &svc_fn));
+
+    blocks
+}
+
+fn emit_grpc_router_blocks(pf: &ProtoFileIr, svc: &ServiceIr, svc_fn: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut rchunks = Vec::new();
+    for (ci, chunk) in svc.rpcs.chunks(25).enumerate() {
+        let mut s = format!("fn _{svc_fn}_routes_{ci}(out: var Vec[Str]) {{\n");
+        for rpc in chunk {
+            let p = rpc_grpc_path(pf, svc, rpc);
+            let _ = writeln!(s, "    vec_push(out, \"{p}\");");
+        }
+        s.push_str("}\n");
+        blocks.push(s);
+        rchunks.push(format!("    _{svc_fn}_routes_{ci}(out);"));
+    }
+    let mut routes = format!("pub fn {svc_fn}_method_routes(): Vec[Str] {{\n    var out: Vec[Str] = [];\n");
+    for call in rchunks {
+        let _ = writeln!(routes, "{call}");
+    }
+    routes.push_str("    out\n}\n");
+    blocks.push(routes);
+
+    let mut schunks = Vec::new();
+    for (ci, chunk) in svc.rpcs.chunks(25).enumerate() {
+        let mut s = format!("fn _{svc_fn}_shape_{ci}(path: Str): Int {{\n");
+        for rpc in chunk {
+            let p = rpc_grpc_path(pf, svc, rpc);
+            let sh = match (rpc.req_stream, rpc.resp_stream) {
+                (false, false) => 0,
+                (false, true) => 1,
+                (true, false) => 2,
+                (true, true) => 3,
+            };
+            let _ = writeln!(s, "    if path == \"{p}\" {{ return {sh}; }}");
+        }
+        s.push_str("    -1\n}\n");
+        blocks.push(s);
+        schunks.push(format!("    let s{ci} = _{svc_fn}_shape_{ci}(path);\n    if s{ci} >= 0 {{ return s{ci}; }}"));
+    }
+    let mut mshape = format!("pub fn {svc_fn}_method_shape(path: Str): Int {{\n");
+    for line in schunks {
+        let _ = writeln!(mshape, "{line}");
+    }
+    mshape.push_str("    -1\n}\n");
+    blocks.push(mshape);
+    blocks
+}
+
+fn emit_grpc_dispatch_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &ServiceIr, svc_ty: &str, svc_fn: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut unary = Vec::new();
+    let mut ss = Vec::new();
+    let mut cs = Vec::new();
+    let mut bs = Vec::new();
+
+    for rpc in &svc.rpcs {
+        let rfn = to_snake_ident(&rpc.name);
+        let p = rpc_grpc_path(pf, svc, rpc);
+        let req_ty = &names.msg_ty[&rpc.req_type];
+        let req_pfx = &names.msg_fn[&rpc.req_type];
+        let resp_pfx = &names.msg_fn[&rpc.resp_type];
+        match (rpc.req_stream, rpc.resp_stream) {
+            (false, false) => {
+                blocks.push(format!(
+                    "fn _{svc_fn}_call_{rfn}[S: {svc_ty}](svc: borrow S, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n    match svc.{rfn}(ctx, req) {{ Err(e) => Err(e), Ok(resp) => _{svc_fn}_enc_safe_{resp_pfx}(resp) }}\n}}\nfn _{svc_fn}_du_{rfn}[S: {svc_ty}](svc: borrow S, ctx: borrow Context, req_proto: borrow Bytes): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n    arena msg_arena budget 65536 {{ let _s = bytes_new_in(msg_arena, 64); match {req_pfx}_decode(req_proto) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(req) => _{svc_fn}_call_{rfn}(svc, ctx, req) }} }}\n}}\n"
+                ));
+                unary.push((p, rfn));
+            }
+            (false, true) => {
+                blocks.push(format!(
+                    "fn _{svc_fn}_dss_{rfn}[S: {svc_ty}](svc: borrow S, ctx: borrow Context, req_proto: borrow Bytes, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {{\n    arena msg_arena budget 65536 {{ let _s = bytes_new_in(msg_arena, 64); match {req_pfx}_decode(req_proto) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(req) => svc.{rfn}(ctx, req, tx) }} }}\n}}\n"
+                ));
+                ss.push((p, rfn));
+            }
+            (true, false) => {
+                blocks.push(format!(
+                    "fn _{svc_fn}_dcs_{rfn}[S: {svc_ty}](svc: borrow S, ctx: borrow Context, rx: borrow GrpcServerRecvStream): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n    match svc.{rfn}(ctx, rx) {{ Err(e) => Err(e), Ok(resp) => _{svc_fn}_enc_safe_{resp_pfx}(resp) }}\n}}\n"
+                ));
+                cs.push((p, rfn));
+            }
+            (true, true) => {
+                bs.push((p, rfn));
+            }
+        }
+    }
+
+    let mut du = format!(
+        "pub fn {svc_fn}_dispatch_unary[S: {svc_ty}](svc: borrow S, ctx: borrow Context, method: Str, req_proto: borrow Bytes): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n"
+    );
+    for (p, rfn) in &unary {
+        let _ = writeln!(du, "    if method == \"{p}\" {{ return _{svc_fn}_du_{rfn}(svc, ctx, req_proto); }}");
+    }
+    du.push_str("    Err(grpc_safe_status(GrpcStatus::Unimplemented, \"unimplemented\", 0))\n}\n");
+    blocks.push(du);
+
+    let mut dss = format!(
+        "pub fn {svc_fn}_dispatch_server_stream[S: {svc_ty}](svc: borrow S, ctx: borrow Context, method: Str, req_proto: borrow Bytes, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {{\n"
+    );
+    for (p, rfn) in &ss {
+        let _ = writeln!(dss, "    if method == \"{p}\" {{ return _{svc_fn}_dss_{rfn}(svc, ctx, req_proto, tx); }}");
+    }
+    dss.push_str("    Err(grpc_safe_status(GrpcStatus::Unimplemented, \"unimplemented\", 0))\n}\n");
+    blocks.push(dss);
+
+    let mut dcs = format!(
+        "pub fn {svc_fn}_dispatch_client_stream[S: {svc_ty}](svc: borrow S, ctx: borrow Context, method: Str, rx: borrow GrpcServerRecvStream): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n"
+    );
+    for (p, rfn) in &cs {
+        let _ = writeln!(dcs, "    if method == \"{p}\" {{ return _{svc_fn}_dcs_{rfn}(svc, ctx, rx); }}");
+    }
+    dcs.push_str("    Err(grpc_safe_status(GrpcStatus::Unimplemented, \"unimplemented\", 0))\n}\n");
+    blocks.push(dcs);
+
+    let mut dbs = format!(
+        "pub fn {svc_fn}_dispatch_bidi_stream[S: {svc_ty}](svc: borrow S, ctx: borrow Context, method: Str, rx: borrow GrpcServerRecvStream, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {{\n"
+    );
+    for (p, rfn) in &bs {
+        let _ = writeln!(dbs, "    if method == \"{p}\" {{ return svc.{rfn}(ctx, rx, tx); }}");
+    }
+    dbs.push_str("    Err(grpc_safe_status(GrpcStatus::Unimplemented, \"unimplemented\", 0))\n}\n");
+    blocks.push(dbs);
+    blocks
+}
+
+fn emit_grpc_client_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &ServiceIr, svc_ty: &str, svc_fn: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let cli_ty = format!("{svc_ty}Client");
+    blocks.push(format!(
+        "struct {cli_ty} {{ pool: GrpcChannelPool }}\npub fn {svc_fn}_client_from_pool(pool: GrpcChannelPool): {cli_ty} {{ {cli_ty} {{ pool: pool }} }}\npub fn {svc_fn}_client_close(client: {cli_ty}): Result[GrpcNetError, Unit] with Suspend, Clock {{ grpc_pool_close(client.pool) }}\n"
+    ));
+
+    for rpc in &svc.rpcs {
+        let rfn = to_snake_ident(&rpc.name);
+        let p = rpc_grpc_path(pf, svc, rpc);
+        let req_ty = &names.msg_ty[&rpc.req_type];
+        let req_pfx = &names.msg_fn[&rpc.req_type];
+        let resp_ty = &names.msg_ty[&rpc.resp_type];
+        let resp_pfx = &names.msg_fn[&rpc.resp_type];
+        match (rpc.req_stream, rpc.resp_stream) {
+            (false, false) => {
+                blocks.push(format!(
+                    "pub fn {svc_fn}_{rfn}(client: borrow {cli_ty}, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, {resp_ty}] with Net, Suspend, Clock, Foreign[Tls] {{\n    let wire = _{svc_fn}_enc_{req_pfx}(req)?;\n    let raw = grpc_pool_call_unary(client.pool, ctx, \"{p}\", wire)?;\n    match {resp_pfx}_decode(raw) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
+                ));
+                if rpc.idempotent {
+                    blocks.push(format!(
+                        "idempotent pub fn {svc_fn}_{rfn}_witness(req_wire: borrow Bytes): IdempotentReadWitness {{ hedge_read_witness(req_wire) }}\npub fn {svc_fn}_{rfn}_hedged(client: borrow {cli_ty}, ctx: borrow Context, stagger_ms: Int, req: borrow {req_ty}): Result[GrpcNetError, {resp_ty}] with Net, Suspend, Spawn, Clock, Foreign[Tls] {{\n    let wire = _{svc_fn}_enc_{req_pfx}(req)?;\n    let w = {svc_fn}_{rfn}_witness(wire);\n    let raw = grpc_pool_call_unary_hedged(client.pool, ctx, w, stagger_ms, \"{p}\", wire)?;\n    match {resp_pfx}_decode(raw) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
+                    ));
+                }
+            }
+            (false, true) => {
+                blocks.push(format!(
+                    "pub fn {svc_fn}_{rfn}(client: borrow {cli_ty}, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, GrpcClientRecvStream] with Net, Suspend, Clock, Foreign[Tls] {{\n    let wire = _{svc_fn}_enc_{req_pfx}(req)?;\n    grpc_pool_open_server_stream(client.pool, ctx, \"{p}\", wire)\n}}\npub fn {svc_fn}_{rfn}_send(tx: borrow GrpcServerSendStream, ctx: borrow Context, resp: borrow {resp_ty}): Result[GrpcNetError, Unit] with Suspend, Clock {{\n    let wire = _{svc_fn}_enc_{resp_pfx}(resp)?;\n    grpc_server_send_bytes(tx, ctx, wire)\n}}\n"
+                ));
+            }
+            (true, false) => {
+                blocks.push(format!(
+                    "pub fn {svc_fn}_{rfn}(client: borrow {cli_ty}, ctx: borrow Context): Result[GrpcNetError, GrpcBidiStream] with Net, Suspend, Clock, Foreign[Tls] {{ grpc_pool_open_bidi_stream(client.pool, ctx, \"{p}\") }}\n"
+                ));
+            }
+            (true, true) => {
+                blocks.push(format!(
+                    "pub fn {svc_fn}_{rfn}(client: borrow {cli_ty}, ctx: borrow Context): Result[GrpcNetError, GrpcBidiStream] with Net, Suspend, Clock, Foreign[Tls] {{ grpc_pool_open_bidi_stream(client.pool, ctx, \"{p}\") }}\npub fn {svc_fn}_{rfn}_send(tx: borrow GrpcServerSendStream, ctx: borrow Context, resp: borrow {resp_ty}): Result[GrpcNetError, Unit] with Suspend, Clock {{\n    let wire = _{svc_fn}_enc_{resp_pfx}(resp)?;\n    grpc_server_send_bytes(tx, ctx, wire)\n}}\n"
+                ));
+            }
+        }
+    }
+    blocks
+}
+
+fn emit_grpc_loopback_blocks(names: &CodegenNames, pf: &ProtoFileIr, svc: &ServiceIr, svc_ty: &str, svc_fn: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut calls = Vec::new();
+    for rpc in &svc.rpcs {
+        let rfn = to_snake_ident(&rpc.name);
+        let p = rpc_grpc_path(pf, svc, rpc);
+        let req_ty = &names.msg_ty[&rpc.req_type];
+        let req_pfx = &names.msg_fn[&rpc.req_type];
+        let resp_ty = &names.msg_ty[&rpc.resp_type];
+        let resp_pfx = &names.msg_fn[&rpc.resp_type];
+        match (rpc.req_stream, rpc.resp_stream) {
+            (false, false) => {
+                blocks.push(format!(
+                    "fn _{svc_fn}_lbu_{rfn}[S: {svc_ty}](lb: borrow GrpcLoopbackTransport, svc: borrow S, ctx: borrow Context, wire_req: borrow Bytes): Result[GrpcSafeStatus, Bytes] with Suspend, Clock {{\n    match grpc_loopback_wire_roundtrip(lb, \"{p}\", wire_req) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(w) => _{svc_fn}_du_{rfn}(svc, ctx, w) }}\n}}\npub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, {resp_ty}] with Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let wire_req = _{svc_fn}_enc_{req_pfx}(req)?;\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let res = _{svc_fn}_lbu_{rfn}(lb, svc, st.inbound.ctx, wire_req);\n    let wire_out = grpc_loopback_end(lb, mw, st, res)?;\n    match {resp_pfx}_decode(wire_out) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
+                ));
+                calls.push(format!("    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, {req_pfx}_default())?;"));
+            }
+            (false, true) => {
+                blocks.push(format!(
+                    "fn _{svc_fn}_lbss_{rfn}[S: {svc_ty}](lb: borrow GrpcLoopbackTransport, svc: borrow S, ctx: borrow Context, wire_req: borrow Bytes, tx: borrow GrpcServerSendStream): Result[GrpcSafeStatus, GrpcStreamSummary] with Suspend, Clock {{\n    match grpc_loopback_wire_roundtrip(lb, \"{p}\", wire_req) {{ Err(_) => Err(grpc_safe_status(GrpcStatus::InvalidArgument, \"invalid argument\", 0)), Ok(w) => _{svc_fn}_dss_{rfn}(svc, ctx, w, tx) }}\n}}\npub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, req: borrow {req_ty}): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let wire_req = _{svc_fn}_enc_{req_pfx}(req)?;\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let tp = grpc_loopback_open_tx();\n    let sum = _{svc_fn}_lbss_{rfn}(lb, svc, st.inbound.ctx, wire_req, tp.tx);\n    grpc_loopback_end_stream(lb, mw, st, tp, sum)\n}}\n"
+                ));
+                calls.push(format!("    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, {req_pfx}_default())?;"));
+            }
+            (true, false) => {
+                blocks.push(format!(
+                    "pub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, reqs_vb: borrow Bytes): Result[GrpcNetError, {resp_ty}] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let rx = grpc_loopback_open_rx(lb, reqs_vb);\n    let res = _{svc_fn}_dcs_{rfn}(svc, st.inbound.ctx, rx);\n    let wire_out = grpc_loopback_end(lb, mw, st, res)?;\n    match {resp_pfx}_decode(wire_out) {{ Ok(v) => Ok(v), Err(pe) => Err(convert(pe)) }}\n}}\n"
+                ));
+                calls.push(format!("    let _vb_{rfn} = _{svc_fn}_def_vb_{req_pfx}();\n    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, _vb_{rfn})?;"));
+            }
+            (true, true) => {
+                blocks.push(format!(
+                    "pub fn {svc_fn}_loopback_{rfn}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context, reqs_vb: borrow Bytes): Result[GrpcNetError, Bytes] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n    let st = grpc_loopback_begin(lb, mw, ctx, \"{p}\")?;\n    let rx = grpc_loopback_open_rx(lb, reqs_vb);\n    let tp = grpc_loopback_open_tx();\n    let sum = svc.{rfn}(st.inbound.ctx, rx, tp.tx);\n    grpc_loopback_end_stream(lb, mw, st, tp, sum)\n}}\n"
+                ));
+                calls.push(format!("    let _vb_{rfn} = _{svc_fn}_def_vb_{req_pfx}();\n    let _r_{rfn} = {svc_fn}_loopback_{rfn}(lb, svc, mw, ctx, _vb_{rfn})?;"));
+            }
+        }
+    }
+
+    let mut bcalls = Vec::new();
+    for (ci, chunk) in calls.chunks(16).enumerate() {
+        let mut s = format!(
+            "fn _{svc_fn}_lb_batch_{ci}[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context): Result[GrpcNetError, Unit] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n"
+        );
+        for c in chunk {
+            let _ = writeln!(s, "{c}");
+        }
+        s.push_str("    Ok({})\n}\n");
+        blocks.push(s);
+        bcalls.push(format!("    _{svc_fn}_lb_batch_{ci}(lb, svc, mw, ctx)?;"));
+    }
+    let mut clb = format!(
+        "pub fn {svc_fn}_client_loopback[S: {svc_ty}](lb: var GrpcLoopbackTransport, svc: borrow S, mw: borrow GrpcMiddlewareCfg, ctx: borrow Context): Result[GrpcNetError, Int] with Spawn, Suspend, Clock, Foreign[Crypto], Foreign[CryptoExt] {{\n"
+    );
+    for b in bcalls {
+        let _ = writeln!(clb, "{b}");
+    }
+    clb.push_str("    Ok(grpc_loopback_trace_hash(lb))\n}\n");
+    blocks.push(clb);
+    blocks
 }
 
 // ---------- Output Write & --check Drift Detection ----------
