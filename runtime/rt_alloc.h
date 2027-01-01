@@ -46,6 +46,27 @@ static inline void* rt_alloc(size_t n) {
     return (void*)(b + 1);
 }
 
+// core: id=runtime.rt_alloc.rt_calloc_zeroed cost=alloc alloc=yes syscalls=0 hot=none tune=demand-zeroed calloc via rt_blk_get(n, 1) with count*elem_size overflow guard
+static inline void* rt_calloc_zeroed(size_t count, size_t elem_size) {
+    size_t n = 0;
+    if (elem_size != 0 && count > (SIZE_MAX - sizeof(rt_blk)) / elem_size) {
+        fprintf(stderr, "error: out of memory\n");
+        exit(1);
+    }
+    n = count * elem_size;
+    rt_blk* b = rt_blk_get(n, 1);
+    if (b == NULL) { fprintf(stderr, "error: out of memory\n"); exit(1); }
+    rt_stat_alloc(n, 0, 1, RT_SITE_BLOCK);
+#ifdef RT_PROFILER
+    rt_hp_blk_alloc(b, n);
+#endif
+#ifdef RT_ALLOC_PROFILE
+    rt_prof_alloc(b, n, 1);
+#endif
+    rt_link_blk(b);
+    return (void*)(b + 1);
+}
+
 #ifndef RT_ALLOC_PROFILE
 /* Frames are freed when they return (the caller frees its callee after reading the result), when a
    riverflow unwinds, and at exit. Only the bytes [zo, zo + zn) of a frame are zeroed: the emitter (cgen.rs) puts the

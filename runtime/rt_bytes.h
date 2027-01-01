@@ -63,7 +63,7 @@ static inline void rt_bytes_wext(rt_bytes* b, int64_t off, int64_t w) {
 // core: id=runtime.rt_bytes.rt_bytes_new_blk cost=alloc alloc=yes syscalls=0 hot=cg-produce,cg-fetch tune=zeroing dominates Produce user instructions (memset 5,716 of 16,134 per request); unzeroed pooled frames are the lever (R5)
 static inline rt_bytes rt_bytes_new_blk(int64_t n) {
     rt_bytes b;
-    if (n < 0 || n > RT_BYTES_MAX) {
+    if (n < 0 || n > RT_BYTES_MAX || (size_t)n > SIZE_MAX - sizeof(rt_blk)) {
 #ifdef RT_PROFILER
         rt_hp_arena_pending = NULL;
 #endif
@@ -90,10 +90,9 @@ static inline rt_bytes rt_bytes_new_blk(int64_t n) {
     b.n = n;
     return b;
 }
-/* bytes_new(n): n zeroed bytes. No bytes, no block (lane 029): an empty buffer is {NULL, 0} like an empty slice (cap 0;
-   a push grows it; freeing it is a no-op). */
-// core: id=runtime.rt_bytes.rt_bytes_new cost=alloc alloc=yes syscalls=0 hot=cg-produce,cg-fetch tune=none
-static inline rt_bytes rt_bytes_new(int64_t n) {
+/* Demand-zeroed Bytes buffer of n bytes (`calloc`-backed via `rt_blk_get((size_t)n, 1)` without redundant user-space `memset` on fresh OS pages). */
+// core: id=runtime.rt_bytes.rt_bytes_new_zeroed cost=alloc alloc=yes syscalls=0 hot=none tune=demand-zeroed Bytes constructor
+static inline rt_bytes rt_bytes_new_zeroed(int64_t n) {
     if (n == 0) {
         rt_bytes b;
         b.p = NULL;
@@ -102,13 +101,19 @@ static inline rt_bytes rt_bytes_new(int64_t n) {
     }
     return rt_bytes_new_blk(n);
 }
+/* bytes_new(n): n zeroed bytes. No bytes, no block (lane 029): an empty buffer is {NULL, 0} like an empty slice (cap 0;
+   a push grows it; freeing it is a no-op). */
+// core: id=runtime.rt_bytes.rt_bytes_new cost=alloc alloc=yes syscalls=0 hot=cg-produce,cg-fetch tune=none
+static inline rt_bytes rt_bytes_new(int64_t n) {
+    return rt_bytes_new_zeroed(n);
+}
 /* bytes_with_cap(n) (R-BYT-10): an empty buffer (len 0) of capacity n. The data is not zeroed: no byte past len is
    ever read, and each is written before len covers it. Capacity 0 is the empty buffer {NULL, 0} of bytes_new(0): no
    block (lane 213, B-535). */
 // core: id=runtime.rt_bytes.rt_bytes_with_cap cost=alloc alloc=yes syscalls=0 hot=none tune=none
 static inline rt_bytes rt_bytes_with_cap(int64_t n) {
     rt_bytes b;
-    if (n < 0 || n > RT_BYTES_MAX) rt_fail_s("bytes size out of range");
+    if (n < 0 || n > RT_BYTES_MAX || (size_t)n > SIZE_MAX - sizeof(rt_blk)) rt_fail_s("bytes size out of range");
     if (n == 0) {
         b.p = NULL;
         b.n = 0;

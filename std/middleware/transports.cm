@@ -1,0 +1,229 @@
+/// std/middleware/transports.cm: Transport exit writers consuming linear opaque SafeWireResponse by value.
+import std.data;
+import std.io;
+import std.http;
+import std.h2.frame;
+import std.h2.hpack;
+import std.h2_server.stream_io;
+import std.sse.codec;
+import std.sse.hub;
+import std.grpc_ipc.grpc_wire;
+import std.err.grpc_status;
+import types;
+
+fn _tr_resolve_headers(r: borrow SafeWireResponse): Bytes {
+    mw_safe_headers_copy(r)
+}
+
+fn _tr_resolve_body(r: borrow SafeWireResponse): Bytes {
+    mw_safe_body_copy(r)
+}
+
+fn _tr_lim_word(lim: borrow Bytes, idx: Int, fallback: Int): Int {
+    if bytes_len(lim) >= (idx + 1) * 8 {
+        bytes_get_be(lim, idx * 8, 8)
+    } else {
+        fallback
+    }
+}
+
+fn _tr_write_step(c: borrow Conn, b: borrow Bytes, sent: Int, rem: Int, ms: Int): Int with Net, Clock, Suspend {
+    net_deadline(ms);
+    let r = tcp_write(c, b, sent, rem);
+    net_deadline(0);
+    match r {
+        Ok(k) => if k <= 0 { -2 } else { k },
+        Err(IoError::TimedOut) => -3,
+        Err(_) => -2,
+    }
+}
+
+fn _tr_write_all(c: borrow Conn, b: borrow Bytes, write_ms: Int): Int with Net, Clock, Suspend {
+    let n = bytes_len(b);
+    let ms = if write_ms >= 1 { write_ms } else { 10000 };
+    var sent = 0;
+    while sent < n {
+        let step = _tr_write_step(c, b, sent, n - sent, ms);
+        if step < 0 { return step; }
+        sent = sent + step;
+    }
+    0
+}
+
+fn _tr_keep_going(st: borrow Bytes, lim: borrow Bytes): Bool {
+    if bytes_len(st) == 0 || bytes_len(lim) < 64 {
+        return false;
+    }
+    http_keep_alive(st) && _tr_lim_word(lim, 6, 0) < _tr_lim_word(lim, 5, 1000) && _tr_lim_word(lim, 7, 0) == 0
+}
+
+/// Sends a firewall-witnessed HTTP/1.1 response, consuming SafeWireResponse by value (E0102 on double-send).
+pub fn mw_http1_send(
+    c: borrow Conn,
+    st: borrow Bytes,
+    lim: var Bytes,
+    own resp: SafeWireResponse
+): Result[IoError, Unit] with Net, Clock, Suspend {
+    let status = resp.inner.http_status;
+    let hdrs = _tr_resolve_headers(resp);
+    let body = _tr_resolve_body(resp);
+    var w = bytes_with_cap(256 + bytes_len(hdrs) + bytes_len(body));
+    if !http_w_status(w, 11, status) { return Err(IoError::Closed); }
+    io_w_text(w, "Date: ");
+    discard http_w_date(w, wall_clock_ms());
+    io_w_text(w, "\r\n");
+    io_w_bytes(w, hdrs);
+    let is_head = bytes_len(st) > 0 && http_method(st) == 2;
+    let no_body = status < 200 || status == 204 || status == 304 || is_head;
+    if status >= 200 && status != 204 {
+        discard http_w_content_length(w, bytes_len(body));
+    }
+    if !_tr_keep_going(st, lim) {
+        io_w_text(w, "Connection: close\r\n");
+    } else if bytes_len(st) > 0 && http_version(st) == 10 {
+        io_w_text(w, "Connection: keep-alive\r\n");
+    }
+    http_w_head_end(w);
+    if !no_body { io_w_bytes(w, body); }
+    let rc = _tr_write_all(c, w, _tr_lim_word(lim, 4, 10000));
+    if rc >= 0 { Ok({}) }
+    else if rc == -3 { Err(IoError::TimedOut) }
+    else { Err(IoError::Closed) }
+}
+
+fn _tr_lower_copy(src: borrow Bytes, off: Int, n: Int): Bytes {
+    var out = bytes_with_cap(n);
+    var i = 0;
+    while i < n {
+        bytes_push_be(out, 1, _mw_lo_ascii(widen(bytes_get(src, off + i))));
+        i = i + 1;
+    }
+    out
+}
+
+fn _tr_push_h2_headers(hdrs: borrow Bytes, names: var Bytes, vals: var Bytes) {
+    let n = bytes_len(hdrs);
+    var pos = 0;
+    while pos < n {
+        let nl = _mw_find_byte(hdrs, pos, n, 10);
+        let lend = if nl < 0 { n } else { nl };
+        let col = _mw_find_byte(hdrs, pos, lend, 58);
+        if col > pos {
+            discard vb_push(names, _tr_lower_copy(hdrs, pos, col - pos));
+            discard vb_push(vals, _mw_trim_val(hdrs, col + 1, lend));
+        }
+        pos = if nl < 0 { n } else { nl + 1 };
+    }
+}
+
+/// Encodes a SafeWireResponse into HTTP/2 HEADERS + DATA frames and sends them over c.
+pub fn mw_h2_send(
+    stream_id: Int,
+    h2_conn: var Bytes,
+    c: borrow Conn,
+    own resp: SafeWireResponse,
+    write_ms: Int
+): Result[IoError, Unit] with Net, Clock, Suspend {
+    let _ = bytes_len(h2_conn);
+    var names = vb_new(256);
+    var vals = vb_new(256);
+    discard vb_push(names, bytes_from_str(":status"));
+    discard vb_push(vals, bytes_from_str(int_str(resp.inner.http_status)));
+    let hdrs = _tr_resolve_headers(resp);
+    _tr_push_h2_headers(hdrs, names, vals);
+    var tbl = hpack_table_new(0, 8192);
+    var hblk = bytes_with_cap(256);
+    if !hpack_encode_headers(tbl, names, vals, hblk) { return Err(IoError::Closed); }
+    let body = _tr_resolve_body(resp);
+    var wire = bytes_with_cap(bytes_len(hblk) + bytes_len(body) + 64);
+    if !h2_send_response_parts(stream_id, hblk, body, true, wire) { return Err(IoError::Closed); }
+    let rc = _tr_write_all(c, wire, write_ms);
+    if rc >= 0 { Ok({}) } else if rc == -3 { Err(IoError::TimedOut) } else { Err(IoError::Closed) }
+}
+
+fn _tr_sse_write_err(c: borrow Conn, resp: borrow SafeWireResponse, write_ms: Int): Result[SseError, Unit] with Net, Clock, Suspend {
+    var w = bytes_with_cap(512);
+    discard http_w_status(w, 11, resp.inner.http_status);
+    let hdrs = _tr_resolve_headers(resp);
+    io_w_bytes(w, hdrs);
+    io_w_text(w, "Transfer-Encoding: chunked\r\n");
+    http_w_head_end(w);
+    let body = _tr_resolve_body(resp);
+    if bytes_len(body) > 0 {
+        discard http_w_chunk(w, body, 0, bytes_len(body));
+    }
+    http_w_chunk_end(w);
+    let rc = _tr_write_all(c, w, write_ms);
+    if rc >= 0 { Ok({}) } else if rc == -3 { Err(SseError::Timeout) } else { Err(SseError::Closed) }
+}
+
+/// Begins an SSE stream (or emits a scrubbed SSE terminal problem event on 4xx/5xx), consuming SafeWireResponse.
+pub fn mw_sse_begin(
+    c: borrow Conn,
+    hub: borrow SseHub,
+    own resp: SafeWireResponse,
+    write_ms: Int
+): Result[SseError, Unit] with Net, Clock, Suspend {
+    if resp.inner.http_status >= 400 {
+        return _tr_sse_write_err(c, resp, write_ms);
+    }
+    sse_write_head(c, write_ms)?;
+    let rx = sse_hub_subscribe(hub)?;
+    sse_serve_sub(c, rx, write_ms)
+}
+
+/// Encodes a SafeWireResponse into gRPC HTTP/2 wire frames (unary or Trailers-Only).
+pub fn mw_grpc_encode_safe(
+    out_wire: var Bytes,
+    stream_id: Int,
+    apm_trailer: Str,
+    own resp: SafeWireResponse
+): Result[GrpcError, Int] {
+    let gs = grpc_status_from_code(resp.inner.grpc_status);
+    match resp.inner.body_kind {
+        ResponseBodyKind::GrpcUnaryBytes => {
+            let body = _tr_resolve_body(resp);
+            match grpc_ipc_encode_unary_response(out_wire, stream_id, gs, body, apm_trailer, GRPC_MAX_FRAME_DEFAULT) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(GrpcError::BadH2Frame),
+            }
+        },
+        _ => {
+            let msg = if len(resp.inner.grpc_message) > 0 {
+                resp.inner.grpc_message
+            } else {
+                problem_grpc_name(resp.inner.grpc_status)
+            };
+            if grpc_ipc_encode_trailers_only(out_wire, stream_id, gs, msg, apm_trailer) {
+                Ok(bytes_len(out_wire))
+            } else {
+                Err(GrpcError::BadH2Frame)
+            }
+        },
+    }
+}
+
+/// Sends a firewall-witnessed gRPC response over HTTP/2, consuming SafeWireResponse by value.
+pub fn mw_grpc_send(
+    stream_id: Int,
+    h2_conn: var Bytes,
+    c: borrow Conn,
+    apm_rec: borrow Bytes,
+    own resp: SafeWireResponse,
+    write_ms: Int
+): Result[GrpcError, Unit] with Net, Clock, Suspend {
+    let _ = bytes_len(h2_conn);
+    let _ = bytes_len(apm_rec);
+    var out_wire = bytes_with_cap(512);
+    discard mw_grpc_encode_safe(out_wire, stream_id, "", resp)?;
+    let rc = _tr_write_all(c, out_wire, write_ms);
+    if rc >= 0 { Ok({}) } else if rc == -3 { Err(GrpcError::DeadlineExceeded) } else { Err(GrpcError::BadH2Frame) }
+}
+
+test "mw_transports_grpc_safe_trailers" {
+    let s = _mw_static_503_shed(ProtocolKind::Grpc, 9);
+    var wire = bytes_with_cap(256);
+    let res = mw_grpc_encode_safe(wire, 1, "", s);
+    check res is Ok(_);
+    check bytes_len(wire) > 0;
+}

@@ -1,0 +1,274 @@
+// std/err/problem.cm: Bijective ProblemKind HTTP/gRPC codecs, ViolationBatch, and 0-alloc RFC 9457 encoders.
+import std.data;
+import std.json;
+import err;
+import grpc_status;
+
+static MAX_PROBLEM_FIELDS: Int = 32;
+
+/// Value-free field validation error (deliberately carries no offending input value slot).
+struct FieldViolation { field: Str, code: Str, message: Str }
+
+/// Bounded batch of up to 32 FieldViolation items (excess counted in truncated_fields).
+unique type ViolationBatch {
+    fields: Vec[Str], codes: Vec[Str], messages: Vec[Str], truncated_fields: Int
+}
+
+/// Public RFC 9457 wire Problem card (opaque outside std/err; constructed solely by firewall).
+unique type Problem {
+    kind: ProblemKind, syntax_err: Bool, http_status: Int, grpc_code: Int,
+    retryable: Bool, retry_after_sec: Int, field_count: Int, truncated_fields: Int,
+    detail: Str, instance: Str, public_code: Str, trace_id_hex: Str,
+    wire_blob: Bytes, json_len: Int, grpc_len: Int, detail_dirty: Bool,
+    v_fields: Vec[Str], v_codes: Vec[Str], v_msgs: Vec[Str]
+}
+
+/// Creates an empty ViolationBatch (0 allocations until first push).
+pub fn violations_new(): ViolationBatch {
+    ViolationBatch { fields: vec_new(), codes: vec_new(), messages: vec_new(), truncated_fields: 0 }
+}
+
+/// Appends a FieldViolation up to MAX_PROBLEM_FIELDS (32), counting excess in truncated_fields.
+pub fn violations_push(b: var ViolationBatch, v: FieldViolation) {
+    if vec_len(b.fields) >= MAX_PROBLEM_FIELDS {
+        b.truncated_fields = b.truncated_fields + 1;
+        return {};
+    }
+    vec_push(b.fields, v.field);
+    vec_push(b.codes, v.code);
+    vec_push(b.messages, v.message);
+}
+
+pub fn violations_count(b: borrow ViolationBatch): Int { vec_len(b.fields) }
+pub fn violations_truncated(b: borrow ViolationBatch): Int { b.truncated_fields }
+
+/// Returns stored FieldViolation at idx, or None when out of range.
+pub fn violations_at(b: borrow ViolationBatch, idx: Int): Option[FieldViolation] {
+    if idx < 0 || idx >= vec_len(b.fields) { return None; }
+    Some(FieldViolation { field: b.fields[idx], code: b.codes[idx], message: b.messages[idx] })
+}
+
+pub fn problem_kind_of(p: borrow Problem): ProblemKind { p.kind }
+pub fn problem_status(p: borrow Problem): Int { p.http_status }
+pub fn problem_grpc_status_code(p: borrow Problem): Int { p.grpc_code }
+pub fn problem_type_uri(p: borrow Problem): Str { problem_canonical_type_uri(p.kind) }
+pub fn problem_title(p: borrow Problem): Str { problem_canonical_title(p.kind, p.syntax_err) }
+pub fn problem_detail(p: borrow Problem): Str { p.detail }
+pub fn problem_instance(p: borrow Problem): Str { p.instance }
+pub fn problem_code(p: borrow Problem): Str { p.public_code }
+pub fn problem_trace_id(p: borrow Problem): Str { p.trace_id_hex }
+pub fn problem_is_retryable(p: borrow Problem): Bool { p.retryable }
+pub fn problem_retry_after_sec(p: borrow Problem): Int { p.retry_after_sec }
+pub fn problem_field_count(p: borrow Problem): Int { p.field_count }
+pub fn problem_truncated_fields(p: borrow Problem): Int { p.truncated_fields }
+
+/// Returns the FieldViolation at idx, or None when out of range.
+pub fn problem_field_at(p: borrow Problem, idx: Int): Option[FieldViolation] {
+    if idx < 0 || idx >= p.field_count || idx >= vec_len(p.v_fields) { return None; }
+    Some(FieldViolation { field: p.v_fields[idx], code: p.v_codes[idx], message: p.v_msgs[idx] })
+}
+
+/// Exhaustively maps ProblemKind + syntax_err to canonical HTTP status (400..504).
+pub fn problem_http_status(kind: ProblemKind, syntax_err: Bool): Int {
+    match kind {
+        ProblemKind::Validation => if syntax_err { 400 } else { 422 },
+        ProblemKind::Unauthenticated => 401, ProblemKind::Forbidden => 403,
+        ProblemKind::NotFound => 404, ProblemKind::Conflict => 409,
+        ProblemKind::RateLimited => 429, ProblemKind::PreconditionFailed => 412,
+        ProblemKind::Timeout => 504, ProblemKind::Unavailable => 503,
+        ProblemKind::Internal => 500,
+    }
+}
+
+/// Reverse-maps any HTTP 4xx/5xx status code to canonical ProblemKind.
+pub fn problem_kind_from_http(http_status: Int): ProblemKind {
+    match http_status {
+        400 => ProblemKind::Validation, 413 => ProblemKind::Validation,
+        414 => ProblemKind::Validation, 415 => ProblemKind::Validation,
+        422 => ProblemKind::Validation, 431 => ProblemKind::Validation,
+        401 => ProblemKind::Unauthenticated, 403 => ProblemKind::Forbidden,
+        404 => ProblemKind::NotFound, 409 => ProblemKind::Conflict,
+        429 => ProblemKind::RateLimited, 412 => ProblemKind::PreconditionFailed,
+        428 => ProblemKind::PreconditionFailed, 408 => ProblemKind::Timeout,
+        504 => ProblemKind::Timeout, 502 => ProblemKind::Unavailable,
+        503 => ProblemKind::Unavailable, _ => ProblemKind::Internal,
+    }
+}
+
+/// Returns the canonical RFC 9457 title for ProblemKind + syntax_err.
+pub fn problem_canonical_title(kind: ProblemKind, syntax_err: Bool): Str {
+    match kind {
+        ProblemKind::Validation => if syntax_err { "Bad Request" } else { "Unprocessable Content" },
+        ProblemKind::Unauthenticated => "Unauthorized",
+        ProblemKind::Forbidden => "Forbidden",
+        ProblemKind::NotFound => "Not Found",
+        ProblemKind::Conflict => "Conflict",
+        ProblemKind::RateLimited => "Too Many Requests",
+        ProblemKind::PreconditionFailed => "Precondition Failed",
+        ProblemKind::Timeout => "Gateway Timeout",
+        ProblemKind::Unavailable => "Service Unavailable",
+        ProblemKind::Internal => "Internal Server Error",
+    }
+}
+
+/// Returns the static canonical RFC 9457 detail message (also used when personal == true).
+pub fn problem_canonical_detail(kind: ProblemKind, syntax_err: Bool): Str {
+    match kind {
+        ProblemKind::Validation => if syntax_err {
+            "The request syntax is malformed."
+        } else {
+            "One or more fields failed validation."
+        },
+        ProblemKind::Unauthenticated => "Authentication is required.",
+        ProblemKind::Forbidden => "Access is forbidden.",
+        ProblemKind::NotFound => "The requested resource was not found.",
+        ProblemKind::Conflict => "The request conflicts with current state.",
+        ProblemKind::RateLimited => "Too many requests; retry later.",
+        ProblemKind::PreconditionFailed => "A required precondition was not met.",
+        ProblemKind::Timeout => "The request timed out.",
+        ProblemKind::Unavailable => "The service is temporarily unavailable.",
+        ProblemKind::Internal => "An internal error occurred.",
+    }
+}
+
+/// Returns the canonical RFC 9457 type URN for ProblemKind.
+pub fn problem_canonical_type_uri(kind: ProblemKind): Str {
+    match kind {
+        ProblemKind::Validation => "urn:caiman:problem:validation",
+        ProblemKind::Unauthenticated => "urn:caiman:problem:unauthenticated",
+        ProblemKind::Forbidden => "urn:caiman:problem:forbidden",
+        ProblemKind::NotFound => "urn:caiman:problem:not-found",
+        ProblemKind::Conflict => "urn:caiman:problem:conflict",
+        ProblemKind::RateLimited => "urn:caiman:problem:rate-limited",
+        ProblemKind::PreconditionFailed => "urn:caiman:problem:precondition-failed",
+        ProblemKind::Timeout => "urn:caiman:problem:timeout",
+        ProblemKind::Unavailable => "urn:caiman:problem:unavailable",
+        ProblemKind::Internal => "urn:caiman:problem:internal",
+    }
+}
+
+fn _prob_canonical_code(kind: ProblemKind, syntax_err: Bool): Str {
+    match kind {
+        ProblemKind::Validation => if syntax_err { "BAD_REQUEST" } else { "VALIDATION_FAILED" },
+        ProblemKind::Unauthenticated => "UNAUTHENTICATED",
+        ProblemKind::Forbidden => "FORBIDDEN",
+        ProblemKind::NotFound => "NOT_FOUND",
+        ProblemKind::Conflict => "CONFLICT",
+        ProblemKind::RateLimited => "RATE_LIMITED",
+        ProblemKind::PreconditionFailed => "PRECONDITION_FAILED",
+        ProblemKind::Timeout => "TIMEOUT",
+        ProblemKind::Unavailable => "UNAVAILABLE",
+        ProblemKind::Internal => "INTERNAL_ERROR",
+    }
+}
+
+/// Converts a bounded ViolationBatch into a public Validation AppError in CauseBuf.
+pub fn err_from_violations(buf: var CauseBuf, violations: borrow ViolationBatch): AppError {
+    vec_clear(buf.v_fields); vec_clear(buf.v_codes); vec_clear(buf.v_msgs);
+    let total = vec_len(violations.fields);
+    let take = if total > MAX_PROBLEM_FIELDS { MAX_PROBLEM_FIELDS } else { total };
+    var i = 0;
+    while i < take {
+        vec_push(buf.v_fields, violations.fields[i]);
+        vec_push(buf.v_codes, violations.codes[i]);
+        vec_push(buf.v_msgs, violations.messages[i]);
+        i = i + 1;
+    }
+    buf.v_trunc = violations.truncated_fields + (total - take);
+    let base = _err_mark_violations(_err_make_raw("E_VALIDATION", 9, 422, 0));
+    err_public(buf, base, ProblemKind::Validation, "VALIDATION_FAILED", "One or more fields failed validation.")
+}
+
+fn _prob_push_single_v(buf: var CauseBuf, field: Str, code: Str, msg: Str) {
+    vec_clear(buf.v_fields); vec_clear(buf.v_codes); vec_clear(buf.v_msgs);
+    buf.v_trunc = 0;
+    vec_push(buf.v_fields, field); vec_push(buf.v_codes, code); vec_push(buf.v_msgs, msg);
+}
+
+fn _prob_decode_field_err(buf: var CauseBuf, decode_code: Int, field_name: Str, byte_off: Int): AppError {
+    let fld = if len(field_name) > 0 { field_name } else { "_body" };
+    let vc = match decode_code { 2 => "INVALID_TYPE", 3 => "REQUIRED", 4 => "DUPLICATE_FIELD", _ => "OUT_OF_RANGE" };
+    let vm = match decode_code {
+        2 => "Field has invalid type.", 3 => "Required field is missing.",
+        4 => "Field appears more than once.", _ => "Field value is out of allowed range.",
+    };
+    _prob_push_single_v(buf, fld, vc, vm);
+    let e = _err_mark_violations(_err_make_raw("E_REST_DECODE", 9, byte_off, 0));
+    err_public(buf, e, ProblemKind::Validation, "VALIDATION_FAILED", "One or more fields failed validation.")
+}
+
+/// Bridges std/jsondecode.cm jd_err codes to AppError without echoing unknown JSON keys or raw values.
+pub fn problem_from_rest_decode(buf: var CauseBuf, decode_code: Int, field_name: Str, byte_off: Int): AppError {
+    if decode_code == 1 {
+        let e = err_syntax(_err_make_raw("E_REST_SYNTAX", 9, byte_off, 0));
+        return err_public(buf, e, ProblemKind::Validation, "JSON_SYNTAX_ERROR", "The request syntax is malformed.");
+    }
+    if decode_code >= 2 && decode_code <= 5 {
+        return _prob_decode_field_err(buf, decode_code, field_name, byte_off);
+    }
+    if decode_code == 6 {
+        _prob_push_single_v(buf, "_unknown_key", "UNKNOWN_KEY", "Request contains an unrecognized field.");
+        let e = _err_mark_violations(_err_make_raw("E_REST_UNKNOWN_KEY", 9, byte_off, 0));
+        return err_public(buf, e, ProblemKind::Validation, "VALIDATION_FAILED", "One or more fields failed validation.");
+    }
+    if decode_code == 7 {
+        let e = _err_make_raw("E_REST_LIMIT", 9, 413, 0);
+        return err_public(buf, e, ProblemKind::Validation, "PAYLOAD_TOO_LARGE", "Request payload exceeds size or nesting limit.");
+    }
+    _err_make_raw("E_REST_INTERNAL", 9, decode_code, 0)
+}
+
+/// Appends RFC 9457 application/problem+json into out with 0 heap allocations.
+pub fn problem_encode_json(out: var Bytes, p: borrow Problem): Bool {
+    bytes_push_copy(out, p.wire_blob, 0, p.json_len);
+    true
+}
+
+/// Writes CR/LF/NUL-free gRPC error trailers into out_trailers and returns GrpcSafeStatus (0 allocs).
+pub fn problem_encode_grpc(out_trailers: var Bytes, p: borrow Problem): GrpcSafeStatus {
+    bytes_push_copy(out_trailers, p.wire_blob, p.json_len, p.grpc_len);
+    let safe_msg = if p.detail_dirty { problem_canonical_detail(p.kind, p.syntax_err) } else { p.detail };
+    GrpcSafeStatus { code: p.grpc_code, name: problem_grpc_name(p.grpc_code), message: safe_msg, retryable: p.retryable }
+}
+
+/// Appends a single-line SSE terminal event:problem frame into out (0 allocs, 0 CR/LF/NUL injection).
+pub fn problem_encode_sse_terminal(out: var Bytes, p: borrow Problem): Bool {
+    bytes_push_be(out, 4, 1702258030);
+    bytes_push_be(out, 4, 1949966448);
+    bytes_push_be(out, 4, 1919902316);
+    bytes_push_be(out, 4, 1701644900);
+    bytes_push_be(out, 4, 1635017018);
+    bytes_push_be(out, 1, 32);
+    bytes_push_copy(out, p.wire_blob, 0, p.json_len);
+    bytes_push_be(out, 2, 2570);
+    true
+}
+
+examples problem_http_status {
+    (ProblemKind::Validation, false) => 422;
+    (ProblemKind::Validation, true) => 400;
+    (ProblemKind::Unauthenticated, false) => 401;
+    (ProblemKind::Forbidden, false) => 403;
+    (ProblemKind::NotFound, false) => 404;
+    (ProblemKind::Conflict, false) => 409;
+    (ProblemKind::RateLimited, false) => 429;
+    (ProblemKind::PreconditionFailed, false) => 412;
+    (ProblemKind::Timeout, false) => 504;
+    (ProblemKind::Unavailable, false) => 503;
+    (ProblemKind::Internal, false) => 500;
+}
+
+examples problem_kind_from_http {
+    (400) => ProblemKind::Validation;
+    (422) => ProblemKind::Validation;
+    (413) => ProblemKind::Validation;
+    (401) => ProblemKind::Unauthenticated;
+    (403) => ProblemKind::Forbidden;
+    (404) => ProblemKind::NotFound;
+    (409) => ProblemKind::Conflict;
+    (429) => ProblemKind::RateLimited;
+    (412) => ProblemKind::PreconditionFailed;
+    (504) => ProblemKind::Timeout;
+    (503) => ProblemKind::Unavailable;
+    (500) => ProblemKind::Internal;
+}

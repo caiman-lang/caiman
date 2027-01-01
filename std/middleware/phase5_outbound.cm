@@ -1,0 +1,354 @@
+/// std/middleware/phase5_outbound.cm: Phase 5 security headers (no-store/HSTS/nosniff/Retry-After), LIFO teardown, and pure firewall.
+import std.data;
+import std.io;
+import std.http;
+import std.obs;
+import std.ctx.ctx;
+import std.resilience.bulkhead;
+import std.grpc_ipc.grpc_wire;
+import std.err.err;
+import std.err.grpc_status;
+import std.err.problem;
+import std.err.firewall;
+import types;
+
+fn _p5_strip_hdr(buf: borrow Bytes, pos: Int, n: Int, sens: Bool, strip_tr: Bool, strip_ra: Bool): Bool {
+    match n {
+        25 => _mw_ci_eq_slice(buf, pos, n, bytes_from_str("strict-transport-security")),
+        22 => _mw_ci_eq_slice(buf, pos, n, bytes_from_str("x-content-type-options")),
+        15 => _mw_ci_eq_slice(buf, pos, n, bytes_from_str("x-frame-options")),
+        10 => strip_tr && _mw_ci_eq_slice(buf, pos, n, bytes_from_str("x-trace-id")),
+        11 => strip_ra && _mw_ci_eq_slice(buf, pos, n, bytes_from_str("retry-after")),
+        13 => sens && _mw_ci_eq_slice(buf, pos, n, bytes_from_str("cache-control")),
+        6 => sens && _mw_ci_eq_slice(buf, pos, n, bytes_from_str("pragma")),
+        4 => sens && _mw_ci_eq_slice(buf, pos, n, bytes_from_str("vary")),
+        _ => false,
+    }
+}
+
+fn _p5_is_tchar(c: Int): Bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45
+        || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+fn _p5_valid_hline(src: borrow Bytes, pos: Int, col: Int, lend: Int): Bool {
+    if col <= pos || lend < col + 3 { return false; }
+    if widen(bytes_get(src, lend - 1)) != 10 || widen(bytes_get(src, lend - 2)) != 13 { return false; }
+    var i = pos;
+    while i < col {
+        if !_p5_is_tchar(widen(bytes_get(src, i))) { return false; }
+        i = i + 1;
+    }
+    let vend = lend - 2;
+    var j = col + 1;
+    while j < vend {
+        let b = widen(bytes_get(src, j));
+        if (b < 32 && b != 9) || b == 127 { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+fn _p5_filter_headers(src: borrow Bytes, sens: Bool, strip_tr: Bool, strip_ra: Bool): Bytes {
+    let n = bytes_len(src);
+    if n == 0 { return bytes_with_cap(288); }
+    var out = bytes_with_cap(n + 288);
+    var pos = 0;
+    while pos < n {
+        let nl = _mw_find_byte(src, pos, n, 10);
+        let lend = if nl < 0 { n } else { nl + 1 };
+        let col = _mw_find_byte(src, pos, lend, 58);
+        if _p5_valid_hline(src, pos, col, lend) && !_p5_strip_hdr(src, pos, col - pos, sens, strip_tr, strip_ra) {
+            bytes_push_copy(out, src, pos, lend - pos);
+        }
+        pos = lend;
+    }
+    out
+}
+
+fn _p5_append_std_hdrs(hdrs: var Bytes, sens: Bool, trace_hex: Str, retry_after_sec: Int) {
+    io_w_text(hdrs, if sens {
+        "Cache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+    } else {
+        "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+    });
+    if len(trace_hex) > 0 { io_w_text(hdrs, "x-trace-id: "); io_w_text(hdrs, trace_hex); io_w_text(hdrs, "\r\n"); }
+    if retry_after_sec > 0 { io_w_text(hdrs, "Retry-After: "); io_w_int(hdrs, retry_after_sec); io_w_text(hdrs, "\r\n"); }
+}
+
+fn _p5_build_hdrs(hb: borrow Bytes, sh: Str, sens: Bool, trace_hex: Str, rsec: Int): Bytes {
+    let strip_tr = len(trace_hex) > 0;
+    let strip_ra = rsec > 0;
+    var hdrs = if bytes_len(hb) == 0 && len(sh) > 0 {
+        _p5_filter_headers(bytes_from_str(sh), sens, strip_tr, strip_ra)
+    } else {
+        _p5_filter_headers(hb, sens, strip_tr, strip_ra)
+    };
+    _p5_append_std_hdrs(hdrs, sens, trace_hex, rsec);
+    hdrs
+}
+
+fn _p5_apply_outbound_fast(sens: Bool, trace_hex: Str, resp: WireResponse): WireResponse {
+    let WireResponse {
+        http_status, grpc_status, flags, retry_after_sec,
+        headers_buf, body_kind, body, static_headers, static_body, grpc_message,
+    } = resp;
+    let hdrs = _p5_build_hdrs(headers_buf, static_headers, sens, trace_hex, retry_after_sec);
+    var nf = flags | MW_FLAG_HSTS;
+    if sens { nf = nf | MW_FLAG_NO_STORE; }
+    if retry_after_sec > 0 { nf = nf | MW_FLAG_HAS_RETRY_AFTER; }
+    WireResponse {
+        http_status: http_status, grpc_status: grpc_status, flags: nf, retry_after_sec: retry_after_sec,
+        headers_buf: hdrs, body_kind: body_kind, body: body,
+        static_headers: "", static_body: static_body, grpc_message: grpc_message,
+    }
+}
+
+fn _p5_apply_outbound_move(scope: borrow ReqScope, resp: WireResponse): WireResponse {
+    _p5_apply_outbound_fast(scope.touched_sensitive, scope.trace_id_hex, resp)
+}
+
+/// Applies Phase 5 mandatory security headers (no-store/Pragma/Vary on touched_sensitive, HSTS, nosniff, X-Frame-Options, trace, Retry-After).
+pub fn mw_apply_outbound_headers(scope: borrow ReqScope, resp: var WireResponse) {
+    let sens = scope.touched_sensitive;
+    resp.headers_buf = _p5_build_hdrs(resp.headers_buf, resp.static_headers, sens, scope.trace_id_hex, resp.retry_after_sec);
+    resp.flags = resp.flags | MW_FLAG_HSTS;
+    if sens { resp.flags = resp.flags | MW_FLAG_NO_STORE; }
+    if resp.retry_after_sec > 0 { resp.flags = resp.flags | MW_FLAG_HAS_RETRY_AFTER; }
+    resp.static_headers = "";
+}
+
+fn _p5_packed_get(bits: Int, idx: Int): Int { (bits >> (idx * 4)) & 15 }
+fn _p5_packed_has(bits: Int, n: Int, id: Int): Bool {
+    var i = 0;
+    while i < n { if _p5_packed_get(bits, i) == id { return true; } i = i + 1; }
+    false
+}
+/// Closes any still-open scope resource IDs in strict LIFO order and returns whether close trace == exact reverse(open trace).
+pub fn mw_scope_lifo_teardown(scope: var ReqScope): Bool {
+    if scope.lifo_open_n == 2 && scope.lifo_close_n == 2 {
+        return (scope.lifo_open_bits & 15) == ((scope.lifo_close_bits >> 4) & 15)
+            && ((scope.lifo_open_bits >> 4) & 15) == (scope.lifo_close_bits & 15);
+    }
+    var i = scope.lifo_open_n - 1;
+    while i >= 0 {
+        let id = _p5_packed_get(scope.lifo_open_bits, i);
+        if !_p5_packed_has(scope.lifo_close_bits, scope.lifo_close_n, id) { mw_scope_record_close(scope, id); }
+        i = i - 1;
+    }
+    if scope.lifo_open_n != scope.lifo_close_n { return false; }
+    var k = 0;
+    while k < scope.lifo_open_n {
+        if _p5_packed_get(scope.lifo_open_bits, k) != _p5_packed_get(scope.lifo_close_bits, scope.lifo_open_n - 1 - k) { return false; }
+        k = k + 1;
+    }
+    true
+}
+/// Returns true iff close_ids is the exact reverse of open_ids.
+pub fn mw_lifo_trace_is_exact_reverse(open_ids: borrow Vec[Int], close_ids: borrow Vec[Int]): Bool {
+    let n = vec_len(open_ids);
+    if n != vec_len(close_ids) { return false; }
+    var i = 0;
+    while i < n { if open_ids[i] != close_ids[n - 1 - i] { return false; } i = i + 1; }
+    true
+}
+
+fn _p5_empty_wire_resp(): WireResponse {
+    WireResponse {
+        http_status: 500, grpc_status: 13, flags: 0, retry_after_sec: 0,
+        headers_buf: bytes_new(0), body_kind: ResponseBodyKind::UnaryBytes,
+        body: bytes_new(0), static_headers: "", static_body: "", grpc_message: "",
+    }
+}
+
+fn _p5_adj_status(prob: borrow Problem, err: borrow AppError): Int {
+    let dtag = err_domain_tag(err);
+    if (err_kind(err) is ProblemKind::Validation) && (dtag == 413 || dtag == 415) { return dtag; }
+    problem_status(prob)
+}
+
+fn _p5_adj_grpc(prob: borrow Problem, err: borrow AppError): Int {
+    let dtag = err_domain_tag(err);
+    if (err_kind(err) is ProblemKind::Validation) && dtag == 413 { return 8; }
+    if (err_kind(err) is ProblemKind::Validation) && dtag == 415 { return 3; }
+    problem_grpc_status_code(prob)
+}
+
+fn _p5_patch_status(body: var Bytes, st: Int) {
+    let pat = bytes_from_str("\"status\":422");
+    let hn = bytes_len(body);
+    var i = 0;
+    while i + 12 <= hn {
+        if bytes_eq(body, i, pat, 0, 12) {
+            bytes_put_be(body, i + 9, 1, 48 + (st / 100));
+            bytes_put_be(body, i + 10, 1, 48 + ((st / 10) % 10));
+            bytes_put_be(body, i + 11, 1, 48 + (st % 10));
+            return {};
+        }
+        i = i + 1;
+    }
+}
+
+fn _p5_encode_problem_wire(proto: ProtocolKind, prob: borrow Problem, err: borrow AppError): WireResponse {
+    let http_st = _p5_adj_status(prob, err);
+    let grpc_st = _p5_adj_grpc(prob, err);
+    let need_patch = http_st != problem_status(prob);
+    var rsec = problem_retry_after_sec(prob);
+    if rsec <= 0 && problem_is_retryable(prob) && (http_st == 429 || http_st == 503) { rsec = 1; }
+    var hdrs = bytes_with_cap(256);
+    var body = bytes_with_cap(256);
+    var bkind = ResponseBodyKind::UnaryBytes;
+    var gmsg = problem_detail(prob);
+    match proto {
+        ProtocolKind::Grpc => {
+            var tr = bytes_with_cap(128);
+            let gs = problem_encode_grpc(tr, prob);
+            gmsg = gs.message;
+            bkind = ResponseBodyKind::GrpcTrailersOnly;
+        },
+        ProtocolKind::Sse => {
+            io_w_text(hdrs, "Content-Type: text/event-stream\r\n");
+            discard problem_encode_sse_terminal(body, prob);
+            if need_patch { _p5_patch_status(body, http_st); }
+        },
+        _ => {
+            io_w_text(hdrs, "Content-Type: application/problem+json\r\n");
+            discard problem_encode_json(body, prob);
+            if need_patch { _p5_patch_status(body, http_st); }
+        },
+    }
+    WireResponse {
+        http_status: http_st, grpc_status: grpc_st,
+        flags: if rsec > 0 { MW_FLAG_HAS_RETRY_AFTER } else { 0 },
+        retry_after_sec: rsec, headers_buf: hdrs, body_kind: bkind, body: body,
+        static_headers: "", static_body: "", grpc_message: gmsg,
+    }
+}
+
+fn _mw_scrub_error_to_wire(obs_ch: borrow Channel[Bytes], cb: borrow CauseBuf, scope: borrow ReqScope, err: borrow AppError, req: borrow WireRequest, ts_ms: Int): WireResponse with Suspend {
+    let path_s = match str_from_bytes(req.path) { Ok(s) => s, Err(_) => "/" };
+    let prob = err_to_problem_firewall(cb, err, scope.trace_id_hex, path_s);
+    var obs_buf = recv(obs_ch);
+    bytes_clear(obs_buf);
+    discard err_format_obs_line(obs_buf, cb, err, prob, ts_ms);
+    discard send(obs_ch, obs_buf);
+    _p5_encode_problem_wire(scope.proto, prob, err)
+}
+
+fn _p5_parse_pos_int(b: borrow Bytes): Int {
+    let n = bytes_len(b);
+    if n <= 0 || n > 12 { return -1; }
+    var acc = 0; var i = 0;
+    while i < n {
+        let c = widen(bytes_get(b, i));
+        if c < 48 || c > 57 { return -1; }
+        acc = acc * 10 + (c - 48); i = i + 1;
+    }
+    acc
+}
+fn _p5_clamp_timeout(ms: Int, cap: Int): Int { if ms <= 0 { 0 } else if ms < cap { ms } else { cap } }
+fn _p5_grpc_timeout_ms(req: borrow WireRequest, cap: Int): Int {
+    let vb = match mw_req_header_get(req, "grpc-timeout") { Some(v) => v, None => { return -1; } };
+    let s = match str_from_bytes(vb) { Ok(t) => t, Err(_) => { return 0; } };
+    match grpc_parse_timeout_ns(s) { Ok(ns) => _p5_clamp_timeout(ns / 1000000, cap), Err(_) => 0 }
+}
+/// Parses grpc-timeout (via std/grpc_ipc) or Request-Timeout (ms) and clamps to route_cap_ms.
+pub fn mw_effective_timeout_ms(req: borrow WireRequest, route_cap_ms: Int): Int {
+    let cap = if route_cap_ms > 0 { route_cap_ms } else { 30000 };
+    if req.proto is ProtocolKind::Grpc { let gm = _p5_grpc_timeout_ms(req, cap); if gm >= 0 { return gm; } }
+    match mw_req_header_get(req, "request-timeout") { Some(vb) => _p5_clamp_timeout(_p5_parse_pos_int(vb), cap), None => cap }
+}
+fn _p5_hex_word(out: var Bytes, w: Int) {
+    var k = 16;
+    while k > 0 { k = k - 1; let d = (w >> (4 * k)) & 15; bytes_push_be(out, 1, if d < 10 { 48 + d } else { 87 + d }); }
+}
+fn _p5_trace_id_from_ctx(ctx: borrow Context, rid_ch: borrow Channel[Bytes]): Str with Suspend {
+    let tr = ctx_trace(ctx);
+    var hi = trace_ctx_trace_hi(tr); var lo = trace_ctx_trace_lo(tr);
+    if hi == 0 && lo == 0 { var rg = recv(rid_ch); hi = obs_rid_next(rg); lo = obs_rid_next(rg); discard send(rid_ch, rg); }
+    var b = bytes_with_cap(32); _p5_hex_word(b, hi); _p5_hex_word(b, lo);
+    match str_from_bytes(b) { Ok(s) => s, Err(_) => "00000000000000000000000000000001" }
+}
+/// Copies the last redacted std/obs line from SimAppDeps.
+pub fn mw_sim_last_obs(sim: borrow SimAppDeps): Bytes with Suspend {
+    if !mw_sim_last_meta(sim).obs_valid { return bytes_new(0); }
+    let ob = recv(sim.obs_ch); let out = _mw_copy_bytes(ob); discard send(sim.obs_ch, ob); out
+}
+/// Reads LIFO and sensitivity telemetry from the last SimAppDeps execution.
+pub fn mw_sim_last_meta(sim: borrow SimAppDeps): MwLastMeta with Suspend { let m = recv(sim.meta_ch); discard send(sim.meta_ch, m); m }
+fn _p5_header_tp(req: borrow WireRequest): Bytes {
+    if bytes_len(req.raw_headers) == 0 { return bytes_new(0); }
+    match mw_req_header_get(req, "traceparent") { Some(b) => b, None => bytes_new(0) }
+}
+fn _p5_make_meta(scope: var ReqScope): MwLastMeta {
+    MwLastMeta { lifo_ok: mw_scope_lifo_teardown(scope), open_count: scope.lifo_open_n, close_count: scope.lifo_close_n, touched_sensitive: scope.touched_sensitive, obs_valid: scope.obs_written }
+}
+
+fn _p5_timeout_err(cb: var CauseBuf): AppError {
+    err_public(cb, err_lift[MwTransientErr]("E_MW_TIMEOUT", 504), ProblemKind::Timeout, "DEADLINE_EXCEEDED", "Request deadline exceeded.")
+}
+
+fn _p5_scrub_err_sync(cb: var CauseBuf, scope: var ReqScope, err: borrow AppError, req: borrow WireRequest): WireResponse {
+    let path_s = match str_from_bytes(req.path) { Ok(s) => s, Err(_) => "/" };
+    let prob = err_to_problem_firewall(cb, err, scope.trace_id_hex, path_s);
+    _p5_apply_outbound_fast(scope.touched_sensitive, scope.trace_id_hex, _p5_encode_problem_wire(scope.proto, prob, err))
+}
+
+fn _p5_pure_timeout(obs_ch: borrow Channel[Bytes], cb: var CauseBuf, scope: var ReqScope, req: borrow WireRequest): WireResponse with Clock, Suspend {
+    scope.obs_written = true;
+    let te = _p5_timeout_err(cb);
+    _p5_apply_outbound_move(scope, _mw_scrub_error_to_wire(obs_ch, cb, scope, te, req, wall_clock_ms()))
+}
+
+fn _p5_run_pure_scoped[Step: PureMwStep](
+    sim: borrow SimAppDeps, traced: borrow Context, scope: var ReqScope,
+    req: var WireRequest, step: borrow Step, eff_ms: Int
+): WireResponse with Clock, Suspend {
+    var cb = cause_buf_new();
+    if eff_ms <= 0 || ctx_is_done(traced) { return _p5_pure_timeout(sim.obs_ch, cb, scope, req); }
+    match ctx_timeout(traced, eff_ms) {
+        Ok(ds) => {
+            let out = match step.step_pure(sim, scope_ctx(ds), scope, cb, req) {
+                Ok(ok_resp) => _p5_apply_outbound_move(scope, ok_resp),
+                Err(app_err) => { scope.obs_written = true; _p5_apply_outbound_move(scope, _mw_scrub_error_to_wire(sim.obs_ch, cb, scope, app_err, req, wall_clock_ms())) },
+            };
+            mw_scope_record_close(scope, MW_RES_PERMIT);
+            mw_scope_record_close(scope, MW_RES_DEADLINE);
+            discard deadline_scope_close(ds);
+            out
+        },
+        Err(_) => _p5_pure_timeout(sim.obs_ch, cb, scope, req),
+    }
+}
+
+/// Pure dual-engine Phase 1..5 firewall (0 Foreign effects, 0 runtime_stat; compatible with interp & --from-mir).
+pub fn mw_firewall_execute_pure[Step: PureMwStep](sim: borrow SimAppDeps, conn_ctx: borrow Context, req: var WireRequest, step: borrow Step): SafeWireResponse with Clock, Suspend {
+    let permit = match bulkhead_try_acquire(sim.edge_bulkhead) {
+        Ok(p) => p,
+        Err(_) => { _mw_bump_shed(sim.shed_ch); return _mw_static_503_shed(req.proto, sim.firewall_epoch); },
+    };
+    let tp = _p5_header_tp(req);
+    let traced = if bytes_len(tp) > 0 { ctx_parse_headers(conn_ctx, tp, bytes_new(0), 0) } else { ctx_with_tenant_hash(conn_ctx, ctx_tenant_hash(conn_ctx)) };
+    let trace_hex = if bytes_len(tp) > 0 { _p5_trace_id_from_ctx(traced, sim.rid_ch) } else { "" };
+    let eff_ms = if bytes_len(req.raw_headers) > 0 { mw_effective_timeout_ms(req, sim.route_max_timeout_ms) } else { sim.route_max_timeout_ms };
+    var out_resp = _p5_empty_wire_resp();
+    var meta = MwLastMeta { lifo_ok: true, open_count: 0, close_count: 0, touched_sensitive: false, obs_valid: false };
+    arena req_ar budget 65536 {
+        var scope = _mw_scope_new(req.proto, sim.arena_budget_bytes, trace_hex);
+        mw_scope_record_open(scope, MW_RES_DEADLINE);
+        mw_scope_record_open(scope, MW_RES_PERMIT);
+        out_resp = _p5_run_pure_scoped(sim, traced, scope, req, step, eff_ms);
+        meta = _p5_make_meta(scope);
+    }
+    discard recv(sim.meta_ch);
+    discard send(sim.meta_ch, meta);
+    discard bulkhead_release(sim.edge_bulkhead, permit);
+    SafeWireResponse { inner: out_resp, firewall_epoch: sim.firewall_epoch, trace_id_hex: trace_hex }
+}
+
+test "mw_phase5_lifo_reverse_check" {
+    let o: Vec[Int] = [1, 2, 3];
+    let c: Vec[Int] = [3, 2, 1];
+    check mw_lifo_trace_is_exact_reverse(o, c);
+}

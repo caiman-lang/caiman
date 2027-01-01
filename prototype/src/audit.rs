@@ -188,7 +188,7 @@ fn foreign_rows_both(loaded: &Loaded) -> (Vec<(String, String, String, String)>,
 // ---------- rows ----------
 
 /// Order of kinds on one line of one function.
-const KINDS: &[&str] = &["fns", "fn", "site", "peer", "marker", "discard", "reveal", "compare", "auditchan", "ctx-detach", "foreign", "classified-fields", "claim-std"];
+const KINDS: &[&str] = &["fns", "fn", "site", "peer", "marker", "discard", "reveal", "compare", "auditchan", "ctx-detach", "foreign", "classified-fields", "error-meta", "claim-std"];
 
 pub struct AuditRow {
     pub kind: &'static str,
@@ -1533,6 +1533,29 @@ fn collect(loaded: &Loaded, inferred: &BTreeMap<String, Vec<String>>, peers: Opt
         let fields_str = if fields.is_empty() { "none".to_string() } else { fields.join(",") };
         rows.push(Row::new("classified-fields", &pkg, "", 0, vec![("fields", fields_str)]));
     }
+    for imp in &prog.impls {
+        let (pkg, line) = locate(loaded, imp.line);
+        let meta = crate::types::resolve_error_impl_meta(imp);
+        let defaulted = match (meta.defaulted_retryable, meta.defaulted_personal) {
+            (true, true) => "retryable,personal",
+            (true, false) => "retryable",
+            (false, true) => "personal",
+            (false, false) => "none",
+        };
+        rows.push(Row::new(
+            "error-meta",
+            &pkg,
+            "",
+            line,
+            vec![
+                ("type", imp.type_name.clone()),
+                ("code", meta.code),
+                ("retryable", meta.retryable.to_string()),
+                ("personal", meta.personal.to_string()),
+                ("defaulted", defaulted.to_string()),
+            ],
+        ));
+    }
     rows.sort_by(|a, b| (&a.package, &a.function, a.line, a.rank(), a.text()).cmp(&(&b.package, &b.function, b.line, b.rank(), b.text())));
     for c in claim_std(loaded) {
         let mut r = Row::new("claim-std", "", "", 0, vec![("manifest", c)]);
@@ -1954,7 +1977,7 @@ impl AuditModel {
                     let effs = parse_effects_field(req_str(obj, "effects").map_err(|e| format!("baseline row {}: {}", idx, e))?);
                     m.fns.insert((pkg.to_string(), func.to_string()), FnAudit { is_pub, effects: effs });
                 }
-                "fns" | "site" | "classified-fields" => {}
+                "fns" | "site" | "classified-fields" | "error-meta" => {}
                 "foreign" => {
                     let pkg = req_str(obj, "package").map_err(|e| format!("baseline row {}: {}", idx, e))?;
                     let func = req_str(obj, "function").map_err(|e| format!("baseline row {}: {}", idx, e))?;

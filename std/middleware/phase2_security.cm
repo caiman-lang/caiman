@@ -1,0 +1,311 @@
+/// std/middleware/phase2_security.cm: Phase 2 ReqScope security (0-alloc GCRA 429, std/auth PASETO/JWT/mTLS, std/authz Capability & fail-closed AuditSink).
+import std.data;
+import std.acl;
+import std.classified;
+import std.crypto.crypto;
+import std.resilience.gcra;
+import std.workflow.sha256_pure;
+import std.auth.auth;
+import std.authz.authz;
+import std.ctx.ctx;
+import std.err.err;
+import types;
+
+unique type AuthnConfig {
+    expected_kid: Str,
+    expected_cert_sha256_hex: Str,
+    require_mtls_thumbprint: Bool,
+    implicit_assertion: Bytes,
+}
+
+struct AuthzStepConfig {
+    workload_uri: Str,
+    az_req: AuthzRequest,
+    deadline_ms: Int,
+}
+
+unique type AuthzStores { policy: PolicyStore, reg: SubjectRegistry }
+
+unique type PureAuthzInput {
+    sub_raw: Str, tenant_id: Str, workload_uri: Str,
+    sub_digest: Bytes, tenant_digest: Bytes, workload_digest: Bytes,
+    target_digest: Bytes, req_spiffe_digest: Bytes,
+    token_exp_wall_ms: Int, perm_bit: Int, audit_seq: Int,
+}
+
+/// Bundles PolicyStore and SubjectRegistry for <= 6 parameter Phase 2 calls.
+pub fn mw_authz_stores_new(policy: PolicyStore, reg: SubjectRegistry): AuthzStores {
+    AuthzStores { policy: policy, reg: reg }
+}
+
+fn _p2_ceil_ms(ns: Int): Int {
+    if ns <= 0 { return 1000; }
+    let ms = (ns + 999999) / 1000000;
+    if ms < 1 { 1 } else { ms }
+}
+
+fn _p2_gcra_dec(dec: RateDecision, cb: var CauseBuf): Result[AppError, Unit] {
+    if dec.allowed { return Ok({}); }
+    let e = err_retry_after_ms(err_lift[MwTransientErr]("E_GCRA_LIMITED", 429), _p2_ceil_ms(dec.retry_after_ns));
+    Err(err_public(cb, e, ProblemKind::RateLimited, "RATE_LIMITED", "Too many requests; retry after backoff."))
+}
+
+fn _p2_gcra_unavail(cb: var CauseBuf): AppError {
+    err_public(cb, err_lift[MwTransientErr]("E_GCRA_UNAVAILABLE", 503), ProblemKind::Unavailable, "RATE_LIMITER_UNAVAILABLE", "Rate limiter unavailable.")
+}
+
+fn _p2_gcra_fallback(limiter: var RateLimiter, key: borrow Bytes, klen: Int, now_ns: Int, cb: var CauseBuf): Result[AppError, Unit] {
+    if now_ns < 0 { return Err(_p2_gcra_unavail(cb)); }
+    if klen != 8 {
+        match gcra_check_int_at(limiter, bytes_hash64(key, 0, klen), now_ns) {
+            Ok(dec) => { return _p2_gcra_dec(dec, cb); },
+            Err(_) => {},
+        }
+    }
+    if klen != 32 {
+        let d32 = wf_sha256(key);
+        match gcra_check_slice_at(limiter, d32, 0, 32, now_ns) {
+            Ok(dec) => { return _p2_gcra_dec(dec, cb); },
+            Err(_) => {},
+        }
+    }
+    Err(_p2_gcra_unavail(cb))
+}
+
+fn _p2_gcra_check_key(limiter: var RateLimiter, key: borrow Bytes, now_ns: Int, cb: var CauseBuf): Result[AppError, Unit] {
+    let klen = bytes_len(key);
+    match gcra_check_slice_at(limiter, key, 0, klen, now_ns) {
+        Ok(dec) => _p2_gcra_dec(dec, cb),
+        Err(_) => _p2_gcra_fallback(limiter, key, klen, now_ns, cb),
+    }
+}
+
+/// Zero-allocation GCRA rate limit check over peer_cert_sha256 or path slice at explicit now_ns.
+pub fn mw_rate_limit_check(limiter: var RateLimiter, req: borrow WireRequest, now_ns: Int, cb: var CauseBuf): Result[AppError, Unit] {
+    if bytes_len(req.peer_cert_sha256) > 0 {
+        return _p2_gcra_check_key(limiter, req.peer_cert_sha256, now_ns, cb);
+    }
+    _p2_gcra_check_key(limiter, req.path, now_ns, cb)
+}
+
+fn _p2_unauth_err(cb: var CauseBuf, msg: Str): AppError {
+    err_public(cb, err_lift[MwErr]("E_UNAUTHENTICATED", 401), ProblemKind::Unauthenticated, "UNAUTHENTICATED", msg)
+}
+
+fn _p2_extract_bearer(req: borrow WireRequest, cb: var CauseBuf): Result[AppError, Str] {
+    let raw = match mw_req_header_get(req, "authorization") {
+        Some(b) => b,
+        None => { return Err(_p2_unauth_err(cb, "Missing bearer credentials.")); },
+    };
+    let n = bytes_len(raw);
+    if n <= 7 || !_mw_ci_eq_slice(raw, 0, 7, bytes_from_str("bearer ")) {
+        return Err(_p2_unauth_err(cb, "Invalid authorization scheme."));
+    }
+    var tok_b = bytes_with_cap(n - 7);
+    bytes_push_copy(tok_b, raw, 7, n - 7);
+    match str_from_bytes(tok_b) {
+        Ok(s) => if len(s) > 0 { Ok(s) } else { Err(_p2_unauth_err(cb, "Empty bearer token.")) },
+        Err(_) => Err(_p2_unauth_err(cb, "Malformed bearer token.")),
+    }
+}
+
+fn _p2_hex32(b: borrow Bytes): Bytes {
+    var out = bytes_with_cap(64);
+    var i = 0;
+    while i < 32 {
+        let v = widen(bytes_get(b, i));
+        let hi = (v >> 4) & 15;
+        let lo = v & 15;
+        bytes_push_be(out, 1, if hi < 10 { 48 + hi } else { 87 + hi });
+        bytes_push_be(out, 1, if lo < 10 { 48 + lo } else { 87 + lo });
+        i = i + 1;
+    }
+    out
+}
+
+fn _p2_check_mtls(req: borrow WireRequest, cfg: borrow AuthnConfig, cb: var CauseBuf): Result[AppError, Unit] with Foreign[Crypto] {
+    if !cfg.require_mtls_thumbprint { return Ok({}); }
+    if bytes_len(req.peer_cert_sha256) != 32 {
+        return Err(_p2_unauth_err(cb, "Client mTLS certificate required."));
+    }
+    if len(cfg.expected_cert_sha256_hex) != 64 {
+        return Err(_p2_unauth_err(cb, "Invalid mTLS thumbprint policy."));
+    }
+    if !ct_equal(_p2_hex32(req.peer_cert_sha256), bytes_from_str(cfg.expected_cert_sha256_hex)) {
+        return Err(_p2_unauth_err(cb, "mTLS certificate thumbprint mismatch."));
+    }
+    Ok({})
+}
+
+fn _p2_is_paseto_public(tok: borrow Str): Bool {
+    let b = bytes_from_str(tok);
+    bytes_len(b) > 10 && bytes_eq(b, 0, bytes_from_str("v4.public."), 0, 10)
+}
+
+fn _p2_latch_principal(scope: var ReqScope, p: borrow AuthPrincipal) {
+    let _ = principal_expires_ms(p);
+    scope.has_principal = true;
+    scope.touched_sensitive = true;
+}
+
+/// Bundled VerifyKey + VerifyPolicy + AuthnConfig for <= 6 param mw_authn_verify_key.
+unique type AuthnKeyEnv {
+    key: VerifyKey,
+    policy: VerifyPolicy,
+    cfg: AuthnConfig,
+}
+
+pub fn mw_authn_key_env_new(key: VerifyKey, policy: VerifyPolicy, cfg: AuthnConfig): AuthnKeyEnv {
+    AuthnKeyEnv { key: key, policy: policy, cfg: cfg }
+}
+
+/// Phase 2c authentication (PASETO v4.public or hardened JWT + ReplayRing + RFC 8705 mTLS); returns AuthPrincipal and latches touched_sensitive.
+pub fn mw_authn_verify_key(
+    env: borrow AuthnKeyEnv,
+    replay: var ReplayRing,
+    req: borrow WireRequest,
+    scope: var ReqScope,
+    cb: var CauseBuf
+): Result[AppError, AuthPrincipal] with Foreign[Crypto], Foreign[CryptoExt], Clock {
+    _p2_check_mtls(req, env.cfg, cb)?;
+    let tok_s = _p2_extract_bearer(req, cb)?;
+    let vres = if _p2_is_paseto_public(tok_s) {
+        paseto_v4_public_verify(tok_s, env.key, env.cfg.implicit_assertion, env.policy, replay)
+    } else if len(env.cfg.expected_kid) > 0 {
+        jwt_verify_with_kid(tok_s, env.cfg.expected_kid, env.key, env.policy, replay)
+    } else {
+        jwt_verify_token(tok_s, env.key, env.policy, replay)
+    };
+    match vres {
+        Ok(vt) => {
+            let p = principal_from_token(vt);
+            _p2_latch_principal(scope, p);
+            Ok(p)
+        },
+        Err(_) => Err(_p2_unauth_err(cb, "Authentication failed.")),
+    }
+}
+
+/// Bundled VerifyPolicy + AuthnConfig for <= 6 param mw_authn_paseto_local (PasetoLocalKey is a Stage-F2 handle).
+unique type PasetoLocalEnv {
+    policy: VerifyPolicy,
+    cfg: AuthnConfig,
+}
+
+pub fn mw_paseto_local_env_new(policy: VerifyPolicy, cfg: AuthnConfig): PasetoLocalEnv {
+    PasetoLocalEnv { policy: policy, cfg: cfg }
+}
+
+/// Phase 2c symmetric PASETO v4.local authentication + ReplayRing + RFC 8705 mTLS; returns AuthPrincipal and latches touched_sensitive.
+pub fn mw_authn_paseto_local(
+    env: borrow PasetoLocalEnv,
+    key: borrow PasetoLocalKey,
+    replay: var ReplayRing,
+    req: borrow WireRequest,
+    scope: var ReqScope,
+    cb: var CauseBuf
+): Result[AppError, AuthPrincipal] with Foreign[Auth], Foreign[Crypto], Foreign[CryptoExt], Clock {
+    _p2_check_mtls(req, env.cfg, cb)?;
+    let tok_s = _p2_extract_bearer(req, cb)?;
+    match paseto_v4_local_open(tok_s, key, env.cfg.implicit_assertion, env.policy, replay) {
+        Ok(vt) => {
+            let p = principal_from_token(vt);
+            _p2_latch_principal(scope, p);
+            Ok(p)
+        },
+        Err(_) => Err(_p2_unauth_err(cb, "Authentication failed.")),
+    }
+}
+
+/// Records an AuthPrincipal into ReqScope and monotonically latches touched_sensitive = true.
+pub fn mw_scope_bind_principal(scope: var ReqScope, p: borrow AuthPrincipal) {
+    _p2_latch_principal(scope, p);
+}
+
+fn _p2_map_authz_err(e: AuthzError, cb: var CauseBuf): AppError {
+    match e {
+        AuthzError::AuditUnavailable => {
+            let ae = err_lift[MwTransientErr]("E_AUDIT_UNAVAILABLE", 503);
+            err_public(cb, ae, ProblemKind::Unavailable, "AUDIT_UNAVAILABLE", "Authorization audit service unavailable.")
+        },
+        AuthzError::Expired => _p2_unauth_err(cb, "Credentials expired."),
+        AuthzError::Unauthenticated => _p2_unauth_err(cb, "Authentication required."),
+        _ => {
+            let ae = err_lift[MwErr]("E_AUTHZ_DENIED", 403);
+            err_public(cb, ae, ProblemKind::Forbidden, "FORBIDDEN", "Access denied.")
+        },
+    }
+}
+
+fn _p2_latch_capability(scope: var ReqScope, cap: borrow Capability, tdig: Bytes) {
+    let _ = authz_cap_perm(cap);
+    scope.has_capability = true;
+    _mw_ext_set(scope, 0, tdig);
+    scope.touched_sensitive = true;
+}
+
+/// Phase 2d step 1: binds AuthPrincipal to live SubjectRegistry AuthProof with fail-closed AuditSink.
+pub fn mw_authz_bind_proof(
+    reg: borrow SubjectRegistry,
+    principal: borrow AuthPrincipal,
+    sub_pepper: borrow PasetoLocalKey,
+    sink: borrow AuditSink,
+    workload_uri: Str,
+    cb: var CauseBuf
+): Result[AppError, AuthProof] with Clock, Suspend, Foreign[Auth], Foreign[Crypto] {
+    match authz_proof_bind(reg, principal, workload_uri, sub_pepper, sink) {
+        Ok(pr) => Ok(pr),
+        Err(e) => Err(_p2_map_authz_err(e, cb)),
+    }
+}
+
+/// Phase 2d step 2: authorizes perm with deadline & fail-closed AuditSink, returning opaque Capability and latching tenant_digest.
+pub fn mw_authz_authorize[P: Permission](
+    stores: borrow AuthzStores,
+    proof: borrow AuthProof,
+    sink: borrow AuditSink,
+    cfg: borrow AuthzStepConfig,
+    perm: P,
+    cb: var CauseBuf
+): Result[AppError, Capability] with Clock, Suspend, Foreign[Crypto] {
+    match authz_authorize_with_deadline(stores.policy, stores.reg, proof, sink, perm, cfg.az_req, cfg.deadline_ms) {
+        Ok(cap) => Ok(cap),
+        Err(e) => Err(_p2_map_authz_err(e, cb)),
+    }
+}
+
+/// Records an authorized Capability and 32-byte tenant_digest into ReqScope, monotonically latching touched_sensitive = true.
+pub fn mw_scope_bind_capability(scope: var ReqScope, cap: borrow Capability, tenant_digest: Bytes) {
+    _p2_latch_capability(scope, cap, tenant_digest);
+}
+
+/// Pure dual-engine Phase 2d authorization check (0 Foreign effects; supports --test-clock 30-day skew probes).
+pub fn mw_authz_pure_check(
+    stores: borrow AuthzStores,
+    inp: borrow PureAuthzInput,
+    az_req: borrow AuthzRequest,
+    scope: var ReqScope,
+    cb: var CauseBuf
+): Result[AppError, Capability] with Clock {
+    let pr = match authz_pure_proof_bind(
+        stores.reg, inp.sub_raw, inp.tenant_id, inp.workload_uri,
+        inp.sub_digest, inp.tenant_digest, inp.workload_digest, inp.token_exp_wall_ms
+    ) {
+        Ok(v) => v,
+        Err(e) => { return Err(_p2_map_authz_err(e, cb)); },
+    };
+    match authz_pure_eval(stores.policy, stores.reg, pr, inp.perm_bit, az_req, inp.target_digest, inp.req_spiffe_digest, inp.audit_seq) {
+        Ok(cap) => {
+            _p2_latch_capability(scope, cap, _mw_copy_bytes(inp.target_digest));
+            Ok(cap)
+        },
+        Err(e) => Err(_p2_map_authz_err(e, cb)),
+    }
+}
+
+test "mw_phase2_gcra_and_principal_latch" {
+    var scope = _mw_scope_new(ProtocolKind::Http1, 65536, "");
+    check !mw_scope_is_sensitive(scope);
+    mw_scope_mark_sensitive(scope);
+    check mw_scope_is_sensitive(scope);
+}

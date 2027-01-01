@@ -7695,6 +7695,37 @@ impl<'a> Cg<'a> {
         }
     }
 
+    /// True when `e` is a side-effect-free compile-time constant whose in-memory representation for `elem` is all zero bits
+    /// (`0` / `0u8..0u64` / `0i8..0i64`, `false`, `+0.0`, `{}`), never `-0.0` (`0x8000_0000_0000_0000`).
+    fn is_all_zero_const_expr(&self, e: &Expr, elem: &Ty) -> bool {
+        if !matches!(elem, Ty::Int(_) | Ty::Bool | Ty::Float | Ty::Unit) {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Int(0, site) => {
+                if *site.borrow() == IntTy::Float {
+                    *elem == Ty::Float
+                } else {
+                    matches!(elem, Ty::Int(_))
+                }
+            }
+            ExprKind::Neg(inner, site) => {
+                *site.borrow() != IntTy::Float
+                    && matches!(elem, Ty::Int(_))
+                    && matches!(inner.kind, ExprKind::Int(0, _))
+            }
+            ExprKind::Float(f) => *elem == Ty::Float && f.to_bits() == 0,
+            ExprKind::Bool(false) => *elem == Ty::Bool,
+            ExprKind::Block(b) => *elem == Ty::Unit && b.stmts.is_empty() && b.tail.is_none(),
+            ExprKind::Call { name, args, .. }
+                if name == "widen" && args.len() == 1 && !self.fn_idx.contains_key("widen") =>
+            {
+                matches!(elem, Ty::Int(IntTy::Int)) && matches!(args[0].kind, ExprKind::Int(0, _))
+            }
+            _ => false,
+        }
+    }
+
     fn stmt_raw(&mut self, s: &'a Stmt) -> R<bool> {
         let (Stmt::Let { line, .. }
         | Stmt::Return(_, line)
@@ -8470,21 +8501,31 @@ impl<'a> Cg<'a> {
                 if xt == Ty::Never {
                     return Ok((String::new(), Ty::Never));
                 }
+                let elem = self.shallow(&xt);
+                let is_zero = self.is_all_zero_const_expr(&args[1], &elem);
                 self.tk(1);
                 let nv = self.tmp(Ty::Int(IntTy::Int));
-                let k = self.tmp(Ty::Int(IntTy::Int));
                 let vt = Ty::Vec(Box::new(xt.clone()));
                 let t = self.tmp(vt.clone());
                 self.emit(format!("{} = {};", nv, n));
                 self.emit(format!("if ({nv} < 0 || {nv} > (1 << 26)) rt_fail_s(\"vec size out of range\");", nv = nv));
-                self.emit(format!("{t}.data = {nv} > 0 ? rt_alloc((size_t){nv} * sizeof *{t}.data) : NULL; {t}.len = {nv}; {t}.cap = {nv};", t = t, nv = nv));
-                self.emit(format!("for ({k} = 0; {k} < {nv}; {k}++) {{", k = k, nv = nv));
-                self.cs_emit('r', &x, &xt);
-                self.emit(format!("{t}.data[{k}] = {x}; }}", t = t, k = k, x = x));
-                if let Some(kd) = self.cs_kind(&xt) {
-                    self.emit(cs_code('d', &kd, &x));
-                } else if self.unresolved(&xt) {
-                    self.cs_emit_late_d(&x, &xt);
+                if is_zero {
+                    self.emit(format!(
+                        "{t}.data = {nv} > 0 ? rt_calloc_zeroed((size_t){nv}, sizeof *{t}.data) : NULL; {t}.len = {nv}; {t}.cap = {nv};",
+                        t = t,
+                        nv = nv
+                    ));
+                } else {
+                    let k = self.tmp(Ty::Int(IntTy::Int));
+                    self.emit(format!("{t}.data = {nv} > 0 ? rt_alloc((size_t){nv} * sizeof *{t}.data) : NULL; {t}.len = {nv}; {t}.cap = {nv};", t = t, nv = nv));
+                    self.emit(format!("for ({k} = 0; {k} < {nv}; {k}++) {{", k = k, nv = nv));
+                    self.cs_emit('r', &x, &xt);
+                    self.emit(format!("{t}.data[{k}] = {x}; }}", t = t, k = k, x = x));
+                    if let Some(kd) = self.cs_kind(&xt) {
+                        self.emit(cs_code('d', &kd, &x));
+                    } else if self.unresolved(&xt) {
+                        self.cs_emit_late_d(&x, &xt);
+                    }
                 }
                 Ok((t, vt))
             }

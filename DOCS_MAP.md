@@ -179,6 +179,7 @@ Covers: README.md, DECISIONS.md, DECISIONS_INDEX.md, docs/README.md
 | `docs/spec/STD_DECIMAL.md` | current |
 | `docs/spec/STD_DNS.md` | current |
 | `docs/spec/STD_EMBED_INT8.md` | current |
+| `docs/spec/STD_ERR.md` | current |
 | `docs/spec/STD_EXPORT_C_LIB.md` | current |
 | `docs/spec/STD_GRPC_IPC.md` | current |
 | `docs/spec/STD_GRPC_NET.md` | current |
@@ -193,6 +194,7 @@ Covers: README.md, DECISIONS.md, DECISIONS_INDEX.md, docs/README.md
 | `docs/spec/STD_KMS.md` | current |
 | `docs/spec/STD_LEASE.md` | current |
 | `docs/spec/STD_MAP.md` | current |
+| `docs/spec/STD_MIDDLEWARE.md` | current |
 | `docs/spec/STD_MLFRAUD.md` | current |
 | `docs/spec/STD_MLJSON.md` | current |
 | `docs/spec/STD_MLNN.md` | current |

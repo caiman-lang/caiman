@@ -1,0 +1,375 @@
+/// std/middleware/firewall.cm: Production Phase 1 pre-arena 0-alloc bulkhead/APM/Context firewall (mw_firewall_execute).
+import std.data;
+import std.io;
+import std.obs;
+import std.ctx.ctx;
+import std.apm.apm;
+import std.resilience.bulkhead;
+import std.resilience.gcra;
+import std.err.err;
+import std.err.problem;
+import std.err.firewall;
+import types;
+import phase2_security;
+import phase5_outbound;
+
+struct _MwTraceSpan { span_handle: Int, trace_hex: Str, traced_ctx: Context }
+
+fn _fw_mint_tp(rid_ch: borrow Channel[Bytes], req: borrow WireRequest): ApmTraceparent with Suspend {
+    match mw_req_header_get(req, "traceparent") {
+        Some(raw) => {
+            match apm_parse_traceparent(raw) {
+                Some(tp) => { return tp; },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    var rg = recv(rid_ch);
+    let hi = obs_rid_next(rg);
+    let lo = obs_rid_next(rg);
+    let sp = obs_rid_next(rg);
+    discard send(rid_ch, rg);
+    ApmTraceparent {
+        trace_hi: if hi == 0 { 1 } else { hi },
+        trace_lo: if lo == 0 { 1 } else { lo },
+        span_id: if sp == 0 { 1 } else { sp },
+        flags: 1,
+    }
+}
+
+fn _fw_trace_hex(tp: ApmTraceparent): Str {
+    var b = bytes_with_cap(32);
+    _p5_hex_word(b, tp.trace_hi);
+    _p5_hex_word(b, tp.trace_lo);
+    match str_from_bytes(b) { Ok(s) => s, Err(_) => "00000000000000000000000000000001" }
+}
+
+fn _fw_begin_root_span(app: borrow AppEdgeDeps, conn_ctx: borrow Context, req: borrow WireRequest): _MwTraceSpan with Foreign[ApmClock], Clock, Suspend {
+    var ob = recv(app.obs_ch);
+    bytes_clear(ob);
+    discard send(app.obs_ch, ob);
+    let tp = _fw_mint_tp(app.rid_ch, req);
+    var rec = recv(app.apm_ch);
+    let span_h = if bytes_len(rec) >= 64 {
+        apm_span_begin_trace(rec, tp, bytes_from_str("mw.request"))
+    } else { -1 };
+    discard send(app.apm_ch, rec);
+    let tctx = trace_ctx_new(tp.trace_hi, tp.trace_lo, tp.span_id, tp.flags);
+    _MwTraceSpan {
+        span_handle: span_h,
+        trace_hex: _fw_trace_hex(tp),
+        traced_ctx: ctx_with_trace(conn_ctx, tctx, ctx_tenant_hash(conn_ctx)),
+    }
+}
+
+fn _fw_end_span(app: borrow AppEdgeDeps, span_h: Int) with Foreign[ApmClock], Clock, Suspend {
+    if span_h < 0 { return {}; }
+    var rec = recv(app.apm_ch);
+    if bytes_len(rec) >= 64 { discard apm_span_end(rec, span_h); }
+    discard send(app.apm_ch, rec);
+}
+
+/// Reads the count of recorded spans in AppEdgeDeps's APM recorder.
+pub fn mw_edge_apm_span_total(app: borrow AppEdgeDeps): Int with Suspend {
+    let rec = recv(app.apm_ch);
+    let tot = if bytes_len(rec) >= 64 { apm_span_total(rec) } else { 0 };
+    discard send(app.apm_ch, rec);
+    tot
+}
+
+/// Reads the last redacted std/obs log line from AppEdgeDeps.
+pub fn mw_edge_last_obs(app: borrow AppEdgeDeps): Bytes with Suspend {
+    let ob = recv(app.obs_ch);
+    let out = _mw_copy_bytes(ob);
+    discard send(app.obs_ch, ob);
+    out
+}
+
+/// Reads LIFO and sensitivity telemetry from the last AppEdgeDeps execution.
+pub fn mw_edge_last_meta(app: borrow AppEdgeDeps): MwLastMeta with Suspend {
+    let m = recv(app.meta_ch);
+    discard send(app.meta_ch, m);
+    m
+}
+
+fn _fw_run_inner[Step: MwStep](
+    app: borrow AppEdgeDeps,
+    req_ctx: borrow Context,
+    scope: var ReqScope,
+    cb: var CauseBuf,
+    req: var WireRequest,
+    step: borrow Step
+): WireResponse with Net, Disk, Clock, Rand, Suspend,
+    Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth]
+{
+    let res = step.step(app, req_ctx, scope, cb, req);
+    let out = match res {
+        Ok(ok_resp) => ok_resp,
+        Err(app_err) => {
+            scope.obs_written = true;
+            _mw_scrub_error_to_wire(app.obs_ch, cb, scope, app_err, req, wall_clock_ms())
+        },
+    };
+    _p5_apply_outbound_move(scope, out)
+}
+
+fn _fw_exec_scoped[Step: MwStep](
+    app: borrow AppEdgeDeps,
+    traced: borrow Context,
+    scope: var ReqScope,
+    req: var WireRequest,
+    step: borrow Step,
+    eff_ms: Int
+): WireResponse with Net, Disk, Clock, Rand, Suspend,
+    Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth]
+{
+    var cb = cause_buf_new();
+    if eff_ms <= 0 || ctx_is_done(traced) {
+        return _p5_pure_timeout(app.obs_ch, cb, scope, req);
+    }
+    match ctx_timeout(traced, eff_ms) {
+        Ok(ds) => {
+            let rctx = scope_ctx(ds);
+            let out = _fw_run_inner(app, rctx, scope, cb, req, step);
+            mw_scope_record_close(scope, MW_RES_PERMIT);
+            mw_scope_record_close(scope, MW_RES_DEADLINE);
+            discard deadline_scope_close(ds);
+            out
+        },
+        Err(_) => _p5_pure_timeout(app.obs_ch, cb, scope, req),
+    }
+}
+
+/// Non-suspending Phase 1 pre-arena 0-alloc bulkhead admission gate (P-MW-1: 0.0 allocs, 0 rt_arena_new).
+pub fn mw_firewall_try_admit(bh: borrow Bulkhead, shed_total: var Int): Result[MwTransientErr, BulkheadPermit] {
+    match bulkhead_try_acquire(bh) {
+        Ok(p) => Ok(p),
+        Err(_) => {
+            shed_total = shed_total + 1;
+            Err(MwTransientErr::Overloaded)
+        },
+    }
+}
+
+/// Non-suspending static 503 overload-shed SafeWireResponse witness for P-MW-1 (0.0 allocs, <= 1,500 instr:u).
+pub fn mw_firewall_shed_503(err: MwTransientErr, proto: ProtocolKind, firewall_epoch: Int): SafeWireResponse {
+    let _ = err;
+    _mw_static_503_shed(proto, firewall_epoch)
+}
+
+/// Production Phase 1..5 firewall and sole production constructor of opaque SafeWireResponse.
+pub fn mw_firewall_execute[Step: MwStep](
+    app: borrow AppEdgeDeps,
+    conn_ctx: borrow Context,
+    req: var WireRequest,
+    step: borrow Step
+): SafeWireResponse with Net, Disk, Clock, Rand, Suspend,
+    Foreign[ApmClock], Foreign[Crypto], Foreign[CryptoExt], Foreign[Auth]
+{
+    // Statement 1 (P-MW-1): pre-arena 0-alloc edge bulkhead check before rt_arena_new or APM/Context work.
+    let permit = match bulkhead_try_acquire(app.edge_bulkhead) {
+        Ok(p) => p,
+        Err(_) => {
+            _mw_bump_shed(app.shed_ch);
+            return _mw_static_503_shed(req.proto, app.firewall_epoch);
+        },
+    };
+    let ts = _fw_begin_root_span(app, conn_ctx, req);
+    let eff_ms = mw_effective_timeout_ms(req, app.route_max_timeout_ms);
+    var out_resp = _p5_empty_wire_resp();
+    var meta = MwLastMeta { lifo_ok: true, open_count: 0, close_count: 0, touched_sensitive: false, obs_valid: false };
+    arena req_ar budget 65536 {
+        let _ar_guard = bytes_new_in(req_ar, 64);
+        var scope = _mw_scope_new(req.proto, app.arena_budget_bytes, ts.trace_hex);
+        mw_scope_record_open(scope, MW_RES_DEADLINE);
+        mw_scope_record_open(scope, MW_RES_PERMIT);
+        out_resp = _fw_exec_scoped(app, ts.traced_ctx, scope, req, step, eff_ms);
+        meta = MwLastMeta {
+            lifo_ok: mw_scope_lifo_teardown(scope),
+            open_count: scope.lifo_open_n,
+            close_count: scope.lifo_close_n,
+            touched_sensitive: scope.touched_sensitive,
+            obs_valid: scope.obs_written,
+        };
+    }
+    discard recv(app.meta_ch);
+    discard send(app.meta_ch, meta);
+    _fw_end_span(app, ts.span_handle);
+    discard bulkhead_release(app.edge_bulkhead, permit);
+    SafeWireResponse { inner: out_resp, firewall_epoch: app.firewall_epoch, trace_id_hex: ts.trace_hex }
+}
+
+/// Configuration for zero-suspend monomorphized Phase 1..5 worker execution (P-MW-2).
+struct MwSyncCfg { route_max_timeout_ms: Int, firewall_epoch: Int }
+
+fn _fw_resp_ok_scoped_other(http_status: Int, content_type: Str, body: Bytes, sens: Bool): WireResponse {
+    let fl = MW_FLAG_HSTS | MW_FLAG_OUTBOUND_APPLIED | (if sens { MW_FLAG_NO_STORE } else { 0 });
+    if len(content_type) == 0 {
+        return WireResponse {
+            http_status: http_status, grpc_status: 0, flags: fl, retry_after_sec: 0,
+            headers_buf: bytes_new(0), body_kind: ResponseBodyKind::UnaryBytes, body: body,
+            static_headers: if sens {
+                "Cache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+            } else {
+                "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+            },
+            static_body: "", grpc_message: "",
+        };
+    }
+    var hdrs = bytes_with_cap(288);
+    _mw_write_ct(hdrs, content_type);
+    io_w_text(hdrs, if sens {
+        "Cache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+    } else {
+        "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+    });
+    WireResponse {
+        http_status: http_status, grpc_status: 0, flags: fl, retry_after_sec: 0,
+        headers_buf: hdrs, body_kind: ResponseBodyKind::UnaryBytes, body: body,
+        static_headers: "", static_body: "", grpc_message: "",
+    }
+}
+
+/// Single-pass scoped OK response builder (pre-applies Phase 5 security headers, re-verified by firewall before sealing).
+pub fn mw_resp_ok_scoped(scope: var ReqScope, http_status: Int, content_type: Str, body: Bytes): WireResponse {
+    let sens = scope.touched_sensitive;
+    if len(content_type) != 16 || content_type != "application/json" {
+        return _fw_resp_ok_scoped_other(http_status, content_type, body, sens);
+    }
+    WireResponse {
+        http_status: http_status, grpc_status: 0,
+        flags: if sens { MW_FLAG_HSTS | MW_FLAG_OUTBOUND_APPLIED | MW_FLAG_NO_STORE } else { MW_FLAG_HSTS | MW_FLAG_OUTBOUND_APPLIED },
+        retry_after_sec: 0, headers_buf: bytes_new(0), body_kind: ResponseBodyKind::UnaryBytes, body: body,
+        static_headers: if sens {
+            "Content-Type: application/json\r\nCache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+        } else {
+            "Content-Type: application/json\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+        },
+        static_body: "", grpc_message: "",
+    }
+}
+
+fn _fw_sync_seal_slow(resp: var WireResponse, sens: Bool) {
+    resp.headers_buf = _p5_build_hdrs(resp.headers_buf, resp.static_headers, sens, "", resp.retry_after_sec);
+    var nf = resp.flags | MW_FLAG_HSTS;
+    if sens { nf = nf | MW_FLAG_NO_STORE; }
+    if resp.retry_after_sec > 0 { nf = nf | MW_FLAG_HAS_RETRY_AFTER; }
+    resp.flags = nf;
+    resp.static_headers = "";
+}
+
+fn _fw_sync_seal_in_place(resp: var WireResponse, sens: Bool) {
+    if bytes_len(resp.headers_buf) == 0 && resp.retry_after_sec <= 0 {
+        let ok = match len(resp.static_headers) {
+            216 => sens && resp.static_headers == "Content-Type: application/json\r\nCache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n",
+            184 => sens && resp.static_headers == "Cache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n",
+            152 => !sens && resp.static_headers == "Content-Type: application/json\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n",
+            120 => !sens && resp.static_headers == "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n",
+            _ => false,
+        };
+        if ok {
+            resp.flags = resp.flags | MW_FLAG_HSTS | (if sens { MW_FLAG_NO_STORE } else { 0 });
+            return {};
+        }
+    }
+    _fw_sync_seal_slow(resp, sens);
+}
+
+fn _fw_sync_rl_slow(lim: var RateLimiter, req: borrow WireRequest, now_ns: Int, cb: var CauseBuf): Int {
+    match mw_rate_limit_check(lim, req, now_ns, cb) {
+        Ok(_) => 0,
+        Err(re) => if err_retry_after(re) > 0 { err_retry_after(re) } else { -1 },
+    }
+}
+
+fn _fw_sync_fail_safe(rc: Int, req: borrow WireRequest, epoch: Int): SafeWireResponse {
+    var cb = cause_buf_new();
+    var scope = _mw_scope_new(req.proto, MW_DEFAULT_ARENA_BUDGET, "");
+    let e = if rc == 0 {
+        _p5_timeout_err(cb)
+    } else if rc > 0 {
+        err_public(cb, err_retry_after_ms(err_lift[MwTransientErr]("E_GCRA_LIMITED", 429), rc), ProblemKind::RateLimited, "RATE_LIMITED", "Too many requests; retry after backoff.")
+    } else {
+        err_public(cb, err_lift[MwTransientErr]("E_GCRA_UNAVAILABLE", 503), ProblemKind::Unavailable, "RATE_LIMITER_UNAVAILABLE", "Rate limiter unavailable.")
+    };
+    SafeWireResponse { inner: _p5_scrub_err_sync(cb, scope, e, req), firewall_epoch: epoch, trace_id_hex: "" }
+}
+
+fn _fw_sync_err_safe(cb: var CauseBuf, scope: var ReqScope, err: borrow AppError, req: borrow WireRequest, epoch: Int): SafeWireResponse {
+    SafeWireResponse { inner: _p5_scrub_err_sync(cb, scope, err, req), firewall_epoch: epoch, trace_id_hex: "" }
+}
+
+fn _fw_sync_seal_slow_safe(resp: WireResponse, sens: Bool, epoch: Int): SafeWireResponse {
+    var r = resp;
+    _fw_sync_seal_in_place(r, sens);
+    SafeWireResponse { inner: r, firewall_epoch: epoch, trace_id_hex: "" }
+}
+
+fn _fw_sync_lifo_close(scope: var ReqScope) {
+    mw_scope_record_close(scope, MW_RES_PERMIT);
+    mw_scope_record_close(scope, MW_RES_DEADLINE);
+    discard mw_scope_lifo_teardown(scope);
+}
+
+fn _fw_sync_scoped[Step: SyncMwStep](
+    lim: var RateLimiter, conn_ctx: borrow Context, req: var WireRequest, step: borrow Step, eff_ms: Int, epoch: Int
+): SafeWireResponse with Clock {
+    arena req_ar budget 65536 {
+        var scope = ReqScope {
+            proto: req.proto, touched_sensitive: false, has_principal: false, has_capability: false,
+            obs_written: false, ext_buf: bytes_new(0), ext_spans: 0, antifraud_score_ppm: -1,
+            trace_id_hex: "", lifo_open_bits: 33, lifo_open_n: 2, lifo_close_bits: 0, lifo_close_n: 0,
+        };
+        var cb = cause_buf_new();
+        let ds = match ctx_timeout(conn_ctx, eff_ms) { Ok(d) => d, Err(_) => { return _fw_sync_fail_safe(0, req, epoch); } };
+        let now_ns = monotonic_ms() * 1000000;
+        let rl_ok = bytes_len(req.peer_cert_sha256) == 0 && match gcra_check_slice_at(lim, req.path, 0, bytes_len(req.path), now_ns) { Ok(d) => d.allowed, Err(_) => false };
+        let rl_rc = if rl_ok { 0 } else { _fw_sync_rl_slow(lim, req, now_ns, cb) };
+        if rl_rc != 0 { discard deadline_scope_close(ds); return _fw_sync_fail_safe(rl_rc, req, epoch); }
+        match step.step_sync(scope_ctx(ds), scope, cb, req) {
+            Ok(ok_resp) => {
+                if ((scope.lifo_open_n - 2) | scope.lifo_close_n) != 0 { _fw_sync_lifo_close(scope); }
+                discard deadline_scope_close(ds);
+                if scope.touched_sensitive && bytes_len(ok_resp.headers_buf) == 0 && ok_resp.retry_after_sec <= 0
+                    && (ok_resp.flags & (MW_FLAG_HSTS | MW_FLAG_NO_STORE)) == (MW_FLAG_HSTS | MW_FLAG_NO_STORE)
+                    && ok_resp.static_headers == "Content-Type: application/json\r\nCache-Control: no-store\r\nPragma: no-cache\r\nVary: Authorization\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n" {
+                    return SafeWireResponse { inner: ok_resp, firewall_epoch: epoch, trace_id_hex: "" };
+                }
+                return _fw_sync_seal_slow_safe(ok_resp, scope.touched_sensitive, epoch);
+            },
+            Err(app_err) => { discard deadline_scope_close(ds); return _fw_sync_err_safe(cb, scope, app_err, req, epoch); },
+        }
+    }
+    _fw_sync_fail_safe(0, req, epoch)
+}
+
+/// Zero-suspend Phase 1..5 monomorphized firewall (bulkhead + deadline + arena + GCRA + SyncMwStep + Phase 5 headers + LIFO).
+pub fn mw_firewall_execute_sync[Step: SyncMwStep](
+    bh: borrow Bulkhead, lim: var RateLimiter, conn_ctx: borrow Context, req: var WireRequest, step: borrow Step, cfg: MwSyncCfg
+): SafeWireResponse with Clock, Suspend {
+    let permit = match bulkhead_try_acquire(bh) {
+        Ok(p) => p,
+        Err(_) => { return _mw_static_503_shed(req.proto, cfg.firewall_epoch); },
+    };
+    let eff_ms = if bytes_len(req.raw_headers) > 0 { mw_effective_timeout_ms(req, cfg.route_max_timeout_ms) } else { cfg.route_max_timeout_ms };
+    let out = if eff_ms <= 0 || (ctx_check(conn_ctx) is Err(_)) {
+        _fw_sync_fail_safe(0, req, cfg.firewall_epoch)
+    } else {
+        _fw_sync_scoped(lim, conn_ctx, req, step, eff_ms, cfg.firewall_epoch)
+    };
+    discard bulkhead_release(bh, permit);
+    out
+}
+
+test "mw_firewall_shed_and_scoped_ok" {
+    let s = mw_firewall_shed_503(MwTransientErr::Overloaded, ProtocolKind::Grpc, 3);
+    check mw_safe_http_status(s) == 503;
+    check mw_safe_grpc_status(s) == 14;
+    check mw_safe_retry_after(s) == 1;
+    var scope = _mw_scope_new(ProtocolKind::Http1, 65536, "");
+    mw_scope_mark_sensitive(scope);
+    let r = mw_resp_ok_scoped(scope, 200, "application/json", bytes_new(0));
+    check r.http_status == 200;
+    check (r.flags & MW_FLAG_NO_STORE) != 0;
+}

@@ -11,8 +11,9 @@
 //! - each call of a generic function becomes a call of its instance;
 //! - the generic functions themselves are dropped from the program: only instances and non-generic functions remain.
 
-use crate::parser::{inst_site, int_site, Arm, BinOp, Block, EnumDef, Expr, ExprKind, FnDef, IntTy, Lit, Param, Pat, Program, Stmt, StructDef, Type};
+use crate::parser::{inst_site, int_site, Arm, BinOp, Block, EnumDef, Expr, ExprKind, FnDef, IntTy, Lit, Param, Pat, Program, Stmt, StructDef, Type, TypeParam};
 use crate::testlower::{walk_block, Visit};
+use crate::types::{builtin_error_meta, is_error_meta_intrinsic, is_synthetic_error_meta_fn, norm_error_name, resolve_error_impl_meta, ErrorMeta};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 // ----- registry (lane 035 S6, R-TRT-11): a `const` dense table of named functions -----
@@ -391,18 +392,62 @@ fn coerce_tail(b: &mut Block, t: &Type) {
     }
 }
 
+/// Builds a synthetic generic stub for one of the three pure compile-time `ErrorMeta` intrinsics.
+/// Inserted before `checker::check` when referenced and not shadowed by a user function, then folded away in `monomorphize`.
+fn synthetic_error_meta_fn(name: &str) -> FnDef {
+    let (ret_ty, dummy_lit) = match name {
+        "error_code" => ("Str", ExprKind::Str(String::new())),
+        _ => ("Bool", ExprKind::Bool(false)),
+    };
+    FnDef {
+        name: name.to_string(),
+        pkg: String::new(),
+        read_default: false,
+        tparams: vec![TypeParam {
+            name: "E".to_string(),
+            bounds: vec!["Error".to_string()],
+        }],
+        is_pub: false,
+        idempotent: true,
+        nocancel: false,
+        params: Vec::new(),
+        ret: Some(Type {
+            name: ret_ty.to_string(),
+            args: Vec::new(),
+            source: None,
+            region: None,
+        }),
+        infer_ret: false,
+        effects: Some(Vec::new()),
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(Expr { line: 0, kind: dummy_lit })),
+        },
+        attrs: Vec::new(),
+        bodyless: false,
+        impl_method: false,
+        line: 0,
+    }
+}
+
 /// The coercion sites of the program (R-TRT-9): a `let` or `var` with a `dyn` type, a `return` or tail of a function
 /// with a `dyn` result, and an argument of a function whose parameter is a `dyn`. The checker then types each one.
+/// Also registers synthetic pure generic stubs for referenced `error_code` / `error_retryable` / `error_personal`
+/// intrinsics when not shadowed by a user function.
 pub fn insert_coercions(prog: &mut Program) {
     struct Sites {
         params: HashMap<String, Vec<Type>>,
         ret: Option<Type>,
+        used_error_meta: HashSet<String>,
     }
     impl Visit for Sites {
         fn expr(&mut self, e: &mut Expr) {
             if let ExprKind::Call { name, args, .. } = &mut e.kind {
                 if name == "dyn" {
                     return;
+                }
+                if is_error_meta_intrinsic(name) {
+                    self.used_error_meta.insert(name.clone());
                 }
                 if let Some(ps) = self.params.get(name.as_str()) {
                     for (a, p) in args.iter_mut().zip(ps.iter()) {
@@ -430,7 +475,7 @@ pub fn insert_coercions(prog: &mut Program) {
         }
     }
     let params: HashMap<String, Vec<Type>> = prog.fns.iter().map(|f| (f.name.clone(), f.params.iter().map(|p| p.ty.clone()).collect())).collect();
-    let mut sites = Sites { params, ret: None };
+    let mut sites = Sites { params, ret: None, used_error_meta: HashSet::new() };
     for f in prog.fns.iter_mut() {
         sites.ret = f.ret.clone();
         if let (Some(r), Some(tail)) = (f.ret.clone().filter(|r| dyn_trait(r).is_some()), f.body.tail.as_mut()) {
@@ -441,6 +486,11 @@ pub fn insert_coercions(prog: &mut Program) {
     sites.ret = None;
     for t in prog.tests.iter_mut() {
         crate::testlower::walk_block(&mut t.body, &mut sites);
+    }
+    for iname in ["error_code", "error_retryable", "error_personal"] {
+        if sites.used_error_meta.contains(iname) && !prog.fns.iter().any(|f| f.name == iname) {
+            prog.fns.push(synthetic_error_meta_fn(iname));
+        }
     }
 }
 
@@ -643,6 +693,8 @@ fn simple_type(name: &str, args: Vec<Type>) -> Type {
 /// The instances a body asks for: (generic name, its type arguments), and the rewriting of one body under `env`.
 struct Rewrite<'a> {
     env: &'a HashMap<String, Type>,
+    error_meta: &'a HashMap<String, ErrorMeta>,
+    user_shadowed: &'a HashSet<String>,
     fn_defs: &'a HashMap<String, FnDef>,
     fn_tparams: &'a HashMap<String, Vec<String>>,
     converts: &'a HashMap<(String, String), String>,
@@ -908,6 +960,30 @@ impl Rewrite<'_> {
     }
 
     fn rewrite_expr(&mut self, e: &mut Expr) {
+        // Fold `error_code[E]()`, `error_retryable[E]()`, and `error_personal[E]()` directly to static literals.
+        let folded = match &e.kind {
+            ExprKind::Call { name, args, inst }
+                if args.is_empty()
+                    && is_error_meta_intrinsic(name)
+                    && !self.user_shadowed.contains(name.as_str()) =>
+            {
+                inst.borrow().as_ref().and_then(|v| v.first()).and_then(|first| {
+                    let concrete = subst_type(first, self.env);
+                    let key = norm_error_name(&concrete.name);
+                    self.error_meta.get(&key).map(|meta| match name.as_str() {
+                        "error_code" => ExprKind::Str(meta.code.clone()),
+                        "error_retryable" => ExprKind::Bool(meta.retryable),
+                        "error_personal" => ExprKind::Bool(meta.personal),
+                        _ => unreachable!(),
+                    })
+                })
+            }
+            _ => None,
+        };
+        if let Some(lit) = folded {
+            e.kind = lit;
+            return;
+        }
         match &e.kind {
             ExprKind::Method { site, .. } => {
                 if let Some(resolved) = Self::resolve_site(site, self.env) {
@@ -1059,21 +1135,31 @@ impl Rewrite<'_> {
                     self.rewrite_expr(&mut arm.body);
                 }
             }
-            ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => self.rewrite_block(b),
+            ExprKind::Block(b) | ExprKind::TryBlock(b) => self.rewrite_block(b),
+            ExprKind::Arena { budget, block, .. } => {
+                if let Some(b) = budget {
+                    self.rewrite_expr(b);
+                }
+                self.rewrite_block(block);
+            }
             ExprKind::With { value, body, .. } => {
                 self.rewrite_expr(value);
                 self.rewrite_block(body);
             }
+            ExprKind::Is { scrut, .. } => self.rewrite_expr(scrut),
             _ => {}
         }
     }
 }
 
 /// Rewrites a body under `env` and returns `(requests, rewritten_spawns)`.
+#[allow(clippy::too_many_arguments)]
 fn rewrite_body(
     f_params: &[Param],
     b: &mut Block,
     env: &HashMap<String, Type>,
+    error_meta: &HashMap<String, ErrorMeta>,
+    user_shadowed: &HashSet<String>,
     fn_defs: &HashMap<String, FnDef>,
     fn_tparams: &HashMap<String, Vec<String>>,
     converts: &HashMap<(String, String), String>,
@@ -1086,6 +1172,8 @@ fn rewrite_body(
     }
     let mut r = Rewrite {
         env,
+        error_meta,
+        user_shadowed,
         fn_defs,
         fn_tparams,
         converts,
@@ -1189,7 +1277,7 @@ fn has_lambdas_or_hofs(prog: &Program) -> bool {
             }
             ExprKind::Method { recv, args, .. } => expr_has_lam(recv, fn_names) || args.iter().any(|a| expr_has_lam(a, fn_names)),
             ExprKind::Binary { lhs, rhs, .. } => expr_has_lam(lhs, fn_names) || expr_has_lam(rhs, fn_names),
-            ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } => expr_has_lam(x, fn_names),
+            ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } | ExprKind::Is { scrut: x, .. } => expr_has_lam(x, fn_names),
             ExprKind::Index { base, index } => expr_has_lam(base, fn_names) || expr_has_lam(index, fn_names),
             ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, fe)| expr_has_lam(fe, fn_names)),
             ExprKind::If { cond, then, els } => expr_has_lam(cond, fn_names) || block_has_lam(then, fn_names) || els.as_ref().is_some_and(|b| block_has_lam(b, fn_names)),
@@ -1243,7 +1331,7 @@ fn inline_tmp_lambdas(prog: &mut Program) {
                 subst_expr(lhs, local_hoisted, outer_hoisted);
                 subst_expr(rhs, local_hoisted, outer_hoisted);
             }
-            ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } => {
+            ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } | ExprKind::Is { scrut: x, .. } => {
                 subst_expr(x, local_hoisted, outer_hoisted);
             }
             ExprKind::Index { base, index } => {
@@ -1622,6 +1710,7 @@ fn lift_lambdas_in_prog(
                     self.expr(value);
                     self.block(body);
                 }
+                ExprKind::Is { scrut, .. } => self.expr(scrut),
                 _ => {}
             }
         }
@@ -1817,6 +1906,7 @@ fn collect_direct_effects(
                 walk_expr(value, eff_map, hof_eff_vars, acc);
                 walk_block(body, eff_map, hof_eff_vars, acc);
             }
+            ExprKind::Is { scrut, .. } => walk_expr(scrut, eff_map, hof_eff_vars, acc),
             _ => {}
         }
     }
@@ -1908,7 +1998,8 @@ fn compute_non_escaping_hofs(prog: &Program) -> HashSet<String> {
                 | ExprKind::BitNot(x, _)
                 | ExprKind::Try(x, _)
                 | ExprKind::Field { base: x, .. }
-                | ExprKind::Decode { arg: x, .. } => self.expr(x, false),
+                | ExprKind::Decode { arg: x, .. }
+                | ExprKind::Is { scrut: x, .. } => self.expr(x, false),
                 ExprKind::Index { base, index } => {
                     self.expr(base, false);
                     self.expr(index, false);
@@ -2300,6 +2391,7 @@ fn specialize_hofs(
                     self.expr(value);
                     self.block(body);
                 }
+                ExprKind::Is { scrut, .. } => self.expr(scrut),
                 _ => {}
             }
         }
@@ -2686,6 +2778,7 @@ fn specialize_effect_vars_in_escaping_hofs(
                     self.expr(value);
                     self.block(body);
                 }
+                ExprKind::Is { scrut, .. } => self.expr(scrut),
                 _ => {}
             }
         }
@@ -2861,7 +2954,7 @@ fn defunctionalize_escaping_closures(
                     ExprKind::Spawn { args, .. } | ExprKind::Variant { args, .. } | ExprKind::StaticCall { args, .. } | ExprKind::VecLit(args) => args.iter().any(|a| ex(a, fn_names)),
                     ExprKind::Method { recv, args, .. } => ex(recv, fn_names) || args.iter().any(|a| ex(a, fn_names)),
                     ExprKind::Binary { lhs, rhs, .. } => ex(lhs, fn_names) || ex(rhs, fn_names),
-                    ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } => ex(x, fn_names),
+                    ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } | ExprKind::Is { scrut: x, .. } => ex(x, fn_names),
                     ExprKind::Index { base, index } => ex(base, fn_names) || ex(index, fn_names),
                     ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => fields.iter().any(|(_, fe)| ex(fe, fn_names)),
                     ExprKind::If { cond, then, els } => ex(cond, fn_names) || has_callables(then, fn_names) || els.as_ref().is_some_and(|b| has_callables(b, fn_names)),
@@ -2948,6 +3041,41 @@ fn defunctionalize_escaping_closures(
                 uf.find(slot.clone());
                 slot_types.insert(slot.clone(), clean_ast_type(&ft));
             }
+        }
+    }
+
+    fn collect_pat_binds(pat: &Pat, out: &mut Vec<String>) {
+        match pat {
+            Pat::Wild | Pat::Lit(..) => {}
+            Pat::Bind(n) => {
+                if n != "_" {
+                    out.push(n.clone());
+                }
+            }
+            Pat::Variant { binds, .. } => {
+                for b in binds {
+                    if b != "_" {
+                        out.push(b.clone());
+                    }
+                }
+            }
+            Pat::Or(ps) | Pat::Nest { subs: ps, .. } => {
+                for p in ps {
+                    collect_pat_binds(p, out);
+                }
+            }
+        }
+    }
+
+    fn collect_select_arm_binds(kind: &crate::parser::SelectArmKind, out: &mut Vec<String>) {
+        match kind {
+            crate::parser::SelectArmKind::Recv { bind, .. }
+            | crate::parser::SelectArmKind::CtxDone { bind, .. } => {
+                if !bind.is_empty() && bind != "_" {
+                    out.push(bind.clone());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3091,6 +3219,22 @@ fn defunctionalize_escaping_closures(
                             self.uf.union(vslot, rs);
                         }
                     }
+                    Stmt::LetPair { tx, rx, value, .. } => {
+                        self.visit_expr(value, None);
+                        for bname in [tx, rx] {
+                            if bname != "_" && self.locals.insert(bname.clone()) {
+                                added.push(bname.clone());
+                            }
+                        }
+                    }
+                    Stmt::LetFields { fields, value, .. } => {
+                        self.visit_expr(value, None);
+                        for fld in fields {
+                            if fld != "_" && self.locals.insert(fld.clone()) {
+                                added.push(fld.clone());
+                            }
+                        }
+                    }
                     Stmt::Assign { base, value, .. } => {
                         if let Some(rs) = self.visit_expr(value, None) {
                             self.uf.union(FlowSlot::Var(self.owner.to_string(), base.clone()), rs);
@@ -3104,7 +3248,7 @@ fn defunctionalize_escaping_closures(
                     Stmt::Return(value, _) => {
                         self.visit_expr(value, ret_slot);
                     }
-                    Stmt::Expr(value) | Stmt::Discard(value) | Stmt::LetPair { value, .. } | Stmt::LetFields { value, .. } => {
+                    Stmt::Expr(value) | Stmt::Discard(value) => {
                         self.visit_expr(value, None);
                     }
                     Stmt::IndexAssign { index, value, .. } => {
@@ -3215,7 +3359,8 @@ fn defunctionalize_escaping_closures(
                     }
                     es
                 }
-                ExprKind::Field { .. } => {
+                ExprKind::Field { base, .. } => {
+                    self.visit_expr(base, None);
                     let es = self.expr_slot(e);
                     if let (Some(ts), Some(s)) = (target, &es) {
                         self.uf.union(ts.clone(), s.clone());
@@ -3287,7 +3432,18 @@ fn defunctionalize_escaping_closures(
                         self.uf.union(ts.clone(), gslot.clone());
                     }
                     for arm in arms {
+                        let mut binds = Vec::new();
+                        collect_pat_binds(&arm.pat, &mut binds);
+                        let mut added = Vec::new();
+                        for b in binds {
+                            if self.locals.insert(b.clone()) {
+                                added.push(b);
+                            }
+                        }
                         self.visit_expr(&arm.body, Some(&gslot));
+                        for k in added {
+                            self.locals.remove(&k);
+                        }
                     }
                     Some(gslot)
                 }
@@ -3305,16 +3461,36 @@ fn defunctionalize_escaping_closures(
                             }
                             crate::parser::SelectArmKind::Default => {}
                         }
+                        let mut binds = Vec::new();
+                        collect_select_arm_binds(&arm.kind, &mut binds);
+                        let mut added = Vec::new();
+                        for b in binds {
+                            if self.locals.insert(b.clone()) {
+                                added.push(b);
+                            }
+                        }
                         self.visit_expr(&arm.body, target);
+                        for k in added {
+                            self.locals.remove(&k);
+                        }
                     }
                     None
                 }
                 ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => {
                     self.visit_block(b, target)
                 }
-                ExprKind::With { value, body, .. } => {
+                ExprKind::With { name, value, body, .. } => {
                     self.visit_expr(value, None);
-                    self.visit_block(body, target)
+                    let added = name != "_" && self.locals.insert(name.clone());
+                    let r = self.visit_block(body, target);
+                    if added {
+                        self.locals.remove(name);
+                    }
+                    r
+                }
+                ExprKind::Is { scrut, .. } => {
+                    self.visit_expr(scrut, None);
+                    None
                 }
                 _ => None,
             }
@@ -3328,6 +3504,7 @@ fn defunctionalize_escaping_closures(
                 locals.insert(c.name.clone());
             }
         }
+        let mut fn_top_counter = 0usize;
         let ret_slot = f.ret.as_ref().filter(|r| type_has_fn_ty(r)).map(|_| FlowSlot::FnRet(f.name.clone()));
         let mut c = Collector {
             owner: &f.name,
@@ -3340,13 +3517,15 @@ fn defunctionalize_escaping_closures(
             uf: &mut uf,
             slot_types: &mut slot_types,
             targets_by_slot: &mut targets_by_slot,
-            top_fn_counter: &mut top_fn_counter,
+            top_fn_counter: &mut fn_top_counter,
             branch_counter: 0,
         };
         c.visit_block(&f.body, ret_slot.as_ref());
     }
+    let _ = &mut top_fn_counter;
     for t in &prog.tests {
         let tname = format!("test#{}", t.line);
+        let mut test_top_counter = 0usize;
         let mut c = Collector {
             owner: &tname,
             fn_sigs: &fn_sigs,
@@ -3358,7 +3537,7 @@ fn defunctionalize_escaping_closures(
             uf: &mut uf,
             slot_types: &mut slot_types,
             targets_by_slot: &mut targets_by_slot,
-            top_fn_counter: &mut top_fn_counter,
+            top_fn_counter: &mut test_top_counter,
             branch_counter: 0,
         };
         c.visit_block(&t.body, None);
@@ -3636,12 +3815,14 @@ fn defunctionalize_escaping_closures(
         slot_to_enum: &'a HashMap<FlowSlot, String>,
         target_to_variant: &'a HashMap<FlowSlot, (String, String)>,
         sig_fallback: &'a HashMap<String, String>,
+        locals: HashSet<String>,
         local_fn_enums: HashMap<String, String>,
         top_fn_counter: usize,
     }
 
     impl BodyDefunRw<'_> {
         fn block(&mut self, b: &mut Block) {
+            let mut added_locals = Vec::new();
             let mut added = Vec::new();
             for s in b.stmts.iter_mut() {
                 match s {
@@ -3652,6 +3833,9 @@ fn defunctionalize_escaping_closures(
                             *t = rewrite_type_with_slot(t, en.as_deref(), self.sig_fallback);
                         }
                         self.expr(value);
+                        if self.locals.insert(name.clone()) {
+                            added_locals.push(name.clone());
+                        }
                         if let Some(en) = en {
                             if !self.local_fn_enums.contains_key(name) {
                                 added.push(name.clone());
@@ -3659,9 +3843,23 @@ fn defunctionalize_escaping_closures(
                             self.local_fn_enums.insert(name.clone(), en);
                         }
                     }
-                    Stmt::LetPair { value, .. }
-                    | Stmt::LetFields { value, .. }
-                    | Stmt::Assign { value, .. }
+                    Stmt::LetPair { tx, rx, value, .. } => {
+                        self.expr(value);
+                        for bname in [tx.as_str(), rx.as_str()] {
+                            if bname != "_" && self.locals.insert(bname.to_string()) {
+                                added_locals.push(bname.to_string());
+                            }
+                        }
+                    }
+                    Stmt::LetFields { fields, value, .. } => {
+                        self.expr(value);
+                        for fld in fields.iter() {
+                            if fld != "_" && self.locals.insert(fld.clone()) {
+                                added_locals.push(fld.clone());
+                            }
+                        }
+                    }
+                    Stmt::Assign { value, .. }
                     | Stmt::SetVar { value, .. }
                     | Stmt::Expr(value)
                     | Stmt::Discard(value)
@@ -3682,6 +3880,9 @@ fn defunctionalize_escaping_closures(
             }
             for k in added {
                 self.local_fn_enums.remove(&k);
+            }
+            for k in added_locals {
+                self.locals.remove(&k);
             }
         }
 
@@ -3717,7 +3918,7 @@ fn defunctionalize_escaping_closures(
                     }
                 }
                 ExprKind::Var(n) => {
-                    if !self.local_fn_enums.contains_key(n) && self.fn_names.contains(n) {
+                    if !self.locals.contains(n) && !self.local_fn_enums.contains_key(n) && self.fn_names.contains(n) {
                         let id = self.top_fn_counter;
                         self.top_fn_counter += 1;
                         let slot = FlowSlot::TopFnExpr(self.owner.to_string(), id);
@@ -3746,7 +3947,8 @@ fn defunctionalize_escaping_closures(
                 | ExprKind::BitNot(x, _)
                 | ExprKind::Try(x, _)
                 | ExprKind::Field { base: x, .. }
-                | ExprKind::Decode { arg: x, .. } => self.expr(x),
+                | ExprKind::Decode { arg: x, .. }
+                | ExprKind::Is { scrut: x, .. } => self.expr(x),
                 ExprKind::Index { base, index } => {
                     self.expr(base);
                     self.expr(index);
@@ -3766,7 +3968,18 @@ fn defunctionalize_escaping_closures(
                 ExprKind::Match { scrut, arms } => {
                     self.expr(scrut);
                     for arm in arms {
+                        let mut binds = Vec::new();
+                        collect_pat_binds(&arm.pat, &mut binds);
+                        let mut added = Vec::new();
+                        for b in binds {
+                            if self.locals.insert(b.clone()) {
+                                added.push(b);
+                            }
+                        }
                         self.expr(&mut arm.body);
+                        for k in added {
+                            self.locals.remove(&k);
+                        }
                     }
                 }
                 ExprKind::Select { arms, .. } => {
@@ -3781,13 +3994,28 @@ fn defunctionalize_escaping_closures(
                             }
                             crate::parser::SelectArmKind::Default => {}
                         }
+                        let mut binds = Vec::new();
+                        collect_select_arm_binds(&arm.kind, &mut binds);
+                        let mut added = Vec::new();
+                        for b in binds {
+                            if self.locals.insert(b.clone()) {
+                                added.push(b);
+                            }
+                        }
                         self.expr(&mut arm.body);
+                        for k in added {
+                            self.locals.remove(&k);
+                        }
                     }
                 }
                 ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => self.block(b),
-                ExprKind::With { value, body, .. } => {
+                ExprKind::With { name, value, body, .. } => {
                     self.expr(value);
+                    let added = name != "_" && self.locals.insert(name.clone());
                     self.block(body);
+                    if added {
+                        self.locals.remove(name.as_str());
+                    }
                 }
                 _ => {}
             }
@@ -3795,6 +4023,12 @@ fn defunctionalize_escaping_closures(
     }
 
     for f in prog.fns.iter_mut() {
+        let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        if let Some(caps_meta) = lam_metas.get(&f.name) {
+            for c in caps_meta {
+                locals.insert(c.name.clone());
+            }
+        }
         let mut local_fn_enums = HashMap::new();
         for (i, p) in f.params.iter_mut().enumerate() {
             let slot = FlowSlot::FnParam(f.name.clone(), i);
@@ -3813,6 +4047,7 @@ fn defunctionalize_escaping_closures(
             slot_to_enum: &slot_to_enum,
             target_to_variant: &target_to_variant,
             sig_fallback: &sig_fallback,
+            locals,
             local_fn_enums,
             top_fn_counter: 0,
         };
@@ -3826,6 +4061,7 @@ fn defunctionalize_escaping_closures(
             slot_to_enum: &slot_to_enum,
             target_to_variant: &target_to_variant,
             sig_fallback: &sig_fallback,
+            locals: HashSet::new(),
             local_fn_enums: HashMap::new(),
             top_fn_counter: 0,
         };
@@ -9920,6 +10156,714 @@ fn is_std_iter_stub_fn(f: &FnDef) -> bool {
         )
 }
 
+/// Builds the static `ErrorMeta` table from built-in errors and `prog.impls`.
+fn build_error_meta(prog: &Program) -> HashMap<String, ErrorMeta> {
+    let mut map: HashMap<String, ErrorMeta> = builtin_error_meta()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    for imp in &prog.impls {
+        let key = norm_error_name(&imp.type_name);
+        map.entry(key).or_insert_with(|| resolve_error_impl_meta(imp));
+    }
+    map
+}
+
+// ----- Match-fused monomorphized trait-method inlining (R-TRT-5 / P-MW-2) -----
+//
+// Fuses `match step.m(args) { Ok(v) => <returns>, Err(e) => <returns> }` inside non-suspending monomorphized
+// generic instances when `Trait::m[T]` is a small, non-suspending, non-recursive `Result`-returning impl with
+// `var` parameters. Eliminates both the call frame and the intermediate `Result` struct copies while preserving
+// exact semantics; every rewritten instance is re-checked by `checker::check` and `types::check_infer`.
+
+struct FuseCandidate {
+    params: Vec<Param>,
+    body: Block,
+}
+
+fn pat_has_bind(p: &Pat) -> bool {
+    match p {
+        Pat::Wild | Pat::Lit(..) => false,
+        Pat::Bind(n) => n != "_",
+        Pat::Variant { binds, .. } => binds.iter().any(|b| b != "_"),
+        Pat::Or(ps) | Pat::Nest { subs: ps, .. } => ps.iter().any(pat_has_bind),
+    }
+}
+
+fn unwrap_result_ctor(e: &Expr) -> Option<(bool, &Expr)> {
+    match &e.kind {
+        ExprKind::Call { name, args, .. } if args.len() == 1 && (name == "Ok" || name == "Err") => {
+            Some((name == "Ok", &args[0]))
+        }
+        ExprKind::Variant { ty, name, args }
+            if args.len() == 1 && (ty.is_empty() || ty == "Result") && (name == "Ok" || name == "Err") =>
+        {
+            Some((name == "Ok", &args[0]))
+        }
+        _ => None,
+    }
+}
+
+fn check_pure_block(b: &Block, self_name: &str, nodes: &mut usize) -> bool {
+    for s in &b.stmts {
+        *nodes += 1;
+        if *nodes > 250 {
+            return false;
+        }
+        let ok = match s {
+            Stmt::Let { value, .. }
+            | Stmt::Var { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Discard(value)
+            | Stmt::LetPair { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::SetVar { value, .. } => check_no_try_expr(value, self_name, nodes),
+            Stmt::IndexAssign { index, value, .. } => {
+                check_no_try_expr(index, self_name, nodes) && check_no_try_expr(value, self_name, nodes)
+            }
+            Stmt::Return(..) | Stmt::LetFields { .. } | Stmt::While { .. } | Stmt::Break(_) | Stmt::Continue(_) => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    b.tail.as_ref().map_or(true, |t| check_no_try_expr(t, self_name, nodes))
+}
+
+fn check_no_try_expr(e: &Expr, self_name: &str, nodes: &mut usize) -> bool {
+    *nodes += 1;
+    if *nodes > 250 {
+        return false;
+    }
+    match &e.kind {
+        ExprKind::Int(..) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Var(_) => true,
+        ExprKind::Call { name, args, .. } => name != self_name && args.iter().all(|a| check_no_try_expr(a, self_name, nodes)),
+        ExprKind::Variant { args, .. } | ExprKind::VecLit(args) => args.iter().all(|a| check_no_try_expr(a, self_name, nodes)),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            check_no_try_expr(lhs, self_name, nodes) && check_no_try_expr(rhs, self_name, nodes)
+        }
+        ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } => {
+            check_no_try_expr(x, self_name, nodes)
+        }
+        ExprKind::If { cond, then, els } => {
+            check_no_try_expr(cond, self_name, nodes)
+                && check_pure_block(then, self_name, nodes)
+                && els.as_ref().map_or(true, |b| check_pure_block(b, self_name, nodes))
+        }
+        ExprKind::Block(b) => check_pure_block(b, self_name, nodes),
+        ExprKind::StructLit { fields, .. } => fields.iter().all(|(_, v)| check_no_try_expr(v, self_name, nodes)),
+        ExprKind::Method { recv, args, .. } => {
+            check_no_try_expr(recv, self_name, nodes) && args.iter().all(|a| check_no_try_expr(a, self_name, nodes))
+        }
+        ExprKind::Match { scrut, arms } => {
+            check_no_try_expr(scrut, self_name, nodes) && arms.iter().all(|a| check_no_try_expr(&a.body, self_name, nodes))
+        }
+        ExprKind::Is { scrut, pat, .. } => !pat_has_bind(pat) && check_no_try_expr(scrut, self_name, nodes),
+        ExprKind::Try(..)
+        | ExprKind::TryBlock(_)
+        | ExprKind::Spawn { .. }
+        | ExprKind::With { .. }
+        | ExprKind::Arena { .. }
+        | ExprKind::NewIn { .. }
+        | ExprKind::StaticCall { .. }
+        | ExprKind::Select { .. } => false,
+    }
+}
+
+fn check_fuse_block(b: &Block, self_name: &str, nodes: &mut usize, is_root: bool) -> bool {
+    for s in &b.stmts {
+        *nodes += 1;
+        if *nodes > 250 {
+            return false;
+        }
+        let ok = match s {
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => match &value.kind {
+                ExprKind::Try(inner, conv) => conv.borrow().is_none() && check_no_try_expr(inner, self_name, nodes),
+                _ => check_no_try_expr(value, self_name, nodes),
+            },
+            Stmt::Expr(e) => match &e.kind {
+                ExprKind::Try(inner, conv) => conv.borrow().is_none() && check_no_try_expr(inner, self_name, nodes),
+                ExprKind::If { cond, then, els } => {
+                    check_no_try_expr(cond, self_name, nodes)
+                        && check_fuse_block(then, self_name, nodes, false)
+                        && els.as_ref().map_or(true, |eb| check_fuse_block(eb, self_name, nodes, false))
+                }
+                ExprKind::Block(inner) => check_fuse_block(inner, self_name, nodes, false),
+                _ => check_no_try_expr(e, self_name, nodes),
+            },
+            Stmt::Discard(e) => match &e.kind {
+                ExprKind::Try(inner, conv) => conv.borrow().is_none() && check_no_try_expr(inner, self_name, nodes),
+                _ => check_no_try_expr(e, self_name, nodes),
+            },
+            Stmt::Return(e, _) => unwrap_result_ctor(e).is_some() && check_no_try_expr(e, self_name, nodes),
+            Stmt::LetPair { value, .. } | Stmt::Assign { value, .. } | Stmt::SetVar { value, .. } => {
+                check_no_try_expr(value, self_name, nodes)
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                check_no_try_expr(index, self_name, nodes) && check_no_try_expr(value, self_name, nodes)
+            }
+            Stmt::LetFields { .. } | Stmt::While { .. } | Stmt::Break(_) | Stmt::Continue(_) => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    match &b.tail {
+        None => true,
+        Some(t) if is_root => check_no_try_expr(t, self_name, nodes),
+        Some(_) => false,
+    }
+}
+
+fn build_fuse_candidate(f: &FnDef) -> Option<FuseCandidate> {
+    if !f.name.contains("::") || !f.tparams.is_empty() || !f.attrs.is_empty() || f.nocancel {
+        return None;
+    }
+    if f.effects.as_ref().is_some_and(|es| es.iter().any(|e| e == "Suspend")) {
+        return None;
+    }
+    if !f.ret.as_ref().is_some_and(|t| t.name == "Result" && names_region(t).is_none()) {
+        return None;
+    }
+    if !f.params.iter().any(|p| p.ty.name == "var") || f.params.iter().any(|p| names_region(&p.ty).is_some()) {
+        return None;
+    }
+    let mut nodes = 0usize;
+    if !check_fuse_block(&f.body, &f.name, &mut nodes, true) {
+        return None;
+    }
+    Some(FuseCandidate { params: f.params.clone(), body: f.body.clone() })
+}
+
+fn is_fresh_rvalue(e: &Expr) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Int(..)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Call { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Neg(..)
+            | ExprKind::Not(_)
+            | ExprKind::BitNot(..)
+            | ExprKind::StructLit { .. }
+            | ExprKind::Variant { .. }
+            | ExprKind::VecLit(_)
+    )
+}
+
+fn expr_mentions_var(e: &Expr, target: &str) -> bool {
+    match &e.kind {
+        ExprKind::Var(n) => n == target,
+        ExprKind::Int(..) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => false,
+        ExprKind::Call { args, .. } | ExprKind::Spawn { args, .. } | ExprKind::Variant { args, .. } | ExprKind::StaticCall { args, .. } | ExprKind::VecLit(args) => {
+            args.iter().any(|a| expr_mentions_var(a, target))
+        }
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            expr_mentions_var(lhs, target) || expr_mentions_var(rhs, target)
+        }
+        ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } | ExprKind::Is { scrut: x, .. } => {
+            expr_mentions_var(x, target)
+        }
+        ExprKind::If { cond, then, els } => {
+            expr_mentions_var(cond, target) || block_mentions_var(then, target) || els.as_ref().is_some_and(|b| block_mentions_var(b, target))
+        }
+        ExprKind::Block(b) | ExprKind::TryBlock(b) => block_mentions_var(b, target),
+        ExprKind::With { value, body, .. } => expr_mentions_var(value, target) || block_mentions_var(body, target),
+        ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => fields.iter().any(|(_, v)| expr_mentions_var(v, target)),
+        ExprKind::Arena { budget, block, .. } => budget.as_ref().is_some_and(|b| expr_mentions_var(b, target)) || block_mentions_var(block, target),
+        ExprKind::Method { recv, args, .. } => expr_mentions_var(recv, target) || args.iter().any(|a| expr_mentions_var(a, target)),
+        ExprKind::Match { scrut, arms } => expr_mentions_var(scrut, target) || arms.iter().any(|a| expr_mentions_var(&a.body, target)),
+        ExprKind::Select { arms, .. } => arms.iter().any(|a| expr_mentions_var(&a.body, target)),
+    }
+}
+
+fn block_mentions_var(b: &Block, target: &str) -> bool {
+    for s in &b.stmts {
+        let hit = match s {
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::LetPair { value, .. } | Stmt::LetFields { value, .. } | Stmt::Expr(value) | Stmt::Discard(value) | Stmt::Return(value, _) => {
+                expr_mentions_var(value, target)
+            }
+            Stmt::Assign { base, value, .. } => base == target || expr_mentions_var(value, target),
+            Stmt::SetVar { name, value, .. } => name == target || expr_mentions_var(value, target),
+            Stmt::IndexAssign { base, index, value, .. } => base == target || expr_mentions_var(index, target) || expr_mentions_var(value, target),
+            Stmt::While { cond, body, .. } => expr_mentions_var(cond, target) || block_mentions_var(body, target),
+            Stmt::Break(_) | Stmt::Continue(_) => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    b.tail.as_ref().is_some_and(|t| expr_mentions_var(t, target))
+}
+
+fn block_always_returns(b: &Block) -> bool {
+    if b.tail.as_ref().is_some_and(|t| expr_always_returns(t)) {
+        return true;
+    }
+    b.stmts.iter().any(|s| match s {
+        Stmt::Return(..) => true,
+        Stmt::Expr(e) => expr_always_returns(e),
+        _ => false,
+    })
+}
+
+fn expr_always_returns(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Block(b) => block_always_returns(b),
+        ExprKind::If { then, els: Some(els), .. } => block_always_returns(then) && block_always_returns(els),
+        ExprKind::Match { arms, .. } if !arms.is_empty() => arms.iter().all(|a| expr_always_returns(&a.body)),
+        _ => false,
+    }
+}
+
+fn lookup_rename<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn fresh_name(site_id: usize, seq: &mut usize, orig: &str) -> String {
+    *seq += 1;
+    format!("__inl_{}_{}_{}", site_id, *seq, orig)
+}
+
+fn rename_pat(p: &mut Pat, env: &mut Vec<(String, String)>, site_id: usize, seq: &mut usize) {
+    match p {
+        Pat::Wild | Pat::Lit(..) => {}
+        Pat::Bind(n) if n != "_" => {
+            let f = fresh_name(site_id, seq, n);
+            env.push((n.clone(), f.clone()));
+            *n = f;
+        }
+        Pat::Bind(_) => {}
+        Pat::Variant { binds, .. } => {
+            for b in binds.iter_mut() {
+                if b != "_" {
+                    let f = fresh_name(site_id, seq, b);
+                    env.push((b.clone(), f.clone()));
+                    *b = f;
+                }
+            }
+        }
+        Pat::Or(ps) | Pat::Nest { subs: ps, .. } => {
+            for sub in ps.iter_mut() {
+                rename_pat(sub, env, site_id, seq);
+            }
+        }
+    }
+}
+
+fn rename_expr(e: &mut Expr, env: &mut Vec<(String, String)>, site_id: usize, seq: &mut usize) {
+    match &mut e.kind {
+        ExprKind::Var(n) => {
+            if let Some(r) = lookup_rename(env, n) {
+                *n = r.to_string();
+            }
+        }
+        ExprKind::Int(..) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => {}
+        ExprKind::Call { args, .. } | ExprKind::Variant { args, .. } | ExprKind::VecLit(args) => {
+            for a in args.iter_mut() {
+                rename_expr(a, env, site_id, seq);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            rename_expr(lhs, env, site_id, seq);
+            rename_expr(rhs, env, site_id, seq);
+        }
+        ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } | ExprKind::Is { scrut: x, .. } => {
+            rename_expr(x, env, site_id, seq);
+        }
+        ExprKind::Try(x, _) => rename_expr(x, env, site_id, seq),
+        ExprKind::If { cond, then, els } => {
+            rename_expr(cond, env, site_id, seq);
+            let m = env.len();
+            rename_block(then, env, site_id, seq);
+            env.truncate(m);
+            if let Some(b) = els {
+                let m = env.len();
+                rename_block(b, env, site_id, seq);
+                env.truncate(m);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::TryBlock(b) => {
+            let m = env.len();
+            rename_block(b, env, site_id, seq);
+            env.truncate(m);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields.iter_mut() {
+                rename_expr(v, env, site_id, seq);
+            }
+        }
+        ExprKind::Method { recv, args, .. } => {
+            rename_expr(recv, env, site_id, seq);
+            for a in args.iter_mut() {
+                rename_expr(a, env, site_id, seq);
+            }
+        }
+        ExprKind::Match { scrut, arms } => {
+            rename_expr(scrut, env, site_id, seq);
+            for a in arms.iter_mut() {
+                let m = env.len();
+                rename_pat(&mut a.pat, env, site_id, seq);
+                rename_expr(&mut a.body, env, site_id, seq);
+                env.truncate(m);
+            }
+        }
+        ExprKind::Spawn { .. }
+        | ExprKind::With { .. }
+        | ExprKind::Arena { .. }
+        | ExprKind::NewIn { .. }
+        | ExprKind::StaticCall { .. }
+        | ExprKind::Select { .. } => {}
+    }
+}
+
+fn rename_block(b: &mut Block, env: &mut Vec<(String, String)>, site_id: usize, seq: &mut usize) {
+    let mark = env.len();
+    for s in b.stmts.iter_mut() {
+        match s {
+            Stmt::Let { name, value, .. } | Stmt::Var { name, value, .. } => {
+                rename_expr(value, env, site_id, seq);
+                if name != "_" {
+                    let f = fresh_name(site_id, seq, name);
+                    env.push((name.clone(), f.clone()));
+                    *name = f;
+                }
+            }
+            Stmt::LetPair { tx, rx, value, .. } => {
+                rename_expr(value, env, site_id, seq);
+                if tx != "_" {
+                    let f = fresh_name(site_id, seq, tx);
+                    env.push((tx.clone(), f.clone()));
+                    *tx = f;
+                }
+                if rx != "_" {
+                    let f = fresh_name(site_id, seq, rx);
+                    env.push((rx.clone(), f.clone()));
+                    *rx = f;
+                }
+            }
+            Stmt::Assign { base, value, .. } => {
+                rename_expr(value, env, site_id, seq);
+                if let Some(r) = lookup_rename(env, base) {
+                    *base = r.to_string();
+                }
+            }
+            Stmt::SetVar { name, value, .. } => {
+                rename_expr(value, env, site_id, seq);
+                if let Some(r) = lookup_rename(env, name) {
+                    *name = r.to_string();
+                }
+            }
+            Stmt::IndexAssign { base, index, value, .. } => {
+                rename_expr(index, env, site_id, seq);
+                rename_expr(value, env, site_id, seq);
+                if let Some(r) = lookup_rename(env, base) {
+                    *base = r.to_string();
+                }
+            }
+            Stmt::Expr(e) | Stmt::Discard(e) | Stmt::Return(e, _) => rename_expr(e, env, site_id, seq),
+            Stmt::LetFields { .. } | Stmt::While { .. } | Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    if let Some(t) = b.tail.as_mut() {
+        rename_expr(t, env, site_id, seq);
+    }
+    env.truncate(mark);
+}
+
+fn push_bind_and_run(out: &mut Vec<Stmt>, bind: &str, val: Expr, body: &Expr, line: usize) {
+    out.push(Stmt::Let { name: bind.to_string(), ty: None, value: val, line });
+    match &body.kind {
+        ExprKind::Block(bb) => {
+            out.extend(bb.stmts.iter().cloned());
+            if let Some(t) = &bb.tail {
+                out.push(Stmt::Expr((**t).clone()));
+            }
+        }
+        _ => out.push(Stmt::Expr(body.clone())),
+    }
+}
+
+fn make_try_match(inner: Expr, ok_bind: &str, ok_expr: Expr, err_bind: &str, err_body: &Expr, line: usize) -> Expr {
+    Expr {
+        line,
+        kind: ExprKind::Match {
+            scrut: Box::new(inner),
+            arms: vec![
+                Arm {
+                    pat: Pat::Variant { ty: "Result".to_string(), name: "Ok".to_string(), binds: vec![ok_bind.to_string()] },
+                    body: ok_expr,
+                    line,
+                },
+                Arm {
+                    pat: Pat::Variant { ty: "Result".to_string(), name: "Err".to_string(), binds: vec![err_bind.to_string()] },
+                    body: err_body.clone(),
+                    line,
+                },
+            ],
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_body_block(b: Block, ok_bind: &str, ok_body: &Expr, err_bind: &str, err_body: &Expr, is_root: bool, site_id: usize, seq: &mut usize) -> Block {
+    let mut out = Vec::with_capacity(b.stmts.len() + 2);
+    for s in b.stmts {
+        match s {
+            Stmt::Return(e, line) => {
+                if let Some((is_ok, inner)) = unwrap_result_ctor(&e) {
+                    if is_ok {
+                        push_bind_and_run(&mut out, ok_bind, inner.clone(), ok_body, line);
+                    } else {
+                        push_bind_and_run(&mut out, err_bind, inner.clone(), err_body, line);
+                    }
+                } else {
+                    out.push(Stmt::Return(e, line));
+                }
+            }
+            Stmt::Expr(Expr { line, kind: ExprKind::Try(inner, _) })
+            | Stmt::Discard(Expr { line, kind: ExprKind::Try(inner, _) }) => {
+                let unit = Expr { line, kind: ExprKind::Block(Block { stmts: Vec::new(), tail: None }) };
+                out.push(Stmt::Expr(make_try_match(*inner, "_", unit, err_bind, err_body, line)));
+            }
+            Stmt::Let { name, ty, value: Expr { line, kind: ExprKind::Try(inner, _) }, line: sline } => {
+                let v = fresh_name(site_id, seq, "ok");
+                let m = make_try_match(*inner, &v, Expr { line, kind: ExprKind::Var(v.clone()) }, err_bind, err_body, line);
+                out.push(Stmt::Let { name, ty, value: m, line: sline });
+            }
+            Stmt::Var { name, ty, value: Expr { line, kind: ExprKind::Try(inner, _) }, line: sline } => {
+                let v = fresh_name(site_id, seq, "ok");
+                let m = make_try_match(*inner, &v, Expr { line, kind: ExprKind::Var(v.clone()) }, err_bind, err_body, line);
+                out.push(Stmt::Var { name, ty, value: m, line: sline });
+            }
+            Stmt::Expr(Expr { line, kind: ExprKind::If { cond, then, els } }) => {
+                let nt = fuse_body_block(then, ok_bind, ok_body, err_bind, err_body, false, site_id, seq);
+                let ne = els.map(|eb| fuse_body_block(eb, ok_bind, ok_body, err_bind, err_body, false, site_id, seq));
+                out.push(Stmt::Expr(Expr { line, kind: ExprKind::If { cond, then: nt, els: ne } }));
+            }
+            Stmt::Expr(Expr { line, kind: ExprKind::Block(inner) }) => {
+                let nb = fuse_body_block(inner, ok_bind, ok_body, err_bind, err_body, false, site_id, seq);
+                out.push(Stmt::Expr(Expr { line, kind: ExprKind::Block(nb) }));
+            }
+            other => out.push(other),
+        }
+    }
+    let tail = match b.tail {
+        Some(t) if is_root => {
+            let line = t.line;
+            if let Some((is_ok, inner)) = unwrap_result_ctor(&t) {
+                if is_ok {
+                    push_bind_and_run(&mut out, ok_bind, inner.clone(), ok_body, line);
+                } else {
+                    push_bind_and_run(&mut out, err_bind, inner.clone(), err_body, line);
+                }
+                None
+            } else {
+                let m = make_try_match(*t, ok_bind, ok_body.clone(), err_bind, err_body, line);
+                out.push(Stmt::Expr(m));
+                None
+            }
+        }
+        other => other,
+    };
+    Block { stmts: out, tail }
+}
+
+fn extract_result_arms(arms: &[Arm]) -> Option<(&str, &Expr, &str, &Expr)> {
+    if arms.len() != 2 {
+        return None;
+    }
+    let mut ok: Option<(&str, &Expr)> = None;
+    let mut err: Option<(&str, &Expr)> = None;
+    for a in arms {
+        if let Pat::Variant { ty, name, binds } = &a.pat {
+            if (ty.is_empty() || ty == "Result") && binds.len() == 1 {
+                if name == "Ok" {
+                    ok = Some((binds[0].as_str(), &a.body));
+                } else if name == "Err" {
+                    err = Some((binds[0].as_str(), &a.body));
+                }
+            }
+        }
+    }
+    let ((ob, oe), (eb, ee)) = (ok?, err?);
+    if !expr_always_returns(oe) || !expr_always_returns(ee) {
+        return None;
+    }
+    Some((ob, oe, eb, ee))
+}
+
+fn try_build_fused(
+    cand: &FuseCandidate,
+    args: &[Expr],
+    arms: &[Arm],
+    line: usize,
+    site_counter: &mut usize,
+) -> Option<Block> {
+    if cand.params.len() != args.len() {
+        return None;
+    }
+    let (ok_bind, ok_body, err_bind, err_body) = extract_result_arms(arms)?;
+    let mut var_names: HashSet<&str> = HashSet::new();
+    for (p, a) in cand.params.iter().zip(args.iter()) {
+        if p.ty.name == "var" {
+            let ExprKind::Var(v) = &a.kind else { return None };
+            if !var_names.insert(v.as_str()) {
+                return None;
+            }
+        }
+    }
+    let mut direct_var: Vec<bool> = vec![false; cand.params.len()];
+    for (i, (p, a)) in cand.params.iter().zip(args.iter()).enumerate() {
+        if p.ty.name == "var" {
+            direct_var[i] = true;
+        } else if p.ty.name == "borrow" {
+            if let ExprKind::Var(v) = &a.kind {
+                let used_elsewhere = var_names.contains(v.as_str())
+                    || args.iter().enumerate().any(|(j, other)| j != i && expr_mentions_var(other, v));
+                if !used_elsewhere {
+                    direct_var[i] = true;
+                } else {
+                    return None;
+                }
+            } else if !is_fresh_rvalue(a) {
+                return None;
+            }
+        }
+    }
+    *site_counter += 1;
+    let site_id = *site_counter;
+    let mut seq = 0usize;
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut prefix: Vec<Stmt> = Vec::new();
+    for ((p, arg), is_direct) in cand.params.iter().zip(args.iter()).zip(direct_var.into_iter()) {
+        if is_direct {
+            let ExprKind::Var(v) = &arg.kind else { unreachable!() };
+            env.push((p.name.clone(), v.clone()));
+        } else {
+            let f = fresh_name(site_id, &mut seq, &p.name);
+            prefix.push(Stmt::Let { name: f.clone(), ty: None, value: arg.clone(), line });
+            env.push((p.name.clone(), f));
+        }
+    }
+    let mut body = cand.body.clone();
+    rename_block(&mut body, &mut env, site_id, &mut seq);
+    let mut fused = fuse_body_block(body, ok_bind, ok_body, err_bind, err_body, true, site_id, &mut seq);
+    if !prefix.is_empty() {
+        prefix.extend(fused.stmts);
+        fused.stmts = prefix;
+    }
+    Some(fused)
+}
+
+fn fuse_matches_block(b: &mut Block, cands: &HashMap<String, FuseCandidate>, caller: &str, site_counter: &mut usize) {
+    for s in b.stmts.iter_mut() {
+        match s {
+            Stmt::Expr(e) | Stmt::Discard(e) | Stmt::Let { value: e, .. } | Stmt::Var { value: e, .. } | Stmt::Assign { value: e, .. } | Stmt::SetVar { value: e, .. } | Stmt::Return(e, _) | Stmt::LetPair { value: e, .. } | Stmt::LetFields { value: e, .. } => {
+                fuse_matches_expr(e, cands, caller, site_counter);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                fuse_matches_expr(index, cands, caller, site_counter);
+                fuse_matches_expr(value, cands, caller, site_counter);
+            }
+            Stmt::While { cond, body, .. } => {
+                fuse_matches_expr(cond, cands, caller, site_counter);
+                fuse_matches_block(body, cands, caller, site_counter);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    if let Some(t) = b.tail.as_mut() {
+        fuse_matches_expr(t, cands, caller, site_counter);
+    }
+    // Also handle templower's `let __t = call(args); match __t { Ok => .., Err => .. }` pair.
+    let mut i = 0;
+    while i + 1 < b.stmts.len() {
+        let fused = match (&b.stmts[i], &b.stmts[i + 1]) {
+            (
+                Stmt::Let { name: tmp, value: Expr { line, kind: ExprKind::Call { name: cname, args, .. } }, .. },
+                Stmt::Expr(Expr { kind: ExprKind::Match { scrut: box_s, arms }, .. }),
+            ) if cname != caller => match (&box_s.kind, cands.get(cname)) {
+                (ExprKind::Var(sv), Some(cand)) if sv == tmp => {
+                    let tail_uses = b.stmts[i + 2..].iter().any(|st| match st {
+                        Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::Discard(value) | Stmt::Return(value, _) | Stmt::Assign { value, .. } | Stmt::SetVar { value, .. } | Stmt::LetPair { value, .. } | Stmt::LetFields { value, .. } => expr_mentions_var(value, tmp),
+                        Stmt::IndexAssign { base, index, value, .. } => base == tmp || expr_mentions_var(index, tmp) || expr_mentions_var(value, tmp),
+                        Stmt::While { cond, body, .. } => expr_mentions_var(cond, tmp) || block_mentions_var(body, tmp),
+                        Stmt::Break(_) | Stmt::Continue(_) => false,
+                    }) || b.tail.as_ref().is_some_and(|t| expr_mentions_var(t, tmp));
+                    if tail_uses {
+                        None
+                    } else {
+                        try_build_fused(cand, args, arms, *line, site_counter).map(|blk| (*line, blk))
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((line, blk)) = fused {
+            b.stmts[i] = Stmt::Expr(Expr { line, kind: ExprKind::Block(blk) });
+            b.stmts.remove(i + 1);
+        }
+        i += 1;
+    }
+}
+
+fn fuse_matches_expr(e: &mut Expr, cands: &HashMap<String, FuseCandidate>, caller: &str, site_counter: &mut usize) {
+    match &mut e.kind {
+        ExprKind::Arena { block, .. } | ExprKind::Block(block) | ExprKind::TryBlock(block) => {
+            fuse_matches_block(block, cands, caller, site_counter);
+        }
+        ExprKind::If { then, els, .. } => {
+            fuse_matches_block(then, cands, caller, site_counter);
+            if let Some(eb) = els {
+                fuse_matches_block(eb, cands, caller, site_counter);
+            }
+        }
+        ExprKind::With { body, .. } => fuse_matches_block(body, cands, caller, site_counter),
+        ExprKind::Match { scrut, arms } => {
+            for a in arms.iter_mut() {
+                fuse_matches_expr(&mut a.body, cands, caller, site_counter);
+            }
+            if let ExprKind::Call { name, args, .. } = &scrut.kind {
+                if name != caller {
+                    if let Some(cand) = cands.get(name) {
+                        if let Some(blk) = try_build_fused(cand, args, arms, e.line, site_counter) {
+                            e.kind = ExprKind::Block(blk);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fuse_mono_trait_matches(fns: &mut [FnDef], instances: &BTreeMap<String, (String, Vec<Type>)>) {
+    let mut cands: HashMap<String, FuseCandidate> = HashMap::new();
+    for f in fns.iter() {
+        if let Some(c) = build_fuse_candidate(f) {
+            cands.insert(f.name.clone(), c);
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    let mut site_counter = 0usize;
+    for f in fns.iter_mut() {
+        if !instances.contains_key(&f.name) {
+            continue;
+        }
+        if f.effects.as_ref().is_some_and(|es| es.iter().any(|e| e == "Suspend")) {
+            continue;
+        }
+        let caller = f.name.clone();
+        fuse_matches_block(&mut f.body, &cands, &caller, &mut site_counter);
+    }
+}
+
 /// Monomorphizes the program in place: non-generic functions and tests are rewritten, each needed instance of a generic
 /// function is added, and the generic functions are removed. Returns the instance counts for `--emit-mono-stats`.
 pub fn monomorphize(prog: &mut Program) -> MonoStats {
@@ -9934,6 +10878,13 @@ pub fn monomorphize(prog: &mut Program) -> MonoStats {
     }
 
     let empty = HashMap::new();
+    let error_meta = build_error_meta(prog);
+    let user_shadowed: HashSet<String> = prog
+        .fns
+        .iter()
+        .filter(|f| is_error_meta_intrinsic(&f.name) && !is_synthetic_error_meta_fn(f))
+        .map(|f| f.name.clone())
+        .collect();
     let mut fn_defs: HashMap<String, FnDef> = HashMap::new();
     let mut generic: HashMap<String, FnDef> = HashMap::new();
     let mut generic_tparams: HashMap<String, Vec<String>> = HashMap::new();
@@ -9951,7 +10902,9 @@ pub fn monomorphize(prog: &mut Program) -> MonoStats {
         if !value_tps.is_empty() {
             generic.insert(f.name.clone(), f.clone());
             generic_tparams.insert(f.name.clone(), value_tps);
-            generic_order.push(f.name.clone());
+            if !is_synthetic_error_meta_fn(f) {
+                generic_order.push(f.name.clone());
+            }
             if !evs.is_empty() {
                 hof_eff_vars.insert(f.name.clone(), evs);
             }
@@ -9991,13 +10944,13 @@ pub fn monomorphize(prog: &mut Program) -> MonoStats {
         if hof_eff_vars.contains_key(&f.name) {
             f.tparams.clear();
         }
-        let (reqs, sr) = rewrite_body(&f.params, &mut f.body, &empty, &fn_defs, &generic_tparams, &converts, &struct_fields, &enum_variants);
+        let (reqs, sr) = rewrite_body(&f.params, &mut f.body, &empty, &error_meta, &user_shadowed, &fn_defs, &generic_tparams, &converts, &struct_fields, &enum_variants);
         spawn_rewrites += sr;
         ask(reqs, &mut instances, &mut queue);
         fns.push(f);
     }
     for t in prog.tests.iter_mut() {
-        let (reqs, sr) = rewrite_body(&[], &mut t.body, &empty, &fn_defs, &generic_tparams, &converts, &struct_fields, &enum_variants);
+        let (reqs, sr) = rewrite_body(&[], &mut t.body, &empty, &error_meta, &user_shadowed, &fn_defs, &generic_tparams, &converts, &struct_fields, &enum_variants);
         spawn_rewrites += sr;
         ask(reqs, &mut instances, &mut queue);
     }
@@ -10014,7 +10967,7 @@ pub fn monomorphize(prog: &mut Program) -> MonoStats {
             p.ty = subst_type(&p.ty, &env);
         }
         f.ret = f.ret.as_ref().map(|t| subst_type(t, &env));
-        let (reqs, sr) = rewrite_body(&f.params, &mut f.body, &env, &fn_defs, &generic_tparams, &converts, &struct_fields, &enum_variants);
+        let (reqs, sr) = rewrite_body(&f.params, &mut f.body, &env, &error_meta, &user_shadowed, &fn_defs, &generic_tparams, &converts, &struct_fields, &enum_variants);
         spawn_rewrites += sr;
         ask(reqs, &mut instances, &mut queue);
         if let Some(evs) = hof_eff_vars.get(&gname).cloned() {
@@ -10022,6 +10975,7 @@ pub fn monomorphize(prog: &mut Program) -> MonoStats {
         }
         fns.push(f);
     }
+    fuse_mono_trait_matches(&mut fns, &instances);
     prog.fns = fns;
 
     let fused_count = fuse_chains(prog);

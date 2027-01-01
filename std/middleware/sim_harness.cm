@@ -1,0 +1,372 @@
+/// std/middleware/sim_harness.cm: Pure dual-engine 200-seed multi-protocol chaos & PII-canary verification suite (S-INV-1..S-INV-5).
+import std.data;
+import std.io;
+import std.obs;
+import std.audit;
+import std.classified;
+import std.ctx.ctx;
+import std.resilience.bulkhead;
+import std.resilience.gcra;
+import std.authz.authz;
+import std.grpc_ipc.protobuf;
+import std.workflow.sha256_pure;
+import std.err.err;
+import std.err.grpc_status;
+import std.err.problem;
+import std.err.firewall;
+import types;
+import phase2_security;
+import phase3_filters;
+import phase4_uow;
+import phase5_outbound;
+
+struct SimSeedSummary {
+    seed: Int,
+    total_reqs: Int,
+    canary_leaks: Int,
+    parity_failures: Int,
+    nostore_failures: Int,
+    lifo_failures: Int,
+    wire_hash: Int,
+    obs_hash: Int,
+    audit_chain_hash: Int,
+}
+
+enum _SimSqlErr { Serialization }
+impl Error for _SimSqlErr { code: "E_PG_SERIALIZATION", retryable: true, personal: true }
+
+unique type _SimStep {
+    scenario_ch: Channel[Int],
+    idx_ch: Channel[Int],
+    stores: AuthzStores,
+    pool: MwLazyPool,
+    sub_dig: Bytes,
+    ten_dig: Bytes,
+    spiffe_dig: Bytes,
+    body_sha: Bytes,
+}
+
+fn _sim_rng(s: Int): Int { (((s & 2147483647) * 1103515245) + 12345) & 2147483647 }
+
+fn _sim_fnv_bytes(h_in: Int, b: borrow Bytes): Int {
+    let bh = bytes_hash64(b, 0, bytes_len(b));
+    (((h_in ^ (bh & 4294967295)) & 4294967295) * 16777619) & 4294967295
+}
+
+fn _sim_fnv_int(h: Int, v: Int): Int { (((h ^ (v & 4294967295)) & 4294967295) * 16777619) & 4294967295 }
+
+// Exact Boyer-Moore skip-7 scanner for "CANARY_" (every byte of "CANARY_" lies in 65..=95).
+fn _sim_has_canary(buf: borrow Bytes): Bool {
+    let hn = bytes_len(buf);
+    if hn < 7 { return false; }
+    let needle = bytes_from_str("CANARY_");
+    let lim = hn - 7;
+    var i = 0;
+    while i <= lim {
+        let last = widen(bytes_get(buf, i + 6));
+        if last < 65 || last > 95 {
+            i = i + 7;
+        } else {
+            if last == 95 && bytes_eq(buf, i, needle, 0, 7) { return true; }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn _sim_has_nostore(hdrs: borrow Bytes): Bool {
+    let hn = bytes_len(hdrs);
+    if hn < 23 { return false; }
+    let needle = bytes_from_str("Cache-Control: no-store");
+    var pos = 0;
+    while pos + 23 <= hn {
+        if bytes_eq(hdrs, pos, needle, 0, 23) { return true; }
+        let nl = _mw_find_byte(hdrs, pos, hn, 10);
+        if nl < 0 { return false; }
+        pos = nl + 1;
+    }
+    false
+}
+
+fn _sim_proto_for(idx: Int): ProtocolKind {
+    let m = idx % 4;
+    if m == 0 { ProtocolKind::Http1 } else if m == 1 { ProtocolKind::Http2 }
+    else if m == 2 { ProtocolKind::Sse } else { ProtocolKind::Grpc }
+}
+
+fn _sim_d32(seed: Int): Bytes {
+    var b = bytes_new(32);
+    var i = 0;
+    while i < 32 {
+        bytes_put_be(b, i, 1, (seed * 31 + i * 17 + 9) & 255);
+        i = i + 1;
+    }
+    b
+}
+
+fn _sim_make_stores(sa: borrow Bytes, ta: borrow Bytes, sp: borrow Bytes): Result[AuthzError, AuthzStores] {
+    var pol = authz_pure_policy_new(1)?;
+    var reg = authz_pure_registry_new(1)?;
+    authz_pure_registry_upsert(reg, sa, ta, sp, 1, 5)?;
+    authz_pure_policy_allow_bit(pol, 0, 1)?;
+    let r1 = AbacRule {
+        perm_bit: 1, require_same_tenant: true, allow_cross_tenant: false,
+        min_clearance: 1, prod_only: true, require_spiffe_match: false,
+        expected_spiffe_uri: "", require_sod_approval: false, ttl_ms: 60000,
+    };
+    authz_pure_policy_set_rule(pol, r1, sp)?;
+    Ok(mw_authz_stores_new(pol, reg))
+}
+
+fn _sim_peek_int(ch: borrow Channel[Int]): Int with Suspend {
+    let v = recv(ch);
+    discard send(ch, v);
+    v
+}
+
+fn _sim_set_int(ch: borrow Channel[Int], v: Int) with Suspend {
+    discard recv(ch);
+    discard send(ch, v);
+}
+
+fn _sim_step_authz(self_s: borrow _SimStep, scope: var ReqScope, cb: var CauseBuf, sc: Int, ridx: Int): Result[AppError, Capability] with Clock {
+    let now_w = wall_clock_ms();
+    let exp_w = if sc == 3 { now_w - 2592000000 } else { now_w + 60000 };
+    let seq = if sc == 4 { 0 } else { ridx + 1 };
+    let inp = PureAuthzInput {
+        sub_raw: "CANARY_JWT_SECRET_SUB", tenant_id: "tenant-a", workload_uri: "spiffe://prod/checkout",
+        sub_digest: _mw_copy_bytes(self_s.sub_dig), tenant_digest: _mw_copy_bytes(self_s.ten_dig),
+        workload_digest: _mw_copy_bytes(self_s.spiffe_dig), target_digest: _mw_copy_bytes(self_s.ten_dig),
+        req_spiffe_digest: _mw_copy_bytes(self_s.spiffe_dig), token_exp_wall_ms: exp_w, perm_bit: 1, audit_seq: seq,
+    };
+    let rq = AuthzRequest {
+        target_tenant: "tenant-a", target_resource_id: 42, env: EnvStage::Prod,
+        required_clearance: 1, expected_spiffe_uri: "", ticket_id: 0,
+    };
+    mw_authz_pure_check(self_s.stores, inp, rq, scope, cb)
+}
+
+fn _sim_step_40_violations(scope: var ReqScope, cb: var CauseBuf): AppError {
+    let _c1 = mw_classify_field(scope, "CANARY_PAN_4111");
+    let _c2 = mw_classify_field(scope, "CANARY_JWT_SECRET");
+    var vb = violations_new();
+    var i = 0;
+    while i < 40 {
+        violations_push(vb, FieldViolation { field: "items.qty", code: "OUT_OF_RANGE", message: "must be between 1 and 8" });
+        i = i + 1;
+    }
+    err_from_violations(cb, vb)
+}
+
+fn _sim_step_sql_err(scope: var ReqScope, cb: var CauseBuf): AppError {
+    let _c = mw_classify_field(scope, "CANARY_SQL_DETAIL");
+    let e0 = err_lift[_SimSqlErr]("E_PG_SERIALIZATION", 40001);
+    err_taint_personal(err_context(cb, e0, "checkout.commit", 142))
+}
+
+fn _sim_step_uow(self_s: borrow _SimStep, cap: borrow Capability, scope: var ReqScope, cb: var CauseBuf, req: borrow WireRequest, sc: Int): Result[AppError, WireResponse] with Clock, Suspend {
+    if _sim_peek_int(self_s.idx_ch) < 9 {
+        mw_idempotency_check_pure(req, scope, cb, true)?;
+    } else {
+        let key = match mw_req_header_get(req, "idempotency-key") { Some(k) => k, None => bytes_new(0) };
+        _mw_ext_set(scope, 20, key);
+        _mw_ext_set(scope, 40, self_s.body_sha);
+    }
+    match mw_uow_check_idem(self_s.pool, scope, cb)? {
+        UowPrecheck::Replay(body) => { return Ok(mw_resp_ok(200, "application/json", body)); },
+        _ => {},
+    }
+    let cspec = CapCheckSpec { perm_bit: 1, resource_id: 42, env: EnvStage::Prod };
+    mw_uow_require_cap_pure(cap, self_s.stores.policy, self_s.stores.reg, cspec, scope, cb)?;
+    let tx = mw_uow_begin(self_s.pool, scope);
+    if sc == 8 {
+        yield();
+        mw_uow_rollback(tx, self_s.pool, scope);
+        return Err(err_public(cb, err_lift[MwTransientErr]("E_ABORTED", 504), ProblemKind::Timeout, "REQUEST_ABORTED", "Request aborted."));
+    }
+    if sc == 7 {
+        mw_uow_rollback(tx, self_s.pool, scope);
+        return Err(_sim_step_sql_err(scope, cb));
+    }
+    let body = bytes_from_str("{\"ok\":true}");
+    mw_uow_commit(tx, self_s.pool, scope, body, 1);
+    var resp = if req.proto is ProtocolKind::Grpc { mw_resp_grpc_ok(body) } else { mw_resp_ok(200, "application/json", body) };
+    discard mw_resp_set_header(resp, "Cache-Control", "public, max-age=3600");
+    Ok(resp)
+}
+
+impl PureMwStep for _SimStep {
+    fn step_pure(
+        borrow self, sim: borrow SimAppDeps, ctx: borrow Context,
+        scope: var ReqScope, cb: var CauseBuf, req: var WireRequest
+    ): Result[AppError, WireResponse] with Clock, Suspend {
+        let _ = ctx_is_done(ctx);
+        let _ = sim.firewall_epoch;
+        let sc = _sim_peek_int(self.scenario_ch);
+        let ridx = _sim_peek_int(self.idx_ch);
+        if sc == 2 {
+            let e = err_retry_after_ms(err_lift[MwTransientErr]("E_GCRA_LIMITED", 429), 2000);
+            return Err(err_public(cb, e, ProblemKind::RateLimited, "RATE_LIMITED", "Too many requests."));
+        }
+        let cap = _sim_step_authz(self, scope, cb, sc, ridx)?;
+        if sc == 5 { return Err(_sim_step_40_violations(scope, cb)); }
+        if sc == 6 {
+            return Err(err_public(cb, err_lift[MwErr]("E_RISK_DECLINED", 950000), ProblemKind::Forbidden, "RISK_DECLINED", "Declined by risk policy."));
+        }
+        _sim_step_uow(self, cap, scope, cb, req, sc)
+    }
+}
+
+fn _sim_kind_for(tag: Int): ProblemKind {
+    let m = tag % 10;
+    if m == 0 { ProblemKind::Validation } else if m == 1 { ProblemKind::Unauthenticated }
+    else if m == 2 { ProblemKind::Forbidden } else if m == 3 { ProblemKind::NotFound }
+    else if m == 4 { ProblemKind::Conflict } else if m == 5 { ProblemKind::RateLimited }
+    else if m == 6 { ProblemKind::PreconditionFailed } else if m == 7 { ProblemKind::Timeout }
+    else if m == 8 { ProblemKind::Unavailable } else { ProblemKind::Internal }
+}
+
+fn _sim_check_bijection(err_code_tag: Int, safe: borrow SafeWireResponse): Bool {
+    let k = _sim_kind_for(err_code_tag);
+    let hs0 = problem_http_status(k, false);
+    let gc0 = problem_grpc_code(k, false);
+    if problem_http_status(problem_kind_from_http(hs0), false) != hs0
+        || problem_grpc_code(problem_kind_from_grpc(gc0), false) != gc0 {
+        return false;
+    }
+    let hs = mw_safe_http_status(safe);
+    let gs = mw_safe_grpc_status(safe);
+    if hs < 400 { return gs == 0; }
+    let kh = problem_kind_from_http(hs);
+    problem_kind_from_grpc(gs) == kh
+        && (gs == problem_grpc_code(kh, false) || gs == problem_grpc_code(kh, true))
+}
+
+fn _sim_audit_chain_step(prev32: borrow Bytes, seq: Int, status: Int, do_sha: Bool): Bytes {
+    let entry = AuEntry {
+        seq: seq, time_utc: 1700000000000 + seq, principal: 1,
+        action: if status < 400 { AuAction::Approve } else { AuAction::Deny },
+        object: status, link: 0, outcome: status, reason: 0, input_digest: seq,
+    };
+    let body = au_entry_body_w(entry, bytes_from_str("mw_sim"));
+    if do_sha {
+        return wf_sha256(au_digest_input(prev32, body));
+    }
+    let h = au_chain_hash(bytes_get_be(prev32, 0, 4), body, 0, bytes_len(body));
+    var out = _mw_copy_bytes(prev32);
+    bytes_put_be(out, 0, 4, h & 4294967295);
+    out
+}
+
+fn _sim_build_req(proto: ProtocolKind, idx: Int, scenario: Int, hdr_ok: borrow Bytes, hdr_ok_tp: borrow Bytes, hdr_alt: borrow Bytes): WireRequest {
+    let raw_h = if scenario == 0 {
+        if idx % 3 == 0 { _mw_copy_bytes(hdr_ok_tp) } else { _mw_copy_bytes(hdr_ok) }
+    } else { _mw_copy_bytes(hdr_alt) };
+    WireRequest {
+        proto: proto, method_code: 3, route_key: 1,
+        path: bytes_from_str("/v1/checkout/hold"), raw_headers: raw_h,
+        body: bytes_from_str("{\"item\":1,\"pan\":\"CANARY_PAN_4111\"}"),
+        peer_cert_sha256: bytes_new(0), last_event_id: -1,
+    }
+}
+
+fn _sim_run_one(sim: borrow SimAppDeps, step: borrow _SimStep, req_in: WireRequest, scenario: Int): SafeWireResponse with Clock, Suspend {
+    var req = req_in;
+    let bctx = ctx_background();
+    if scenario == 1 {
+        match bulkhead_try_acquire(sim.edge_bulkhead) {
+            Ok(p1) => {
+                match bulkhead_try_acquire(sim.edge_bulkhead) {
+                    Ok(p2) => {
+                        let shed = mw_firewall_execute_pure(sim, bctx, req, step);
+                        discard bulkhead_release(sim.edge_bulkhead, p2);
+                        discard bulkhead_release(sim.edge_bulkhead, p1);
+                        return shed;
+                    },
+                    Err(_) => { discard bulkhead_release(sim.edge_bulkhead, p1); },
+                }
+            },
+            Err(_) => {},
+        }
+    }
+    mw_firewall_execute_pure(sim, bctx, req, step)
+}
+
+fn _sim_fold_outcome(out: var SimSeedSummary, sim: borrow SimAppDeps, safe: borrow SafeWireResponse, scenario: Int, audit_dig: borrow Bytes) with Suspend {
+    let hdrs = mw_safe_headers_copy(safe);
+    let body = mw_safe_body_copy(safe);
+    let gmsg = bytes_from_str(mw_safe_grpc_message(safe));
+    let obs = mw_sim_last_obs(sim);
+    let meta = mw_sim_last_meta(sim);
+    if _sim_has_canary(hdrs) || _sim_has_canary(body) || _sim_has_canary(gmsg) || _sim_has_canary(obs) {
+        out.canary_leaks = out.canary_leaks + 1;
+    }
+    if !_sim_check_bijection(scenario, safe) { out.parity_failures = out.parity_failures + 1; }
+    if scenario != 1 && meta.touched_sensitive && !_sim_has_nostore(hdrs) {
+        out.nostore_failures = out.nostore_failures + 1;
+    }
+    if scenario != 1 && !meta.lifo_ok { out.lifo_failures = out.lifo_failures + 1; }
+    out.wire_hash = _sim_fnv_int(_sim_fnv_bytes(_sim_fnv_bytes(out.wire_hash, hdrs), body), mw_safe_http_status(safe));
+    out.obs_hash = _sim_fnv_bytes(out.obs_hash, obs);
+    out.audit_chain_hash = _sim_fnv_bytes(out.audit_chain_hash, audit_dig);
+}
+
+fn _sim_mk_step(seed: Int): Result[AuthzError, _SimStep] with Suspend {
+    let sa = _sim_d32(seed + 1);
+    let ta = _sim_d32(seed + 11);
+    let sp = _sim_d32(seed + 21);
+    let stores = _sim_make_stores(sa, ta, sp)?;
+    let sc_ch: Channel[Int] = channel(1, Block);
+    discard send(sc_ch, 0);
+    let ix_ch: Channel[Int] = channel(1, Block);
+    discard send(ix_ch, 0);
+    let pool = mw_uow_pool_new();
+    let bsha = wf_sha256(bytes_from_str("{\"item\":1,\"pan\":\"CANARY_PAN_4111\"}"));
+    Ok(_SimStep { scenario_ch: sc_ch, idx_ch: ix_ch, stores: stores, pool: pool, sub_dig: sa, ten_dig: ta, spiffe_dig: sp, body_sha: bsha })
+}
+
+fn _sim_mk_hdr_tpl(ikey: Str, with_tp: Bool): Bytes {
+    var req = mw_req_new(ProtocolKind::Http1, 3, 1, "/v1/checkout/hold", bytes_new(0));
+    discard mw_req_add_header(req, "Idempotency-Key", ikey);
+    discard mw_req_add_header(req, "Authorization", "Bearer CANARY_JWT_SECRET");
+    discard mw_req_add_header(req, "Content-Type", "application/json");
+    if with_tp { discard mw_req_add_header(req, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"); }
+    _mw_copy_bytes(req.raw_headers)
+}
+
+/// Runs one deterministic multi-protocol chaos seed (req_count interleaved HTTP/1.1, H2, SSE, gRPC requests).
+pub fn mw_sim_run_seed(seed: Int, req_count: Int): SimSeedSummary with Clock, Suspend {
+    var out = SimSeedSummary { seed: seed, total_reqs: req_count, canary_leaks: 0, parity_failures: 0, nostore_failures: 0, lifo_failures: 0, wire_hash: 2166136261, obs_hash: 2166136261, audit_chain_hash: 2166136261 };
+    let bh_cfg = BulkheadConfig { max_concurrent: 2, queue_capacity: 0, policy: BulkheadQueuePolicy::FailImmediate, retry_after_ms: 1000 };
+    let bh = match bulkhead_new(bh_cfg) { Ok(b) => b, Err(_) => { out.lifo_failures = 1; return out; } };
+    let sim = mw_sim_deps_new(bh, 5000, 1, seed + 1);
+    let step = match _sim_mk_step(seed) { Ok(s) => s, Err(_) => { out.lifo_failures = 1; return out; } };
+    let hdr_ok = _sim_mk_hdr_tpl("idem-seed-ok", false);
+    let hdr_ok_tp = _sim_mk_hdr_tpl("idem-seed-ok", true);
+    let hdr_alt = _sim_mk_hdr_tpl("idem-req", false);
+    var rng = _sim_rng(seed * 7919 + 17);
+    var audit_dig = bytes_new(32);
+    var i = 0;
+    while i < req_count {
+        rng = _sim_rng(rng);
+        let sc = if i < 9 { i } else { rng % 9 };
+        _sim_set_int(step.scenario_ch, sc);
+        _sim_set_int(step.idx_ch, i);
+        let req = _sim_build_req(_sim_proto_for(i), i, sc, hdr_ok, hdr_ok_tp, hdr_alt);
+        let safe = _sim_run_one(sim, step, req, sc);
+        let do_sha = i == 0 || i == req_count - 1;
+        audit_dig = _sim_audit_chain_step(audit_dig, i + 1, mw_safe_http_status(safe), do_sha);
+        _sim_fold_outcome(out, sim, safe, sc, audit_dig);
+        i = i + 1;
+    }
+    out
+}
+
+test "mw_sim_harness_seed_smoke" {
+    let s = mw_sim_run_seed(1, 12);
+    check s.total_reqs == 12;
+    check s.canary_leaks == 0;
+    check s.parity_failures == 0;
+    check s.nostore_failures == 0;
+    check s.lifo_failures == 0;
+}

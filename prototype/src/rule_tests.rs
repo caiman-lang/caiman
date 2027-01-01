@@ -19056,3 +19056,310 @@ fn syncx_oneshot_linearity_and_enum_construct_parity() {
     assert!(bcast_errs.iter().any(|e| e.contains("E0403")), "expected E0403, got: {:?}", bcast_errs);
 }
 
+// ----- B-2506: impl Error defaults (retryable/personal = false), Classified taint (E0501) & ErrorMeta intrinsics -----
+
+fn b2506_printed(trace: &[String]) -> Vec<String> {
+    trace
+        .iter()
+        .filter_map(|l| l.split_once(" prints: ").map(|(_, v)| v.to_string()))
+        .collect()
+}
+
+#[test]
+fn b2506_impl_error_defaults_and_valid_codes() {
+    let code_48 = "E_".to_string() + &"A".repeat(46);
+    let src = format!(
+        "enum OrderErr {{ SoldOut, Closed }}\n\
+         impl Error for OrderErr {{ code: \"E_ORDER\" }}\n\
+         enum TimeoutErr {{ ReadTimedOut }}\n\
+         impl Error for TimeoutErr {{ code: \"E_TIMEOUT\", retryable: true }}\n\
+         enum SubjErr {{ Locked(Classified[Str]), Missing }}\n\
+         impl Error for SubjErr {{ code: \"E_SUBJ\", personal: true }}\n\
+         enum LowerErr {{ X }}\n\
+         impl Error for LowerErr {{ code: \"uds_tls\" }}\n\
+         enum OneCharErr {{ Y }}\n\
+         impl Error for OneCharErr {{ code: \"E\" }}\n\
+         enum MaxLenErr {{ Z }}\n\
+         impl Error for MaxLenErr {{ code: \"{}\" }}\n\
+         pub fn main() {{\n\
+             print(error_code[OrderErr]());\n\
+             print(error_retryable[OrderErr]());\n\
+             print(error_personal[OrderErr]());\n\
+             print(error_code[TimeoutErr]());\n\
+             print(error_retryable[TimeoutErr]());\n\
+             print(error_personal[TimeoutErr]());\n\
+             print(error_code[SubjErr]());\n\
+             print(error_retryable[SubjErr]());\n\
+             print(error_personal[SubjErr]());\n\
+             print(error_code[LowerErr]());\n\
+             print(error_code[OneCharErr]());\n\
+             print(error_code[MaxLenErr]());\n\
+         }}\n",
+        code_48
+    );
+    let out = run_source(&src).expect("front end accepts valid defaulted impl Error");
+    assert_eq!(out.error, None);
+    assert_eq!(
+        b2506_printed(&out.trace),
+        vec![
+            "E_ORDER",
+            "false",
+            "false",
+            "E_TIMEOUT",
+            "true",
+            "false",
+            "E_SUBJ",
+            "false",
+            "true",
+            "uds_tls",
+            "E",
+            code_48.as_str(),
+        ]
+    );
+}
+
+#[test]
+fn b2506_impl_error_code_validation_and_field_errors() {
+    let code_49 = "E_".to_string() + &"A".repeat(47);
+    let cases = [
+        "enum E { A }\nimpl Error for E { retryable: true }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E FOO\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"1_FOO\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"_FOO\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E-FOO\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E_FOO\\n\" }\npub fn main() {}\n".to_string(),
+        format!("enum E {{ A }}\nimpl Error for E {{ code: \"{}\" }}\npub fn main() {{}}\n", code_49),
+        "enum E { A }\nimpl Error for E { code: 42 }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E_OK\", retryable: 1 }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E_OK\", personal: \"yes\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E_OK\", code: \"E_TWO\" }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E_OK\", retryable: true, retryable: false }\npub fn main() {}\n".to_string(),
+        "enum E { A }\nimpl Error for E { code: \"E_OK\", unknown_key: true }\npub fn main() {}\n".to_string(),
+    ];
+    for case in &cases {
+        rejects(case, "E0501");
+    }
+}
+
+#[test]
+fn b2506_classified_taint_enforced_direct_and_transitive() {
+    let fail_cases = [
+        // Direct struct holding Classified[Str], omitted personal
+        "struct BadStructStr { ssn: Classified[Str] }\nimpl Error for BadStructStr { code: \"E_S1\" }\npub fn main() {}\n",
+        // Direct struct holding Classified[Int], explicit personal: false
+        "struct BadStructInt { pin: Classified[Int] }\nimpl Error for BadStructInt { code: \"E_S2\", personal: false }\npub fn main() {}\n",
+        // Direct enum holding Classified[Str], omitted personal
+        "enum BadEnumStr { Locked(Classified[Str]), Missing }\nimpl Error for BadEnumStr { code: \"E_E1\" }\npub fn main() {}\n",
+        // Direct enum holding Classified[Int], explicit personal: false
+        "enum BadEnumInt { Pin(Classified[Int]) }\nimpl Error for BadEnumInt { code: \"E_E2\", personal: false }\npub fn main() {}\n",
+        // Transitive struct -> Option -> enum holding Classified[Str]
+        "struct AuthPrincipal { sub: Classified[Str] }\nstruct InnerWrap { p: Option[AuthPrincipal] }\nenum TransitiveErr { Auth(InnerWrap), Other }\nimpl Error for TransitiveErr { code: \"E_T1\", retryable: true }\npub fn main() {}\n",
+        // Transitive Result[PlainErr, Classified[Int]] inside struct
+        "enum PlainErr { A }\nimpl Error for PlainErr { code: \"E_P\" }\nstruct ResWrap { r: Result[PlainErr, Classified[Int]] }\nimpl Error for ResWrap { code: \"E_T2\" }\npub fn main() {}\n",
+        // Transitive Vec[Classified[Str]] inside enum
+        "enum VecWrap { Items(Vec[Classified[Str]]) }\nimpl Error for VecWrap { code: \"E_T3\", personal: false }\npub fn main() {}\n",
+        // Transitive Channel / Sender / Receiver holding Classified[Str]
+        "struct ChanWrap { ch: Channel[Classified[Str]] }\nimpl Error for ChanWrap { code: \"E_T4\", personal: false }\npub fn main() {}\n",
+        "struct SndWrap { tx: Sender[Classified[Str]] }\nimpl Error for SndWrap { code: \"E_T5\", personal: false }\npub fn main() {}\n",
+        "unique type RecvWrap { rx: unique Receiver[Classified[Str]] }\nimpl Error for RecvWrap { code: \"E_T6\", personal: false }\npub fn main() {}\n",
+    ];
+    for case in fail_cases {
+        let errs = front_end(case).expect_err("Classified error without personal: true must fail");
+        assert!(
+            errs.iter().any(|e| e.contains("error[E0501]:") && e.contains("Classified") && e.contains("personal: true")),
+            "expected E0501 Classified taint message, got: {:?}",
+            errs
+        );
+    }
+
+    // Duplicate `impl Error for T` rejected with E0501 regardless of order (B-G2-5).
+    for dup_case in [
+        "struct DupErr { s: Classified[Str] }\nimpl Error for DupErr { code: \"E_DUP1\", personal: true }\nimpl Error for DupErr { code: \"E_DUP2\", personal: false }\npub fn main() {}\n",
+        "struct DupErr2 { s: Classified[Str] }\nimpl Error for DupErr2 { code: \"E_DUP1\", personal: false }\nimpl Error for DupErr2 { code: \"E_DUP2\", personal: true }\npub fn main() {}\n",
+        "enum DupPlain { A }\nimpl Error for DupPlain { code: \"E_D1\" }\nimpl Error for DupPlain { code: \"E_D2\" }\npub fn main() {}\n",
+    ] {
+        let errs = front_end(dup_case).expect_err("duplicate impl Error must fail");
+        assert!(
+            errs.iter().any(|e| e.contains("error[E0501]:") && e.contains("duplicate `impl Error for")),
+            "expected E0501 duplicate impl Error message, got: {:?}",
+            errs
+        );
+    }
+
+    // Same transitive shape WITH personal: true succeeds!
+    let ok_src = "\
+        struct AuthPrincipal { sub: Classified[Str] }\n\
+        struct InnerWrap { p: Option[AuthPrincipal] }\n\
+        enum TransitiveErr { Auth(InnerWrap), Other }\n\
+        impl Error for TransitiveErr { code: \"E_AUTH\", personal: true }\n\
+        pub fn main() {\n\
+            print(error_code[TransitiveErr]());\n\
+            print(error_retryable[TransitiveErr]());\n\
+            print(error_personal[TransitiveErr]());\n\
+        }\n";
+    let out = run_source(ok_src).expect("personal: true accepts transitive Classified");
+    assert_eq!(b2506_printed(&out.trace), vec!["E_AUTH", "false", "true"]);
+}
+
+#[test]
+fn b2506_error_meta_intrinsics_direct_generic_builtin_unique_and_idempotent() {
+    let src = "\
+        enum SeatHoldErr { AlreadyHeld, Closed }\n\
+        impl Error for SeatHoldErr { code: \"E_SEAT_HOLD\" }\n\
+        enum NetErr { TimedOut }\n\
+        impl Error for NetErr { code: \"E_NET\", retryable: true }\n\
+        unique enum BigErr { Buf(Bytes), Small }\n\
+        impl Error for BigErr { code: \"E_BIG\", retryable: true, personal: true }\n\
+        impl Error for String { code: \"E_STR_ERR\" }\n\
+        idempotent fn lift_code[E: Error](): Str { error_code[E]() }\n\
+        idempotent fn lift_retry[E: Error](): Bool { error_retryable[E]() }\n\
+        idempotent fn lift_pers[E: Error](): Bool { error_personal[E]() }\n\
+        fn chained[E: Error](): Str { lift_code[E]() }\n\
+        pub fn main() {\n\
+            print(error_code[SeatHoldErr]());\n\
+            print(chained[SeatHoldErr]());\n\
+            print(lift_retry[NetErr]());\n\
+            print(lift_pers[NetErr]());\n\
+            print(lift_code[BigErr]());\n\
+            print(lift_retry[BigErr]());\n\
+            print(lift_pers[BigErr]());\n\
+            print(error_code[Str]());\n\
+            print(error_code[IoError]());\n\
+            print(error_code[Full]());\n\
+            print(error_code[DecodeError]());\n\
+            print(error_code[ConvertError]());\n\
+            print(error_retryable[IoError]());\n\
+        }\n";
+    let (prog, _) = front_end(src).expect("front_end accepts ErrorMeta intrinsics");
+    let expected = vec![
+        "E_SEAT_HOLD",
+        "E_SEAT_HOLD",
+        "true",
+        "false",
+        "E_BIG",
+        "true",
+        "true",
+        "E_STR_ERR",
+        "E_IO",
+        "E_FULL",
+        "E_DECODE",
+        "E_CONVERT",
+        "false",
+    ];
+    let ast_out = crate::interp::run(&prog);
+    assert_eq!(b2506_printed(&ast_out.trace), expected);
+    let rep = crate::checker::check(&prog);
+    assert!(rep.errors.is_empty(), "post-mono checker errors: {:?}", rep.errors);
+    let (mir, _) = crate::mir_lower::lower(&prog, &rep.inferred);
+    let mir_out = crate::interp::run_mir(&prog, &mir, None, Vec::new());
+    assert_eq!(b2506_printed(&mir_out.trace), expected);
+    let ast_c = crate::cgen::emit(&prog).expect("cgen::emit");
+    let mir_c = crate::cgen::cgen_mir::emit(&prog, &mir).expect("cgen_mir::emit");
+    for c_src in [&ast_c, &mir_c] {
+        assert!(c_src.contains("\"E_SEAT_HOLD\"") && c_src.contains("\"E_BIG\"") && c_src.contains("\"E_IO\""));
+        assert!(!c_src.contains("error_code(") && !c_src.contains("error_retryable(") && !c_src.contains("error_personal("));
+    }
+
+    // User-defined `error_code` shadows the intrinsic cleanly.
+    let shadowed = "\
+        fn error_code(): Str { \"USER_CUSTOM\" }\n\
+        pub fn main() { print(error_code()); }\n";
+    let s_out = run_source(shadowed).expect("shadowed error_code accepted");
+    assert_eq!(b2506_printed(&s_out.trace), vec!["USER_CUSTOM"]);
+}
+
+#[test]
+fn b2506_error_meta_intrinsics_invalid_calls_rejected() {
+    let not_err = "\
+        struct Plain { x: Int }\n\
+        pub fn main() { print(error_code[Plain]()); }\n";
+    rejects(not_err, "E0601");
+
+    let int_not_err = "pub fn main() { print(error_retryable[Int]()); }\n";
+    rejects(int_not_err, "E0601");
+
+    let opt_not_err = "pub fn main() { print(error_personal[Option[Int]]()); }\n";
+    rejects(opt_not_err, "E0601");
+
+    let missing_bound = "\
+        enum E { A }\n\
+        impl Error for E { code: \"E_A\" }\n\
+        fn bad[T](): Str { error_code[T]() }\n\
+        pub fn main() { print(bad[E]()); }\n";
+    rejects(missing_bound, "E0605");
+
+    let missing_targ = "\
+        enum E { A }\n\
+        impl Error for E { code: \"E_A\" }\n\
+        pub fn main() { print(error_code()); }\n";
+    rejects(missing_targ, "E1403");
+
+    let extra_val_arg = "\
+        enum E { A }\n\
+        impl Error for E { code: \"E_A\" }\n\
+        pub fn main() { print(error_code[E](1)); }\n";
+    rejects(extra_val_arg, "E1403");
+
+    let extra_targ = "\
+        enum E { A }\n\
+        impl Error for E { code: \"E_A\" }\n\
+        pub fn main() { print(error_code[E, E]()); }\n";
+    rejects(extra_targ, "E1403");
+}
+
+
+#[test]
+fn b2513_fuse_mono_trait_matches_sound_on_elseif_match_and_let_returns() {
+    let src = "\
+        enum OpErr { Bad, Worse }\n\
+        impl Error for OpErr { code: \"E_OP\" }\n\
+        trait Runner { fn run(borrow self, st: var Int, x: Int): Result[OpErr, Int]; }\n\
+        struct ElseIfOp { k: Int }\n\
+        impl Runner for ElseIfOp {\n\
+            fn run(borrow self, st: var Int, x: Int): Result[OpErr, Int] {\n\
+                st = st + 1;\n\
+                if x < 0 { return Err(OpErr::Bad); }\n\
+                else if x == 0 { return Ok(42); }\n\
+                let m = match x {\n\
+                    1 => { return Err(OpErr::Worse); },\n\
+                    _ => x + self.k,\n\
+                };\n\
+                let y = if m > 100 { return Err(OpErr::Bad); } else { m };\n\
+                Ok(y)\n\
+            }\n\
+        }\n\
+        fn wrap_same[R: Runner](r: borrow R, st: var Int, x: Int): Result[OpErr, Int] {\n\
+            match r.run(st, x) {\n\
+                Ok(v) => { return Ok(v + 1000); },\n\
+                Err(_) => { return Ok(99); },\n\
+            }\n\
+        }\n\
+        fn wrap_int[R: Runner](r: borrow R, st: var Int, x: Int): Int {\n\
+            match r.run(st, x) {\n\
+                Ok(v) => { return v + 10; },\n\
+                Err(_) => { return -1; },\n\
+            }\n\
+        }\n\
+        pub fn main() {\n\
+            let op = ElseIfOp { k: 5 };\n\
+            var st = 0;\n\
+            match wrap_same(op, st, 0) { Ok(v) => print(v), Err(_) => print(-9) }\n\
+            match wrap_same(op, st, 1) { Ok(v) => print(v), Err(_) => print(-9) }\n\
+            match wrap_same(op, st, 7) { Ok(v) => print(v), Err(_) => print(-9) }\n\
+            print(wrap_int(op, st, 0));\n\
+            print(wrap_int(op, st, 1));\n\
+            print(st);\n\
+        }\n";
+    let (prog, _) = front_end(src).expect("front_end accepts ElseIfOp");
+    let expected = vec!["1042", "99", "1012", "52", "-1", "5"];
+    let ast_out = crate::interp::run(&prog);
+    assert_eq!(b2506_printed(&ast_out.trace), expected);
+    let rep = crate::checker::check(&prog);
+    assert!(rep.errors.is_empty(), "post-mono checker errors: {:?}", rep.errors);
+    let (mir, _) = crate::mir_lower::lower(&prog, &rep.inferred);
+    let mir_out = crate::interp::run_mir(&prog, &mir, None, Vec::new());
+    assert_eq!(b2506_printed(&mir_out.trace), expected);
+    let _ast_c = crate::cgen::emit(&prog).expect("cgen::emit");
+    let _mir_c = crate::cgen::cgen_mir::emit(&prog, &mir).expect("cgen_mir::emit");
+}
