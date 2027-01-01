@@ -84,7 +84,7 @@ static inline void rt_crc_zeros_tab(uint32_t tab[4][256], size_t len) {
         for (v = 0; v < 256; v++) tab[j][v] = rt_gf2_times(res, v << (8 * j));
 }
 // core: id=runtime.rt_crc.rt_crc_shift cost=O1 alloc=no syscalls=0 hot=none tune=none
-static inline uint32_t rt_crc_shift(const uint32_t tab[4][256], uint32_t c) {
+static inline uint32_t rt_crc_shift(uint32_t tab[4][256], uint32_t c) {
     return tab[0][c & 0xFFu] ^ tab[1][(c >> 8) & 0xFFu] ^ tab[2][(c >> 16) & 0xFFu] ^ tab[3][c >> 24];
 }
 // core: id=runtime.rt_crc.rt_crc_hw_setup cost=On alloc=no syscalls=0 hot=none tune=none

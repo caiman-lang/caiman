@@ -74,37 +74,21 @@ BOARD_STEP = "docs_board_backlog"
 NOTE_547 = "note: board row of lane 547 differs (BOARD.md is written by the train)"
 
 
-def board_tree(branch=None):
-    """A tree for the step docs_board_backlog (lane 547): the real tools/board.py, every other tool of the step a stub that
-    prints one line and exits 0, two goal files (547 and 548) and a BOARD.md written by the real `board.py --write`.
-    No git repository is created; with `branch` the tree gets a hand-made .git directory whose HEAD names that branch."""
-    root = tempfile.mkdtemp(prefix="cheap_board_")
+def docs_stub_tree(branch=None):
+    """A scratch tree for step docs_board_backlog: every python tool of the listing is a stub that prints one line and exits 0.
+    With `branch`, creates a minimal .git directory whose HEAD names that branch."""
+    root = tempfile.mkdtemp(prefix="cheap_docs_")
     os.makedirs(os.path.join(root, "tools"))
-    shutil.copy(os.path.join(REPO, "tools", "board.py"), os.path.join(root, "tools", "board.py"))
     for _, cmds in listing():
         for tool in re.findall(r"python3 (tools/\S+\.py)", cmds):
-            if tool != "tools/board.py":
-                with open(os.path.join(root, tool), "w", encoding="utf-8") as f:
-                    f.write("import sys\nprint('stub', sys.argv[0], *sys.argv[1:])\n")
-    os.makedirs(os.path.join(root, "lanes", "queue"))
-    os.makedirs(os.path.join(root, "lanes", "done"))
-    for n in ("547", "548"):
-        with open(os.path.join(root, "lanes", "queue", "%s-x.md" % n), "w", encoding="utf-8") as f:
-            f.write("# Lane %s: x\n\nPriority: P2\n" % n)
+            with open(os.path.join(root, tool), "w", encoding="utf-8") as f:
+                f.write("import sys\nprint('stub', sys.argv[0], *sys.argv[1:])\n")
     if branch:
         for d in ("objects", "refs"):
             os.makedirs(os.path.join(root, ".git", d))
         with open(os.path.join(root, ".git", "HEAD"), "w", encoding="utf-8") as f:
             f.write("ref: refs/heads/%s\n" % branch)
-    out = subprocess.run(["python3", "tools/board.py", "--write"], cwd=root, capture_output=True, text=True)
-    assert out.returncode == 0, out.stdout + out.stderr
     return root
-
-
-def add_handoff(root, lane):
-    """The lane's handoff with a Validator line: its Validator cell no longer matches BOARD.md."""
-    with open(os.path.join(root, "lanes", "done", "%s-HANDOFF.md" % lane), "w", encoding="utf-8") as f:
-        f.write("# Lane %s handoff\nKey result: x\nValidator: allMet true.\n" % lane)
 
 
 def step_log(root):
@@ -239,185 +223,24 @@ class Runs(unittest.TestCase):
 
 
 class LaneMode(unittest.TestCase):
-    """Lane 547: in a lane, a difference of the lane's own board rows is a note; the default and the gate stay strict."""
+    """Lane mode CLI validation and listing stability on the public tree (board.py retired)."""
 
-    def run_step(self, *args, root, env_extra=None):
-        return run("--only", BOARD_STEP, *args, root=root, env_extra=env_extra)
-
-    def test_lane_mode_turns_the_lane_s_own_board_row_into_a_note(self):
-        root = board_tree()
+    def test_lane_flag_validates_three_digit_id(self):
+        root = docs_stub_tree()
         try:
-            add_handoff(root, "547")
-            out = self.run_step("--lane", "547", root=root)
+            out = run("--only", BOARD_STEP, "--lane", "547", root=root)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertRegex(out.stdout, r"(?m)^PASS  %s \(" % BOARD_STEP)
-            self.assertIn(NOTE_547, out.stdout)
-            self.assertTrue(out.stdout.rstrip().endswith("CHEAP: PASS"))
-            log = step_log(root)
-            self.assertIn("lane 547: Validator differs", log)  # the check ran and printed its problem
-            self.assertIn("+ python3 tools/docs_check.py", log)  # F1: the later commands of the step ran
-            self.assertIn("+ python3 tools/docs_move.py --check", log)
+            out_bad = run("--only", BOARD_STEP, "--lane", "54", root=root)
+            self.assertEqual(out_bad.returncode, 2)
+            out_env_bad = run("--only", BOARD_STEP, root=root, env_extra={"CHEAP_LANE": "not-an-id"})
+            self.assertEqual(out_env_bad.returncode, 2)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_strict_mode_fails_on_the_same_difference(self):
-        root = board_tree(branch="main")  # a non-lane branch
-        try:
-            add_handoff(root, "547")
-            out = self.run_step(root=root)
-            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-            self.assertRegex(out.stdout, r"(?m)^FAIL  %s \(" % BOARD_STEP)
-            self.assertIn("lane 547: Validator differs", out.stdout)
-            self.assertNotIn("note: board row", out.stdout)
-            self.assertNotIn("+ python3 tools/docs_check.py", step_log(root))  # the step stops at the first failing command
-            self.assertTrue(out.stdout.rstrip().endswith("CHEAP: FAIL"))
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_strict_mode_fails_on_a_missing_row(self):
-        root = board_tree(branch="main")
-        try:
-            with open(os.path.join(root, "lanes", "queue", "549-new.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 549: new\n\nPriority: P2\n")
-            out = self.run_step(root=root)
-            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-            self.assertRegex(out.stdout, r"(?m)^FAIL  %s \(" % BOARD_STEP)
-            self.assertIn("lane 549 missing from BOARD.md", out.stdout)
-            self.assertNotIn("note: board row", out.stdout)
-            self.assertIn("--lane NNN", out.stdout)
-            self.assertIn("board.py --write", out.stdout)
-            self.assertTrue(out.stdout.rstrip().endswith("CHEAP: FAIL"))
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_lane_mode_still_fails_on_another_lane_or_a_gates_line(self):
-        def other_lane(root):
-            add_handoff(root, "548")
-
-        def own_and_other(root):
-            add_handoff(root, "547")
-            add_handoff(root, "548")
-
-        def gates_line(root):
-            add_handoff(root, "547")
-            with open(os.path.join(root, "BOARD.md"), "a", encoding="utf-8") as f:
-                f.write("\n103.69 trigger: a line the files do not have\n")
-
-        def missing_row(root):
-            add_handoff(root, "547")
-            with open(os.path.join(root, "lanes", "queue", "549-z.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 549: z\n\nPriority: P2\n")
-
-        def no_priority(root):
-            add_handoff(root, "547")
-            with open(os.path.join(root, "lanes", "queue", "548-x.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 548: x\n")  # Title and Priority of another lane differ
-
-        for name, seed in (("other lane", other_lane), ("own and other lane", own_and_other), ("gates line", gates_line),
-                           ("missing row", missing_row), ("changed goal of another lane", no_priority)):
-            with self.subTest(name):
-                root = board_tree()
-                try:
-                    seed(root)
-                    out = self.run_step("--lane", "547", root=root)
-                    self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-                    self.assertRegex(out.stdout, r"(?m)^FAIL  %s \(" % BOARD_STEP)
-                    self.assertNotIn("note: board row", out.stdout)
-                finally:
-                    shutil.rmtree(root, ignore_errors=True)
-
-    def test_lane_mode_waives_missing_own_board_row(self):
-        root = board_tree()
-        try:
-            with open(os.path.join(root, "lanes", "queue", "549-new.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 549: new\n\nPriority: P2\n")
-            out = self.run_step("--lane", "549", root=root)
-            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertRegex(out.stdout, r"(?m)^PASS  %s \(" % BOARD_STEP)
-            self.assertIn("note: board row of lane 549", out.stdout)
-            self.assertTrue(out.stdout.rstrip().endswith("CHEAP: PASS"))
-            self.assertIn("+ python3 tools/docs_check.py", step_log(root))
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_lane_mode_waives_missing_own_board_row_while_other_row_differs_fails(self):
-        root = board_tree()
-        try:
-            with open(os.path.join(root, "lanes", "queue", "549-new.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 549: new\n\nPriority: P2\n")
-            with open(os.path.join(root, "lanes", "queue", "548-x.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 548: changed\n\nPriority: P2\n")
-            out = self.run_step("--lane", "549", root=root)
-            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-            self.assertRegex(out.stdout, r"(?m)^FAIL  %s \(" % BOARD_STEP)
-            self.assertIn("lane 548: Title differs", out.stdout)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_lane_mode_matches_the_lane_id_exactly(self):
-        root = board_tree()
-        try:
-            add_handoff(root, "547")
-            out = self.run_step("--lane", "047", root=root)  # another lane id: 547 is not 047
-            self.assertEqual(out.returncode, 1, out.stdout)
-            out = self.run_step("--lane", "54", root=root)  # not a lane id
-            self.assertEqual(out.returncode, 2)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_a_letter_suffixed_row_of_the_lane_is_its_own(self):
-        root = board_tree()
-        try:
-            with open(os.path.join(root, "lanes", "queue", "547b-x.md"), "w", encoding="utf-8") as f:
-                f.write("# Lane 547b: x\n\nPriority: P2\n")
-            subprocess.run(["python3", "tools/board.py", "--write"], cwd=root, capture_output=True, check=True)
-            add_handoff(root, "547b")
-            out = self.run_step("--lane", "547", root=root)
-            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertIn(NOTE_547, out.stdout)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_the_env_var_and_the_branch_switch_the_mode_on(self):
-        root = board_tree()
-        try:
-            add_handoff(root, "547")
-            out = self.run_step(root=root, env_extra={"CHEAP_LANE": "547"})
-            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertIn(NOTE_547, out.stdout)
-            out = self.run_step(root=root, env_extra={"CHEAP_LANE": "not-an-id"})
-            self.assertEqual(out.returncode, 2)  # set but without an id, and no lane branch: refused, not silently strict
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-        for branch, rc in (("lane/547-a-name", 0), ("lane/547b-a-name", 0), ("lane/abc-547-x", 1), ("xlane/547-x", 1),
-                           ("train/T51", 1), ("main", 1), ("lane/5470-x", 1)):
-            with self.subTest(branch):
-                root = board_tree(branch=branch)
-                try:
-                    add_handoff(root, "547")
-                    out = self.run_step(root=root)
-                    self.assertEqual(out.returncode, rc, out.stdout + out.stderr)
-                    self.assertEqual(NOTE_547 in out.stdout, rc == 0)
-                finally:
-                    shutil.rmtree(root, ignore_errors=True)
-
-    def test_a_last_line_without_a_newline_is_still_read(self):
-        root = board_tree()
-        try:
-            stub = ("import sys\nif '--check' in sys.argv:\n"
-                    "    sys.stdout.write('board: lane 547: Validator differs (a)\\nboard: lane 548: Pri differs (x)')\n    sys.exit(1)\n")
-            with open(os.path.join(root, "tools", "board.py"), "w", encoding="utf-8") as f:
-                f.write(stub)
-            out = self.run_step("--lane", "547", root=root)
-            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-            self.assertNotIn("note: board row", out.stdout)
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    def test_list_text_of_board_check_is_unchanged(self):
+    def test_list_text_of_docs_step_is_unchanged(self):
         base = dict(listing())
-        self.assertIn("python3 tools/board.py --check", base[BOARD_STEP].split(" && "))
-        self.assertEqual(dict(listing("--lane", "547")), base)  # F3: the mode changes how the result is read, not the listing
+        self.assertIn("python3 tools/docs_check.py", base[BOARD_STEP].split(" && "))
+        self.assertEqual(dict(listing("--lane", "547")), base)
         self.assertEqual(dict(listing()), base)
 
 
@@ -503,18 +326,17 @@ class Hardening(unittest.TestCase):
                 self.assertIn("CHEAP_STEP_TIMEOUT", out.stderr)
                 self.assertNotIn("CHEAP: PASS", out.stdout)
 
-    def test_a_hung_command_in_the_board_branch_of_lane_mode_ends_as_a_fail(self):
-        root = board_tree()
+    def test_a_hung_command_in_docs_step_of_lane_mode_ends_as_a_fail(self):
+        root = docs_stub_tree()
         pid = None
         try:
-            with open(os.path.join(root, "tools", "board.py"), "w", encoding="utf-8") as f:
+            with open(os.path.join(root, "tools", "docs_check.py"), "w", encoding="utf-8") as f:
                 f.write(SLEEPER % 30)
             t0 = time.time()
             out = run("--only", BOARD_STEP, "--lane", "547", root=root, env_extra={"CHEAP_STEP_TIMEOUT": "2"})
             self.assertLessEqual(time.time() - t0, 20, out.stdout)
             self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
             self.assertRegex(out.stdout, r"(?m)^FAIL  %s \(\d+s, rc=124, timed out after 2s," % BOARD_STEP)
-            self.assertNotIn("note: board row", out.stdout)
             pid = self.stub_pid(root)
             self.assertFalse(alive(pid))
         finally:
@@ -579,7 +401,7 @@ class Hardening(unittest.TestCase):
         for branch in ("main", "train/T51"):
             for args in ((), ("--list",)):
                 with self.subTest(branch + " " + " ".join(args)):
-                    root = board_tree(branch=branch)
+                    root = docs_stub_tree(branch=branch)
                     try:
                         out = run("--only", BOARD_STEP, *args, root=root, env_extra={"CHEAP_LANE": "547"})
                         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
@@ -590,31 +412,28 @@ class Hardening(unittest.TestCase):
                         shutil.rmtree(root, ignore_errors=True)
 
     def test_cheap_lane_must_match_the_lane_branch(self):
-        root = board_tree(branch="lane/547-x")
+        root = docs_stub_tree(branch="lane/547-x")
         try:
-            add_handoff(root, "547")
             out = run("--only", BOARD_STEP, root=root, env_extra={"CHEAP_LANE": "548"})
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
             self.assertIn("547", out.stderr)
             self.assertIn("548", out.stderr)
-            for env, args in (({"CHEAP_LANE": "547"}, ()), ({}, ())):  # the equal pair and the branch alone
+            for env, args in (({"CHEAP_LANE": "547"}, ()), ({}, ())):
                 out = run("--only", BOARD_STEP, *args, root=root, env_extra=env)
                 self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-                self.assertIn(NOTE_547, out.stdout)
-            out = run("--only", BOARD_STEP, "--lane", "547", root=root, env_extra={"CHEAP_LANE": "548"})  # --lane on the command line wins
+            out = run("--only", BOARD_STEP, "--lane", "547", root=root, env_extra={"CHEAP_LANE": "548"})
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         finally:
             shutil.rmtree(root, ignore_errors=True)
-        for branch in ("lane/547b-x", "feature/y", "scratch-validator"):  # a letter suffix, and any other branch, keep working
+        for branch in ("lane/547b-x", "feature/y", "scratch-validator"):
             with self.subTest(branch):
-                root = board_tree(branch=branch)
+                root = docs_stub_tree(branch=branch)
                 try:
-                    add_handoff(root, "547")
                     out = run("--only", BOARD_STEP, root=root, env_extra={"CHEAP_LANE": "547"})
                     self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
                 finally:
                     shutil.rmtree(root, ignore_errors=True)
-        root = board_tree(branch="lane/547b-x")
+        root = docs_stub_tree(branch="lane/547b-x")
         try:
             out = run("--only", BOARD_STEP, root=root, env_extra={"CHEAP_LANE": "548"})
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)

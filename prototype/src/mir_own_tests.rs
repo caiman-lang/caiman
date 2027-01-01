@@ -2165,7 +2165,7 @@ fn b2165_try_name_field_copy_in_block_arena_if_match_and_chained_field() {
     b2165_fe_ok(include_str!("../tests/programs/c884_05_n_arena_copy.cm"));
     b2165_fe_ok(include_str!("../tests/programs/c884_07_r_blk_copy.cm"));
     b2165_fe_ok(include_str!("../tests/programs/c884_08_s_if_copy.cm"));
-    b2165_fe_ok(include_str!("../../lanes/done/a2b2-merge-review-probes/q04_c884_shapes_with_cell.cm"));
+    b2165_fe_ok(include_str!("../tests/fixtures/q04_c884_shapes_with_cell.cm.txt"));
 }
 
 #[test]

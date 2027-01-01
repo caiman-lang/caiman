@@ -606,7 +606,7 @@ pub fn main() with Disk {
 #[test]
 fn b1267_lock_cancel_and_unwind_agree_across_engines() {
     // 1. Exact 075a lockcancel probe across interpreter, --run-mir, and --run-c:
-    let lockcancel = include_str!("../../lanes/done/075a-probes/lockcancel.cm.txt");
+    let lockcancel = include_str!("fixtures/lockcancel.cm.txt");
     let src_dir = fresh("b1267_lc_src");
     let lc_src = src_dir.join("lockcancel.cm");
     fs::write(&lc_src, lockcancel).expect("write");
