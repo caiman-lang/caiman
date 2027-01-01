@@ -149,6 +149,7 @@ Covers: README.md, DECISIONS.md, DECISIONS_INDEX.md, docs/README.md
 | `docs/spec/ALLOC_REPORT_SPEC.md` | current |
 | `docs/spec/BROKER_S1.md` | current |
 | `docs/spec/CAIMAN_INDEX_SCHEMA.md` | current |
+| `docs/spec/CAIMAN_LSP.md` | current |
 | `docs/spec/CHECK_PRIMITIVES.md` | current |
 | `docs/spec/COMMIT_TRAILERS.md` | current |
 | `docs/spec/CONCEPTS.md` | current |

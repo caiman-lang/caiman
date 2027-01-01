@@ -1386,6 +1386,11 @@ pub fn site_id_hex(id: u64) -> String {
 }
 
 impl Report {
+    /// Allocation sites belonging to `fn_name` in source order (read-only query for `lsp_audit.rs`).
+    pub fn sites_for_fn(&self, fn_name: &str) -> Vec<&Site> {
+        self.sites.iter().filter(|s| s.func == fn_name).collect()
+    }
+
     /// Counts per kind, in the fixed order of `ALL_KINDS`, zero kinds left out.
     pub fn counts(&self) -> Vec<(&'static str, usize)> {
         ALL_KINDS
