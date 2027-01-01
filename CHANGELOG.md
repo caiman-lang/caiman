@@ -12,6 +12,30 @@ Format follows Keep a Changelog, in plain English. One entry per merge train or 
 
 - Nothing since the last merge.
 
+### PR #7: feat(err,middleware,opt): add std/err, 5-phase std/middleware, demand-zeroed calloc, and MIR check/loop opts - 2027-01-01 (8e87d116)
+
+- Validator: no verdict file in this merge, none stated in the message
+- Gate: not stated in the merge message
+- Protected paths allowed: none stated
+- Added (1):
+  - feat(err,middleware,opt): add std/err, 5-phase std/middleware, demand-zeroed calloc, PV-1 Vec check elim, and Suspend loop outlining
+
+### PR #4: feat(iter,par): add function types, lambdas, fused std/iter, and deterministic std/par - 2026-12-31 (7b11b5ce)
+
+- Validator: no verdict file in this merge, none stated in the message
+- Gate: not stated in the merge message
+- Protected paths allowed: none stated
+- Added (1):
+  - feat(iter,par): add function types, lambdas, fused std/iter, and deterministic std/par
+
+### PR #5: feat(sdk,gpu,devex): add standalone caiman CLI, Metal/CUDA/ONNX GPU suite, formatter, style lints, and SCIP... - 2026-12-31 (b3351f46)
+
+- Validator: no verdict file in this merge, none stated in the message
+- Gate: not stated in the merge message
+- Protected paths allowed: none stated
+- Added (1):
+  - feat(sdk,gpu,devex): add standalone caiman CLI, Metal/CUDA/ONNX GPU suite, formatter, style lints, and SCIP indexer
+
 ### PR #1: feat(lsp,mcp,sdk): add type-directed LSP server, auditor lenses, VS Code client, templates, and MCP tools - 2026-12-31 (b05a318d)
 
 - Validator: no verdict file in this merge, none stated in the message
