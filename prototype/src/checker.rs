@@ -11,13 +11,19 @@
 //! Scope of this checker: effects only, plus unresolved-name detection (which has no
 //! stable code in the core calculus and is reported without one). Types are not checked.
 
-use crate::parser::{BinOp, Block, Expr, ExprKind, FnDef, Pat, Program, Stmt};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::parser::{fn_type_effects, BinOp, Block, Expr, ExprKind, FnDef, Pat, Program, Stmt, Type};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The error code for "function uses an effect it did not declare" (docs/spec/CORE_CALCULUS.md, R-EFF-1).
 pub const E_UNDECLARED_EFFECT: &str = "E0301";
+/// The error code for undeclared or invalid effect variables / unknown effect names (R-EFF-3).
+pub const E_EFFECT_VAR: &str = "E0303";
 
 const KNOWN_EFFECTS: &[&str] = &["Net", "Disk", "Clock", "Rand", "Suspend", "Spawn"];
+
+pub fn is_known_or_foreign_effect(e: &str) -> bool {
+    KNOWN_EFFECTS.contains(&e) || is_foreign_effect(e)
+}
 
 /// Whether `e` is a foreign effect `Foreign[X]` (lane 221, DECISIONS 116.183 D1: one effect per foreign library): `X` is
 /// non-empty and made of ASCII letters, digits and `_`. A bare `Foreign` is not one.
@@ -43,9 +49,9 @@ pub fn builtin_method_call(name: &str, nargs: usize) -> bool {
 /// Builtins and the effects each one performs (an empty list is pure). `None` means the name is not a builtin.
 pub fn builtin_effects(name: &str) -> Option<&'static [&'static str]> {
     match name {
-        "print" | "eprint" | "__bench" | "__unit" | "channel" | "try_recv" | "Ok" | "Err" | "Some" | "None" | "own" | "classify" | "__cls_unwrap" | "log" | "cancel" | "raw_input" | "arg" | "exit" | "raw_line" => Some(&[]),
+        "print" | "eprint" | "__bench" | "__unit" | "channel" | "try_recv" | "Ok" | "Err" | "Some" | "None" | "own" | "classify" | "__cls_unwrap" | "log" | "cancel" | "raw_input" | "arg" | "exit" | "raw_line" | "__range" | "Pair" | "__arvec_new_in" | "__arvec_charge" | "__arvec_fill_in" | "__arvec_push_in" => Some(&[]),
         // Text conversions (R-CNV-1, R-CNV-2) and Float number conversions and math (R-FLT-6, R-FLT-7, R-FLT-11) are pure.
-        "parse_int" | "int_str" | "len" | "float" | "to_int" | "floor" | "ceil" | "round" | "parse_float" | "sqrt" | "abs" | "float_bits" | "float_from_bits" => Some(&[]),
+        "parse_int" | "int_str" | "len" | "float" | "to_int" | "floor" | "ceil" | "round" | "parse_float" | "sqrt" | "abs" | "float_bits" | "float_from_bits" | "_par_threads" => Some(&[]),
         "net_call" => Some(&["Net"]),
         "now" | "wall_clock_ms" | "monotonic_ms" | "test_clock_advance" | "runtime_stat" => Some(&["Clock"]),
         "send" | "__cls_audit_send" | "recv" | "yield" => Some(&["Suspend"]),
@@ -195,7 +201,20 @@ pub fn is_host_builtin(name: &str) -> bool {
 
 /// The Vec builtins (Vec stage A). `vec_push`, `vec_pop`, `vec_swap` and `vec_clear` change their first argument in place.
 pub fn is_vec_builtin(name: &str) -> bool {
-    matches!(name, "vec_new" | "vec_fill" | "vec_len" | "vec_push" | "vec_pop" | "vec_swap" | "vec_clear")
+    matches!(
+        name,
+        "vec_new"
+            | "vec_fill"
+            | "vec_len"
+            | "vec_push"
+            | "vec_pop"
+            | "vec_swap"
+            | "vec_clear"
+            | "__arvec_new_in"
+            | "__arvec_fill_in"
+            | "__arvec_push_in"
+            | "__arvec_charge"
+    )
 }
 
 /// The Bytes builtins (R-BYT-1 to R-BYT-3). All are pure.
@@ -269,6 +288,41 @@ enum ScopeTy {
 struct ScopeEntry {
     name: String,
     ty: Option<ScopeTy>,
+    /// Declared effects if this binding is a function-typed parameter or local.
+    fn_effs: Option<Vec<String>>,
+    /// Synthetic lambda node name if this binding is a `templower` `tmp#` forwarder to a lambda.
+    tmp_lam: Option<String>,
+}
+
+/// Peels mode wrappers (`borrow`, `var`, `unique`, `own`) to inspect an inner `fn(...)` AST type.
+fn peel_fn_ty(mut t: &Type) -> Option<&Type> {
+    while matches!(t.name.as_str(), "borrow" | "var" | "unique" | "own") && t.args.len() == 1 {
+        t = &t.args[0];
+    }
+    (t.name == "fn" && !t.args.is_empty()).then_some(t)
+}
+
+#[derive(Debug, Clone)]
+struct HofParamSpec {
+    param_idx: usize,
+    eff_vars: BTreeSet<String>,
+    concrete: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+enum ArgEffSource {
+    Node(String),
+    Fixed(BTreeSet<String>),
+}
+
+#[derive(Debug, Clone)]
+struct HofArgCall {
+    line: usize,
+    callee: String,
+    eff_vars: BTreeSet<String>,
+    concrete: BTreeSet<String>,
+    arg_src: ArgEffSource,
+    arg_desc: String,
 }
 
 struct TypeIndex<'a> {
@@ -276,6 +330,27 @@ struct TypeIndex<'a> {
     fields: HashMap<&'a str, HashMap<&'a str, &'a crate::parser::Type>>,
     impls_for_method: HashMap<(&'a str, &'a str), Vec<&'a str>>,
     has_converts: bool,
+    hof_params: HashMap<&'a str, Vec<HofParamSpec>>,
+    fn_eff_vars: HashMap<&'a str, BTreeSet<String>>,
+}
+
+fn is_builtin_iter_recv(name: &str) -> bool {
+    matches!(name, "Vec" | "Bytes" | "Slice" | "Iter" | "Iter2" | "Map" | "Pair" | "Option" | "Result")
+}
+
+fn is_builtin_iter_method(name: &str, nargs: usize) -> bool {
+    match name {
+        "iter" | "into_iter" | "flatten" | "enumerate" | "count" | "sum" | "product" | "min" | "max"
+        | "to_vec" | "keys" | "values" | "entries" | "len" => nargs == 0,
+        "map" | "filter" | "filter_map" | "flat_map" | "take" | "take_while" | "skip" | "skip_while"
+        | "step_by" | "zip" | "chain" | "chunks" | "windows" | "inspect" | "reduce" | "for_each"
+        | "try_reduce" | "try_for_each" | "min_by_key" | "max_by_key" | "find" | "find_map" | "any"
+        | "all" | "position" | "partition" | "group_by" | "count_by" | "index_by" | "to_map"
+        | "sort_by" | "sort_by_key" | "collect_in" | "get" | "has" | "at" => nargs == 1,
+        "scan" | "fold" | "try_fold" | "get_or" => nargs == 2,
+        "try_fold_ctx" => nargs == 3,
+        _ => false,
+    }
 }
 
 fn ty_to_scope_ty(t: &crate::parser::Type, tparam_bounds: &HashMap<String, Vec<String>>) -> Option<ScopeTy> {
@@ -285,6 +360,9 @@ fn ty_to_scope_ty(t: &crate::parser::Type, tparam_bounds: &HashMap<String, Vec<S
     }
     if cur.name == "dyn" && cur.args.len() == 1 {
         return Some(ScopeTy::Dyn(cur.args[0].name.clone()));
+    }
+    if is_builtin_iter_recv(&cur.name) {
+        return Some(ScopeTy::Concrete(cur.name.clone()));
     }
     if cur.args.is_empty() && !cur.name.is_empty() && cur.name != "Self" && !tparam_bounds.contains_key(&cur.name) {
         return Some(ScopeTy::Concrete(cur.name.clone()));
@@ -299,10 +377,29 @@ fn expr_scope_ty(e: &Expr, scope: &[ScopeEntry], cx: &TypeIndex<'_>) -> Option<S
         ExprKind::Str(_) => Some(ScopeTy::Concrete("Str".to_string())),
         ExprKind::Bool(_) => Some(ScopeTy::Concrete("Bool".to_string())),
         ExprKind::Float(_) => Some(ScopeTy::Concrete("Float".to_string())),
+        ExprKind::VecLit(_) => Some(ScopeTy::Concrete("Vec".to_string())),
         ExprKind::Var(n) => scope.iter().rposition(|s| &s.name == n).and_then(|i| scope[i].ty.clone()),
         ExprKind::Call { name, args, .. } => {
             if name == "own" && args.len() == 1 {
                 return expr_scope_ty(&args[0], scope, cx);
+            }
+            if name == "__range" {
+                return Some(ScopeTy::Concrete("Iter".to_string()));
+            }
+            if matches!(name.as_str(), "vec_new" | "vec_fill") {
+                return Some(ScopeTy::Concrete("Vec".to_string()));
+            }
+            if matches!(name.as_str(), "bytes_new" | "bytes_new_in" | "bytes_with_cap" | "bytes_from_str" | "slice") {
+                return Some(ScopeTy::Concrete("Bytes".to_string()));
+            }
+            if matches!(name.as_str(), "Some" | "None") {
+                return Some(ScopeTy::Concrete("Option".to_string()));
+            }
+            if matches!(name.as_str(), "Ok" | "Err") {
+                return Some(ScopeTy::Concrete("Result".to_string()));
+            }
+            if name == "Pair" {
+                return Some(ScopeTy::Concrete("Pair".to_string()));
             }
             let callee = cx.fns.get(name.as_str())?;
             if !callee.tparams.is_empty() {
@@ -311,6 +408,16 @@ fn expr_scope_ty(e: &Expr, scope: &[ScopeEntry], cx: &TypeIndex<'_>) -> Option<S
             let ret = callee.ret.as_ref()?;
             ty_to_scope_ty(ret, &HashMap::new())
         }
+        ExprKind::Method { name, .. } => match name.as_str() {
+            "iter" | "into_iter" | "map" | "filter" | "filter_map" | "flat_map" | "flatten" | "scan"
+            | "take" | "take_while" | "skip" | "skip_while" | "step_by" | "chain" | "chunks"
+            | "windows" | "inspect" | "keys" | "values" | "entries" => Some(ScopeTy::Concrete("Iter".to_string())),
+            "enumerate" | "zip" => Some(ScopeTy::Concrete("Iter2".to_string())),
+            "group_by" | "count_by" | "index_by" | "to_map" => Some(ScopeTy::Concrete("Map".to_string())),
+            "to_vec" | "collect_in" | "sort_by" | "sort_by_key" => Some(ScopeTy::Concrete("Vec".to_string())),
+            "partition" => Some(ScopeTy::Concrete("Pair".to_string())),
+            _ => None,
+        },
         ExprKind::Field { base, name: field } => match expr_scope_ty(base, scope, cx)? {
             ScopeTy::Concrete(cname) => {
                 let ft = cx.fields.get(cname.as_str())?.get(field.as_str())?;
@@ -322,6 +429,48 @@ fn expr_scope_ty(e: &Expr, scope: &[ScopeEntry], cx: &TypeIndex<'_>) -> Option<S
             let a = then.tail.as_deref().and_then(|t| expr_scope_ty(t, scope, cx))?;
             let b = els.tail.as_deref().and_then(|t| expr_scope_ty(t, scope, cx))?;
             if a == b { Some(a) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn expr_fn_effs(e: &Expr, scope: &[ScopeEntry], cx: &TypeIndex<'_>) -> Option<Vec<String>> {
+    match &e.kind {
+        ExprKind::Var(n) => scope.iter().rev().find(|s| &s.name == n).and_then(|s| s.fn_effs.clone()),
+        ExprKind::Field { base, name } => {
+            let ScopeTy::Concrete(cname) = expr_scope_ty(base, scope, cx)? else { return None };
+            let ft = cx.fields.get(cname.as_str())?.get(name.as_str())?;
+            peel_fn_ty(ft).map(fn_type_effects)
+        }
+        ExprKind::Call { name, args, .. } => {
+            if name == "own" && args.len() == 1 {
+                return expr_fn_effs(&args[0], scope, cx);
+            }
+            if name.starts_with("__lam#") {
+                return Some(Vec::new());
+            }
+            let callee = cx.fns.get(name.as_str())?;
+            let ret = callee.ret.as_ref()?;
+            peel_fn_ty(ret).map(fn_type_effects)
+        }
+        ExprKind::If { then, els: Some(els), .. } => {
+            let a = then.tail.as_deref().and_then(|t| expr_fn_effs(t, scope, cx));
+            let b = els.tail.as_deref().and_then(|t| expr_fn_effs(t, scope, cx));
+            match (a, b) {
+                (Some(mut x), Some(y)) => {
+                    for e in y {
+                        if !x.contains(&e) {
+                            x.push(e);
+                        }
+                    }
+                    Some(x)
+                }
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
+        ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => {
+            b.tail.as_deref().and_then(|t| expr_fn_effs(t, scope, cx))
         }
         _ => None,
     }
@@ -358,6 +507,14 @@ struct BodyInfo {
     param_tparam: HashMap<String, String>,
     /// How many names at the start of the scope list are the function's parameters.
     nparams: usize,
+    /// Effect variables declared on each called user HOF (empty for non-HOFs), used to strip callee-local variables at call sites.
+    callee_eff_vars: HashMap<String, BTreeSet<String>>,
+    /// Higher-order call-site argument bindings for effect-variable substitution and concrete callback effect checks.
+    hof_args: Vec<HofArgCall>,
+    /// Nested lambda bodies discovered inside this body, keyed by synthetic `__lam#<id>` name.
+    lambdas: Vec<(String, BodyInfo)>,
+    /// True when this BodyInfo belongs to a lambda body (allows `lam_info` to inherit `tparam_bounds` cleanly).
+    is_lambda: bool,
 }
 
 impl BodyInfo {
@@ -424,7 +581,11 @@ fn body_effect_sites(
     }
     for (callee, line) in &info.calls {
         if let Some(set) = eff.get(callee.as_str()) {
+            let evars = info.callee_eff_vars.get(callee.as_str());
             for e in set {
+                if evars.is_some_and(|vs| vs.contains(e)) {
+                    continue;
+                }
                 if !skip(e) {
                     let via_name = if callee.starts_with("$method:") {
                         infos
@@ -449,11 +610,35 @@ fn body_effect_sites(
             }
         }
     }
+    for h in &info.hof_args {
+        if h.eff_vars.is_empty() {
+            continue;
+        }
+        let callee_set = eff.get(h.callee.as_str());
+        if !h.eff_vars.iter().any(|ev| callee_set.is_some_and(|s| s.contains(ev))) {
+            continue;
+        }
+        let arg_effs: BTreeSet<String> = match &h.arg_src {
+            ArgEffSource::Node(n) => eff.get(n.as_str()).cloned().unwrap_or_default(),
+            ArgEffSource::Fixed(s) => s.clone(),
+        };
+        for e in arg_effs {
+            if h.concrete.contains(&e) || skip(&e) {
+                continue;
+            }
+            let via = format!("call to `{}`", h.callee);
+            let entry = reports.entry(e).or_insert((h.line, via.clone()));
+            if h.line < entry.0 {
+                *entry = (h.line, via);
+            }
+        }
+    }
     // Started functions (R-EFF-1, lane 536): after the sites and the calls, so an effect that a site or a call of the
     // same line also brings keeps the earlier report.
     for (callee, line, via) in &info.starts {
         if let Some(set) = eff.get(callee.as_str()) {
-            for e in set.iter().filter(|e| e.as_str() != "Suspend") {
+            let evars = info.callee_eff_vars.get(callee.as_str());
+            for e in set.iter().filter(|e| e.as_str() != "Suspend" && !evars.is_some_and(|vs| vs.contains(*e))) {
                 if !skip(e) {
                     let entry = reports.entry(e.clone()).or_insert((*line, via.clone()));
                     if *line < entry.0 {
@@ -509,17 +694,46 @@ fn check_with(
         for m in &t.methods {
             for e in m.effects.iter().flatten() {
                 // Lane 302 (B-853): a `Foreign[X]` on a trait method binds its callers like a known effect does.
-                if KNOWN_EFFECTS.contains(&e.as_str()) || is_foreign_effect(e) {
+                if is_known_or_foreign_effect(e) {
                     trait_sig_effs.entry(m.name.as_str()).or_default().push((t.name.as_str(), e.clone(), format!("trait method `{}`", m.name)));
                 } else {
-                    // Lane 448 (B-997): the same codeless error as the fn form below, once per method and name.
-                    let msg = format!("error: unknown effect `{}` in the `with` clause of trait method `{}` at line {}", e, m.name, m.line);
+                    let msg = format!("error[{}]: unknown effect `{}` in the `with` clause of trait method `{}` at line {}", E_EFFECT_VAR, e, m.name, m.line);
                     if !errors.contains(&msg) {
                         errors.push(msg);
                     }
                 }
             }
+            for pt in m.params.iter().map(|p| &p.ty).chain(m.ret.as_ref()) {
+                check_stored_fn_effects(pt, m.line, &format!("trait method `{}`", m.name), &mut errors);
+            }
         }
+    }
+    for s in &prog.structs {
+        for (fname, ft) in &s.fields {
+            check_stored_fn_effects(ft, s.line, &format!("field `{}` of `{}`", fname, s.name), &mut errors);
+        }
+    }
+    for e in &prog.enums {
+        for (vname, pts) in &e.variants {
+            for pt in pts {
+                check_stored_fn_effects(pt, e.line, &format!("variant `{}::{}`", e.name, vname), &mut errors);
+            }
+        }
+    }
+    for st in &prog.statics {
+        check_stored_fn_effects(&st.ty, st.line, &format!("static `{}`", st.name), &mut errors);
+    }
+    for r in &prog.registries {
+        for e in &r.effects {
+            if !is_known_or_foreign_effect(e) {
+                errors.push(format!("error[{}]: unknown effect `{}` in the `with` clause of registry `{}` at line {}", E_EFFECT_VAR, e, r.name, r.line));
+            }
+        }
+        check_stored_fn_effects(&r.key, r.line, &format!("registry `{}`", r.name), &mut errors);
+        for pt in &r.params {
+            check_stored_fn_effects(pt, r.line, &format!("registry `{}`", r.name), &mut errors);
+        }
+        check_stored_fn_effects(&r.ret, r.line, &format!("registry `{}`", r.name), &mut errors);
     }
     let mut trait_impl_fns: HashMap<&str, Vec<(&str, &str, String)>> = HashMap::new();
     let mut concrete_impl_fns: HashMap<(&str, &str), Vec<(&str, String)>> = HashMap::new();
@@ -544,7 +758,50 @@ fn check_with(
         .iter()
         .map(|s| (s.name.as_str(), s.fields.iter().map(|(n, t)| (n.as_str(), t)).collect()))
         .collect();
-    let cx = TypeIndex { fns: &index, fields, impls_for_method, has_converts: prog.converts.iter().any(|c| c.has_method) };
+    let mut hof_params: HashMap<&str, Vec<HofParamSpec>> = HashMap::new();
+    let mut fn_eff_vars: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    for f in &prog.fns {
+        let tps: HashSet<&str> = f.tparams.iter().map(|t| t.name.as_str()).collect();
+        if tps.is_empty() && !f.params.iter().any(|p| peel_fn_ty(&p.ty).is_some()) {
+            continue;
+        }
+        let mut evars = BTreeSet::new();
+        for e in f.effects.iter().flatten() {
+            if tps.contains(e.as_str()) {
+                evars.insert(e.clone());
+            }
+        }
+        let mut specs = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            if let Some(ft) = peel_fn_ty(&p.ty) {
+                let mut pevs = BTreeSet::new();
+                let mut pcon = BTreeSet::new();
+                for e in fn_type_effects(ft) {
+                    if tps.contains(e.as_str()) {
+                        evars.insert(e.clone());
+                        pevs.insert(e);
+                    } else {
+                        pcon.insert(e);
+                    }
+                }
+                specs.push(HofParamSpec { param_idx: i, eff_vars: pevs, concrete: pcon });
+            }
+        }
+        if !evars.is_empty() {
+            fn_eff_vars.insert(f.name.as_str(), evars);
+        }
+        if !specs.is_empty() {
+            hof_params.insert(f.name.as_str(), specs);
+        }
+    }
+    let cx = TypeIndex {
+        fns: &index,
+        fields,
+        impls_for_method,
+        has_converts: prog.converts.iter().any(|c| c.has_method),
+        hof_params,
+        fn_eff_vars,
+    };
 
     // Shared synthetic nodes for non-concrete trait method calls (`$method:<m>` or `$method:<m>:<traits>`): avoids O(sites * impls)
     // edge expansion while keeping exact per-impl effect flow and error provenance (B-1042).
@@ -557,10 +814,15 @@ fn check_with(
         let mut scope: Vec<ScopeEntry> = f
             .params
             .iter()
-            .map(|p| ScopeEntry { name: p.name.clone(), ty: ty_to_scope_ty(&p.ty, &info.tparam_bounds) })
+            .map(|p| ScopeEntry {
+                name: p.name.clone(),
+                ty: ty_to_scope_ty(&p.ty, &info.tparam_bounds),
+                fn_effs: peel_fn_ty(&p.ty).map(fn_type_effects),
+                tmp_lam: None,
+            })
             .collect();
         // Statics are in scope everywhere (R-SND-7).
-        scope.extend(prog.statics.iter().map(|s| ScopeEntry { name: s.name.clone(), ty: None }));
+        scope.extend(prog.statics.iter().map(|s| ScopeEntry { name: s.name.clone(), ty: None, fn_effs: None, tmp_lam: None }));
         walk_block(&f.body, &mut scope, &cx, &mut info);
         for (m, line, mscope) in std::mem::take(&mut info.methods) {
             let wanted_trait = |tr: &str| match &mscope {
@@ -606,15 +868,64 @@ fn check_with(
                 }
             }
         }
+        let tps: HashSet<&str> = f.tparams.iter().map(|t| t.name.as_str()).collect();
         if let Some(effs) = &f.effects {
             for e in effs {
-                if !KNOWN_EFFECTS.contains(&e.as_str()) && !is_foreign_effect(e) {
+                if !is_known_or_foreign_effect(e) && !tps.contains(e.as_str()) {
                     errors.push(format!(
-                        "error: unknown effect `{}` in the `with` clause of `{}` at line {}",
-                        e, f.name, f.line
+                        "error[{}]: unknown effect `{}` in the `with` clause of `{}` at line {}",
+                        E_EFFECT_VAR, e, f.name, f.line
                     ));
                 }
             }
+        }
+        // R-EFF-3 (E0303): check `fn(...)` effect clauses in parameters and return types, and reject effect variables
+        // used simultaneously as value/type parameters, bounded, or inside stored/returned function types.
+        for p in &f.params {
+            if let Some(ft) = peel_fn_ty(&p.ty) {
+                for a in &ft.args {
+                    check_stored_fn_effects(a, f.line, &format!("parameter `{}` of `{}`", p.name, f.name), &mut errors);
+                }
+                for e in fn_type_effects(ft) {
+                    if !is_known_or_foreign_effect(&e) && !tps.contains(e.as_str()) {
+                        errors.push(format!(
+                            "error[{}]: unknown effect `{}` in `fn(...)` parameter `{}` of `{}` at line {}",
+                            E_EFFECT_VAR, e, p.name, f.name, f.line
+                        ));
+                    }
+                }
+            } else {
+                check_stored_fn_effects(&p.ty, f.line, &format!("parameter `{}` of `{}`", p.name, f.name), &mut errors);
+            }
+        }
+        if let Some(ret) = &f.ret {
+            check_stored_fn_effects(ret, f.line, &format!("return type of `{}`", f.name), &mut errors);
+        }
+        if let Some(evars) = cx.fn_eff_vars.get(f.name.as_str()) {
+            for tp in &f.tparams {
+                if evars.contains(&tp.name) && !tp.bounds.is_empty() {
+                    errors.push(format!(
+                        "error[{}]: effect variable `{}` in `{}` cannot have trait bounds (R-EFF-3) at line {}",
+                        E_EFFECT_VAR, tp.name, f.name, f.line
+                    ));
+                }
+            }
+            for ev in evars {
+                let in_value_type = f.params.iter().any(|p| type_uses_as_value_param(&p.ty, ev))
+                    || f.ret.as_ref().is_some_and(|r| type_uses_as_value_param(r, ev))
+                    || block_uses_type_param(&f.body, ev);
+                if in_value_type {
+                    errors.push(format!(
+                        "error[{}]: effect variable `{}` in `{}` cannot also be used as a type parameter (R-EFF-3) at line {}",
+                        E_EFFECT_VAR, ev, f.name, f.line
+                    ));
+                }
+            }
+        }
+        for (lam_name, lam_info) in std::mem::take(&mut info.lambdas) {
+            let idx = synth_nodes.len();
+            synth_seen.insert(lam_name.clone(), idx);
+            synth_nodes.push((lam_name, lam_info));
         }
         // Lane 221 (R-EFF-1, DECISIONS 116.183 D1): a `@foreign(lib: X)` function performs `Foreign[X]`, so it declares it.
         if let Some(lib) = f.foreign_lib() {
@@ -696,6 +1007,28 @@ fn check_with(
         }
     }
 
+    // Check higher-order call sites whose callback parameter has no effect variable (concrete effect set).
+    for f in &prog.fns {
+        let info = &infos[f.name.as_str()];
+        for h in &info.hof_args {
+            if !h.eff_vars.is_empty() {
+                continue;
+            }
+            let arg_effs: BTreeSet<String> = match &h.arg_src {
+                ArgEffSource::Node(n) => eff.get(n.as_str()).cloned().unwrap_or_default(),
+                ArgEffSource::Fixed(s) => s.clone(),
+            };
+            for e in arg_effs {
+                if !h.concrete.contains(&e) {
+                    errors.push(format!(
+                        "error[{}]: argument `{}` passed to `{}` performs effect `{}`, which the parameter does not declare (R-EFF-1, R-EFF-3) at line {}",
+                        E_UNDECLARED_EFFECT, h.arg_desc, h.callee, e, h.line
+                    ));
+                }
+            }
+        }
+    }
+
     errors.sort_by_key(|e| line_of(e));
 
     let mut inferred = BTreeMap::new();
@@ -721,12 +1054,36 @@ fn next_set(info: &BodyInfo, eff: &HashMap<&str, BTreeSet<String>>) -> BTreeSet<
     let mut next: BTreeSet<String> = info.sites.iter().map(|s| s.effect.clone()).collect();
     for (callee, _) in &info.calls {
         if let Some(set) = eff.get(callee.as_str()) {
-            next.extend(set.iter().cloned());
+            match info.callee_eff_vars.get(callee.as_str()) {
+                Some(evars) => next.extend(set.iter().filter(|e| !evars.contains(*e)).cloned()),
+                None => next.extend(set.iter().cloned()),
+            }
+        }
+    }
+    for h in &info.hof_args {
+        if h.eff_vars.is_empty() {
+            continue;
+        }
+        let callee_set = eff.get(h.callee.as_str());
+        if !h.eff_vars.iter().any(|ev| callee_set.is_some_and(|s| s.contains(ev))) {
+            continue;
+        }
+        let arg_effs: BTreeSet<String> = match &h.arg_src {
+            ArgEffSource::Node(n) => eff.get(n.as_str()).cloned().unwrap_or_default(),
+            ArgEffSource::Fixed(s) => s.clone(),
+        };
+        for e in arg_effs {
+            if !h.concrete.contains(&e) {
+                next.insert(e);
+            }
         }
     }
     for (callee, ..) in &info.starts {
         if let Some(set) = eff.get(callee.as_str()) {
-            next.extend(set.iter().filter(|e| e.as_str() != "Suspend").cloned());
+            match info.callee_eff_vars.get(callee.as_str()) {
+                Some(evars) => next.extend(set.iter().filter(|e| e.as_str() != "Suspend" && !evars.contains(*e)).cloned()),
+                None => next.extend(set.iter().filter(|e| e.as_str() != "Suspend").cloned()),
+            }
         }
     }
     next
@@ -759,9 +1116,13 @@ fn infer_effects<'a>(
         if declared.contains_key(f) {
             continue;
         }
-        let starts = infos[f].starts.iter().map(|(callee, ..)| callee);
-        for callee in infos[f].calls.iter().map(|(callee, _)| callee).chain(starts) {
-            callers_of.entry(callee.as_str()).or_default().push(f);
+        let starts = infos[f].starts.iter().map(|(callee, ..)| callee.as_str());
+        let hofs = infos[f].hof_args.iter().filter_map(|h| match &h.arg_src {
+            ArgEffSource::Node(n) => Some(n.as_str()),
+            ArgEffSource::Fixed(_) => None,
+        });
+        for callee in infos[f].calls.iter().map(|(callee, _)| callee.as_str()).chain(starts).chain(hofs) {
+            callers_of.entry(callee).or_default().push(f);
         }
     }
     let mut queue: std::collections::VecDeque<&'a str> = std::collections::VecDeque::new();
@@ -842,22 +1203,43 @@ fn walk_block(b: &Block, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: 
     let mark = scope.len();
     for s in &b.stmts {
         match s {
-            Stmt::Let { name, ty, value, .. } => {
-                walk_expr(value, scope, cx, info);
-                let sty = ty.as_ref().and_then(|t| ty_to_scope_ty(t, &info.tparam_bounds)).or_else(|| expr_scope_ty(value, scope, cx));
-                scope.push(ScopeEntry { name: name.clone(), ty: sty });
+            Stmt::Let { name, ty, value, line } => {
+                if info.is_lambda && matches!(&value.kind, ExprKind::Call { name: c, .. } if c.starts_with("__lam_param#")) {
+                    let sty = ty.as_ref().and_then(|t| ty_to_scope_ty(t, &info.tparam_bounds));
+                    let fn_effs = ty.as_ref().and_then(peel_fn_ty).map(fn_type_effects);
+                    scope.push(ScopeEntry { name: name.clone(), ty: sty, fn_effs, tmp_lam: None });
+                } else {
+                    walk_expr(value, scope, cx, info);
+                    let sty = ty.as_ref().and_then(|t| ty_to_scope_ty(t, &info.tparam_bounds)).or_else(|| expr_scope_ty(value, scope, cx));
+                    if name.starts_with("__for_src#") {
+                        if let Some(ScopeTy::Concrete(c)) = &sty {
+                            if !is_builtin_iter_recv(c) {
+                                if let (Some(ltrs), Some(atrs)) = (
+                                    cx.impls_for_method.get(&(c.as_str(), "len")),
+                                    cx.impls_for_method.get(&(c.as_str(), "at")),
+                                ) {
+                                    info.methods.push(("len".to_string(), *line, MethodScope::Concrete(c.clone(), ltrs.iter().map(|s| (*s).to_string()).collect())));
+                                    info.methods.push(("at".to_string(), *line, MethodScope::Concrete(c.clone(), atrs.iter().map(|s| (*s).to_string()).collect())));
+                                }
+                            }
+                        }
+                    }
+                    let fn_effs = ty.as_ref().and_then(peel_fn_ty).map(fn_type_effects).or_else(|| expr_fn_effs(value, scope, cx));
+                    let tmp_lam = if name.starts_with("tmp#") || fn_effs.is_some() { extract_lam_name(value) } else { None };
+                    scope.push(ScopeEntry { name: name.clone(), ty: sty, fn_effs, tmp_lam });
+                }
             }
             Stmt::LetFields { ty, fields, value, .. } => {
                 walk_expr(value, scope, cx, info);
                 for f in fields {
                     let fty = cx.fields.get(ty.as_str()).and_then(|m| m.get(f.as_str())).and_then(|t| ty_to_scope_ty(t, &info.tparam_bounds));
-                    scope.push(ScopeEntry { name: f.clone(), ty: fty });
+                    scope.push(ScopeEntry { name: f.clone(), ty: fty, fn_effs: None, tmp_lam: None });
                 }
             }
             Stmt::LetPair { tx, rx, value, .. } => {
                 walk_expr(value, scope, cx, info);
-                scope.push(ScopeEntry { name: tx.clone(), ty: None });
-                scope.push(ScopeEntry { name: rx.clone(), ty: None });
+                scope.push(ScopeEntry { name: tx.clone(), ty: None, fn_effs: None, tmp_lam: None });
+                scope.push(ScopeEntry { name: rx.clone(), ty: None, fn_effs: None, tmp_lam: None });
             }
             Stmt::Expr(e) => {
                 info.narrow_pos = matches!(e.kind, ExprKind::If { .. });
@@ -882,7 +1264,9 @@ fn walk_block(b: &Block, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: 
             Stmt::Var { name, ty, value, .. } => {
                 walk_expr(value, scope, cx, info);
                 let sty = ty.as_ref().and_then(|t| ty_to_scope_ty(t, &info.tparam_bounds)).or_else(|| expr_scope_ty(value, scope, cx));
-                scope.push(ScopeEntry { name: name.clone(), ty: sty });
+                let fn_effs = ty.as_ref().and_then(peel_fn_ty).map(fn_type_effects).or_else(|| expr_fn_effs(value, scope, cx));
+                let tmp_lam = extract_lam_name(value);
+                scope.push(ScopeEntry { name: name.clone(), ty: sty, fn_effs, tmp_lam });
             }
             Stmt::SetVar { name, value, line } => {
                 walk_expr(value, scope, cx, info);
@@ -931,7 +1315,7 @@ fn walk_cond(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
             walk_expr(scrut, scope, cx, info);
             let binds = pat_binds(pat);
             info.is_bound.extend(binds.iter().cloned());
-            scope.extend(binds.into_iter().map(|name| ScopeEntry { name, ty: None }));
+            scope.extend(binds.into_iter().map(|name| ScopeEntry { name, ty: None, fn_effs: None, tmp_lam: None }));
         }
         _ => walk_expr(e, scope, cx, info),
     }
@@ -941,7 +1325,7 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
     match &e.kind {
         ExprKind::Int(..) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => {}
         ExprKind::Var(name) => {
-            if !scope.iter().any(|s| &s.name == name) && !info.is_deferred.contains(name) {
+            if !scope.iter().any(|s| &s.name == name) && !info.is_deferred.contains(name) && !cx.fns.contains_key(name.as_str()) {
                 if info.is_bound.contains(name) {
                     info.problems.push(format!(
                         "error[E1414]: `{}` is bound by an `is` whose binding is not in scope here: it is in scope in the then-block, to the right of `&&`, in the `else` of `is not`, or after `is not` plus a diverging block (R-MAT-7) at line {}",
@@ -990,6 +1374,25 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
                 walk_expr(a, scope, cx, info);
             }
         }
+        ExprKind::Call { name, args, .. } if name.starts_with("__lam#") => {
+            let mut lam_info = BodyInfo::default();
+            lam_info.is_lambda = true;
+            lam_info.tparam_bounds = info.tparam_bounds.clone();
+            if let Some(Expr { kind: ExprKind::Block(b), .. }) = args.first() {
+                walk_block(b, scope, cx, &mut lam_info);
+            }
+            info.problems.append(&mut lam_info.problems);
+            info.lambdas.append(&mut lam_info.lambdas);
+            info.lambdas.push((name.clone(), lam_info));
+        }
+        ExprKind::Call { name, .. } if name.starts_with("__lam_param#") => {}
+        ExprKind::Call { name, args, .. }
+            if name.starts_with("__for_cond#") || name.starts_with("__for_elem#") || name.starts_with("__for_idx#") =>
+        {
+            for a in args {
+                walk_expr(a, scope, cx, info);
+            }
+        }
         ExprKind::Call { name, args, .. } => {
             for (i, a) in args.iter().enumerate() {
                 // The arena of `bytes_new_in(a, n)` is checked by types.rs (E0201), as the region of `new_in`.
@@ -997,6 +1400,22 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
                     continue;
                 }
                 walk_expr(a, scope, cx, info);
+            }
+            if let Some(local) = scope.iter().rev().find(|s| &s.name == name) {
+                if let Some(lam) = &local.tmp_lam {
+                    info.calls.push((lam.clone(), e.line));
+                    return;
+                }
+                if let Some(effs) = &local.fn_effs {
+                    for eff_name in effs {
+                        info.sites.push(Site {
+                            effect: eff_name.clone(),
+                            line: e.line,
+                            via: format!("call to function parameter `{}`", name),
+                        });
+                    }
+                    return;
+                }
             }
             let user = cx.fns.contains_key(name.as_str());
             match if user { None } else { builtin_effects(name) } {
@@ -1013,6 +1432,25 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
                 None => {
                     if cx.fns.contains_key(name.as_str()) {
                         info.calls.push((name.clone(), e.line));
+                        if let Some(evars) = cx.fn_eff_vars.get(name.as_str()) {
+                            info.callee_eff_vars.insert(name.clone(), evars.clone());
+                        }
+                        if let Some(specs) = cx.hof_params.get(name.as_str()) {
+                            for sp in specs {
+                                if let Some(arg) = args.get(sp.param_idx) {
+                                    if let Some((arg_src, arg_desc)) = resolve_callable_arg(arg, scope, cx) {
+                                        info.hof_args.push(HofArgCall {
+                                            line: e.line,
+                                            callee: name.clone(),
+                                            eff_vars: sp.eff_vars.clone(),
+                                            concrete: sp.concrete.clone(),
+                                            arg_src,
+                                            arg_desc,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     } else if name == "convert" && cx.has_converts {
                         // Resolved by `types` using source and target error types; `Convert` bodies are pure (B-1478).
                     } else {
@@ -1033,6 +1471,25 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
             info.sites.push(Site { effect: "Spawn".to_string(), line: e.line, via: "`spawn`".to_string() });
             if cx.fns.contains_key(name.as_str()) {
                 info.starts.push((name.clone(), e.line, format!("spawn of `{}`", name)));
+                if let Some(evars) = cx.fn_eff_vars.get(name.as_str()) {
+                    info.callee_eff_vars.insert(name.clone(), evars.clone());
+                }
+                if let Some(specs) = cx.hof_params.get(name.as_str()) {
+                    for sp in specs {
+                        if let Some(arg) = args.get(sp.param_idx) {
+                            if let Some((arg_src, arg_desc)) = resolve_callable_arg(arg, scope, cx) {
+                                info.hof_args.push(HofArgCall {
+                                    line: e.line,
+                                    callee: name.clone(),
+                                    eff_vars: sp.eff_vars.clone(),
+                                    concrete: sp.concrete.clone(),
+                                    arg_src,
+                                    arg_desc,
+                                });
+                            }
+                        }
+                    }
+                }
             } else {
                 info.problems.push(format!(
                     "error[E1402]: unknown function `{}` (R-TYP-2) at line {}\nhelp: check the spelling, or define the function with `fn`",
@@ -1066,11 +1523,11 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
             };
             match els {
                 Some(b) => {
-                    scope.extend(neg.into_iter().map(|name| ScopeEntry { name, ty: None }));
+                    scope.extend(neg.into_iter().map(|name| ScopeEntry { name, ty: None, fn_effs: None, tmp_lam: None }));
                     walk_block(b, scope, cx, info);
                     scope.truncate(mark);
                 }
-                None if narrow_pos => scope.extend(neg.into_iter().map(|name| ScopeEntry { name, ty: None })),
+                None if narrow_pos => scope.extend(neg.into_iter().map(|name| ScopeEntry { name, ty: None, fn_effs: None, tmp_lam: None })),
                 None => info.is_deferred.extend(neg),
             }
         }
@@ -1081,14 +1538,14 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
         ExprKind::Block(b) | ExprKind::TryBlock(b) => walk_block(b, scope, cx, info),
         ExprKind::Arena { name, block, .. } => {
             // The arena name is a value in scope inside the block (R-REG-1).
-            scope.push(ScopeEntry { name: name.clone(), ty: None });
+            scope.push(ScopeEntry { name: name.clone(), ty: None, fn_effs: None, tmp_lam: None });
             walk_block(block, scope, cx, info);
             scope.pop();
         }
         ExprKind::With { name, value, body, .. } => {
             // The resource is named inside the block only (R-OWN-12): a use after it is an unknown name.
             walk_expr(value, scope, cx, info);
-            scope.push(ScopeEntry { name: name.clone(), ty: None });
+            scope.push(ScopeEntry { name: name.clone(), ty: None, fn_effs: None, tmp_lam: None });
             walk_block(body, scope, cx, info);
             scope.pop();
         }
@@ -1137,12 +1594,12 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
                 let mark = scope.len();
                 match &arm.pat {
                     Pat::Wild | Pat::Lit(..) => {}
-                    Pat::Bind(n) => scope.push(ScopeEntry { name: n.clone(), ty: None }),
+                    Pat::Bind(n) => scope.push(ScopeEntry { name: n.clone(), ty: None, fn_effs: None, tmp_lam: None }),
                     Pat::Variant { binds, .. } => {
-                        scope.extend(binds.iter().filter(|b| *b != "_").map(|name| ScopeEntry { name: name.clone(), ty: None }))
+                        scope.extend(binds.iter().filter(|b| *b != "_").map(|name| ScopeEntry { name: name.clone(), ty: None, fn_effs: None, tmp_lam: None }))
                     }
                     Pat::Nest { .. } | Pat::Or(_) => {
-                        scope.extend(pat_binds(&arm.pat).into_iter().map(|name| ScopeEntry { name, ty: None }))
+                        scope.extend(pat_binds(&arm.pat).into_iter().map(|name| ScopeEntry { name, ty: None, fn_effs: None, tmp_lam: None }))
                     }
                 }
                 info.narrow_pos = matches!(arm.body.kind, ExprKind::If { .. });
@@ -1166,7 +1623,7 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
                     SelectArmKind::Recv { bind, chan } => {
                         walk_expr(chan, scope, cx, info);
                         if bind != "_" {
-                            scope.push(ScopeEntry { name: bind.clone(), ty: None });
+                            scope.push(ScopeEntry { name: bind.clone(), ty: None, fn_effs: None, tmp_lam: None });
                         }
                     }
                     SelectArmKind::Send { chan, val } => {
@@ -1176,7 +1633,7 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
                     SelectArmKind::CtxDone { bind, ctx } => {
                         walk_expr(ctx, scope, cx, info);
                         if bind != "_" {
-                            scope.push(ScopeEntry { name: bind.clone(), ty: None });
+                            scope.push(ScopeEntry { name: bind.clone(), ty: None, fn_effs: None, tmp_lam: None });
                         }
                     }
                     SelectArmKind::After(ms) => walk_expr(ms, scope, cx, info),
@@ -1197,22 +1654,69 @@ fn walk_expr(e: &Expr, scope: &mut Vec<ScopeEntry>, cx: &TypeIndex<'_>, info: &m
             // call of the name is a trait method call, whatever its name (`w.join(2)` on a trait `join` is that method).
             let builtin = builtin_method_call(name, args.len());
             if !builtin {
-                let mscope = if let Some(b) = info.receiver_bounds(recv, scope) {
-                    MethodScope::Traits(b)
-                } else {
-                    match expr_scope_ty(recv, scope, cx) {
-                        Some(ScopeTy::Dyn(tr)) => MethodScope::Traits(vec![tr]),
-                        Some(ScopeTy::Concrete(c)) => match cx.impls_for_method.get(&(c.as_str(), name.as_str())) {
-                            Some(trs) if !trs.is_empty() => {
-                                let traits = trs.iter().map(|s| (*s).to_string()).collect();
-                                MethodScope::Concrete(c, traits)
-                            }
-                            _ => MethodScope::Any,
-                        },
-                        None => MethodScope::Any,
+                let recv_bounds = info.receiver_bounds(recv, scope);
+                let recv_sty = if recv_bounds.is_some() { None } else { expr_scope_ty(recv, scope, cx) };
+                let seq_impl_concrete = matches!(&recv_sty, Some(ScopeTy::Concrete(c)) if !is_builtin_iter_recv(c))
+                    && matches!(
+                        recv_sty.as_ref(),
+                        Some(ScopeTy::Concrete(c)) if cx.impls_for_method.contains_key(&(c.as_str(), name.as_str()))
+                    );
+                let is_iter_recv = matches!(&recv_sty, Some(ScopeTy::Concrete(c)) if is_builtin_iter_recv(c))
+                    || (recv_bounds.is_none()
+                        && !matches!(&recv_sty, Some(ScopeTy::Dyn(_)))
+                        && !seq_impl_concrete
+                        && is_builtin_iter_method(name, args.len())
+                        && (!matches!(name.as_str(), "len" | "get" | "clone" | "at")
+                            || args.iter().any(|a| resolve_callable_arg(a, scope, cx).is_some())));
+                if is_iter_recv && is_builtin_iter_method(name, args.len()) {
+                    if name == "try_fold_ctx" && args.len() == 3 {
+                        info.sites.push(Site { effect: "Clock".to_string(), line: e.line, via: "`try_fold_ctx`".to_string() });
                     }
-                };
-                info.methods.push((name.clone(), e.line, mscope));
+                    if let Some(ScopeTy::Concrete(c)) = &recv_sty {
+                        if !is_builtin_iter_recv(c) {
+                            if let (Some(ltrs), Some(atrs)) = (
+                                cx.impls_for_method.get(&(c.as_str(), "len")),
+                                cx.impls_for_method.get(&(c.as_str(), "at")),
+                            ) {
+                                info.methods.push(("len".to_string(), e.line, MethodScope::Concrete(c.clone(), ltrs.iter().map(|s| (*s).to_string()).collect())));
+                                info.methods.push(("at".to_string(), e.line, MethodScope::Concrete(c.clone(), atrs.iter().map(|s| (*s).to_string()).collect())));
+                            }
+                        }
+                    }
+                    for a in args {
+                        if let Some((arg_src, arg_desc)) = resolve_callable_arg(a, scope, cx) {
+                            match arg_src {
+                                ArgEffSource::Node(n) => info.calls.push((n, e.line)),
+                                ArgEffSource::Fixed(s) => {
+                                    for eff_name in s {
+                                        info.sites.push(Site {
+                                            effect: eff_name,
+                                            line: e.line,
+                                            via: format!("call to `{}`", arg_desc),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mscope = if let Some(b) = recv_bounds {
+                        MethodScope::Traits(b)
+                    } else {
+                        match recv_sty {
+                            Some(ScopeTy::Dyn(tr)) => MethodScope::Traits(vec![tr]),
+                            Some(ScopeTy::Concrete(c)) => match cx.impls_for_method.get(&(c.as_str(), name.as_str())) {
+                                Some(trs) if !trs.is_empty() => {
+                                    let traits = trs.iter().map(|s| (*s).to_string()).collect();
+                                    MethodScope::Concrete(c, traits)
+                                }
+                                _ => MethodScope::Any,
+                            },
+                            None => MethodScope::Any,
+                        }
+                    };
+                    info.methods.push((name.clone(), e.line, mscope));
+                }
             }
             // Waiting for a riverflow to finish is a suspension (R-EFF-1).
             // B-1032: `close()` on a resource or `@foreign` handle is explicitly exempt from `Disk`/`Net`/`Foreign[X]`
@@ -1229,6 +1733,144 @@ fn render_name(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Var(v) => v.clone(),
         _ => "expression".to_string(),
+    }
+}
+
+fn check_stored_fn_effects(t: &Type, line: usize, place: &str, errors: &mut Vec<String>) {
+    if t.name == "fn" {
+        for e in fn_type_effects(t) {
+            if !is_known_or_foreign_effect(&e) {
+                errors.push(format!(
+                    "error[{}]: unknown or disallowed effect `{}` in stored `fn(...)` type in {} (R-EFF-3) at line {}",
+                    E_EFFECT_VAR, e, place, line
+                ));
+            }
+        }
+    }
+    for a in &t.args {
+        check_stored_fn_effects(a, line, place, errors);
+    }
+}
+
+fn type_uses_as_value_param(t: &Type, name: &str) -> bool {
+    if t.name == "fn" {
+        return t.args.iter().any(|a| type_uses_as_value_param(a, name));
+    }
+    if t.name == name {
+        return true;
+    }
+    t.args.iter().any(|a| type_uses_as_value_param(a, name))
+}
+
+fn block_uses_type_param(b: &Block, name: &str) -> bool {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { ty: Some(t), value, .. } | Stmt::Var { ty: Some(t), value, .. } => {
+                if type_uses_as_value_param(t, name) || expr_uses_type_param(value, name) {
+                    return true;
+                }
+            }
+            Stmt::Let { value, .. }
+            | Stmt::Var { value, .. }
+            | Stmt::SetVar { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::LetFields { value, .. }
+            | Stmt::LetPair { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Discard(value)
+            | Stmt::Return(value, _) => {
+                if expr_uses_type_param(value, name) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                if expr_uses_type_param(index, name) || expr_uses_type_param(value, name) {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if expr_uses_type_param(cond, name) || block_uses_type_param(body, name) {
+                    return true;
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    b.tail.as_deref().is_some_and(|t| expr_uses_type_param(t, name))
+}
+
+fn expr_uses_type_param(e: &Expr, name: &str) -> bool {
+    match &e.kind {
+        ExprKind::Call { args, inst, .. } => {
+            inst.borrow().as_ref().is_some_and(|ts| ts.iter().any(|t| type_uses_as_value_param(t, name)))
+                || args.iter().any(|a| expr_uses_type_param(a, name))
+        }
+        ExprKind::Decode { target, arg } => type_uses_as_value_param(target, name) || expr_uses_type_param(arg, name),
+        ExprKind::Block(b) | ExprKind::TryBlock(b) => block_uses_type_param(b, name),
+        ExprKind::If { cond, then, els } => {
+            expr_uses_type_param(cond, name) || block_uses_type_param(then, name) || els.as_ref().is_some_and(|b| block_uses_type_param(b, name))
+        }
+        ExprKind::Arena { budget, block, .. } => budget.as_deref().is_some_and(|b| expr_uses_type_param(b, name)) || block_uses_type_param(block, name),
+        ExprKind::With { value, body, .. } => expr_uses_type_param(value, name) || block_uses_type_param(body, name),
+        ExprKind::Match { scrut, arms } => expr_uses_type_param(scrut, name) || arms.iter().any(|a| expr_uses_type_param(&a.body, name)),
+        ExprKind::Binary { lhs, rhs, .. } => expr_uses_type_param(lhs, name) || expr_uses_type_param(rhs, name),
+        ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } => expr_uses_type_param(x, name),
+        ExprKind::Index { base, index } => expr_uses_type_param(base, name) || expr_uses_type_param(index, name),
+        ExprKind::Method { recv, args, .. } => expr_uses_type_param(recv, name) || args.iter().any(|a| expr_uses_type_param(a, name)),
+        ExprKind::Spawn { args, .. } | ExprKind::Variant { args, .. } | ExprKind::StaticCall { args, .. } | ExprKind::VecLit(args) => args.iter().any(|a| expr_uses_type_param(a, name)),
+        ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => fields.iter().any(|(_, v)| expr_uses_type_param(v, name)),
+        _ => false,
+    }
+}
+
+fn extract_lam_name(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Call { name, .. } if name.starts_with("__lam#") => Some(name.clone()),
+        ExprKind::Block(b) if b.stmts.is_empty() => b.tail.as_deref().and_then(extract_lam_name),
+        _ => None,
+    }
+}
+
+fn resolve_callable_arg(e: &Expr, scope: &[ScopeEntry], cx: &TypeIndex<'_>) -> Option<(ArgEffSource, String)> {
+    match &e.kind {
+        ExprKind::Call { name, .. } if name.starts_with("__lam#") => Some((ArgEffSource::Node(name.clone()), "<lambda>".to_string())),
+        ExprKind::Var(n) => {
+            if let Some(entry) = scope.iter().rev().find(|s| &s.name == n) {
+                if let Some(lam) = &entry.tmp_lam {
+                    return Some((ArgEffSource::Node(lam.clone()), "<lambda>".to_string()));
+                }
+                if let Some(effs) = &entry.fn_effs {
+                    return Some((ArgEffSource::Fixed(effs.iter().cloned().collect()), n.clone()));
+                }
+                return None;
+            }
+            if cx.fns.contains_key(n.as_str()) {
+                return Some((ArgEffSource::Node(n.clone()), n.clone()));
+            }
+            None
+        }
+        ExprKind::Block(b) => {
+            let mut local_lams: Vec<(String, String)> = Vec::new();
+            for s in &b.stmts {
+                if let Stmt::Let { name, value, .. } = s {
+                    if name.starts_with("tmp#") {
+                        if let Some(lam) = extract_lam_name(value) {
+                            local_lams.push((name.clone(), lam));
+                        }
+                    }
+                }
+            }
+            if let Some(t) = &b.tail {
+                if let ExprKind::Var(vn) = &t.kind {
+                    if let Some((_, lam)) = local_lams.iter().rev().find(|(k, _)| k == vn) {
+                        return Some((ArgEffSource::Node(lam.clone()), "<lambda>".to_string()));
+                    }
+                }
+                return resolve_callable_arg(t, scope, cx);
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1331,19 +1973,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_effect_name_stays_codeless() {
-        // The calculus gives no rule for unknown effect names, so no code is assigned (RULE_FINDINGS.md).
+    fn unknown_effect_name_is_e0303() {
         let e = errs("pub fn f() with Frobnicate { }");
         assert_eq!(e.len(), 1, "{:?}", e);
-        assert!(e[0].starts_with("error: unknown effect `Frobnicate`"), "{}", e[0]);
+        assert!(e[0].starts_with("error[E0303]: unknown effect `Frobnicate`"), "{}", e[0]);
     }
 
-    // Lane 448 (B-997): the trait form of the same error, once per method and name, with the method's line and no code.
+    // Lane 448 (B-997): the trait form of the same error, once per method and name, with the method's line and E0303.
     #[test]
-    fn unknown_effect_name_on_a_trait_method_stays_codeless() {
+    fn unknown_effect_name_on_a_trait_method_is_e0303() {
         let e = errs("trait Mixer {\n    fn mix2(borrow self, a: Int): Int with Frobnicate;\n    fn ok(borrow self): Int with Net;\n}\npub fn main() { }");
         assert_eq!(e.len(), 1, "{:?}", e);
-        assert_eq!(e[0], "error: unknown effect `Frobnicate` in the `with` clause of trait method `mix2` at line 2");
+        assert_eq!(e[0], "error[E0303]: unknown effect `Frobnicate` in the `with` clause of trait method `mix2` at line 2");
     }
 
     // Lane 035 S1, slice 2: a call of a trait method takes the effects of the trait signature and of the impls.

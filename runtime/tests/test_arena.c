@@ -262,6 +262,56 @@ static void on_free_uses_block_header_without_extra_allocs_and_runs_before_free(
     CHECK_EQ(drop_seq[0], 77);
 }
 
+static void fail_alloc_raw_over_budget(void) {
+    int64_t h = rt_arena_new(1, 64);
+    (void)rt_arena_alloc_raw(h, 65, 8);
+}
+
+static void alloc_raw_uses_inline_slab_then_overflow_slabs_with_zero_leaks(void) {
+    rt_stats_on = 1;
+    uint64_t allocs0 = rt_st_allocs;
+    int64_t h = rt_arena_new(1, 16384);
+    rt_arena* a = (rt_arena*)(intptr_t)h;
+    uint64_t after_new = rt_st_allocs;
+    CHECK_EQ(after_new - allocs0, 1);
+
+    /* <= 4 KiB bumps inside inline_buf with zero rt_allocs and zero overflow slabs */
+    void* p0 = rt_arena_alloc_raw(h, 0, 8);
+    CHECK(p0 != NULL);
+    void* p1 = rt_arena_alloc_raw(h, 24, 16);
+    CHECK(((uintptr_t)p1 & 15) == 0);
+    void* p2 = rt_arena_alloc_raw(h, 1024, 32);
+    CHECK(((uintptr_t)p2 & 31) == 0);
+    CHECK(a->slabs == NULL);
+    CHECK_EQ(rt_st_allocs, after_new);
+
+    /* Exhaust inline_buf and spill into overflow slab(s), including > 4 KiB request */
+    void* p3 = rt_arena_alloc_raw(h, 3500, 16);
+    CHECK(((uintptr_t)p3 & 15) == 0);
+    CHECK(a->slabs != NULL);
+    void* p4 = rt_arena_alloc_raw(h, 5000, 16);
+    CHECK(((uintptr_t)p4 & 15) == 0);
+    CHECK_EQ(rt_st_allocs, after_new);
+
+    rt_arena_free(h);
+    rt_stats_on = 0;
+
+    CHECK(t_expect_fail(fail_alloc_raw_over_budget, "arena budget exceeded (budget 64 bytes, used 0, attempted 72 bytes)"));
+}
+
+static void arena_vec_grow_doubles_inside_arena_without_rt_free(void) {
+    int64_t h = rt_arena_new(1, 8192);
+    int64_t cap = 0;
+    int64_t* v = (int64_t*)rt_arena_vec_grow(h, NULL, 0, &cap, sizeof(int64_t));
+    CHECK_EQ(cap, 4);
+    for (int i = 0; i < 4; i++) v[i] = i * 10 + 1;
+    v = (int64_t*)rt_arena_vec_grow(h, v, 4, &cap, sizeof(int64_t));
+    CHECK_EQ(cap, 8);
+    for (int i = 0; i < 4; i++) CHECK_EQ(v[i], i * 10 + 1);
+    for (int i = 4; i < 8; i++) CHECK_EQ(v[i], 0);
+    rt_arena_free(h);
+}
+
 int main(void) {
     t_init();
     RUN(the_charge_is_sixteen_plus_the_size_rounded_up_to_eight);
@@ -272,6 +322,8 @@ int main(void) {
     RUN(nested_arenas_are_independent);
     RUN(an_arena_buffer_cannot_grow);
     RUN(on_free_uses_block_header_without_extra_allocs_and_runs_before_free);
+    RUN(alloc_raw_uses_inline_slab_then_overflow_slabs_with_zero_leaks);
+    RUN(arena_vec_grow_doubles_inside_arena_without_rt_free);
 #ifdef RT_ARENA_GUARD
     RUN(a_dead_arena_is_refused_with_the_one_message);
     RUN(a_buffer_of_a_closed_arena_is_refused_on_read_and_write);

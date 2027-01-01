@@ -122,6 +122,41 @@ fn slice_ty(elem: Ty) -> Ty {
     Ty::Unique(Box::new(Ty::Slice(Box::new(elem))))
 }
 
+fn map_ty(k: Ty, v: Ty) -> Ty {
+    Ty::Unique(Box::new(Ty::Named("Map".to_string(), vec![k, v])))
+}
+
+fn pair_ty(a: Ty, b: Ty) -> Ty {
+    Ty::Named("Pair".to_string(), vec![a, b])
+}
+
+fn iter_ty(elem: Ty) -> Ty {
+    Ty::Named("Iter".to_string(), vec![elem])
+}
+
+fn iter2_ty(a: Ty, b: Ty) -> Ty {
+    Ty::Named("Iter2".to_string(), vec![a, b])
+}
+
+fn is_std_iter_stub(f: &FnDef) -> bool {
+    const NAMES: &[&str] = &[
+        "map", "filter", "filter_map", "flat_map", "flatten", "scan",
+        "take", "take_while", "skip", "skip_while", "step_by", "enumerate",
+        "zip", "chain", "chunks", "windows", "inspect",
+        "fold", "reduce", "for_each", "try_fold", "try_fold_ctx", "try_reduce",
+        "try_for_each", "count", "sum", "product", "min", "max",
+        "min_by_key", "max_by_key", "find", "find_map", "any", "all",
+        "position", "partition", "group_by", "count_by", "index_by", "to_map",
+        "sort_by", "sort_by_key", "to_vec", "collect_in",
+    ];
+    NAMES.contains(&f.name.as_str())
+        && f.body.stmts.is_empty()
+        && matches!(
+            &f.body.tail,
+            Some(e) if matches!(&e.kind, ExprKind::Call { name, .. } if name == "exit")
+        )
+}
+
 /// The kind of one argument of a Bytes builtin (`bytes_call`).
 #[derive(Clone, Copy)]
 enum BArg {
@@ -241,11 +276,61 @@ enum Ty {
     /// a leaf (a `Bytes` buffer, a struct or enum, a `dyn` or a channel end), never `unique`, `borrow`, `Cell`, `Result`,
     /// `Option` or `Vec`, which carry it in their arguments, so the region travels with the type through every form.
     At(Box<Ty>, usize),
+    /// `fn(P1, ..): R [with E1, ..]`: function type (P6b-1).
+    Fn {
+        params: Vec<Ty>,
+        param_vars: Vec<bool>,
+        ret: Box<Ty>,
+        effects: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CaptureEntry {
+    id: usize,
+    name: String,
+    ty: Ty,
+    is_var: bool,
+    moved: bool,
+    mutated: bool,
+    once_fn: bool,
+    consumed_in_body: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LambdaCaptureScope {
+    outer_fn_id_max: usize,
+    escaping: bool,
+    captures: BTreeMap<usize, CaptureEntry>,
+    #[allow(dead_code)]
+    line: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingLambda {
+    inst: InstSite,
+    line: usize,
+    escaping: bool,
+    body_has_try: bool,
+    param_tys: Vec<Ty>,
+    param_vars: Vec<bool>,
+    ret_ty: Ty,
+    effects: Vec<String>,
+    captures: Vec<CaptureEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureRecord {
+    pub line: usize,
+    pub escaping: bool,
+    pub captures: Vec<(String, String)>,
+    pub is_send: bool,
 }
 
 /// A call of a generic function whose type arguments are not known until the end of the calling function (lane 035
 /// S1): the call's instantiation site, the type variable of each type parameter, and the parameters with their bounds.
 struct PendingInst {
+    callee: String,
     site: InstSite,
     vars: Vec<Ty>,
     tparams: Vec<(String, Vec<String>)>,
@@ -282,7 +367,34 @@ fn subst_ty(t: &Ty, map: &HashMap<String, Ty>) -> Ty {
         Ty::Receiver(x) => Ty::Receiver(b(x)),
         Ty::Handle(x) => Ty::Handle(b(x)),
         Ty::At(x, r) => Ty::At(b(x), *r),
+        Ty::Fn { params, param_vars, ret, effects } => Ty::Fn {
+            params: params.iter().map(|p| subst_ty(p, map)).collect(),
+            param_vars: param_vars.clone(),
+            ret: b(ret),
+            effects: effects.clone(),
+        },
         other => other.clone(),
+    }
+}
+
+fn vars_or_params_mention(t: &Ty, tp: &str) -> bool {
+    match t {
+        Ty::Param(p) => p == tp,
+        Ty::Named(_, args) => args.iter().any(|a| vars_or_params_mention(a, tp)),
+        Ty::Result(e, x) => vars_or_params_mention(e, tp) || vars_or_params_mention(x, tp),
+        Ty::Option(x)
+        | Ty::Vec(x)
+        | Ty::Slice(x)
+        | Ty::Channel(x)
+        | Ty::Cell(x)
+        | Ty::Unique(x)
+        | Ty::Borrow(x)
+        | Ty::Sender(x)
+        | Ty::Receiver(x)
+        | Ty::Handle(x)
+        | Ty::At(x, _) => vars_or_params_mention(x, tp),
+        Ty::Fn { params, ret, .. } => params.iter().any(|p| vars_or_params_mention(p, tp)) || vars_or_params_mention(ret, tp),
+        _ => false,
     }
 }
 
@@ -369,6 +481,11 @@ struct V {
     lent_roots: BTreeSet<usize>,
     /// B-1711: `Unit` came from a `spawn` in tail position of a block (which drops its join handle per R-EFF-7).
     tail_spawn: bool,
+    /// Closure value properties propagated across bindings, structs, variants, branches, and calls (Part C).
+    fn_once: bool,
+    fn_not_send: Option<String>,
+    fn_non_idemp: Option<(usize, String)>,
+    fn_is_idemp: bool,
 }
 
 /// A struct or enum declaration (R-OWN-7, R-OWN-8, R-SND-3). For an enum, `fields` holds the
@@ -401,6 +518,10 @@ struct Sig {
     ret_src: Option<String>,
     /// The type parameters with their bounds (lane 035 S1); empty when the function is not generic.
     tparams: Vec<(String, Vec<String>)>,
+    /// Which parameters require `idempotent fn(...)` callbacks (Part C / `par_map_io_retry`).
+    idempotent_fn_params: Vec<bool>,
+    /// Deferred generic `convert` obligations `(from_ty, to_tparam, line)` verified at call/spawn instantiation sites.
+    needs_converts: Vec<(Ty, String, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +546,11 @@ struct Var {
     /// A binder (`match` arm or `is` payload) of an owned scrutinee: a field read of it that is the value of its arm, branch or block
     /// is a borrow that dies with the binder (lane 894, B-2069, B-2073).
     from_owned: bool,
+    /// Escaping closure tracking carried on bindings (Part C).
+    fn_once: bool,
+    fn_not_send: Option<String>,
+    fn_non_idemp: Option<(usize, String)>,
+    fn_is_idemp: bool,
     line: usize,
     used: bool,
 }
@@ -526,8 +652,14 @@ struct Ck {
     reported: HashSet<String>,
     /// Calls of generic functions in the body being checked, whose type arguments are fixed at its end.
     pending_insts: Vec<PendingInst>,
+    /// Generic `spawn` calls in the body being checked (verified without requiring `InstSite` on `ExprKind::Spawn`).
+    pending_spawn_insts: Vec<(String, Vec<Ty>, Vec<(String, Vec<String>)>, usize)>,
     /// Direct `convert(x)` calls whose target type is inferred from the surrounding context (B-1478).
     pending_converts: Vec<PendingConvert>,
+    /// Deferred generic `convert` obligations accumulated while checking the current function.
+    cur_fn_needs_converts: Vec<(Ty, String, usize)>,
+    /// Non-`Send` `fn` arguments passed at generic call/spawn sites `(var_id, line)` checked after type resolution.
+    pending_send_fn_args: Vec<(Option<String>, usize, &'static str)>,
     /// Lane 342 (D3): the type and line of each sink (`print`, `log`, `__unit`, `__bench`) and comparison seen in the function, checked
     /// again when the function ends, because a type that is still open at the sink may become a wrapper later (fail closed).
     wrapper_sites: Vec<(Ty, usize, String)>,
@@ -641,6 +773,8 @@ struct Ck {
     suspending: HashSet<String>,
     /// The binding id counter when the current function started: ticks are per function, so only its bindings are widened.
     fn_first_id: usize,
+    /// `subst` index where the current function started, so `finish_fn` compresses only this function's type vars.
+    fn_first_subst: usize,
     /// Depth of the call-like expressions being evaluated: a variable read inside one counts as used at its end,
     /// so an argument evaluated earlier is still live while a later argument changes its root.
     hold: usize,
@@ -661,6 +795,51 @@ struct Ck {
     arms: Arms,
     /// The branches numbered so far in the current function.
     branches: u32,
+    /// Effective effect sets (declared or inferred) of all user functions, for `Ty::Fn` and `capture_report`.
+    fn_effects: HashMap<String, Vec<String>>,
+    /// Non-escaping `(fn_name, param_idx)` pairs for lambda escape inference.
+    non_escaping_params: HashSet<(String, usize)>,
+    /// `(fn_name, param_idx)` pairs whose `fn` argument crosses into `spawn` or `send`.
+    spawned_fn_params: HashSet<(String, usize)>,
+    /// True while evaluating a non-escaping HOF argument expression.
+    in_non_escaping_arg: bool,
+    /// Expected `Ty::Fn` when typing a lambda argument (`(params, param_vars, ret, effects)`).
+    expected_fn: Option<(Vec<Ty>, Vec<bool>, Ty, Vec<String>)>,
+    /// Stack of active lambda capture scopes (innermost last).
+    capture_stack: Vec<LambdaCaptureScope>,
+    /// Captured `var` binding ids from the last evaluated lambda expression (for call-site `E0118`).
+    last_lambda_var_caps: Vec<(usize, String)>,
+    /// Pending lambdas to finalize after `int_vars` default to `Int` in `finish_fn`.
+    pending_lambdas: Vec<PendingLambda>,
+    /// Capture audit records collected across the program.
+    capture_records: Vec<CaptureRecord>,
+    /// `templower` `let tmp#N = __lam#...;` forwarder `var` capture IDs for HOF `E0118` checking.
+    tmp_lam_caps: HashMap<String, Vec<(usize, String)>>,
+    /// Effect variables currently in scope (from the enclosing function signature's `[..., E]`).
+    eff_vars_in_scope: HashSet<String>,
+    /// True while converting `std/iter.cm` declaration stub signatures.
+    in_iter_stub: bool,
+    /// True while checking a `flat_map` callback body whose return `Iter[B]` is consumed by `flat_map`.
+    in_flat_map_cb: bool,
+    /// Deferred trait bound checks (`Numeric`, `Ord`, `Hash+Eq+Encode`) for iterator consumers.
+    iter_bound_sites: Vec<(Ty, &'static str, usize, &'static str)>,
+    /// Deferred `Vec` element checks for iterator consumers (`to_vec`, `partition`, `group_by`, `sort_*`).
+    iter_vec_elem_sites: Vec<(Ty, usize)>,
+    /// Deferred `Error` checks for `try_fold` / `try_reduce` / `try_for_each` / `try_fold_ctx`.
+    iter_err_sites: Vec<(Ty, usize)>,
+    /// Deferred `Convert[CtxErr, ErrT]` checks for `try_fold_ctx`.
+    iter_ctx_err_sites: Vec<(Ty, usize)>,
+    /// Active `for x in src` / `for (i, x) in src` synthetic source metadata keyed by `__for_src#N`.
+    for_srcs: HashMap<String, ForSrcInfo>,
+}
+
+#[derive(Clone)]
+struct ForSrcInfo {
+    elem_ty: Ty,
+    idx2_ty: Option<Ty>,
+    used_idx: bool,
+    roots: Vec<(usize, String)>,
+    srcs: BTreeSet<String>,
 }
 
 /// The `IntTy` of a fixed-width type (`Int` is `Ty::Int`, not a `Width`).
@@ -1191,6 +1370,30 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
         }
     }
     ck.check_cycles();
+    if !ck.adts.contains_key("Ordering") {
+        ck.adts.insert(
+            "Ordering".to_string(),
+            AdtDef {
+                resource: false,
+                unique: false,
+                is_enum: true,
+                line: 0,
+                fields: Vec::new(),
+                closes: None,
+                holder: HashSet::new(),
+            },
+        );
+        ck.variants.insert(
+            "Ordering".to_string(),
+            vec![
+                ("Less".to_string(), Vec::new()),
+                ("Equal".to_string(), Vec::new()),
+                ("Greater".to_string(), Vec::new()),
+            ],
+        );
+    }
+    ck.trait_impls.insert(("Eq".to_string(), "Ordering".to_string()));
+    ck.trait_impls.insert(("Ord".to_string(), "Ordering".to_string()));
     ck.check_traits(prog);
     // Close error types of resource types (R-OWN-7, R-RES-1) and the required on_unwind (R-OWN-9).
     // Checked after the Error impls are known.
@@ -1217,6 +1420,15 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
 /// One checker pass; returns the checker, whose declarations a test can query (lane 122 guard test), and the inferred returns.
 fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_in: Option<Uses>) -> (Ck, Vec<(String, Type)>) {
     let mut ck = build_decl_ck(prog, inferred, live_in);
+    for f in prog.fns.iter().filter(|f| !is_std_iter_stub(f)) {
+        let eff = if f.is_pub || f.effects.is_some() {
+            f.effects.clone().unwrap_or_default()
+        } else {
+            inferred.get(&f.name).cloned().unwrap_or_default()
+        };
+        ck.fn_effects.insert(f.name.clone(), eff);
+    }
+    (ck.non_escaping_params, ck.spawned_fn_params) = compute_fn_param_flow(prog);
     // B-1956: declaring a struct, unique/resource type, or enum twice in one scope is E1402 citing the first line.
     let mut type_decls: Vec<(&str, usize)> = prog.structs.iter().map(|s| (s.name.as_str(), s.line))
         .chain(prog.enums.iter().map(|e| (e.name.as_str(), e.line)))
@@ -1276,10 +1488,17 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
             }
         }
         // Lane 035 S1: a type parameter is in scope in the signature, and each bound must be a user trait (E0601).
-        ck.tparams_in_scope = f.tparams.iter().map(|t| t.name.clone()).collect();
+        let eff_vars = fn_declared_eff_vars(f);
+        ck.eff_vars_in_scope = eff_vars.clone();
+        ck.tparams_in_scope = f.tparams.iter().filter(|t| !eff_vars.contains(&t.name)).map(|t| t.name.clone()).collect();
+        let stub = is_std_iter_stub(f);
+        ck.in_iter_stub = stub;
         for tp in &f.tparams {
+            if eff_vars.contains(&tp.name) {
+                continue;
+            }
             for b in &tp.bounds {
-                if !ck.trait_decls.contains_key(b) {
+                if b != "Send" && !ck.trait_decls.contains_key(b) {
                     ck.err(f.line, Some("E0601"), format!("`{}` is bounded by `{}`, which is not a user trait (R-TRT-5)", tp.name, b));
                 }
             }
@@ -1380,23 +1599,47 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
             }
         }
         // R-REG-3 (lane 111): no signature names an arena.
-        ck.check_sig_names_no_arena(f);
+        if !stub {
+            ck.check_sig_names_no_arena(f);
+            if ck.is_iter_ty(&ret) {
+                ck.err_e1417(f.line);
+            }
+        }
+        ck.in_iter_stub = false;
         // Lane 221 (R-META-1, R-CTX-5): the attributes match their schema; a `@foreign` signature is stable across the C ABI.
         ck.check_foreign(f);
         // Lane 184 (`B-2389`): `@export(symbol: "...")` schema, empty effects, and F1 export-stable types.
         ck.check_export(f, inferred, &mut seen_export_symbols);
         ck.tparams_in_scope.clear();
+        ck.eff_vars_in_scope.clear();
         let read_unique_dyn: Vec<bool> = f.params.iter().map(|p| is_read_unique_dyn_ast(&p.ty)).collect();
+        let idempotent_fn_params: Vec<bool> = f.params.iter().map(|p| crate::parser::fn_type_is_idempotent(&p.ty)).collect();
+        let sig_tparams: Vec<(String, Vec<String>)> = f
+            .tparams
+            .iter()
+            .filter(|t| !eff_vars.contains(&t.name))
+            .map(|t| (t.name.clone(), t.bounds.clone()))
+            .collect();
         ck.sigs.insert(
             f.name.clone(),
-            Sig { params, reads: f.params.iter().map(|p| p.read).collect(), read_unique_dyn, var_params, ret, ret_src, tparams: f.tparams.iter().map(|t| (t.name.clone(), t.bounds.clone())).collect() },
+            Sig {
+                params,
+                reads: f.params.iter().map(|p| p.read).collect(),
+                read_unique_dyn,
+                var_params,
+                ret,
+                ret_src,
+                tparams: sig_tparams,
+                idempotent_fn_params,
+                needs_converts: Vec::new(),
+            },
         );
     }
     // Functions whose return type is inferred are checked first, so a caller sees the type and not an open variable.
-    for f in prog.fns.iter().filter(|f| f.infer_ret) {
+    for f in prog.fns.iter().filter(|f| f.infer_ret && !is_std_iter_stub(f)) {
         ck.check_fn(f);
     }
-    for f in prog.fns.iter().filter(|f| !f.infer_ret) {
+    for f in prog.fns.iter().filter(|f| !f.infer_ret && !is_std_iter_stub(f)) {
         ck.check_fn(f);
     }
     ck.recheck_late_wrapper_sites();
@@ -1475,6 +1718,26 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
                 ck.err(line, Some("E0408"), msg);
             }
         }
+        let fn_param_names: HashSet<&str> = f
+            .params
+            .iter()
+            .filter(|p| peel_fn_type_ast(&p.ty).is_some())
+            .map(|p| p.name.as_str())
+            .collect();
+        if !fn_param_names.is_empty() {
+            let mut param_calls = Vec::new();
+            collect_fn_param_calls(&f.body, &fn_param_names, &mut param_calls);
+            for (pname, cline) in param_calls {
+                ck.err(
+                    cline,
+                    Some("E0408"),
+                    format!(
+                        "idempotent fn `{}` calls function-typed parameter `{}`, which cannot be verified idempotent (R-SND-8)",
+                        f.name, pname
+                    ),
+                );
+            }
+        }
         let mut calls = Vec::new();
         calls_in_block(&f.body, &names, &mut calls);
         let mut reported_trait: HashSet<(usize, String, String)> = HashSet::new();
@@ -1526,6 +1789,566 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
     ck.check_recursion(prog, &effects);
     ck.check_ctx_drops(prog, &effects);
     (ck, rets)
+}
+
+/// Inspects a program's closures and returns a summary of every captured binding's inferred mode and Send status.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn capture_report(prog: &Program) -> Vec<String> {
+    let inferred = crate::checker::check(prog).inferred;
+    let (ck, _) = check_pass_ck(prog, &inferred, None);
+    let mut records = ck.capture_records;
+    records.sort_by_key(|r| r.line);
+    records
+        .into_iter()
+        .map(|rec| {
+            let caps: Vec<String> = rec.captures.iter().map(|(n, m)| format!("{}:{}", n, m)).collect();
+            let esc = if rec.escaping { "escaping" } else { "non-escaping" };
+            let send = if rec.is_send { "send" } else { "not-send" };
+            format!("capture: <input>:{} {} [{}] {}", rec.line, esc, caps.join(", "), send)
+        })
+        .collect()
+}
+
+fn has_fn_ty(t: &Ty) -> bool {
+    match t {
+        Ty::Fn { .. } => true,
+        Ty::Named(_, args) => args.iter().any(has_fn_ty),
+        Ty::Result(e, x) => has_fn_ty(e) || has_fn_ty(x),
+        Ty::Option(x)
+        | Ty::Vec(x)
+        | Ty::Slice(x)
+        | Ty::Channel(x)
+        | Ty::Cell(x)
+        | Ty::Unique(x)
+        | Ty::Borrow(x)
+        | Ty::Sender(x)
+        | Ty::Receiver(x)
+        | Ty::Handle(x)
+        | Ty::At(x, _) => has_fn_ty(x),
+        _ => false,
+    }
+}
+
+fn peel_fn_type_ast(t: &Type) -> Option<(&[Type], &Type, Vec<String>)> {
+    if t.name == "fn" && !t.args.is_empty() {
+        let (params, ret) = t.args.split_at(t.args.len() - 1);
+        return Some((params, &ret[0], crate::parser::fn_type_effects(t)));
+    }
+    None
+}
+
+fn collect_fn_param_calls(b: &Block, fn_params: &HashSet<&str>, out: &mut Vec<(String, usize)>) {
+    fn walk_expr(e: &Expr, fn_params: &HashSet<&str>, out: &mut Vec<(String, usize)>) {
+        match &e.kind {
+            ExprKind::Call { name, args, .. } => {
+                if fn_params.contains(name.as_str()) {
+                    out.push((name.clone(), e.line));
+                }
+                for a in args {
+                    walk_expr(a, fn_params, out);
+                }
+            }
+            ExprKind::Spawn { args, .. } | ExprKind::Variant { args, .. } | ExprKind::StaticCall { args, .. } => {
+                for a in args {
+                    walk_expr(a, fn_params, out);
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, fn_params, out);
+                walk_expr(rhs, fn_params, out);
+            }
+            ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Index { base: x, .. } => {
+                walk_expr(x, fn_params, out);
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, fe) in fields {
+                    walk_expr(fe, fn_params, out);
+                }
+            }
+            ExprKind::If { cond, then, els } => {
+                walk_expr(cond, fn_params, out);
+                collect_fn_param_calls(then, fn_params, out);
+                if let Some(el) = els {
+                    collect_fn_param_calls(el, fn_params, out);
+                }
+            }
+            ExprKind::Match { scrut, arms } => {
+                walk_expr(scrut, fn_params, out);
+                for arm in arms {
+                    walk_expr(&arm.body, fn_params, out);
+                }
+            }
+            ExprKind::Select { arms, .. } => {
+                for arm in arms {
+                    match &arm.kind {
+                        crate::parser::SelectArmKind::Recv { chan, .. }
+                        | crate::parser::SelectArmKind::CtxDone { ctx: chan, .. }
+                        | crate::parser::SelectArmKind::After(chan) => {
+                            walk_expr(chan, fn_params, out);
+                        }
+                        crate::parser::SelectArmKind::Send { chan, val } => {
+                            walk_expr(chan, fn_params, out);
+                            walk_expr(val, fn_params, out);
+                        }
+                        crate::parser::SelectArmKind::Default => {}
+                    }
+                    walk_expr(&arm.body, fn_params, out);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => {
+                collect_fn_param_calls(b, fn_params, out);
+            }
+            ExprKind::With { value, body, .. } => {
+                walk_expr(value, fn_params, out);
+                collect_fn_param_calls(body, fn_params, out);
+            }
+            _ => {}
+        }
+    }
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::LetPair { value, .. }
+            | Stmt::Var { value, .. }
+            | Stmt::LetFields { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::SetVar { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Discard(value)
+            | Stmt::Return(value, _) => walk_expr(value, fn_params, out),
+            Stmt::IndexAssign { index, value, .. } => {
+                walk_expr(index, fn_params, out);
+                walk_expr(value, fn_params, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, fn_params, out);
+                collect_fn_param_calls(body, fn_params, out);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, fn_params, out);
+    }
+}
+
+fn type_mentions_non_fn_name(t: &Type, name: &str) -> bool {
+    if t.name == "fn" {
+        return t.args.iter().any(|a| type_mentions_non_fn_name(a, name));
+    }
+    if t.name == name && t.args.is_empty() {
+        return true;
+    }
+    t.args.iter().any(|a| type_mentions_non_fn_name(a, name))
+}
+
+fn collect_fn_type_effects_ast(t: &Type, out: &mut HashSet<String>) {
+    for eff in crate::parser::fn_type_effects(t) {
+        out.insert(eff);
+    }
+    for a in &t.args {
+        collect_fn_type_effects_ast(a, out);
+    }
+}
+
+fn fn_declared_eff_vars(f: &FnDef) -> HashSet<String> {
+    let mut mentioned = HashSet::new();
+    for e in f.effects.as_deref().unwrap_or(&[]) {
+        mentioned.insert(e.clone());
+    }
+    for p in &f.params {
+        collect_fn_type_effects_ast(&p.ty, &mut mentioned);
+    }
+    if let Some(r) = &f.ret {
+        collect_fn_type_effects_ast(r, &mut mentioned);
+    }
+    let mut out = HashSet::new();
+    for tp in &f.tparams {
+        if !mentioned.contains(&tp.name) {
+            continue;
+        }
+        let used_as_value_ty = f.params.iter().any(|p| type_mentions_non_fn_name(&p.ty, &tp.name))
+            || f.ret.as_ref().is_some_and(|r| type_mentions_non_fn_name(r, &tp.name));
+        if !used_as_value_ty {
+            out.insert(tp.name.clone());
+        }
+    }
+    out
+}
+
+/// Computes `(non_escaping_params, spawned_fn_params)` across a program via fixed-point dataflow.
+fn compute_fn_param_flow(prog: &Program) -> (HashSet<(String, usize)>, HashSet<(String, usize)>) {
+    let mut non_esc: HashSet<(String, usize)> = HashSet::new();
+    for f in &prog.fns {
+        for (i, p) in f.params.iter().enumerate() {
+            if peel_fn_type_ast(&p.ty).is_some() {
+                non_esc.insert((f.name.clone(), i));
+            }
+        }
+    }
+
+    struct EscCheck<'a> {
+        pname: &'a str,
+        non_esc: &'a HashSet<(String, usize)>,
+        escaped: bool,
+    }
+    impl EscCheck<'_> {
+        fn expr(&mut self, e: &Expr, in_non_esc_ctx: bool) {
+            if self.escaped {
+                return;
+            }
+            match &e.kind {
+                ExprKind::Var(n) if n == self.pname => {
+                    if !in_non_esc_ctx {
+                        self.escaped = true;
+                    }
+                }
+                ExprKind::Call { name, args, .. } if name.starts_with("__lam#") => {
+                    if let Some(Expr { kind: ExprKind::Block(b), .. }) = args.first() {
+                        self.block(b, in_non_esc_ctx);
+                    }
+                }
+                ExprKind::Call { name, args, .. } => {
+                    for (idx, a) in args.iter().enumerate() {
+                        let ok = name == self.pname || self.non_esc.contains(&(name.clone(), idx));
+                        self.expr(a, ok);
+                    }
+                }
+                ExprKind::Method { recv, name, args, .. } => {
+                    self.expr(recv, false);
+                    let iter_cb = Ck::is_iter_or_map_method_name(name, args.len());
+                    for a in args {
+                        self.expr(a, iter_cb);
+                    }
+                }
+                ExprKind::Spawn { args, .. }
+                | ExprKind::Variant { args, .. }
+                | ExprKind::StaticCall { args, .. }
+                | ExprKind::VecLit(args) => {
+                    for a in args {
+                        self.expr(a, false);
+                    }
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    self.expr(lhs, false);
+                    self.expr(rhs, false);
+                }
+                ExprKind::Neg(x, _)
+                | ExprKind::Not(x)
+                | ExprKind::BitNot(x, _)
+                | ExprKind::Try(x, _)
+                | ExprKind::Field { base: x, .. }
+                | ExprKind::Decode { arg: x, .. } => self.expr(x, false),
+                ExprKind::Index { base, index } => {
+                    self.expr(base, false);
+                    self.expr(index, false);
+                }
+                ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => {
+                    for (_, fe) in fields {
+                        self.expr(fe, false);
+                    }
+                }
+                ExprKind::If { cond, then, els } => {
+                    self.expr(cond, false);
+                    self.block(then, false);
+                    if let Some(el) = els {
+                        self.block(el, false);
+                    }
+                }
+                ExprKind::Match { scrut, arms } => {
+                    self.expr(scrut, false);
+                    for a in arms {
+                        self.expr(&a.body, false);
+                    }
+                }
+                ExprKind::Select { arms, .. } => {
+                    for a in arms {
+                        match &a.kind {
+                            crate::parser::SelectArmKind::Recv { chan, .. }
+                            | crate::parser::SelectArmKind::CtxDone { ctx: chan, .. }
+                            | crate::parser::SelectArmKind::After(chan) => self.expr(chan, false),
+                            crate::parser::SelectArmKind::Send { chan, val } => {
+                                self.expr(chan, false);
+                                self.expr(val, false);
+                            }
+                            crate::parser::SelectArmKind::Default => {}
+                        }
+                        self.expr(&a.body, false);
+                    }
+                }
+                ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => {
+                    self.block(b, false);
+                }
+                ExprKind::With { value, body, .. } => {
+                    self.expr(value, false);
+                    self.block(body, false);
+                }
+                _ => {}
+            }
+        }
+        fn block(&mut self, b: &Block, allow_tail_call_ctx: bool) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let { value, .. }
+                    | Stmt::LetPair { value, .. }
+                    | Stmt::Var { value, .. }
+                    | Stmt::LetFields { value, .. }
+                    | Stmt::Assign { value, .. }
+                    | Stmt::SetVar { value, .. }
+                    | Stmt::Expr(value)
+                    | Stmt::Discard(value)
+                    | Stmt::Return(value, _) => self.expr(value, false),
+                    Stmt::IndexAssign { index, value, .. } => {
+                        self.expr(index, false);
+                        self.expr(value, false);
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        self.expr(cond, false);
+                        self.block(body, false);
+                    }
+                    Stmt::Break(_) | Stmt::Continue(_) => {}
+                }
+            }
+            if let Some(t) = &b.tail {
+                self.expr(t, allow_tail_call_ctx);
+            }
+        }
+    }
+
+    loop {
+        let mut removed = Vec::new();
+        for &(ref fname, idx) in &non_esc {
+            if let Some(f) = prog.fns.iter().find(|f| f.name == *fname) {
+                if let Some(p) = f.params.get(idx) {
+                    let mut ck = EscCheck { pname: &p.name, non_esc: &non_esc, escaped: false };
+                    ck.block(&f.body, false);
+                    if ck.escaped {
+                        removed.push((fname.clone(), idx));
+                    }
+                }
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for k in removed {
+            non_esc.remove(&k);
+        }
+    }
+
+    // Track `(fn_name, param_idx)` that forward a `fn` parameter into `spawn` or `send`.
+    let mut spawned: HashSet<(String, usize)> = HashSet::new();
+    struct SpawnCheck<'a> {
+        pname: &'a str,
+        spawned: &'a HashSet<(String, usize)>,
+        crosses: bool,
+    }
+    impl SpawnCheck<'_> {
+        fn mentions(&self, e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Var(n) => n == self.pname,
+                ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => fields.iter().any(|(_, fe)| self.mentions(fe)),
+                ExprKind::Variant { args, .. } | ExprKind::VecLit(args) => args.iter().any(|a| self.mentions(a)),
+                ExprKind::Call { name, args, .. } if name.starts_with("__lam#") => {
+                    args.first().is_some_and(|a| self.mentions(a))
+                }
+                ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => {
+                    b.stmts.iter().any(|s| match s {
+                        Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::Return(value, _) => self.mentions(value),
+                        _ => false,
+                    }) || b.tail.as_deref().is_some_and(|t| self.mentions(t))
+                }
+                _ => false,
+            }
+        }
+        fn block(&mut self, b: &Block) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let { value, .. }
+                    | Stmt::LetPair { value, .. }
+                    | Stmt::Var { value, .. }
+                    | Stmt::LetFields { value, .. }
+                    | Stmt::Assign { value, .. }
+                    | Stmt::SetVar { value, .. }
+                    | Stmt::Expr(value)
+                    | Stmt::Discard(value)
+                    | Stmt::Return(value, _) => self.expr(value),
+                    Stmt::IndexAssign { index, value, .. } => {
+                        self.expr(index);
+                        self.expr(value);
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        self.expr(cond);
+                        self.block(body);
+                    }
+                    Stmt::Break(_) | Stmt::Continue(_) => {}
+                }
+            }
+            if let Some(t) = &b.tail {
+                self.expr(t);
+            }
+        }
+        fn expr(&mut self, e: &Expr) {
+            if self.crosses {
+                return;
+            }
+            match &e.kind {
+                ExprKind::Spawn { args, .. } => {
+                    if args.iter().any(|a| self.mentions(a)) {
+                        self.crosses = true;
+                        return;
+                    }
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                ExprKind::Call { name, args, .. } if name == "send" || name == "__cls_audit_send" => {
+                    if args.get(1).is_some_and(|a| self.mentions(a)) {
+                        self.crosses = true;
+                        return;
+                    }
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                ExprKind::Call { name, args, .. } => {
+                    for (idx, a) in args.iter().enumerate() {
+                        if self.spawned.contains(&(name.clone(), idx)) && self.mentions(a) {
+                            self.crosses = true;
+                            return;
+                        }
+                        self.expr(a);
+                    }
+                }
+                ExprKind::Method { recv, args, .. } => {
+                    self.expr(recv);
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                ExprKind::Variant { args, .. } | ExprKind::StaticCall { args, .. } | ExprKind::VecLit(args) => {
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    self.expr(lhs);
+                    self.expr(rhs);
+                }
+                ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Try(x, _) | ExprKind::Field { base: x, .. } | ExprKind::Decode { arg: x, .. } => self.expr(x),
+                ExprKind::Index { base, index } => {
+                    self.expr(base);
+                    self.expr(index);
+                }
+                ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => {
+                    for (_, fe) in fields {
+                        self.expr(fe);
+                    }
+                }
+                ExprKind::If { cond, then, els } => {
+                    self.expr(cond);
+                    self.block(then);
+                    if let Some(el) = els {
+                        self.block(el);
+                    }
+                }
+                ExprKind::Match { scrut, arms } => {
+                    self.expr(scrut);
+                    for a in arms {
+                        self.expr(&a.body);
+                    }
+                }
+                ExprKind::Select { arms, .. } => {
+                    for a in arms {
+                        match &a.kind {
+                            crate::parser::SelectArmKind::Recv { chan, .. }
+                            | crate::parser::SelectArmKind::CtxDone { ctx: chan, .. }
+                            | crate::parser::SelectArmKind::After(chan) => self.expr(chan),
+                            crate::parser::SelectArmKind::Send { chan, val } => {
+                                if self.mentions(val) {
+                                    self.crosses = true;
+                                    return;
+                                }
+                                self.expr(chan);
+                                self.expr(val);
+                            }
+                            crate::parser::SelectArmKind::Default => {}
+                        }
+                        self.expr(&a.body);
+                    }
+                }
+                ExprKind::Block(b) | ExprKind::TryBlock(b) | ExprKind::Arena { block: b, .. } => self.block(b),
+                ExprKind::With { value, body, .. } => {
+                    self.expr(value);
+                    self.block(body);
+                }
+                _ => {}
+            }
+        }
+    }
+    loop {
+        let mut added = Vec::new();
+        for f in &prog.fns {
+            for (i, p) in f.params.iter().enumerate() {
+                if peel_fn_type_ast(&p.ty).is_some() && !spawned.contains(&(f.name.clone(), i)) {
+                    let mut sc = SpawnCheck { pname: &p.name, spawned: &spawned, crosses: false };
+                    sc.block(&f.body);
+                    if sc.crosses {
+                        added.push((f.name.clone(), i));
+                    }
+                }
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        for k in added {
+            spawned.insert(k);
+        }
+    }
+    (non_esc, spawned)
+}
+
+fn expr_has_top_level_try(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Try(..) | ExprKind::With { .. } => true,
+        ExprKind::TryBlock(_) => false,
+        ExprKind::Call { name, .. } if name.starts_with("__lam#") => false,
+        ExprKind::Call { args, .. } | ExprKind::Spawn { args, .. } | ExprKind::Variant { args, .. } | ExprKind::StaticCall { args, .. } | ExprKind::VecLit(args) => {
+            args.iter().any(expr_has_top_level_try)
+        }
+        ExprKind::Method { recv, args, .. } => expr_has_top_level_try(recv) || args.iter().any(expr_has_top_level_try),
+        ExprKind::Binary { lhs, rhs, .. } => expr_has_top_level_try(lhs) || expr_has_top_level_try(rhs),
+        ExprKind::Neg(x, _) | ExprKind::Not(x) | ExprKind::BitNot(x, _) | ExprKind::Field { base: x, .. } => expr_has_top_level_try(x),
+        ExprKind::Index { base, index } => expr_has_top_level_try(base) || expr_has_top_level_try(index),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, fe)| expr_has_top_level_try(fe)),
+        ExprKind::If { cond, then, els } => {
+            expr_has_top_level_try(cond)
+                || block_has_top_level_try(then)
+                || els.as_ref().is_some_and(block_has_top_level_try)
+        }
+        ExprKind::Match { scrut, arms } => expr_has_top_level_try(scrut) || arms.iter().any(|a| expr_has_top_level_try(&a.body)),
+        ExprKind::Select { arms, .. } => arms.iter().any(|a| expr_has_top_level_try(&a.body)),
+        ExprKind::Block(b) | ExprKind::Arena { block: b, .. } => block_has_top_level_try(b),
+        _ => false,
+    }
+}
+
+fn block_has_top_level_try(b: &Block) -> bool {
+    b.stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. }
+        | Stmt::LetPair { value, .. }
+        | Stmt::Var { value, .. }
+        | Stmt::LetFields { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::SetVar { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::Discard(value)
+        | Stmt::Return(value, _) => expr_has_top_level_try(value),
+        Stmt::IndexAssign { index, value, .. } => expr_has_top_level_try(index) || expr_has_top_level_try(value),
+        Stmt::While { cond, body, .. } => expr_has_top_level_try(cond) || block_has_top_level_try(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+    }) || b.tail.as_deref().is_some_and(expr_has_top_level_try)
 }
 
 /// A surface type written `T@a` (a value of an arena), at the top or in an argument.
@@ -2115,6 +2938,7 @@ fn unsolved_ty(ck: &Ck, t: &Ty) -> bool {
         }
         Ty::Unique(x) | Ty::Borrow(x) | Ty::Cell(x) | Ty::Channel(x) | Ty::Sender(x) | Ty::Receiver(x) | Ty::Handle(x) | Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) => unsolved_ty(ck, &x),
         Ty::Result(e, x) => unsolved_ty(ck, &e) || unsolved_ty(ck, &x),
+        Ty::Fn { params, ret, .. } => params.iter().any(|p| unsolved_ty(ck, p)) || unsolved_ty(ck, &ret),
         _ => false,
     }
 }
@@ -2228,28 +3052,77 @@ fn lowered_dyn(t: &Ty) -> bool {
 /// The D3 normaliser, run before any check: rewrites every parameter of every function and registry into the internal
 /// modes (`borrow`, `unique`, `var`, or plain), so the checker and the backends see the same trees as today. Trait
 /// declarations keep their surface form (R-TRT-8 compares normalised copies, see `check_traits`). Every error is returned.
+fn has_fn_type(t: &Type) -> bool {
+    t.name == "fn" || t.args.iter().any(has_fn_type)
+}
+
+fn norm_ty_fns(ck: &mut Ck, t: &Type, read_default: bool, tparams: &[String], fn_name: &str, line: usize) -> Result<Type, Vec<String>> {
+    if t.name == "fn" && !t.args.is_empty() {
+        let n = t.args.len() - 1;
+        let mut new_args = Vec::with_capacity(t.args.len());
+        for (i, pty) in t.args[..n].iter().enumerate() {
+            let norm_inner = norm_ty_fns(ck, pty, read_default, tparams, fn_name, line)?;
+            let syn = Param { name: format!("#fn{}", i), ty: norm_inner, read: false };
+            let normed = norm_param(ck, &syn, read_default, tparams, fn_name, line, None)?;
+            new_args.push(normed.ty);
+        }
+        let ret = norm_ty_fns(ck, &t.args[n], read_default, tparams, fn_name, line)?;
+        new_args.push(ret);
+        return Ok(Type { name: t.name.clone(), args: new_args, source: t.source.clone(), region: t.region.clone() });
+    }
+    if t.args.is_empty() {
+        return Ok(t.clone());
+    }
+    let mut new_args = Vec::with_capacity(t.args.len());
+    for a in &t.args {
+        new_args.push(norm_ty_fns(ck, a, read_default, tparams, fn_name, line)?);
+    }
+    Ok(Type { name: t.name.clone(), args: new_args, source: t.source.clone(), region: t.region.clone() })
+}
+
 pub fn normalise_modes(prog: &mut Program) -> Result<(), Vec<String>> {
-    let needed = prog.fns.iter().any(|f| f.read_default || f.params.iter().any(|p| p.ty.name == "own"))
-        || prog.registries.iter().any(|r| r.read_default || r.params.iter().any(|t| t.name == "own"));
+    let needed = prog.fns.iter().any(|f| f.read_default || f.params.iter().any(|p| p.ty.name == "own" || has_fn_type(&p.ty)) || f.ret.as_ref().is_some_and(has_fn_type))
+        || prog.registries.iter().any(|r| r.read_default || r.params.iter().any(|t| t.name == "own" || has_fn_type(t)) || has_fn_type(&r.ret))
+        || prog.structs.iter().any(|s| s.fields.iter().any(|(_, t)| has_fn_type(t)))
+        || prog.enums.iter().any(|e| e.variants.iter().any(|(_, ts)| ts.iter().any(has_fn_type)));
     if !needed {
         return Ok(());
     }
     let mut ck = build_decl_ck(&*prog, &BTreeMap::new(), None);
     let mut errs = Vec::new();
     let mut fn_params = Vec::with_capacity(prog.fns.len());
+    let mut fn_rets = Vec::with_capacity(prog.fns.len());
     for f in &prog.fns {
         let tparams: Vec<String> = f.tparams.iter().map(|t| t.name.clone()).collect();
         let mut ps = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            match norm_param(&mut ck, p, f.read_default, &tparams, &f.name, f.line, decl_ret_src(&f.ret).as_deref()) {
+            let mut q_pre = p.clone();
+            if has_fn_type(&q_pre.ty) {
+                match norm_ty_fns(&mut ck, &q_pre.ty, f.read_default, &tparams, &f.name, f.line) {
+                    Ok(nt) => q_pre.ty = nt,
+                    Err(e) => errs.extend(e),
+                }
+            }
+            match norm_param(&mut ck, &q_pre, f.read_default, &tparams, &f.name, f.line, decl_ret_src(&f.ret).as_deref()) {
                 Ok(q) => ps.push(q),
                 Err(e) => {
                     errs.extend(e);
-                    ps.push(p.clone());
+                    ps.push(q_pre);
                 }
             }
         }
+        let ret = match &f.ret {
+            Some(r) if has_fn_type(r) => match norm_ty_fns(&mut ck, r, f.read_default, &tparams, &f.name, f.line) {
+                Ok(nr) => Some(nr),
+                Err(e) => {
+                    errs.extend(e);
+                    Some(r.clone())
+                }
+            },
+            other => other.clone(),
+        };
         fn_params.push(ps);
+        fn_rets.push(ret);
     }
     let mut reg_params = Vec::with_capacity(prog.registries.len());
     for r in &prog.registries {
@@ -2269,8 +3142,9 @@ pub fn normalise_modes(prog: &mut Program) -> Result<(), Vec<String>> {
     if !errs.is_empty() {
         return Err(errs);
     }
-    for (f, ps) in prog.fns.iter_mut().zip(fn_params) {
+    for ((f, ps), r) in prog.fns.iter_mut().zip(fn_params).zip(fn_rets) {
         f.params = ps;
+        f.ret = r;
     }
     for (r, ps) in prog.registries.iter_mut().zip(reg_params) {
         r.params = ps;
@@ -2468,6 +3342,7 @@ fn contains_var(t: &Ty, v: usize) -> bool {
         Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) | Ty::Channel(x) | Ty::Cell(x) | Ty::Unique(x) | Ty::Borrow(x) | Ty::Sender(x) | Ty::Receiver(x) | Ty::Handle(x) | Ty::At(x, _) => {
             contains_var(x, v)
         }
+        Ty::Fn { params, ret, .. } => params.iter().any(|p| contains_var(p, v)) || contains_var(ret, v),
         _ => false,
     }
 }
@@ -2484,6 +3359,10 @@ fn vars_in(t: &Ty) -> Vec<usize> {
                 walk(x, out);
             }
             Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) | Ty::Channel(x) | Ty::Cell(x) | Ty::Unique(x) | Ty::Borrow(x) | Ty::Sender(x) | Ty::Receiver(x) | Ty::Handle(x) | Ty::At(x, _) => walk(x, out),
+            Ty::Fn { params, ret, .. } => {
+                params.iter().for_each(|p| walk(p, out));
+                walk(ret, out);
+            }
             _ => {}
         }
     }
@@ -2509,6 +3388,12 @@ fn erase(t: &Ty) -> Ty {
         Ty::Sender(x) => Ty::Sender(b(x)),
         Ty::Receiver(x) => Ty::Receiver(b(x)),
         Ty::Handle(x) => Ty::Handle(b(x)),
+        Ty::Fn { params, param_vars, ret, effects } => Ty::Fn {
+            params: params.iter().map(erase).collect(),
+            param_vars: param_vars.clone(),
+            ret: b(ret),
+            effects: effects.clone(),
+        },
         other => other.clone(),
     }
 }
@@ -2583,7 +3468,10 @@ impl Ck {
             read_registries: HashSet::new(),
             reported: HashSet::new(),
             pending_insts: Vec::new(),
+            pending_spawn_insts: Vec::new(),
             pending_converts: Vec::new(),
+            cur_fn_needs_converts: Vec::new(),
+            pending_send_fn_args: Vec::new(),
             wrapper_sites: Vec::new(),
             late_wrapper_sites: Vec::new(),
             vec_sites: Vec::new(),
@@ -2618,6 +3506,7 @@ impl Ck {
             temps: Vec::new(),
             suspending: HashSet::new(),
             fn_first_id: 0,
+            fn_first_subst: 0,
             hold: 0,
             lift: 0,
             held: Vec::new(),
@@ -2625,6 +3514,24 @@ impl Ck {
             live_in: None,
             arms: Rc::new(Vec::new()),
             branches: 0,
+            fn_effects: HashMap::new(),
+            non_escaping_params: HashSet::new(),
+            spawned_fn_params: HashSet::new(),
+            in_non_escaping_arg: false,
+            expected_fn: None,
+            capture_stack: Vec::new(),
+            last_lambda_var_caps: Vec::new(),
+            pending_lambdas: Vec::new(),
+            capture_records: Vec::new(),
+            tmp_lam_caps: HashMap::new(),
+            eff_vars_in_scope: HashSet::new(),
+            in_iter_stub: false,
+            in_flat_map_cb: false,
+            iter_bound_sites: Vec::new(),
+            iter_vec_elem_sites: Vec::new(),
+            iter_err_sites: Vec::new(),
+            iter_ctx_err_sites: Vec::new(),
+            for_srcs: HashMap::new(),
             statics: HashMap::new(),
             idempotent: HashSet::new(),
             field_group: HashMap::new(),
@@ -2716,6 +3623,32 @@ impl Ck {
         cur
     }
 
+    fn resolve_compress(&mut self, t: &Ty) -> Ty {
+        let Ty::Var(mut cur) = t.clone() else {
+            return t.clone();
+        };
+        let mut path: Vec<usize> = Vec::new();
+        while let Some(next) = &self.subst[cur] {
+            if let Ty::Var(w) = next {
+                path.push(cur);
+                cur = *w;
+            } else {
+                let root = next.clone();
+                for v in path {
+                    self.subst[v] = Some(root.clone());
+                }
+                return root;
+            }
+        }
+        let root = Ty::Var(cur);
+        if path.len() > 1 {
+            for v in &path[..path.len() - 1] {
+                self.subst[*v] = Some(root.clone());
+            }
+        }
+        root
+    }
+
     fn zonk(&self, t: &Ty) -> Ty {
         match self.resolve(t) {
             Ty::Named(n, args) => Ty::Named(n, args.iter().map(|a| self.zonk(a)).collect()),
@@ -2731,6 +3664,12 @@ impl Ck {
             Ty::Receiver(x) => Ty::Receiver(Box::new(self.zonk(&x))),
             Ty::Handle(x) => Ty::Handle(Box::new(self.zonk(&x))),
             Ty::At(x, r) => Ty::At(Box::new(self.zonk(&x)), r),
+            Ty::Fn { params, param_vars, ret, effects } => Ty::Fn {
+                params: params.iter().map(|p| self.zonk(p)).collect(),
+                param_vars,
+                ret: Box::new(self.zonk(&ret)),
+                effects,
+            },
             other => other,
         }
     }
@@ -2765,6 +3704,10 @@ impl Ck {
                     walk(x, out);
                 }
                 Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) | Ty::Channel(x) | Ty::Cell(x) | Ty::Unique(x) | Ty::Borrow(x) | Ty::Sender(x) | Ty::Receiver(x) | Ty::Handle(x) => walk(x, out),
+                Ty::Fn { params, ret, .. } => {
+                    params.iter().for_each(|p| walk(p, out));
+                    walk(ret, out);
+                }
                 _ => {}
             }
         }
@@ -2937,8 +3880,8 @@ impl Ck {
     }
 
     fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
-        let a = self.resolve(a);
-        let b = self.resolve(b);
+        let a = self.resolve_compress(a);
+        let b = self.resolve_compress(b);
         match (&a, &b) {
             (Ty::Never, _) | (_, Ty::Never) => true,
             (Ty::Var(x), Ty::Var(y)) if x == y => true,
@@ -2980,6 +3923,20 @@ impl Ck {
             | (Ty::Sender(x), Ty::Sender(y))
             | (Ty::Receiver(x), Ty::Receiver(y))
             | (Ty::Handle(x), Ty::Handle(y)) => self.unify(x, y),
+            (
+                Ty::Fn { params: p1, param_vars: pv1, ret: r1, .. },
+                Ty::Fn { params: p2, param_vars: pv2, ret: r2, .. },
+            ) => {
+                if p1.len() != p2.len() || pv1 != pv2 {
+                    return false;
+                }
+                let mut ok = true;
+                for (x, y) in p1.iter().zip(p2.iter()) {
+                    ok &= self.unify(x, y);
+                }
+                ok &= self.unify(r1, r2);
+                ok
+            }
             // R-REG-1, R-REG-2: a region is part of the type; `T@a` and `T@b` are different types, and so are `T@a` and `T`.
             (Ty::At(x, r), Ty::At(y, s)) if r == s => self.unify(x, y),
             (Ty::At(_, r), _) | (_, Ty::At(_, r)) => {
@@ -3097,6 +4054,25 @@ impl Ck {
             Ty::Param(p) => p,
             Ty::Dyn(t) => format!("dyn {}", t),
             Ty::At(x, r) => format!("{}@{}", self.show(&x), self.arenas[r].0),
+            Ty::Fn { params, param_vars, ret, effects } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if param_vars.get(i).copied().unwrap_or(false) {
+                            format!("var {}", self.show(p))
+                        } else {
+                            self.show(p)
+                        }
+                    })
+                    .collect();
+                let mut out = format!("fn({}): {}", ps.join(", "), self.show(&ret));
+                if !effects.is_empty() {
+                    out.push_str(" with ");
+                    out.push_str(&effects.join(", "));
+                }
+                out
+            }
         }
     }
 
@@ -3119,7 +4095,7 @@ impl Ck {
             }
             // A type parameter is an error type only by a bound that is `Error`, checked on monomorphized instances.
             Ty::Param(p) => return self.tparams_in_scope.iter().any(|n| n == &p) || self.tbounds.iter().any(|(n, _)| n == &p),
-            Ty::Dyn(_) => return false,
+            Ty::Dyn(_) | Ty::Fn { .. } => return false,
         };
         self.error_impls.contains(&name)
     }
@@ -3174,7 +4150,7 @@ impl Ck {
             return slice_ty(self.fresh());
         }
         let elem = self.conv(&t.args[0], false, line);
-        if !matches!(self.resolve(&elem), Ty::Float | Ty::Int) {
+        if !matches!(self.resolve(&elem), Ty::Float | Ty::Int | Ty::Param(_)) {
             if report_err {
                 let shown = self.show(&elem);
                 self.err_help(
@@ -3191,6 +4167,39 @@ impl Ck {
     /// Convert a surface type. `top` is false inside a type argument, where `borrow` is R-OWN-5.
     fn conv(&mut self, t: &Type, top: bool, line: usize) -> Ty {
         match t.name.as_str() {
+            "fn" if !t.args.is_empty() => {
+                let (p_asts, r_ast) = t.args.split_at(t.args.len() - 1);
+                let mut params = Vec::with_capacity(p_asts.len());
+                let mut param_vars = Vec::with_capacity(p_asts.len());
+                for pa in p_asts {
+                    if pa.name == "var" {
+                        param_vars.push(true);
+                        let inner = pa.args.first().cloned().unwrap_or(Type { name: String::new(), args: vec![], source: None, region: None });
+                        let pt = if inner.name == "Slice" && !inner.args.is_empty() {
+                            self.conv_typed_slice(&inner, line, true)
+                        } else {
+                            self.conv(&inner, true, line)
+                        };
+                        if has_fn_ty(&pt) {
+                            self.err(line, Some("E0105"), "`var` inside a `fn(...)` type cannot hold a function value".to_string());
+                        } else if !self.plain(&pt) && !self.is_bytes_owned(&pt) && !self.owned_record(&pt) {
+                            let shown = self.show(&pt);
+                            self.err(line, Some("E0111"), format!("`var` parameter in `fn(...)` has type `{}`, which a `var` cannot hold (R-VAR-1)", shown));
+                        }
+                        params.push(pt);
+                    } else {
+                        param_vars.push(false);
+                        let pt = self.conv(pa, true, line);
+                        params.push(pt);
+                    }
+                }
+                let ret = self.conv(&r_ast[0], true, line);
+                if matches!(self.resolve(&ret), Ty::Borrow(_)) {
+                    self.err(line, Some("E0105"), "a `fn(...)` type cannot return a `borrow`".to_string());
+                }
+                let effects = crate::parser::fn_type_effects(t);
+                Ty::Fn { params, param_vars, ret: Box::new(ret), effects }
+            }
             "unique" if t.args.len() == 1 => match self.conv(&t.args[0], false, line) {
                 // A resource is already unique (R-OWN-7), so `unique File` is `File`.
                 u @ Ty::Unique(_) => u,
@@ -3217,6 +4226,10 @@ impl Ck {
                 Ty::Borrow(Box::new(bytes_ty()))
             }
             "Slice" if !t.args.is_empty() => {
+                if self.in_iter_stub && t.args.len() == 1 {
+                    let el = self.conv(&t.args[0], false, line);
+                    return slice_ty(el);
+                }
                 self.err_help(
                     line,
                     "E0105",
@@ -3229,7 +4242,11 @@ impl Ck {
                 if !top {
                     self.err_help(line, "E0105", "`borrow` used as a type argument (R-OWN-5)".to_string(), "pass the borrow as a parameter instead, or use an owned type");
                 }
-                Ty::Borrow(Box::new(self.conv(&t.args[0], false, line)))
+                let inner = self.conv(&t.args[0], false, line);
+                if has_fn_ty(&inner) {
+                    self.err(line, Some("E0105"), "`borrow` cannot wrap a function type".to_string());
+                }
+                Ty::Borrow(Box::new(inner))
             }
             "dyn" if t.args.len() == 1 => self.dyn_type(&t.args[0].name, line),
             // `own T` is the parameter prefix of D2; the normaliser rewrites it (D3), and a trait declaration keeps it, so
@@ -3269,6 +4286,9 @@ impl Ck {
                     "Result" => Some(2),
                     "Option" => Some(1),
                     "Vec" => Some(1),
+                    "Iter" => Some(1),
+                    "Iter2" | "Map" => Some(2),
+                    "Pair" if !self.adts.contains_key("Pair") => Some(2),
                     "Bytes" => Some(0),
                     "Channel" | "Cell" | "Sender" | "Receiver" => Some(1),
                     // A program that declares its own `Handle` keeps it (a file handle is a natural name).
@@ -3300,6 +4320,9 @@ impl Ck {
                         let mut it = args.into_iter();
                         let e = it.next().unwrap();
                         let x = it.next().unwrap();
+                        if has_fn_ty(&e) || has_fn_ty(&x) {
+                            self.err(line, Some("E0105"), "function types cannot be stored inside `Result` yet".to_string());
+                        }
                         if self.owning_result(&x) || self.owning_result(&e) {
                             self.err(
                                 line,
@@ -3307,7 +4330,7 @@ impl Ck {
                                 "a `Result` or `Option` that holds a unique payload is the type argument of another `Result` or `Option`; a match could not move the inner payload out (R-MAT-3)".to_string(),
                             );
                         }
-                        if !self.is_error(&e) {
+                        if !self.in_iter_stub && !self.is_error(&e) {
                             let shown = self.show(&e);
                             self.err(
                                 line,
@@ -3319,6 +4342,9 @@ impl Ck {
                     }
                     "Option" => {
                         let x = args.into_iter().next().unwrap();
+                        if has_fn_ty(&x) {
+                            self.err(line, Some("E0105"), "function types cannot be stored inside `Option` yet".to_string());
+                        }
                         if self.owning_result(&x) {
                             self.err(
                                 line,
@@ -3330,14 +4356,55 @@ impl Ck {
                     }
                     "Vec" => {
                         let e = args.into_iter().next().unwrap();
-                        self.vec_elem_check(&e, line);
+                        if !self.in_iter_stub {
+                            self.vec_elem_check(&e, line);
+                        }
                         vec_ty(e)
                     }
-                    "Channel" => Ty::Channel(Box::new(args.into_iter().next().unwrap())),
+                    "Iter" => iter_ty(args.into_iter().next().unwrap()),
+                    "Iter2" => {
+                        let mut it = args.into_iter();
+                        iter2_ty(it.next().unwrap(), it.next().unwrap())
+                    }
+                    "Pair" if !self.adts.contains_key("Pair") => {
+                        let mut it = args.into_iter();
+                        pair_ty(it.next().unwrap(), it.next().unwrap())
+                    }
+                    "Map" => {
+                        let mut it = args.into_iter();
+                        map_ty(it.next().unwrap(), it.next().unwrap())
+                    }
+                    "Ordering" if !self.adts.contains_key("Ordering") && args.is_empty() => Ty::Named("Ordering".to_string(), Vec::new()),
+                    "Arena" if self.in_iter_stub && args.is_empty() => Ty::Named("arena".to_string(), Vec::new()),
+                    "Channel" => {
+                        let x = args.into_iter().next().unwrap();
+                        if has_fn_ty(&x) {
+                            self.err(line, Some("E0105"), "function types cannot be sent through `Channel`".to_string());
+                        }
+                        Ty::Channel(Box::new(x))
+                    }
                     // `Sender[T]` is counted (cloneable); `Receiver[T]` is unique (R-CHN-3).
-                    "Sender" => Ty::Sender(Box::new(args.into_iter().next().unwrap())),
-                    "Receiver" => Ty::Unique(Box::new(Ty::Receiver(Box::new(args.into_iter().next().unwrap())))),
-                    "Cell" => Ty::Cell(Box::new(args.into_iter().next().unwrap())),
+                    "Sender" => {
+                        let x = args.into_iter().next().unwrap();
+                        if has_fn_ty(&x) {
+                            self.err(line, Some("E0105"), "function types cannot be stored inside `Sender`".to_string());
+                        }
+                        Ty::Sender(Box::new(x))
+                    }
+                    "Receiver" => {
+                        let x = args.into_iter().next().unwrap();
+                        if has_fn_ty(&x) {
+                            self.err(line, Some("E0105"), "function types cannot be stored inside `Receiver`".to_string());
+                        }
+                        Ty::Unique(Box::new(Ty::Receiver(Box::new(x))))
+                    }
+                    "Cell" => {
+                        let x = args.into_iter().next().unwrap();
+                        if has_fn_ty(&x) {
+                            self.err(line, Some("E0105"), "function types cannot be stored inside `Cell` yet".to_string());
+                        }
+                        Ty::Cell(Box::new(x))
+                    }
                     // B-859 (lane 460 D4): a written `Handle[T]` is the type `spawn` gives (R-SCP-1).
                     "Handle" if !self.adts.contains_key("Handle") => Ty::Handle(Box::new(args.into_iter().next().unwrap())),
                     _ if self.is_unique_name(name) => Ty::Unique(Box::new(Ty::Named(name.to_string(), args))),
@@ -3381,6 +4448,9 @@ impl Ck {
             Ty::Unit => simple("Unit", vec![]),
             Ty::Width(w) => simple(w.name(), vec![]),
             Ty::Named(n, args) => {
+                if n == "Iter" || n == "Iter2" {
+                    return None;
+                }
                 let args: Option<Vec<Type>> = args.iter().map(|a| self.surface_type(a)).collect();
                 simple(&n, args?)
             }
@@ -3389,6 +4459,55 @@ impl Ck {
             Ty::Vec(x) => simple("Vec", vec![self.surface_type(&x)?]),
             Ty::Channel(x) => simple("Channel", vec![self.surface_type(&x)?]),
             _ => None,
+        }
+    }
+
+    fn ty_to_ast_type(&self, t: &Ty) -> Type {
+        let simple = |n: &str, args: Vec<Type>| Type { name: n.to_string(), args, source: None, region: None };
+        match self.zonk(t) {
+            Ty::Int => simple("Int", vec![]),
+            Ty::Float => simple("Float", vec![]),
+            Ty::Bool => simple("Bool", vec![]),
+            Ty::Str => simple("Str", vec![]),
+            Ty::Unit | Ty::Never => simple("Unit", vec![]),
+            Ty::Width(w) => simple(w.name(), vec![]),
+            Ty::Param(p) => simple(&p, vec![]),
+            Ty::Named(n, args) => simple(&n, args.iter().map(|a| self.ty_to_ast_type(a)).collect()),
+            Ty::Result(e, x) => simple("Result", vec![self.ty_to_ast_type(&e), self.ty_to_ast_type(&x)]),
+            Ty::Option(x) => simple("Option", vec![self.ty_to_ast_type(&x)]),
+            Ty::Vec(x) => simple("Vec", vec![self.ty_to_ast_type(&x)]),
+            Ty::Slice(x) => simple("Slice", vec![self.ty_to_ast_type(&x)]),
+            Ty::Channel(x) => simple("Channel", vec![self.ty_to_ast_type(&x)]),
+            Ty::Sender(x) => simple("Sender", vec![self.ty_to_ast_type(&x)]),
+            Ty::Receiver(x) => simple("Receiver", vec![self.ty_to_ast_type(&x)]),
+            Ty::Handle(x) => simple("Handle", vec![self.ty_to_ast_type(&x)]),
+            Ty::Cell(x) => simple("Cell", vec![self.ty_to_ast_type(&x)]),
+            Ty::Unique(x) => simple("unique", vec![self.ty_to_ast_type(&x)]),
+            Ty::Borrow(x) => simple("borrow", vec![self.ty_to_ast_type(&x)]),
+            Ty::Dyn(tr) => simple("dyn", vec![simple(&tr, vec![])]),
+            Ty::At(x, _) => self.ty_to_ast_type(&x),
+            Ty::Var(_) => simple("Int", vec![]),
+            Ty::Fn { params, param_vars, ret, effects } => {
+                let mut args: Vec<Type> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let base = self.ty_to_ast_type(p);
+                        if param_vars.get(i).copied().unwrap_or(false) {
+                            simple("var", vec![base])
+                        } else {
+                            base
+                        }
+                    })
+                    .collect();
+                args.push(self.ty_to_ast_type(&ret));
+                let source = if effects.is_empty() {
+                    None
+                } else {
+                    Some(format!("with:{}", effects.join(",")))
+                };
+                Type { name: "fn".to_string(), args, source, region: None }
+            }
         }
     }
 
@@ -3401,7 +4520,21 @@ impl Ck {
 
     fn mk(&self, ty: Ty, srcs: Srcs) -> V {
         let srcs = self.norm(&ty, srcs);
-        V { ty, srcs, fresh: false, from_field: false, from_cell: false, roots: BTreeSet::new(), lent_field: false, lent_roots: BTreeSet::new(), tail_spawn: false }
+        V {
+            ty,
+            srcs,
+            fresh: false,
+            from_field: false,
+            from_cell: false,
+            roots: BTreeSet::new(),
+            lent_field: false,
+            lent_roots: BTreeSet::new(),
+            tail_spawn: false,
+            fn_once: false,
+            fn_not_send: None,
+            fn_non_idemp: None,
+            fn_is_idemp: false,
+        }
     }
 
     fn is_syncx_builtin(&self, name: &str) -> bool {
@@ -4159,6 +5292,10 @@ impl Ck {
             is_param: false,
             roots: BTreeSet::new(),
             from_owned: false,
+            fn_once: false,
+            fn_not_send: None,
+            fn_non_idemp: None,
+            fn_is_idemp: false,
             line,
             used: false,
         });
@@ -4376,6 +5513,103 @@ impl Ck {
             self.err_help(line, "E0201", format!("the arena handle `{}` is used as a value; it is only the first argument of `new_in` or `bytes_new_in` (R-REG-1)", name), ARENA_REWRITES);
         }
         let srcs = self.vars[idx].srcs.clone();
+        let captured_outer = self.capture_stack.last().is_some_and(|s| id <= s.outer_fn_id_max);
+        if captured_outer {
+            let is_linear = self.linear(&ty);
+            let is_moved = mv && self.is_moved_ty(&ty);
+            let is_var = self.vars[idx].is_var || self.vars[idx].is_varparam;
+            let is_varparam = self.vars[idx].is_varparam;
+            let is_plain_scalar = matches!(self.resolve(&ty), Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Width(_));
+            let is_borrow = matches!(self.resolve(&ty), Ty::Borrow(_) | Ty::Slice(_));
+            let arena_reg = self.arena_in(&ty);
+            let arena_rname = arena_reg
+                .and_then(|r| self.arenas.get(r).map(|a| a.0.clone()))
+                .unwrap_or_else(|| "arena".to_string());
+            let is_unique_cap = self.is_moved_ty(&ty) || self.holds_unique(&ty) || self.vars[idx].fn_once;
+            let var_once_fn = self.vars[idx].fn_once;
+            let mut defer_errs: Vec<(Option<&'static str>, String, Option<&'static str>)> = Vec::new();
+            if is_linear {
+                defer_errs.push((
+                    Some("E0107"),
+                    format!("cannot capture resource `{}` in a closure; resources cannot cross closure boundaries (R-OWN-7)", name),
+                    None,
+                ));
+            }
+            let mut reported_esc_borrow = false;
+            for scope in &mut self.capture_stack {
+                if id <= scope.outer_fn_id_max {
+                    let esc = scope.escaping;
+                    let entry = scope.captures.entry(id).or_insert_with(|| CaptureEntry {
+                        id,
+                        name: name.to_string(),
+                        ty: ty.clone(),
+                        is_var,
+                        moved: false,
+                        mutated: false,
+                        once_fn: var_once_fn,
+                        consumed_in_body: false,
+                    });
+                    if esc {
+                        if !reported_esc_borrow {
+                            if is_varparam && !is_plain_scalar {
+                                defer_errs.push((
+                                    Some("E0103"),
+                                    format!("`{}` is a var parameter; it cannot be captured by an escaping closure (R-VAR-3)", name),
+                                    None,
+                                ));
+                                reported_esc_borrow = true;
+                            } else if is_borrow {
+                                defer_errs.push((
+                                    Some("E0103"),
+                                    format!("cannot capture borrow `{}` in an escaping closure; own or copy the value instead (R-OWN-3)", name),
+                                    None,
+                                ));
+                                reported_esc_borrow = true;
+                            } else if arena_reg.is_some() {
+                                defer_errs.push((
+                                    Some("E0202"),
+                                    format!("a value of arena `{}` is captured in an escaping closure (R-REG-2)", arena_rname),
+                                    Some(ARENA_REWRITES),
+                                ));
+                                reported_esc_borrow = true;
+                            }
+                        }
+                        if !is_linear && is_unique_cap {
+                            if mv && entry.consumed_in_body {
+                                defer_errs.push((
+                                    Some("E0102"),
+                                    format!("`{}` was already moved inside this closure (R-OWN-2)", name),
+                                    None,
+                                ));
+                            }
+                            if mv {
+                                entry.consumed_in_body = true;
+                            }
+                            entry.moved = true;
+                        }
+                    } else if !is_linear && is_moved {
+                        if !entry.moved {
+                            defer_errs.push((
+                                Some("E0106"),
+                                format!("cannot move captured unique value `{}` out of a non-escaping closure; pass it by borrow instead (R-OWN-6)", name),
+                                None,
+                            ));
+                        }
+                        entry.moved = true;
+                    }
+                    if var_once_fn {
+                        entry.once_fn = true;
+                    }
+                }
+            }
+            for (code, msg, help) in defer_errs {
+                if let (Some(c), Some(h)) = (code, help) {
+                    self.err_help(line, c, msg, h);
+                } else {
+                    self.err(line, code, msg);
+                }
+            }
+        }
         if let Some(moved_at) = self.moved.get(&id).copied() {
             self.report_use_after_move(id, name, &ty, moved_at, line);
         } else if let Some(moved_at) = self.open_moved.get(&id).copied() {
@@ -4385,10 +5619,10 @@ impl Ck {
                 self.open_moved.remove(&id);
             }
         }
-        if mv && self.vars[idx].is_varparam {
+        if mv && self.vars[idx].is_varparam && !self.plain(&ty) {
             // A `var` parameter is a borrow of the caller's buffer for the call (R-VAR-3): it is never moved.
             self.err(line, Some("E0103"), format!("`{}` is a var parameter; it may not be moved, returned, stored or sent (R-VAR-3)", name));
-        } else if mv && self.is_moved_ty(&ty) {
+        } else if !captured_outer && mv && (self.is_moved_ty(&ty) || self.vars[idx].fn_once) {
             self.root_check(id, "moved", line);
             self.mark_moved(id, line);
             if self.hold > 0 && self.held_owned(&ty) {
@@ -4432,6 +5666,10 @@ impl Ck {
         };
         let mut out = self.mk(ty, srcs);
         out.roots = roots;
+        out.fn_once = self.vars[idx].fn_once;
+        out.fn_not_send = self.vars[idx].fn_not_send.clone();
+        out.fn_non_idemp = self.vars[idx].fn_non_idemp.clone();
+        out.fn_is_idemp = self.vars[idx].fn_is_idemp;
         out
     }
 
@@ -4439,9 +5677,29 @@ impl Ck {
 
     fn check_fn(&mut self, f: &FnDef) {
         // Lane 035 S1: a generic body sees its type parameters, and the signatures of its bounds' methods as `Trait::m[T]`.
-        self.tparams_in_scope = f.tparams.iter().map(|t| t.name.clone()).collect();
-        self.tbounds = f.tparams.iter().map(|t| (t.name.clone(), t.bounds.clone())).collect();
+        let eff_vars = fn_declared_eff_vars(f);
+        self.eff_vars_in_scope = eff_vars.clone();
+        self.tparams_in_scope = f.tparams.iter().filter(|t| !eff_vars.contains(&t.name)).map(|t| t.name.clone()).collect();
+        self.tbounds = f.tparams.iter().filter(|t| !eff_vars.contains(&t.name)).map(|t| (t.name.clone(), t.bounds.clone())).collect();
+        self.pending_lambdas.clear();
+        self.pending_spawn_insts.clear();
+        self.cur_fn_needs_converts.clear();
+        self.pending_send_fn_args.clear();
+        self.capture_stack.clear();
+        self.last_lambda_var_caps.clear();
+        self.tmp_lam_caps.clear();
+        self.in_non_escaping_arg = false;
+        self.expected_fn = None;
+        self.in_flat_map_cb = false;
+        self.iter_bound_sites.clear();
+        self.iter_vec_elem_sites.clear();
+        self.iter_err_sites.clear();
+        self.iter_ctx_err_sites.clear();
+        self.for_srcs.clear();
         for tp in &f.tparams {
+            if eff_vars.contains(&tp.name) {
+                continue;
+            }
             for b in &tp.bounds {
                 for m in self.trait_fns.get(b).cloned().unwrap_or_default() {
                     // B-740: the method's own type parameters are in scope while its signature is converted.
@@ -4491,7 +5749,17 @@ impl Ck {
                     // lane 035 review (batch A): the trait's declared `borrow[p]` result source, as a concrete call has (E0118).
                     let ret_src = decl_ret_src(&m.ret);
                     self.tparams_in_scope = outer_tp;
-                    let sig = Sig { params, reads, read_unique_dyn, var_params, ret, ret_src, tparams: Vec::new() };
+                    let sig = Sig {
+                        params,
+                        reads,
+                        read_unique_dyn,
+                        var_params,
+                        ret,
+                        ret_src,
+                        tparams: Vec::new(),
+                        idempotent_fn_params: Vec::new(),
+                        needs_converts: Vec::new(),
+                    };
                     self.sigs.insert(format!("{}::{}[{}]", b, m.name, tp.name), sig);
                 }
             }
@@ -4515,6 +5783,7 @@ impl Ck {
         self.tick = 0;
         self.temps.clear();
         self.fn_first_id = self.next_id;
+        self.fn_first_subst = self.subst.len();
         self.hold = 0;
         self.lift = 0;
         self.held.clear();
@@ -4538,6 +5807,7 @@ impl Ck {
             self.vars.last_mut().unwrap().is_varparam = sig.var_params.get(i).copied().unwrap_or(false);
             self.vars.last_mut().unwrap().read = sig.reads.get(i).copied().unwrap_or(false);
             self.vars.last_mut().unwrap().is_param = true;
+            self.vars.last_mut().unwrap().fn_is_idemp = sig.idempotent_fn_params.get(i).copied().unwrap_or(false);
         }
         let v = self.block(&f.body, true);
         let line = f.body.tail.as_ref().map_or(f.line, |t| t.line);
@@ -4545,8 +5815,58 @@ impl Ck {
         self.check_leaks(f.line, 0);
         self.check_return(&v, line);
         self.finish_fn();
+        let needs_convs = std::mem::take(&mut self.cur_fn_needs_converts);
+        if !needs_convs.is_empty() {
+            if let Some(s) = self.sigs.get_mut(&f.name) {
+                s.needs_converts = needs_convs;
+            }
+        }
         self.tparams_in_scope.clear();
         self.tbounds.clear();
+        self.eff_vars_in_scope.clear();
+    }
+
+    fn ty_to_inst_ast_type(&self, t: &Ty) -> Type {
+        match self.zonk(t) {
+            Ty::Unique(x) => match self.resolve(&x) {
+                Ty::Vec(_) | Ty::Receiver(_) => self.ty_to_ast_type(&x),
+                Ty::Named(ref n, _) if n == "Bytes" || self.is_unique_name(n) => self.ty_to_ast_type(&x),
+                _ => self.ty_to_ast_type(&Ty::Unique(x)),
+            },
+            other => self.ty_to_ast_type(&other),
+        }
+    }
+
+    fn check_inst_converts(&mut self, callee: &str, tparams: &[(String, Vec<String>)], concrete_tys: &[Ty], line: usize) {
+        let Some(reqs) = self.sigs.get(callee).map(|s| s.needs_converts.clone()) else {
+            return;
+        };
+        if reqs.is_empty() {
+            return;
+        }
+        let map: HashMap<String, Ty> = tparams
+            .iter()
+            .zip(concrete_tys.iter())
+            .map(|((n, _), t)| (n.clone(), t.clone()))
+            .collect();
+        for (from_ty, to_tp, _) in reqs {
+            let cf = erase(&subst_ty(&from_ty, &map));
+            let ct = erase(&map.get(&to_tp).cloned().unwrap_or(Ty::Param(to_tp.clone())));
+            if matches!(cf, Ty::Param(_) | Ty::Var(_)) || matches!(ct, Ty::Param(_) | Ty::Var(_)) {
+                continue;
+            }
+            let ok = match (conv_key(&cf), conv_key(&ct)) {
+                (Some(a), Some(b)) => self.converts.contains_key(&(a, b)),
+                _ => false,
+            };
+            if !ok {
+                self.err(
+                    line,
+                    Some("E0503"),
+                    format!("no `impl Convert[{}, {}]` required by `{}` (R-RES-3)", self.show(&cf), self.show(&ct), callee),
+                );
+            }
+        }
     }
 
     /// The type arguments of each generic call in the body (lane 035 S1): each must have an impl of every bound of its
@@ -4555,11 +5875,13 @@ impl Ck {
     fn check_insts(&mut self) {
         for p in std::mem::take(&mut self.pending_insts) {
             let mut targs: Vec<Type> = Vec::new();
+            let mut concrete_tys: Vec<Ty> = Vec::new();
             let mark = if p.explicit { Some(crate::parser::EXPLICIT_TYPE_ARG.to_string()) } else { None };
             let mut ok = true;
             for (i, v) in p.vars.iter().enumerate() {
                 let (tp, bounds) = &p.tparams[i];
                 let t = self.zonk(v);
+                concrete_tys.push(t.clone());
                 // R-REG-2: a type that mentions a region is not a type argument of a user function (its body is checked once).
                 if let Some(r) = self.arena_in(&t) {
                     let name = self.arena_name(r);
@@ -4574,6 +5896,28 @@ impl Ck {
                         ok = false;
                     }
                     targs.push(Type { name: q.clone(), args: Vec::new(), source: mark.clone(), region: None });
+                    continue;
+                }
+                if bounds.iter().any(|b| b == "Send") {
+                    if !self.send_check(&t, p.line, &format!("passed for `Send`-bounded `{}`", tp)) {
+                        ok = false;
+                    }
+                    let known: Vec<String> = bounds.iter().filter(|b| *b != "Send" && self.trait_decls.contains_key(b.as_str())).cloned().collect();
+                    if known.is_empty() {
+                        let mut ast_t = self.ty_to_inst_ast_type(&t);
+                        if p.explicit {
+                            crate::parser::mark_explicit_type_arg(&mut ast_t);
+                        }
+                        targs.push(ast_t);
+                        continue;
+                    }
+                }
+                if matches!(&t, Ty::Fn { .. }) && bounds.is_empty() {
+                    let mut ast_t = self.ty_to_ast_type(&t);
+                    if p.explicit {
+                        crate::parser::mark_explicit_type_arg(&mut ast_t);
+                    }
+                    targs.push(ast_t);
                     continue;
                 }
                 let Some(key) = impl_key(&t) else {
@@ -4606,7 +5950,7 @@ impl Ck {
                     ok = false;
                     continue;
                 };
-                let known: Vec<String> = bounds.iter().filter(|b| self.trait_decls.contains_key(b.as_str())).cloned().collect();
+                let known: Vec<String> = bounds.iter().filter(|b| *b != "Send" && self.trait_decls.contains_key(b.as_str())).cloned().collect();
                 for b in &known {
                     if !self.trait_impls.contains(&(b.clone(), key.clone())) {
                         self.err(p.line, Some("E0601"), format!("trait `{}` is not implemented for `{}` (R-TRT-1)", b, key));
@@ -4617,7 +5961,32 @@ impl Ck {
             }
             if ok {
                 *p.site.borrow_mut() = Some(targs);
+                self.check_inst_converts(&p.callee, &p.tparams, &concrete_tys, p.line);
             }
+        }
+        for (callee, vars, tparams, line) in std::mem::take(&mut self.pending_spawn_insts) {
+            let mut concrete_tys = Vec::with_capacity(vars.len());
+            for (i, v) in vars.iter().enumerate() {
+                let (tp, bounds) = &tparams[i];
+                let t = self.zonk(v);
+                concrete_tys.push(t.clone());
+                if let Some(r) = self.arena_in(&t) {
+                    let name = self.arena_name(r);
+                    self.err_help(line, "E0202", format!("a value of arena `{}` is passed for `{}` in `spawn` (R-REG-2)", name, tp), ARENA_REWRITES);
+                    continue;
+                }
+                if let Ty::Param(q) = &t {
+                    let own = self.tbounds.iter().find(|(n, _)| n == q).map(|(_, b)| b.clone()).unwrap_or_default();
+                    for b in bounds.iter().filter(|b| !own.contains(b)) {
+                        self.err(line, Some("E0605"), format!("`{}` is passed for `{}`, which needs `{}`, a bound `{}` does not have (R-TRT-5)", q, tp, b, q));
+                    }
+                    continue;
+                }
+                if bounds.iter().any(|b| b == "Send") {
+                    self.send_check(&t, line, "captured by spawn");
+                }
+            }
+            self.check_inst_converts(&callee, &tparams, &concrete_tys, line);
         }
     }
 
@@ -4625,6 +5994,18 @@ impl Ck {
         for p in std::mem::take(&mut self.pending_converts) {
             let ee = erase(&self.zonk(&p.arg_ty));
             let cc = erase(&self.zonk(&p.ret_ty));
+            if !self.tparams_in_scope.is_empty() {
+                if let Ty::Param(tp) = &cc {
+                    self.cur_fn_needs_converts.push((ee.clone(), tp.clone(), p.line));
+                    *p.site.borrow_mut() = Some(vec![Type {
+                        name: "__defer_convert".to_string(),
+                        args: vec![self.ty_to_inst_ast_type(&ee), self.ty_to_inst_ast_type(&cc)],
+                        source: None,
+                        region: None,
+                    }]);
+                    continue;
+                }
+            }
             if matches!(&cc, Ty::Var(_)) {
                 self.err_help(
                     p.line,
@@ -4685,7 +6066,17 @@ impl Ck {
                 self.subst[v] = Some(Ty::Int);
             }
         }
+        for v in self.fn_first_subst..self.subst.len() {
+            if self.subst[v].is_some() {
+                let r = self.resolve_compress(&Ty::Var(v));
+                if r != Ty::Var(v) {
+                    self.subst[v] = Some(r);
+                }
+            }
+        }
         self.check_insts();
+        self.finalize_lambdas();
+        self.check_iter_pending();
         self.check_converts();
         self.recheck_wrapper_sites();
         self.recheck_vec_sites();
@@ -4775,6 +6166,10 @@ impl Ck {
         if self.raw_use(v, line, "returned") {
             return;
         }
+        if self.is_iter_ty(&v.ty) && !self.in_flat_map_cb {
+            self.err_e1417(line);
+            return;
+        }
         // R-REG-2: a value of an arena never leaves a function (no signature names an arena, R-REG-3).
         if let Some(r) = self.arena_in(&v.ty) {
             self.err_help(line, "E0202", format!("a value of arena `{}` is returned from its arena (R-REG-2)", self.arena_name(r)), ARENA_REWRITES);
@@ -4821,8 +6216,57 @@ impl Ck {
         for s in &b.stmts {
             match s {
                 Stmt::Let { name, ty, value, line } => {
+                    if name.starts_with("__for_src#") {
+                        let pre_lends = self.lent_roots(value);
+                        let v = self.expr(value, false);
+                        let view = self.view_lends(value, &v);
+                        let mut roots = pre_lends;
+                        for r in view {
+                            if !roots.iter().any(|(id, _)| *id == r.0) {
+                                roots.push(r);
+                            }
+                        }
+                        let (elem_ty, idx2_ty, mut src_roots, srcs) = self.for_src_prepare(value, &v, *line);
+                        for id in src_roots.drain(..) {
+                            if !roots.iter().any(|(x, _)| *x == id) {
+                                let nm = self.vars.iter().rev().find(|vr| vr.id == id).map_or_else(String::new, |vr| vr.name.clone());
+                                roots.push((id, nm));
+                            }
+                        }
+                        let bind_ty = match &idx2_ty {
+                            Some(a) => iter2_ty(a.clone(), elem_ty.clone()),
+                            None => iter_ty(elem_ty.clone()),
+                        };
+                        self.for_srcs.insert(
+                            name.clone(),
+                            ForSrcInfo { elem_ty, idx2_ty, used_idx: false, roots: roots.clone(), srcs: srcs.clone() },
+                        );
+                        self.push_var(name, bind_ty, srcs, true, *line);
+                        self.vars.last_mut().unwrap().roots = roots.into_iter().map(|(id, _)| id).collect();
+                        continue;
+                    }
                     self.at_field(value, "`let` of");
-                    let v = self.expr(value, true);
+                    let is_tmp_lam = name.starts_with("tmp#")
+                        && matches!(&value.kind, ExprKind::Call { name: ln, .. } if ln.starts_with("__lam#"));
+                    let v = if is_tmp_lam {
+                        let prev = self.in_non_escaping_arg;
+                        self.in_non_escaping_arg = true;
+                        let out = self.expr(value, true);
+                        self.in_non_escaping_arg = prev;
+                        let caps = std::mem::take(&mut self.last_lambda_var_caps);
+                        self.tmp_lam_caps.insert(name.clone(), caps);
+                        out
+                    } else {
+                        let prev_exp = self.expected_fn.take();
+                        if let Some(t) = ty.as_ref().filter(|t| t.name == "fn") {
+                            if let Ty::Fn { params, param_vars, ret, effects } = self.conv(t, true, *line) {
+                                self.expected_fn = Some((params, param_vars, *ret, effects));
+                            }
+                        }
+                        let out = self.expr(value, true);
+                        self.expected_fn = prev_exp;
+                        out
+                    };
                     if let Some(t) = ty {
                         self.check_written_regions(t, *line);
                     }
@@ -4838,19 +6282,30 @@ impl Ck {
                             v.ty.clone()
                         }
                     };
+                    if !name.starts_with("tmp#") && self.is_iter_ty(&bind) {
+                        self.err_e1417(*line);
+                    }
                     let srcs = if matches!(self.resolve(&bind), Ty::Borrow(_)) { v.srcs.clone() } else { BTreeSet::new() };
                     let srcs = self.norm(&bind, srcs);
                     // Lane 897 (B-1983): a `Cell` is a handle on its holder's field, so a `let` alias of it keeps the holder's roots.
                     let is_cell_bind = matches!(self.resolve(&bind), Ty::Cell(_));
                     let roots = if matches!(self.resolve(&bind), Ty::Borrow(_)) || is_cell_bind { v.roots.clone() } else { BTreeSet::new() };
                     self.push_var(name, bind, srcs, true, *line);
-                    self.vars.last_mut().unwrap().roots = roots;
+                    let vr = self.vars.last_mut().unwrap();
+                    vr.roots = roots;
+                    vr.fn_once = v.fn_once;
+                    vr.fn_not_send = v.fn_not_send.clone();
+                    vr.fn_non_idemp = v.fn_non_idemp.clone();
+                    vr.fn_is_idemp = v.fn_is_idemp;
                 }
                 Stmt::Expr(e) => {
                     // Evaluated as a move: a resource named here is consumed and dropped.
                     self.narrow_pos = matches!(e.kind, ExprKind::If { .. });
                     let v = self.expr(e, true);
                     self.narrow_pos = false;
+                    if self.is_iter_ty(&v.ty) {
+                        self.err_e1417(e.line);
+                    }
                     if matches!(self.resolve(&v.ty), Ty::Result(..)) {
                         self.err(
                             e.line,
@@ -4865,6 +6320,9 @@ impl Ck {
                 Stmt::Discard(e) => {
                     self.at_field(e, DISCARD_AT);
                     let v = self.expr(e, true);
+                    if self.is_iter_ty(&v.ty) {
+                        self.err_e1417(e.line);
+                    }
                     if self.linear(&v.ty) {
                         self.err_help(e.line, "E0107", "a resource is dropped without being closed (R-OWN-7)".to_string(), "call `close()` on the value instead of discarding it");
                     }
@@ -5239,10 +6697,40 @@ impl Ck {
             ExprKind::Str(_) => self.mk(Ty::Str, BTreeSet::new()),
             ExprKind::Bool(_) => self.mk(Ty::Bool, BTreeSet::new()),
             ExprKind::Var(name) => {
+                if self.vars.iter().rposition(|v| v.name == *name).is_none() && !self.statics.contains_key(name) {
+                    if let Some(sig) = self.sigs.get(name).cloned() {
+                        let fn_effs = self.fn_effects.get(name).cloned().unwrap_or_default();
+                        let fn_ty = if sig.tparams.is_empty() {
+                            Ty::Fn {
+                                params: sig.params.iter().map(|(_, t)| t.clone()).collect(),
+                                param_vars: sig.var_params.clone(),
+                                ret: Box::new(sig.ret.clone()),
+                                effects: fn_effs,
+                            }
+                        } else {
+                            let vars: Vec<Ty> = sig.tparams.iter().map(|_| self.fresh()).collect();
+                            let map: HashMap<String, Ty> = sig.tparams.iter().map(|(n, _)| n.clone()).zip(vars).collect();
+                            Ty::Fn {
+                                params: sig.params.iter().map(|(_, t)| subst_ty(t, &map)).collect(),
+                                param_vars: sig.var_params.clone(),
+                                ret: Box::new(subst_ty(&sig.ret, &map)),
+                                effects: fn_effs,
+                            }
+                        };
+                        let mut out = self.mk(fn_ty, BTreeSet::new());
+                        if self.idempotent.contains(name) {
+                            out.fn_is_idemp = true;
+                        } else {
+                            out.fn_non_idemp = Some((line, format!("function `{}` is not declared `idempotent` (R-SND-8)", name)));
+                        }
+                        return out;
+                    }
+                }
                 let v = self.var_use(name, mv, line);
                 self.note_copy_read(e, name, &v);
                 v
             }
+            ExprKind::Call { name, args, inst } if name.starts_with("__lam#") => self.check_lambda(name, args, inst, line),
             ExprKind::Call { name, args, inst } if name == "dyn" && args.len() == 1 => self.coerce_dyn(&args[0], inst, line),
             ExprKind::Call { name, args, inst } => {
                 self.cur_inst = Some(inst.clone());
@@ -5373,6 +6861,9 @@ impl Ck {
         self.type_use(line, ty, "an arena literal", "");
         for (fname, e) in fields {
             let v = self.expr(e, true);
+            if self.is_iter_ty(&v.ty) {
+                self.err_e1417(e.line);
+            }
             match decl.iter().find(|(k, _)| k == fname).map(|(_, t)| t.clone()) {
                 None => self.err(e.line, Some("E1402"), format!("struct `{}` has no field `{}`", ty, fname)),
                 Some(ft) => {
@@ -5497,6 +6988,18 @@ impl Ck {
             }
             return self.fresh_v();
         }
+        if name == "Pair" && !self.adts.contains_key("Pair") {
+            let mut vals = Vec::new();
+            for (fname, fe) in fields {
+                vals.push((fname.clone(), self.expr(fe, true)));
+            }
+            let first = vals.iter().find(|(k, _)| k == "first").map(|(_, v)| v.ty.clone()).unwrap_or_else(|| self.fresh());
+            let second = vals.iter().find(|(k, _)| k == "second").map(|(_, v)| v.ty.clone()).unwrap_or_else(|| self.fresh());
+            if vals.len() != 2 || !vals.iter().any(|(k, _)| k == "first") || !vals.iter().any(|(k, _)| k == "second") {
+                self.err(line, Some("E1403"), "`Pair` requires fields `first` and `second`".to_string());
+            }
+            return self.mk(pair_ty(first, second), BTreeSet::new());
+        }
         let def = match self.adts.get(name).filter(|d| !d.is_enum).map(|d| d.fields.clone()) {
             Some(f) => f,
             None => {
@@ -5509,9 +7012,16 @@ impl Ck {
         };
         self.type_use(line, name, "a literal", "");
         let mut seen: HashSet<String> = HashSet::new();
+        let mut not_send: Option<String> = None;
         for (fname, fe) in fields {
             self.at_field(fe, "storing");
             let mut v = self.expr(fe, true);
+            if not_send.is_none() {
+                not_send = v.fn_not_send.clone();
+            }
+            if self.is_iter_ty(&v.ty) {
+                self.err_e1417(fe.line);
+            }
             if let Some(r) = self.arena_in(&v.ty) {
                 // R-REG-2: an arena value is not stored in an outer value (a struct literal's fields name no region).
                 self.err_help(fe.line, "E0202", format!("a value of arena `{}` is stored in the outer value `{}` (R-REG-2)", self.arena_name(r), name), ARENA_REWRITES);
@@ -5536,6 +7046,7 @@ impl Ck {
         let ty = if self.is_unique_name(name) { Ty::Unique(Box::new(ty)) } else { ty };
         let mut v = self.mk(ty, BTreeSet::new());
         v.fresh = true;
+        v.fn_not_send = not_send;
         v
     }
 
@@ -5636,8 +7147,12 @@ impl Ck {
                 format!("`{}::{}` takes {} argument(s), found {}", ty, name, payloads.len(), args.len()),
             );
         }
+        let mut not_send: Option<String> = None;
         for (i, a) in args.iter().enumerate() {
             let v = self.expr(a, true);
+            if not_send.is_none() {
+                not_send = v.fn_not_send.clone();
+            }
             if let Some(pt) = payloads.get(i) {
                 self.coerce_in(&v, pt, a.line, CoercePos::Param);
             }
@@ -5645,6 +7160,7 @@ impl Ck {
         let named = Ty::Named(ty.to_string(), Vec::new());
         let mut v = self.mk(if self.is_unique_name(ty) { Ty::Unique(Box::new(named)) } else { named }, BTreeSet::new());
         v.fresh = true;
+        v.fn_not_send = not_send;
         v
     }
 
@@ -5676,7 +7192,43 @@ impl Ck {
             self.param_operation(p, line);
             return self.fresh_v();
         }
-        if let Ty::Named(n, _) = &bt {
+        if let Ty::Named(n, args) = &bt {
+            if n == "Pair" && args.len() == 2 {
+                let found = match name {
+                    "first" => Some(args[0].clone()),
+                    "second" => Some(args[1].clone()),
+                    _ => None,
+                };
+                return match found {
+                    Some(Ty::Unique(x)) => {
+                        let t = Ty::Borrow(x);
+                        let t = breg.map_or(t.clone(), |r| self.put_region(&t, r, true));
+                        let mut v = self.mk(t, BTreeSet::new());
+                        v.from_field = true;
+                        v.roots = b.roots.clone();
+                        if matches!(self.resolve(&b.ty), Ty::Borrow(_)) {
+                            v.srcs = b.srcs.clone();
+                        }
+                        v
+                    }
+                    Some(t) => {
+                        let t = breg.map_or(t.clone(), |r| self.put_region(&t, r, false));
+                        let mut v = self.mk(t, BTreeSet::new());
+                        if !mv && self.holds_unique(&v.ty) {
+                            v.roots = b.roots.clone();
+                            v.lent_field = self.node_root(base).is_none();
+                            if v.lent_field {
+                                v.lent_roots = b.roots.clone();
+                            }
+                        }
+                        v
+                    }
+                    None => {
+                        self.err(line, Some("E1402"), format!("struct `Pair` has no field `{}`", name));
+                        self.fresh_v()
+                    }
+                };
+            }
             if self.is_syncx_builtin(n) {
                 self.pkg_facts.type_uses.push((line, format!("syncx::{}", n), "a read of field", format!("`{}`", name)));
             }
@@ -6034,6 +7586,11 @@ impl Ck {
                 self.fresh_v()
             }
             _ => {
+                if Self::is_iter_or_map_method_name(name, args.len()) && !self.peek_trait_recv(recv, name) {
+                    if let Some(v) = self.iter_method(recv, name, args, line) {
+                        return v;
+                    }
+                }
                 if let Some(v) = self.trait_method(recv, name, args, line, site) {
                     return v;
                 }
@@ -6043,6 +7600,843 @@ impl Ck {
                     self.expr(a, false);
                 }
                 self.fresh_v()
+            }
+        }
+    }
+
+    fn is_iter_ty(&self, t: &Ty) -> bool {
+        let mut cur = self.resolve(t);
+        if let Ty::At(x, _) = cur {
+            cur = self.resolve(&x);
+        }
+        matches!(cur, Ty::Named(n, _) if n == "Iter" || n == "Iter2")
+    }
+
+    fn err_e1417(&mut self, line: usize) {
+        self.err(
+            line,
+            Some("E1417"),
+            "iterator pipeline is never consumed (add .to_vec(), .collect_in(a), .fold(...), or a for loop)".to_string(),
+        );
+    }
+
+    fn is_iter_or_map_method_name(name: &str, nargs: usize) -> bool {
+        match name {
+            "iter" | "into_iter" | "flatten" | "enumerate" | "count" | "sum" | "product" | "min" | "max"
+            | "to_vec" | "keys" | "values" | "entries" | "len" => nargs == 0,
+            "to_map" => nargs <= 1,
+            "map" | "filter" | "filter_map" | "flat_map" | "take" | "take_while" | "skip" | "skip_while"
+            | "step_by" | "zip" | "chain" | "chunks" | "windows" | "inspect" | "reduce" | "for_each"
+            | "try_reduce" | "try_for_each" | "min_by_key" | "max_by_key" | "find" | "find_map" | "any"
+            | "all" | "position" | "partition" | "group_by" | "count_by" | "index_by"
+            | "sort_by" | "sort_by_key" | "collect_in" | "get" | "has" => nargs == 1,
+            "scan" | "fold" | "try_fold" | "get_or" => nargs == 2,
+            "try_fold_ctx" => nargs == 3,
+            _ => false,
+        }
+    }
+
+    fn seq_elem_of(&self, tname: &str) -> Option<Ty> {
+        for (tr, tn) in &self.trait_impls {
+            if tn != tname {
+                continue;
+            }
+            let len_fn = format!("{}::len[{}]", tr, tname);
+            let at_fn = format!("{}::at[{}]", tr, tname);
+            if let (Some(lsig), Some(asig)) = (self.sigs.get(&len_fn), self.sigs.get(&at_fn)) {
+                if lsig.params.len() == 1
+                    && matches!(self.resolve(&lsig.ret), Ty::Int)
+                    && asig.params.len() == 2
+                    && matches!(self.resolve(&asig.params[1].1), Ty::Int)
+                {
+                    return Some(asig.ret.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn peek_trait_recv(&self, recv: &Expr, name: &str) -> bool {
+        let known = match &recv.kind {
+            ExprKind::Var(n) => {
+                let t = self.vars.iter().rposition(|v| &v.name == n).map(|i| self.vars[i].ty.clone()).map(|t| self.base(&t));
+                match t {
+                    Some(Ty::Borrow(inner)) => Some(self.base(&inner)),
+                    other => other,
+                }
+            }
+            ExprKind::Field { .. } => self.field_chain_type(recv),
+            ExprKind::Variant { ty, .. } | ExprKind::StructLit { name: ty, .. } => Some(Ty::Named(ty.clone(), Vec::new())),
+            _ => None,
+        };
+        let Some(t) = known else { return false };
+        let t = match t {
+            Ty::Unique(x) => self.base(&x),
+            other => other,
+        };
+        if matches!(t, Ty::Dyn(_) | Ty::Param(_)) {
+            return true;
+        }
+        if let Ty::Named(n, _) = &t {
+            if matches!(n.as_str(), "Iter" | "Iter2" | "Map" | "Bytes") || (n == "Pair" && !self.adts.contains_key("Pair")) {
+                return false;
+            }
+            return self.trait_impls.iter().any(|(tr, tn)| {
+                tn == n && self.trait_decls.get(tr).is_some_and(|ms| ms.iter().any(|m| m == name))
+            });
+        }
+        false
+    }
+
+    fn iter_yields_of(&self, t: &Ty, line: usize, allow_map: bool) -> Option<(Ty, Option<Ty>, bool)> {
+        let mut cur = self.resolve(t);
+        if let Ty::Borrow(x) = cur {
+            cur = self.resolve(&x);
+        }
+        if let Ty::Unique(x) = cur {
+            cur = self.resolve(&x);
+        }
+        if let Ty::At(x, _) = cur {
+            cur = self.resolve(&x);
+        }
+        match cur {
+            Ty::Named(n, args) if n == "Iter" && args.len() == 1 => Some((args[0].clone(), None, true)),
+            Ty::Named(n, args) if n == "Iter2" && args.len() == 2 => Some((args[1].clone(), Some(args[0].clone()), true)),
+            Ty::Vec(el) | Ty::Slice(el) => Some((*el, None, false)),
+            Ty::Named(n, args) if n == "Bytes" && args.is_empty() => Some((Ty::Int, None, false)),
+            Ty::Option(el) => Some((*el, None, false)),
+            Ty::Result(_, ok) => Some((*ok, None, false)),
+            Ty::Named(n, args) if n == "Map" && args.len() == 2 => {
+                if allow_map {
+                    Some((pair_ty(args[0].clone(), args[1].clone()), None, false))
+                } else {
+                    None
+                }
+            }
+            Ty::Named(n, args) if args.is_empty() => self.seq_elem_of(&n).map(|el| (el, None, false)),
+            _ => {
+                let _ = line;
+                None
+            }
+        }
+    }
+
+    fn for_src_prepare(&mut self, value: &Expr, v: &V, line: usize) -> (Ty, Option<Ty>, Vec<usize>, BTreeSet<String>) {
+        if let Some((el, idx2, _)) = self.iter_yields_of(&v.ty, line, true) {
+            return (el, idx2, v.roots.iter().copied().collect(), v.srcs.clone());
+        }
+        let shown = self.show(&v.ty);
+        self.err(line, Some("E1401"), format!("`for` cannot iterate over `{}` (expected Vec, Slice, Bytes, a..b, Map, Option, Result, Seq, or Iter)", shown));
+        let _ = value;
+        (self.fresh(), None, Vec::new(), BTreeSet::new())
+    }
+
+    fn eval_iter_cb(
+        &mut self,
+        arg: &Expr,
+        params: Vec<Ty>,
+        param_vars: Vec<bool>,
+        ret: Ty,
+        lent: &mut Vec<(usize, String)>,
+        reported: &mut Vec<usize>,
+        from: usize,
+        op_name: &str,
+        in_flat_map: bool,
+    ) -> V {
+        let prev_non_esc = self.in_non_escaping_arg;
+        let prev_exp = self.expected_fn.take();
+        let prev_fm = self.in_flat_map_cb;
+        self.in_non_escaping_arg = true;
+        self.in_flat_map_cb = in_flat_map;
+        self.expected_fn = Some((params.clone(), param_vars.clone(), ret.clone(), Vec::new()));
+        let fv = self.expr(arg, false);
+        self.in_non_escaping_arg = prev_non_esc;
+        self.expected_fn = prev_exp;
+        self.in_flat_map_cb = prev_fm;
+        let var_caps = std::mem::take(&mut self.last_lambda_var_caps);
+        for (vid, _) in &var_caps {
+            self.root_check(*vid, "changed", arg.line);
+            self.changes.push((*vid, "changed"));
+        }
+        if let ExprKind::Var(vn) = &arg.kind {
+            if let Some(caps) = self.tmp_lam_caps.get(vn).cloned() {
+                for (vid, _) in caps {
+                    self.root_check(vid, "changed", arg.line);
+                    self.changes.push((vid, "changed"));
+                }
+            }
+        }
+        self.lent_check(lent, reported, from, op_name, arg.line);
+        let want_fn = Ty::Fn { params, param_vars, ret: Box::new(ret), effects: Vec::new() };
+        self.coerce_in(&fv, &want_fn, arg.line, CoercePos::Param);
+        fv
+    }
+
+    fn iter_method(&mut self, recv: &Expr, name: &str, args: &[Expr], line: usize) -> Option<V> {
+        let pre_lends = self.lent_roots(recv);
+        let r = self.expr(recv, false);
+        let view = self.view_lends(recv, &r);
+        let mut lent = pre_lends.clone();
+        for vr in view {
+            if !lent.iter().any(|(id, _)| *id == vr.0) {
+                lent.push(vr);
+            }
+        }
+        let mut out_roots = r.roots.clone();
+        for (id, _) in &lent {
+            out_roots.insert(*id);
+        }
+        let out_srcs = r.srcs.clone();
+
+        let mut base = self.resolve(&r.ty);
+        if let Ty::Borrow(x) = base {
+            base = self.resolve(&x);
+        }
+        if let Ty::Unique(x) = base {
+            base = self.resolve(&x);
+        }
+        if let Ty::At(x, _) = base {
+            base = self.resolve(&x);
+        }
+
+        // Map methods: len, has, get, get_or, keys, values, entries
+        if let Ty::Named(mn, margs) = &base {
+            if mn == "Map" && margs.len() == 2 {
+                let kty = margs[0].clone();
+                let vty = margs[1].clone();
+                let mut reported = Vec::new();
+                match (name, args.len()) {
+                    ("len", 0) => return Some(self.mk(Ty::Int, BTreeSet::new())),
+                    ("has", 1) => {
+                        let from = self.changes.len();
+                        let kv = self.expr(&args[0], false);
+                        let kt = self.strip_borrow(&kv.ty);
+                        self.unify_or_err(&kt, &kty, args[0].line);
+                        self.lent_check(&mut lent, &mut reported, from, "has", args[0].line);
+                        return Some(self.mk(Ty::Bool, BTreeSet::new()));
+                    }
+                    ("get", 1) => {
+                        let from = self.changes.len();
+                        let kv = self.expr(&args[0], false);
+                        let kt = self.strip_borrow(&kv.ty);
+                        self.unify_or_err(&kt, &kty, args[0].line);
+                        self.lent_check(&mut lent, &mut reported, from, "get", args[0].line);
+                        return Some(self.mk(Ty::Option(Box::new(vty)), BTreeSet::new()));
+                    }
+                    ("get_or", 2) => {
+                        let from0 = self.changes.len();
+                        let kv = self.expr(&args[0], false);
+                        let kt = self.strip_borrow(&kv.ty);
+                        self.unify_or_err(&kt, &kty, args[0].line);
+                        self.lent_check(&mut lent, &mut reported, from0, "get_or", args[0].line);
+                        let from1 = self.changes.len();
+                        let dv = self.expr(&args[1], true);
+                        self.coerce_v(&dv, &vty, args[1].line);
+                        self.lent_check(&mut lent, &mut reported, from1, "get_or", args[1].line);
+                        return Some(self.mk(vty, BTreeSet::new()));
+                    }
+                    ("keys", 0) => {
+                        let mut out = self.mk(iter_ty(kty), out_srcs);
+                        out.roots = out_roots;
+                        return Some(out);
+                    }
+                    ("values", 0) => {
+                        let mut out = self.mk(iter_ty(vty), out_srcs);
+                        out.roots = out_roots;
+                        return Some(out);
+                    }
+                    ("entries", 0) => {
+                        let mut out = self.mk(iter_ty(pair_ty(kty, vty)), out_srcs);
+                        out.roots = out_roots;
+                        return Some(out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Container `.len()` on Vec, Slice, Bytes
+        if name == "len" && args.is_empty() {
+            match &base {
+                Ty::Vec(_) | Ty::Slice(_) => return Some(self.mk(Ty::Int, BTreeSet::new())),
+                Ty::Named(n, a) if n == "Bytes" && a.is_empty() => return Some(self.mk(Ty::Int, BTreeSet::new())),
+                _ => {}
+            }
+        }
+
+        // Identify iter source element(s)
+        let Some((elem_ty, idx2_ty, _)) = self.iter_yields_of(&r.ty, line, false) else {
+            // Better diagnostic if someone tries .map() directly on Map without .entries()/.keys()/.values()
+            if matches!(&base, Ty::Named(mn, _) if mn == "Map") {
+                self.err_help(
+                    line,
+                    "E1402",
+                    format!("`Map` has no method `{}`", name),
+                    "iterate a Map with `.keys()`, `.values()`, or `.entries()`",
+                );
+                for a in args {
+                    self.expr(a, false);
+                }
+                return Some(self.fresh_v());
+            }
+            let shown = self.show(&r.ty);
+            self.err(line, Some("E1402"), format!("`{}` has no method `{}`", shown, name));
+            for a in args {
+                self.expr(a, false);
+            }
+            return Some(self.fresh_v());
+        };
+
+        let mut reported = Vec::new();
+        let make_iter = |ck: &Self, ty: Ty, roots: BTreeSet<usize>| -> V {
+            let mut v = ck.mk(ty, out_srcs.clone());
+            v.roots = roots;
+            v
+        };
+
+        // Handle Iter2[A, B] vs Iter[A]
+        if let Some(a_ty) = idx2_ty {
+            let b_ty = elem_ty;
+            match name {
+                "iter" | "into_iter" => return Some(make_iter(self, iter2_ty(a_ty, b_ty), out_roots)),
+                "map" => {
+                    let rty = self.fresh();
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], rty.clone(), &mut lent, &mut reported, from, name, false);
+                    return Some(make_iter(self, iter_ty(rty), out_roots));
+                }
+                "filter" | "take_while" | "skip_while" => {
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty.clone(), b_ty.clone()], vec![false, false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                    return Some(make_iter(self, iter2_ty(a_ty, b_ty), out_roots));
+                }
+                "filter_map" => {
+                    let rty = self.fresh();
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], Ty::Option(Box::new(rty.clone())), &mut lent, &mut reported, from, name, false);
+                    return Some(make_iter(self, iter_ty(rty), out_roots));
+                }
+                "flat_map" => {
+                    let inner_ret = self.fresh();
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], inner_ret.clone(), &mut lent, &mut reported, from, name, true);
+                    let zret = self.zonk(&inner_ret);
+                    let out_el = if let Some((el, _, _)) = self.iter_yields_of(&zret, args[0].line, false) {
+                        el
+                    } else {
+                        let out_el = self.fresh();
+                        self.unify_or_err(&inner_ret, &iter_ty(out_el.clone()), args[0].line);
+                        out_el
+                    };
+                    return Some(make_iter(self, iter_ty(out_el), out_roots));
+                }
+                "take" | "skip" | "step_by" => {
+                    let from = self.changes.len();
+                    let nv = self.expr(&args[0], false);
+                    self.unify_or_err(&nv.ty, &Ty::Int, args[0].line);
+                    self.lent_check(&mut lent, &mut reported, from, name, args[0].line);
+                    return Some(make_iter(self, iter2_ty(a_ty, b_ty), out_roots));
+                }
+                "inspect" => {
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty.clone(), b_ty.clone()], vec![false, false], Ty::Unit, &mut lent, &mut reported, from, name, false);
+                    return Some(make_iter(self, iter2_ty(a_ty, b_ty), out_roots));
+                }
+                "for_each" => {
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], Ty::Unit, &mut lent, &mut reported, from, name, false);
+                    return Some(self.mk(Ty::Unit, BTreeSet::new()));
+                }
+                "fold" => {
+                    let from0 = self.changes.len();
+                    let init_v = self.expr(&args[0], true);
+                    self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                    let acc = init_v.ty;
+                    let from1 = self.changes.len();
+                    self.eval_iter_cb(&args[1], vec![acc.clone(), a_ty, b_ty], vec![false, false, false], acc.clone(), &mut lent, &mut reported, from1, name, false);
+                    return Some(self.mk(acc, BTreeSet::new()));
+                }
+                "try_fold" => {
+                    let from0 = self.changes.len();
+                    let init_v = self.expr(&args[0], true);
+                    self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                    let acc = init_v.ty;
+                    let err_ty = self.fresh();
+                    let res_ty = Ty::Result(Box::new(err_ty.clone()), Box::new(acc.clone()));
+                    self.iter_err_sites.push((err_ty, line));
+                    let from1 = self.changes.len();
+                    self.eval_iter_cb(&args[1], vec![acc.clone(), a_ty, b_ty], vec![false, false, false], res_ty.clone(), &mut lent, &mut reported, from1, name, false);
+                    return Some(self.mk(res_ty, BTreeSet::new()));
+                }
+                "try_fold_ctx" => {
+                    let from0 = self.changes.len();
+                    let init_v = self.expr(&args[0], true);
+                    self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                    let from1 = self.changes.len();
+                    let ctx_v = self.expr(&args[1], false);
+                    let ct = self.strip_borrow(&ctx_v.ty);
+                    self.unify_or_err(&ct, &Ty::Named("Context".to_string(), Vec::new()), args[1].line);
+                    self.lent_check(&mut lent, &mut reported, from1, name, args[1].line);
+                    let acc = init_v.ty;
+                    let err_ty = self.fresh();
+                    let res_ty = Ty::Result(Box::new(err_ty.clone()), Box::new(acc.clone()));
+                    self.iter_err_sites.push((err_ty.clone(), line));
+                    self.iter_ctx_err_sites.push((err_ty, line));
+                    let from2 = self.changes.len();
+                    self.eval_iter_cb(&args[2], vec![ctx_v.ty, acc.clone(), a_ty, b_ty], vec![false, false, false, false], res_ty.clone(), &mut lent, &mut reported, from2, name, false);
+                    return Some(self.mk(res_ty, BTreeSet::new()));
+                }
+                "try_for_each" => {
+                    let err_ty = self.fresh();
+                    let res_ty = Ty::Result(Box::new(err_ty.clone()), Box::new(Ty::Unit));
+                    self.iter_err_sites.push((err_ty, line));
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], res_ty.clone(), &mut lent, &mut reported, from, name, false);
+                    return Some(self.mk(res_ty, BTreeSet::new()));
+                }
+                "find" => {
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty.clone(), b_ty.clone()], vec![false, false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                    return Some(self.mk(Ty::Option(Box::new(pair_ty(a_ty, b_ty))), BTreeSet::new()));
+                }
+                "find_map" => {
+                    let rty = self.fresh();
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], Ty::Option(Box::new(rty.clone())), &mut lent, &mut reported, from, name, false);
+                    return Some(self.mk(Ty::Option(Box::new(rty)), BTreeSet::new()));
+                }
+                "any" | "all" => {
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                    return Some(self.mk(Ty::Bool, BTreeSet::new()));
+                }
+                "position" => {
+                    let from = self.changes.len();
+                    self.eval_iter_cb(&args[0], vec![a_ty, b_ty], vec![false, false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                    return Some(self.mk(Ty::Option(Box::new(Ty::Int)), BTreeSet::new()));
+                }
+                "count" => return Some(self.mk(Ty::Int, BTreeSet::new())),
+                "to_vec" => {
+                    let pty = pair_ty(a_ty, b_ty);
+                    self.iter_vec_elem_sites.push((pty.clone(), line));
+                    return Some(self.mk(vec_ty(pty), BTreeSet::new()));
+                }
+                "collect_in" => {
+                    let pty = pair_ty(a_ty, b_ty);
+                    let region = match &args[0].kind {
+                        ExprKind::Var(rn) => rn.clone(),
+                        _ => {
+                            self.err(args[0].line, Some("E0201"), "`collect_in` takes an arena name as its argument (R-REG-1)".to_string());
+                            return Some(self.fresh_v());
+                        }
+                    };
+                    let rid = self.arena_or_closed(&region, line);
+                    if self.is_resource(&pty) || self.linear(&pty) {
+                        self.err(line, Some("E0205"), "a resource cannot be collected in an arena (R-REG-5)".to_string());
+                    }
+                    self.iter_vec_elem_sites.push((pty.clone(), line));
+                    return Some(self.mk(Ty::Unique(Box::new(Ty::At(Box::new(Ty::Vec(Box::new(pty))), rid))), BTreeSet::new()));
+                }
+                "to_map" if args.is_empty() => {
+                    self.iter_bound_sites.push((a_ty.clone(), "Hash+Eq+Encode", line, "to_map"));
+                    return Some(self.mk(map_ty(a_ty, b_ty), BTreeSet::new()));
+                }
+                _ => {
+                    self.err(line, Some("E1402"), format!("method `{}` is not supported on paired iterator `Iter2`", name));
+                    for a in args {
+                        self.expr(a, false);
+                    }
+                    return Some(self.fresh_v());
+                }
+            }
+        }
+
+        // Single-element Iter[A] / Vec / Slice / Bytes / Option / Result / Seq
+        match name {
+            "iter" | "into_iter" => Some(make_iter(self, iter_ty(elem_ty), out_roots)),
+            "map" => {
+                let rty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], rty.clone(), &mut lent, &mut reported, from, name, false);
+                Some(make_iter(self, iter_ty(rty), out_roots))
+            }
+            "filter" | "take_while" | "skip_while" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                Some(make_iter(self, iter_ty(elem_ty), out_roots))
+            }
+            "filter_map" => {
+                let rty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], Ty::Option(Box::new(rty.clone())), &mut lent, &mut reported, from, name, false);
+                Some(make_iter(self, iter_ty(rty), out_roots))
+            }
+            "flat_map" => {
+                let inner_ret = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], inner_ret.clone(), &mut lent, &mut reported, from, name, true);
+                let zret = self.zonk(&inner_ret);
+                let out_el = if let Some((el, _, _)) = self.iter_yields_of(&zret, args[0].line, false) {
+                    el
+                } else {
+                    let out_el = self.fresh();
+                    self.unify_or_err(&inner_ret, &iter_ty(out_el.clone()), args[0].line);
+                    out_el
+                };
+                Some(make_iter(self, iter_ty(out_el), out_roots))
+            }
+            "flatten" => {
+                let z = self.zonk(&elem_ty);
+                if let Some((el, _, _)) = self.iter_yields_of(&z, line, false) {
+                    Some(make_iter(self, iter_ty(el), out_roots))
+                } else {
+                    let el = self.fresh();
+                    self.unify_or_err(&elem_ty, &iter_ty(el.clone()), line);
+                    Some(make_iter(self, iter_ty(el), out_roots))
+                }
+            }
+            "scan" => {
+                let from0 = self.changes.len();
+                let init_v = self.expr(&args[0], true);
+                self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                let st = init_v.ty;
+                let bty = self.fresh();
+                let from1 = self.changes.len();
+                self.eval_iter_cb(&args[1], vec![st, elem_ty], vec![true, false], Ty::Option(Box::new(bty.clone())), &mut lent, &mut reported, from1, name, false);
+                Some(make_iter(self, iter_ty(bty), out_roots))
+            }
+            "take" | "skip" | "step_by" => {
+                let from = self.changes.len();
+                let nv = self.expr(&args[0], false);
+                self.unify_or_err(&nv.ty, &Ty::Int, args[0].line);
+                self.lent_check(&mut lent, &mut reported, from, name, args[0].line);
+                Some(make_iter(self, iter_ty(elem_ty), out_roots))
+            }
+            "enumerate" => Some(make_iter(self, iter2_ty(Ty::Int, elem_ty), out_roots)),
+            "zip" => {
+                let from = self.changes.len();
+                let ov = self.expr(&args[0], false);
+                let oview = self.view_lends(&args[0], &ov);
+                for vr in oview {
+                    if !lent.iter().any(|(id, _)| *id == vr.0) {
+                        lent.push(vr);
+                    }
+                }
+                for vr in self.lent_roots(&args[0]) {
+                    out_roots.insert(vr.0);
+                }
+                for id in &ov.roots {
+                    out_roots.insert(*id);
+                }
+                self.lent_check(&mut lent, &mut reported, from, name, args[0].line);
+                let b_ty = if let Some((el, None, _)) = self.iter_yields_of(&ov.ty, args[0].line, false) {
+                    el
+                } else {
+                    let b = self.fresh();
+                    self.unify_or_err(&ov.ty, &iter_ty(b.clone()), args[0].line);
+                    b
+                };
+                Some(make_iter(self, iter2_ty(elem_ty, b_ty), out_roots))
+            }
+            "chain" => {
+                let from = self.changes.len();
+                let ov = self.expr(&args[0], false);
+                let oview = self.view_lends(&args[0], &ov);
+                for vr in oview {
+                    if !lent.iter().any(|(id, _)| *id == vr.0) {
+                        lent.push(vr);
+                    }
+                }
+                for vr in self.lent_roots(&args[0]) {
+                    out_roots.insert(vr.0);
+                }
+                for id in &ov.roots {
+                    out_roots.insert(*id);
+                }
+                self.lent_check(&mut lent, &mut reported, from, name, args[0].line);
+                if let Some((el, None, _)) = self.iter_yields_of(&ov.ty, args[0].line, false) {
+                    self.unify_or_err(&el, &elem_ty, args[0].line);
+                } else {
+                    self.unify_or_err(&ov.ty, &iter_ty(elem_ty.clone()), args[0].line);
+                }
+                Some(make_iter(self, iter_ty(elem_ty), out_roots))
+            }
+            "chunks" | "windows" => {
+                let from = self.changes.len();
+                let sv = self.expr(&args[0], false);
+                self.unify_or_err(&sv.ty, &Ty::Int, args[0].line);
+                self.lent_check(&mut lent, &mut reported, from, name, args[0].line);
+                let el = match &base {
+                    Ty::Named(n, a) if n == "Bytes" && a.is_empty() => Ty::Borrow(Box::new(bytes_ty())),
+                    _ => Ty::Borrow(Box::new(slice_ty(elem_ty))),
+                };
+                Some(make_iter(self, iter_ty(el), out_roots))
+            }
+            "inspect" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], Ty::Unit, &mut lent, &mut reported, from, name, false);
+                Some(make_iter(self, iter_ty(elem_ty), out_roots))
+            }
+            "fold" => {
+                let from0 = self.changes.len();
+                let init_v = self.expr(&args[0], true);
+                self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                let acc = init_v.ty;
+                let from1 = self.changes.len();
+                self.eval_iter_cb(&args[1], vec![acc.clone(), elem_ty], vec![false, false], acc.clone(), &mut lent, &mut reported, from1, name, false);
+                Some(self.mk(acc, BTreeSet::new()))
+            }
+            "reduce" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone(), elem_ty.clone()], vec![false, false], elem_ty.clone(), &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Option(Box::new(elem_ty)), BTreeSet::new()))
+            }
+            "for_each" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], Ty::Unit, &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Unit, BTreeSet::new()))
+            }
+            "try_fold" => {
+                let from0 = self.changes.len();
+                let init_v = self.expr(&args[0], true);
+                self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                let acc = init_v.ty;
+                let err_ty = self.fresh();
+                let res_ty = Ty::Result(Box::new(err_ty.clone()), Box::new(acc.clone()));
+                self.iter_err_sites.push((err_ty, line));
+                let from1 = self.changes.len();
+                self.eval_iter_cb(&args[1], vec![acc.clone(), elem_ty], vec![false, false], res_ty.clone(), &mut lent, &mut reported, from1, name, false);
+                Some(self.mk(res_ty, BTreeSet::new()))
+            }
+            "try_fold_ctx" => {
+                let from0 = self.changes.len();
+                let init_v = self.expr(&args[0], true);
+                self.lent_check(&mut lent, &mut reported, from0, name, args[0].line);
+                let from1 = self.changes.len();
+                let ctx_v = self.expr(&args[1], false);
+                let ct = self.strip_borrow(&ctx_v.ty);
+                self.unify_or_err(&ct, &Ty::Named("Context".to_string(), Vec::new()), args[1].line);
+                self.lent_check(&mut lent, &mut reported, from1, name, args[1].line);
+                let acc = init_v.ty;
+                let err_ty = self.fresh();
+                let res_ty = Ty::Result(Box::new(err_ty.clone()), Box::new(acc.clone()));
+                self.iter_err_sites.push((err_ty.clone(), line));
+                self.iter_ctx_err_sites.push((err_ty, line));
+                let from2 = self.changes.len();
+                self.eval_iter_cb(&args[2], vec![ctx_v.ty, acc.clone(), elem_ty], vec![false, false, false], res_ty.clone(), &mut lent, &mut reported, from2, name, false);
+                Some(self.mk(res_ty, BTreeSet::new()))
+            }
+            "try_reduce" => {
+                let err_ty = self.fresh();
+                self.iter_err_sites.push((err_ty.clone(), line));
+                let cb_res = Ty::Result(Box::new(err_ty.clone()), Box::new(elem_ty.clone()));
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone(), elem_ty.clone()], vec![false, false], cb_res, &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Result(Box::new(err_ty), Box::new(Ty::Option(Box::new(elem_ty)))), BTreeSet::new()))
+            }
+            "try_for_each" => {
+                let err_ty = self.fresh();
+                let res_ty = Ty::Result(Box::new(err_ty.clone()), Box::new(Ty::Unit));
+                self.iter_err_sites.push((err_ty, line));
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], res_ty.clone(), &mut lent, &mut reported, from, name, false);
+                Some(self.mk(res_ty, BTreeSet::new()))
+            }
+            "count" => Some(self.mk(Ty::Int, BTreeSet::new())),
+            "sum" => {
+                self.iter_bound_sites.push((elem_ty.clone(), "Numeric", line, "sum"));
+                Some(self.mk(elem_ty, BTreeSet::new()))
+            }
+            "product" => {
+                self.iter_bound_sites.push((elem_ty.clone(), "Numeric", line, "product"));
+                Some(self.mk(elem_ty, BTreeSet::new()))
+            }
+            "min" | "max" => {
+                self.iter_bound_sites.push((elem_ty.clone(), "Ord", line, if name == "min" { "min" } else { "max" }));
+                Some(self.mk(Ty::Option(Box::new(elem_ty)), BTreeSet::new()))
+            }
+            "min_by_key" | "max_by_key" => {
+                let kty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], kty.clone(), &mut lent, &mut reported, from, name, false);
+                self.iter_bound_sites.push((kty, "Ord", line, if name == "min_by_key" { "min_by_key" } else { "max_by_key" }));
+                Some(self.mk(Ty::Option(Box::new(elem_ty)), BTreeSet::new()))
+            }
+            "find" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Option(Box::new(elem_ty)), BTreeSet::new()))
+            }
+            "find_map" => {
+                let rty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], Ty::Option(Box::new(rty.clone())), &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Option(Box::new(rty)), BTreeSet::new()))
+            }
+            "any" | "all" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Bool, BTreeSet::new()))
+            }
+            "position" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                Some(self.mk(Ty::Option(Box::new(Ty::Int)), BTreeSet::new()))
+            }
+            "partition" => {
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], Ty::Bool, &mut lent, &mut reported, from, name, false);
+                self.iter_vec_elem_sites.push((elem_ty.clone(), line));
+                Some(self.mk(pair_ty(vec_ty(elem_ty.clone()), vec_ty(elem_ty)), BTreeSet::new()))
+            }
+            "group_by" => {
+                let kty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], kty.clone(), &mut lent, &mut reported, from, name, false);
+                self.iter_bound_sites.push((kty.clone(), "Hash+Eq+Encode", line, "group_by"));
+                self.iter_vec_elem_sites.push((elem_ty.clone(), line));
+                Some(self.mk(map_ty(kty, vec_ty(elem_ty)), BTreeSet::new()))
+            }
+            "count_by" => {
+                let kty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], kty.clone(), &mut lent, &mut reported, from, name, false);
+                self.iter_bound_sites.push((kty.clone(), "Hash+Eq+Encode", line, "count_by"));
+                Some(self.mk(map_ty(kty, Ty::Int), BTreeSet::new()))
+            }
+            "index_by" => {
+                let kty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], kty.clone(), &mut lent, &mut reported, from, name, false);
+                self.iter_bound_sites.push((kty.clone(), "Hash+Eq+Encode", line, "index_by"));
+                Some(self.mk(map_ty(kty, elem_ty), BTreeSet::new()))
+            }
+            "to_map" if args.is_empty() => {
+                let kty = self.fresh();
+                let vty = self.fresh();
+                self.unify_or_err(&elem_ty, &pair_ty(kty.clone(), vty.clone()), line);
+                self.iter_bound_sites.push((kty.clone(), "Hash+Eq+Encode", line, "to_map"));
+                Some(self.mk(map_ty(kty, vty), BTreeSet::new()))
+            }
+            "to_map" => {
+                let kty = self.fresh();
+                let vty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty], vec![false], pair_ty(kty.clone(), vty.clone()), &mut lent, &mut reported, from, name, false);
+                self.iter_bound_sites.push((kty.clone(), "Hash+Eq+Encode", line, "to_map"));
+                Some(self.mk(map_ty(kty, vty), BTreeSet::new()))
+            }
+            "sort_by" => {
+                let from = self.changes.len();
+                let ord_ty = Ty::Named("Ordering".to_string(), Vec::new());
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone(), elem_ty.clone()], vec![false, false], ord_ty, &mut lent, &mut reported, from, name, false);
+                self.iter_vec_elem_sites.push((elem_ty.clone(), line));
+                Some(self.mk(vec_ty(elem_ty), BTreeSet::new()))
+            }
+            "sort_by_key" => {
+                let kty = self.fresh();
+                let from = self.changes.len();
+                self.eval_iter_cb(&args[0], vec![elem_ty.clone()], vec![false], kty.clone(), &mut lent, &mut reported, from, name, false);
+                self.iter_bound_sites.push((kty, "Ord", line, "sort_by_key"));
+                self.iter_vec_elem_sites.push((elem_ty.clone(), line));
+                Some(self.mk(vec_ty(elem_ty), BTreeSet::new()))
+            }
+            "to_vec" => {
+                self.iter_vec_elem_sites.push((elem_ty.clone(), line));
+                Some(self.mk(vec_ty(elem_ty), BTreeSet::new()))
+            }
+            "collect_in" => {
+                let region = match &args[0].kind {
+                    ExprKind::Var(rn) => rn.clone(),
+                    _ => {
+                        self.err(args[0].line, Some("E0201"), "`collect_in` takes an arena name as its argument (R-REG-1)".to_string());
+                        return Some(self.fresh_v());
+                    }
+                };
+                let rid = self.arena_or_closed(&region, line);
+                if self.is_resource(&elem_ty) || self.linear(&elem_ty) {
+                    self.err(line, Some("E0205"), "a resource cannot be collected in an arena (R-REG-5)".to_string());
+                }
+                self.iter_vec_elem_sites.push((elem_ty.clone(), line));
+                Some(self.mk(Ty::Unique(Box::new(Ty::At(Box::new(Ty::Vec(Box::new(elem_ty))), rid))), BTreeSet::new()))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_iter_pending(&mut self) {
+        for (err_ty, line) in std::mem::take(&mut self.iter_ctx_err_sites) {
+            let ez = erase(&self.zonk(&err_ty));
+            if matches!(&ez, Ty::Var(_)) {
+                self.unify(&err_ty, &Ty::Named("CtxErr".to_string(), Vec::new()));
+            } else if !matches!(&ez, Ty::Named(n, a) if n == "CtxErr" && a.is_empty()) {
+                self.pending_converts.push(PendingConvert {
+                    arg_ty: Ty::Named("CtxErr".to_string(), Vec::new()),
+                    ret_ty: ez,
+                    arena: None,
+                    read_src: None,
+                    from_field: false,
+                    line,
+                    site: crate::parser::inst_site(),
+                });
+            }
+        }
+        for (err_ty, line) in std::mem::take(&mut self.iter_err_sites) {
+            let ez = self.zonk(&err_ty);
+            if !matches!(&ez, Ty::Var(_)) && !self.is_error(&ez) {
+                let shown = self.show(&ez);
+                self.err(line, Some("E0501"), format!("error type `{}` of `Result` does not implement `Error` (R-RES-1)", shown));
+            }
+        }
+        for (el_ty, line) in std::mem::take(&mut self.iter_vec_elem_sites) {
+            let z = self.zonk(&el_ty);
+            if !matches!(&z, Ty::Var(_)) {
+                self.vec_elem_check(&z, line);
+            }
+        }
+        for (ty, req, line, op) in std::mem::take(&mut self.iter_bound_sites) {
+            let mut z = erase(&self.zonk(&ty));
+            if let Ty::Borrow(x) = z {
+                z = self.resolve(&x);
+            }
+            if matches!(&z, Ty::Var(_) | Ty::Never) {
+                continue;
+            }
+            if matches!(&z, Ty::Named(n, _) if n == "Classified") {
+                let shown = self.show(&z);
+                self.err(line, Some("E0601"), format!("`{}` does not implement `{}` required by `.{}()` (R-TRT-1)", shown, req, op));
+                continue;
+            }
+            let ok = match req {
+                "Numeric" => {
+                    matches!(&z, Ty::Int | Ty::Float | Ty::Width(_))
+                        || impl_key(&z).is_some_and(|k| self.trait_impls.contains(&("Numeric".to_string(), k)))
+                }
+                "Ord" => {
+                    matches!(&z, Ty::Int | Ty::Width(_) | Ty::Bool | Ty::Str)
+                        || impl_key(&z).is_some_and(|k| self.trait_impls.contains(&("Ord".to_string(), k)))
+                }
+                "Hash+Eq+Encode" => {
+                    matches!(&z, Ty::Int | Ty::Width(_) | Ty::Bool | Ty::Str)
+                        || impl_key(&z).is_some_and(|k| {
+                            self.trait_impls.contains(&("Hash".to_string(), k.clone()))
+                                && self.trait_impls.contains(&("Eq".to_string(), k.clone()))
+                                && self.trait_impls.contains(&("Encode".to_string(), k))
+                        })
+                }
+                _ => false,
+            };
+            if !ok {
+                let shown = self.show(&z);
+                if req == "Ord" && z == Ty::Float {
+                    self.err(
+                        line,
+                        Some("E0601"),
+                        format!("`Float` does not implement `Ord` required by `.{}()` (NaN has no total order; use `.sort_by(...)` with `Ordering`)", op),
+                    );
+                } else {
+                    self.err(line, Some("E0601"), format!("`{}` does not implement `{}` required by `.{}()` (R-TRT-1)", shown, req, op));
+                }
             }
         }
     }
@@ -6518,7 +8912,17 @@ impl Ck {
         let ret_src = decl_ret_src(&decl.ret);
         self.sigs.insert(
             fname.clone(),
-            Sig { params, reads, read_unique_dyn, var_params, ret, ret_src, tparams: Vec::new() },
+            Sig {
+                params,
+                reads,
+                read_unique_dyn,
+                var_params,
+                ret,
+                ret_src,
+                tparams: Vec::new(),
+                idempotent_fn_params: Vec::new(),
+                needs_converts: Vec::new(),
+            },
         );
         *site.borrow_mut() = Some(fname.clone());
         self.pkg_facts.trait_calls.push((line, tr.to_string()));
@@ -7502,6 +9906,9 @@ impl Ck {
             other => (other, None),
         };
         let def = match &base {
+            Ty::Named(n, args) if n == "Pair" && tname == "Pair" && args.len() == 2 => {
+                Some(vec![("first".to_string(), args[0].clone()), ("second".to_string(), args[1].clone())])
+            }
             Ty::Named(n, _) if n == tname => self.adts.get(n).filter(|d| !d.is_enum).map(|d| d.fields.clone()),
             _ => None,
         };
@@ -7743,6 +10150,7 @@ impl Ck {
         if let Some(id) = self.vars.iter().rposition(|b| b.name == base).map(|i| self.vars[i].id) {
             self.root_check(id, "assigned", line);
             self.changes.push((id, "assigned"));
+            self.note_outer_mutation(id, line);
         }
         let shown = format!("{}.{}", base, path.join("."));
         let mut why = if matches!(self.resolve(&target.ty), Ty::Borrow(_)) {
@@ -7843,7 +10251,9 @@ impl Ck {
             return false;
         }
         match &t {
-            Ty::Unique(_) | Ty::Borrow(_) | Ty::Handle(_) | Ty::Channel(_) | Ty::Cell(_) | Ty::Sender(_) | Ty::Receiver(_) => false,
+            Ty::Unique(_) | Ty::Borrow(_) | Ty::Handle(_) | Ty::Channel(_) | Ty::Cell(_) | Ty::Sender(_) | Ty::Receiver(_) | Ty::Fn { .. } => false,
+            Ty::Named(n, _) if n == "Iter" || n == "Iter2" => false,
+            Ty::Named(n, args) if n == "Pair" && args.len() == 2 && !self.adts.contains_key("Pair") => args.iter().all(|a| self.plain(a)),
             Ty::Named(n, _) if self.is_syncx_builtin(n) && syncx_builtin_spec(n).is_some_and(|s| s.is_enum) => false,
             Ty::Result(e, x) => self.plain(e) && self.plain(x),
             Ty::Option(x) => self.plain(x),
@@ -8030,7 +10440,8 @@ impl Ck {
         let Ty::Unique(x) = r else { return false };
         let Ty::Named(n, _) = self.resolve(&x) else { return false };
         self.adts.get(&n).is_some_and(|d| d.unique && d.is_enum)
-            && self.variants.get(&n).is_some_and(|vs| vs.iter().all(|(_, ps)| ps.iter().all(|p| self.movable_payload(p))))
+            && (n.starts_with("Fn$")
+                || self.variants.get(&n).is_some_and(|vs| vs.iter().all(|(_, ps)| ps.iter().all(|p| self.movable_payload(p)))))
     }
 
     /// The name of a read parameter (D3) that is matched, when its type is a borrowed `Result` or `Option` that `own` would
@@ -8202,20 +10613,37 @@ impl Ck {
             }
         };
         // A Bytes buffer is plain data for a var (R-VAR-1, DECISIONS.md 27.1); a match still refuses it (R-MAT-3).
-        let bad_var = !self.plain(&bind) && !self.is_bytes_owned(&bind) && !self.owned_record(&bind);
-        if bad_var {
-            self.var_not_plain(name, &bind, line);
+        if self.is_iter_ty(&bind) {
+            self.err_e1417(line);
+        } else {
+            let fn_allowed_var = matches!(self.resolve(&bind), Ty::Fn { .. }) && !v.fn_once;
+            let bad_var = !fn_allowed_var && !self.plain(&bind) && !self.is_bytes_owned(&bind) && !self.owned_record(&bind);
+            if bad_var {
+                self.var_not_plain(name, &bind, line);
+            }
+            let open_check = !bad_var && !vars_in(&self.zonk(&bind)).is_empty();
+            self.push_var(name, bind.clone(), BTreeSet::new(), true, line);
+            let vid = {
+                let vr = self.vars.last_mut().unwrap();
+                vr.is_var = true;
+                vr.fn_once = v.fn_once;
+                vr.fn_not_send = v.fn_not_send.clone();
+                vr.fn_non_idemp = v.fn_non_idemp.clone();
+                vr.fn_is_idemp = v.fn_is_idemp;
+                vr.id
+            };
+            if bad_var {
+                self.poisoned_e0118_vars.insert(vid);
+            } else if open_check && !fn_allowed_var {
+                // B-923: `var o = None;` has no payload type yet, so `plain` passed; the test is repeated in `finish_fn`.
+                self.open_vars.push((name.to_string(), vid, bind, line));
+            }
+            return;
         }
-        let open_check = !bad_var && !vars_in(&self.zonk(&bind)).is_empty();
-        self.push_var(name, bind.clone(), BTreeSet::new(), true, line);
+        self.push_var(name, bind, BTreeSet::new(), true, line);
         let vid = self.vars.last().unwrap().id;
         self.vars.last_mut().unwrap().is_var = true;
-        if bad_var {
-            self.poisoned_e0118_vars.insert(vid);
-        } else if open_check {
-            // B-923: `var o = None;` has no payload type yet, so `plain` passed; the test is repeated in `finish_fn`.
-            self.open_vars.push((name.to_string(), vid, bind, line));
-        }
+        self.poisoned_e0118_vars.insert(vid);
     }
 
     /// The E0111 of a `var` whose type is not plain (R-VAR-1).
@@ -8258,6 +10686,7 @@ impl Ck {
                 let id = self.vars[i].id;
                 self.root_check(id, "assigned", line);
                 self.changes.push((id, "assigned"));
+                self.note_outer_mutation(id, line);
                 self.unmark_moved(id);
                 self.open_moved.remove(&id);
             }
@@ -8307,7 +10736,23 @@ impl Ck {
         let after_cond = self.moved.clone();
         let log_mark = self.move_log.len();
         let open_after_cond = self.open_moved.clone();
+        let for_lent_start = self.changes.len();
+        let mut for_lent = if let ExprKind::Call { name, args, .. } = &cond.kind {
+            if name.starts_with("__for_cond#") {
+                args.first()
+                    .and_then(|a| if let ExprKind::Var(vn) = &a.kind { self.for_srcs.get(vn).map(|info| info.roots.clone()) } else { None })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let bv = self.block(body, true);
+        if !for_lent.is_empty() {
+            let mut reported = Vec::new();
+            self.lent_check(&mut for_lent, &mut reported, for_lent_start, "for", line);
+        }
         self.pop_to(mark);
         self.loops.pop();
         // A binding from before the loop that is read in it is read again by the next iteration: live to the loop's end.
@@ -8959,6 +11404,10 @@ impl Ck {
                 out.lent_field = lent_field;
                 out.lent_roots = lent_roots;
                 out.tail_spawn = tail_spawn;
+                out.fn_once = done.iter().any(|(v, _, _)| v.fn_once);
+                out.fn_not_send = done.iter().find_map(|(v, _, _)| v.fn_not_send.clone());
+                out.fn_non_idemp = done.iter().find_map(|(v, _, _)| v.fn_non_idemp.clone());
+                out.fn_is_idemp = !done.is_empty() && done.iter().all(|(v, _, _)| v.fn_is_idemp);
                 out
             }
             None if done.is_empty() => self.fresh_v(),
@@ -9227,6 +11676,10 @@ impl Ck {
                 out.lent_field = lent_field;
                 out.lent_roots = lent_roots;
                 out.tail_spawn = tail_spawn;
+                out.fn_once = done.iter().any(|(v, _, _)| v.fn_once);
+                out.fn_not_send = done.iter().find_map(|(v, _, _)| v.fn_not_send.clone());
+                out.fn_non_idemp = done.iter().find_map(|(v, _, _)| v.fn_non_idemp.clone());
+                out.fn_is_idemp = !done.is_empty() && done.iter().all(|(v, _, _)| v.fn_is_idemp);
                 out
             }
             None => self.mk(Ty::Never, BTreeSet::new()),
@@ -9496,6 +11949,7 @@ impl Ck {
             Ty::Named(_, args) => args.iter().any(|a| self.ty_open(a)),
             Ty::Result(e, x) => self.ty_open(&e) || self.ty_open(&x),
             Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) | Ty::Channel(x) | Ty::Cell(x) | Ty::Unique(x) | Ty::Borrow(x) | Ty::Sender(x) | Ty::Receiver(x) | Ty::Handle(x) | Ty::At(x, _) => self.ty_open(&x),
+            Ty::Fn { params, ret, .. } => params.iter().any(|p| self.ty_open(p)) || self.ty_open(&ret),
             _ => false,
         }
     }
@@ -10003,6 +12457,9 @@ impl Ck {
         if let Ty::Unique(x) = inner {
             inner = self.resolve(&x);
         }
+        if let Ty::At(x, _) = inner {
+            inner = self.resolve(&x);
+        }
         if let Ty::Vec(e) | Ty::Slice(e) = inner {
             return *e;
         }
@@ -10015,6 +12472,13 @@ impl Ck {
     /// from those; lane 452 (B-888) adds a `Str` as the element itself. Anything else (Bytes, a unique or arena value, a
     /// pointer, a type parameter, a struct holding a Str) is E0111 at the type.
     fn vec_elem_check(&mut self, e: &Ty, line: usize) {
+        if !self.tparams_in_scope.is_empty() {
+            if let Ty::Param(p) = self.resolve(e) {
+                if self.tparams_in_scope.iter().any(|t| t == &p) {
+                    return;
+                }
+            }
+        }
         if !self.pod_elem(e) {
             let shown = self.show(e);
             self.err_help(
@@ -10034,9 +12498,12 @@ impl Ck {
 
     fn pod_in(&self, t: &Ty, path: &mut Vec<String>) -> bool {
         match self.resolve(t) {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Width(_) => true,
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Width(_) | Ty::Fn { .. } => true,
             Ty::At(x, _) => self.pod_in(&x, path),
             Ty::Named(n, args) => {
+                if n == "Pair" && args.len() == 2 {
+                    return self.pod_in(&args[0], path) && self.pod_in(&args[1], path);
+                }
                 if !args.is_empty() || path.contains(&n) || self.is_unique_name(&n) {
                     return false;
                 }
@@ -10079,16 +12546,28 @@ impl Ck {
             vs.push((self.expr(e, true), e.line));
         }
         let raw_tys: Vec<Ty> = vs.iter().map(|(v, _)| v.ty.clone()).collect();
+        let any_fn_once = vs.iter().any(|(v, _)| v.fn_once);
+        let not_send = vs.iter().find_map(|(v, _)| v.fn_not_send.clone());
         let joined = self.join_regions(&raw_tys);
         for ((mut v, l), jt) in vs.into_iter().zip(joined) {
             v.ty = jt;
             self.coerce_v(&v, &elem, l);
         }
         let el = self.resolve(&elem);
-        if !matches!(el, Ty::Var(_)) {
+        if self.is_iter_ty(&el) {
+            self.err_e1417(line);
+        } else if matches!(el, Ty::Fn { .. }) && any_fn_once {
+            self.err(
+                line,
+                Some("E0111"),
+                "`Vec` cannot hold a once-closure that captures a `unique` value (R-VAR-1)".to_string(),
+            );
+        } else if !matches!(el, Ty::Var(_)) {
             self.vec_elem_check(&el, line);
         }
-        self.mk(vec_ty(elem), BTreeSet::new())
+        let mut out = self.mk(vec_ty(elem), BTreeSet::new());
+        out.fn_not_send = not_send;
+        out
     }
 
     /// `v[i]` (Vec stage A): the element at `i`, copied out. The index is an Int; a miss is a run-time error (E1410).
@@ -10143,6 +12622,11 @@ impl Ck {
             Some(b) => (b.is_var || b.is_varparam || !b.is_let, b.is_var || b.is_varparam, b.read, Some(b.id)),
             None => (false, false, false, None),
         };
+        if let Some(vid) = id {
+            if can_mut && !is_read {
+                self.note_outer_mutation(vid, line);
+            }
+        }
         let t = self.resolve(&target.ty);
         let shown = if vec_path.is_empty() {
             format!("{}[..]", base)
@@ -10372,6 +12856,7 @@ impl Ck {
                     );
                     return None;
                 }
+                self.note_outer_mutation(id, a.line);
                 return Some((id, ft));
             }
             let next = match self.resolve(&ft) {
@@ -11243,7 +13728,11 @@ impl Ck {
             }
             return None;
         }
-        found.map(|i| self.vars[i].id)
+        found.map(|i| {
+            let id = self.vars[i].id;
+            self.note_outer_mutation(id, a.line);
+            id
+        })
     }
 
     /// Lane 299 (A2, B-095): a `unique type` record (not a resource, not an enum) whose fields are each plain with no arena
@@ -11316,49 +13805,51 @@ impl Ck {
             self.at_field(&args[0], "`convert` on");
             let v = self.expr(&args[0], mv);
             let erased = erase(&self.zonk(&v.ty));
-            if let Some(fk) = conv_key(&erased) {
-                let mut matches: Vec<(&str, &str)> = self
-                    .converts
-                    .iter()
-                    .filter(|((a, _), _)| a == &fk)
-                    .map(|((_, b), fn_name)| (b.as_str(), fn_name.as_str()))
-                    .collect();
-                matches.sort();
-                if matches.is_empty() {
+            if self.tparams_in_scope.is_empty() {
+                if let Some(fk) = conv_key(&erased) {
+                    let mut matches: Vec<(&str, &str)> = self
+                        .converts
+                        .iter()
+                        .filter(|((a, _), _)| a == &fk)
+                        .map(|((_, b), fn_name)| (b.as_str(), fn_name.as_str()))
+                        .collect();
+                    matches.sort();
+                    if matches.is_empty() {
+                        self.err(
+                            line,
+                            Some("E0503"),
+                            format!("no `impl Convert[{}, _]` for `convert` (R-RES-3)", self.show(&v.ty)),
+                        );
+                        return self.fresh_v();
+                    } else if matches.len() == 1 {
+                        let conv_fn = matches[0].1.to_string();
+                        if let (Some(r), true) = (self.arena_in(&v.ty), self.holds_arena_memory(&erased)) {
+                            let rname = self.arena_name(r);
+                            self.err_help(
+                                line,
+                                "E0202",
+                                format!("a value of arena `{}` is passed by value to `convert`; it escapes its arena (R-REG-2, R-RES-3)", rname),
+                                ARENA_REWRITES,
+                            );
+                        }
+                        if let Some(sig) = self.sigs.get(&conv_fn).cloned() {
+                            if let Some((_, pty)) = sig.params.first() {
+                                self.coerce_in(&v, pty, line, CoercePos::Param);
+                            }
+                            if let Some(site) = inst_site {
+                                *site.borrow_mut() = Some(vec![Type { name: conv_fn, args: Vec::new(), source: None, region: None }]);
+                            }
+                            return self.mk(sig.ret, BTreeSet::new());
+                        }
+                    }
+                } else if !matches!(erased, Ty::Var(_)) {
                     self.err(
                         line,
                         Some("E0503"),
                         format!("no `impl Convert[{}, _]` for `convert` (R-RES-3)", self.show(&v.ty)),
                     );
                     return self.fresh_v();
-                } else if matches.len() == 1 {
-                    let conv_fn = matches[0].1.to_string();
-                    if let (Some(r), true) = (self.arena_in(&v.ty), self.holds_arena_memory(&erased)) {
-                        let rname = self.arena_name(r);
-                        self.err_help(
-                            line,
-                            "E0202",
-                            format!("a value of arena `{}` is passed by value to `convert`; it escapes its arena (R-REG-2, R-RES-3)", rname),
-                            ARENA_REWRITES,
-                        );
-                    }
-                    if let Some(sig) = self.sigs.get(&conv_fn).cloned() {
-                        if let Some((_, pty)) = sig.params.first() {
-                            self.coerce_in(&v, pty, line, CoercePos::Param);
-                        }
-                        if let Some(site) = inst_site {
-                            *site.borrow_mut() = Some(vec![Type { name: conv_fn, args: Vec::new(), source: None, region: None }]);
-                        }
-                        return self.mk(sig.ret, BTreeSet::new());
-                    }
                 }
-            } else if !matches!(erased, Ty::Var(_)) {
-                self.err(
-                    line,
-                    Some("E0503"),
-                    format!("no `impl Convert[{}, _]` for `convert` (R-RES-3)", self.show(&v.ty)),
-                );
-                return self.fresh_v();
             }
             if let Some(site) = inst_site {
                 let ret = self.fresh();
@@ -11381,7 +13872,7 @@ impl Ck {
         // a `[` is an instance and its site is a result, not a request.
         let mut explicit: Vec<Type> = if name.contains('[') { Vec::new() } else { inst_site.as_ref().and_then(|s| s.borrow().clone()).unwrap_or_default() };
         // Only types the parser (or `check_insts`, for an explicit call) marked were written; an inferred call's resolved site is a result.
-        if !explicit.iter().all(|t| t.source.as_deref() == Some(crate::parser::EXPLICIT_TYPE_ARG)) {
+        if !explicit.iter().all(crate::parser::is_explicit_type_arg) {
             explicit.clear();
         }
         if !explicit.is_empty() {
@@ -11520,6 +14011,10 @@ impl Ck {
                     Some(el) => el,
                     None => return self.mk(send_result, BTreeSet::new()),
                 };
+                if self.is_iter_ty(&v.ty) {
+                    self.err_e1417(at);
+                    return self.mk(send_result, BTreeSet::new());
+                }
                 if self.raw_use(&v, at, "sent on a channel") {
                     return self.mk(send_result, BTreeSet::new());
                 }
@@ -11542,7 +14037,13 @@ impl Ck {
                         ),
                     },
                     _ => {
-                        if self.send_check(&v.ty, at, "sent on a channel") {
+                        if let Some(reason) = &v.fn_not_send {
+                            self.err(
+                                at,
+                                Some("E0403"),
+                                format!("{} is not Send, so it cannot be sent on a channel: {} (R-SND-3)", self.show(&v.ty), reason),
+                            );
+                        } else if self.send_check(&v.ty, at, "sent on a channel") {
                             self.send_value(&el, &v.ty, at);
                         }
                     }
@@ -11662,6 +14163,12 @@ impl Ck {
                 return self.fresh_v();
             }
             "now" | "wall_clock_ms" | "monotonic_ms" => {
+                if self.arity(name, args, 0, line) {
+                    return self.mk(Ty::Int, BTreeSet::new());
+                }
+                return self.fresh_v();
+            }
+            "_par_threads" => {
                 if self.arity(name, args, 0, line) {
                     return self.mk(Ty::Int, BTreeSet::new());
                 }
@@ -11855,6 +14362,130 @@ impl Ck {
             n if n.starts_with("__rt_ctx_") || n.starts_with("__rt_drain_") || n.starts_with("__syncx_") => {
                 return self.check_runtime_syncx_intrinsic(n, args, line);
             }
+            "__range" => {
+                if !self.arity(name, args, 2, line) {
+                    return self.fresh_v();
+                }
+                let lo = self.expr(&args[0], false);
+                let hi = self.expr(&args[1], false);
+                self.unify_or_err(&lo.ty, &Ty::Int, args[0].line);
+                self.unify_or_err(&hi.ty, &Ty::Int, args[1].line);
+                return self.mk(iter_ty(Ty::Int), BTreeSet::new());
+            }
+            "Pair" if !self.adts.contains_key("Pair") => {
+                if !self.arity(name, args, 2, line) {
+                    return self.fresh_v();
+                }
+                let a = self.expr(&args[0], true);
+                let b = self.expr(&args[1], true);
+                if self.is_iter_ty(&a.ty) {
+                    self.err_e1417(args[0].line);
+                }
+                if self.is_iter_ty(&b.ty) {
+                    self.err_e1417(args[1].line);
+                }
+                return self.mk(pair_ty(a.ty, b.ty), BTreeSet::new());
+            }
+            n if n.starts_with("__for_cond#") => {
+                if args.len() == 1 {
+                    self.expr(&args[0], false);
+                }
+                return self.mk(Ty::Bool, BTreeSet::new());
+            }
+            n if n.starts_with("__for_idx#") => {
+                if let Some(Expr { kind: ExprKind::Var(vn), .. }) = args.first() {
+                    if let Some(info) = self.for_srcs.get_mut(vn) {
+                        info.used_idx = true;
+                        let info = info.clone();
+                        let ret = if let Some(a) = &info.idx2_ty {
+                            a.clone()
+                        } else if let Ty::Named(pn, pargs) = self.resolve(&info.elem_ty) {
+                            if pn == "Pair" && pargs.len() == 2 {
+                                pargs[0].clone()
+                            } else {
+                                Ty::Int
+                            }
+                        } else {
+                            Ty::Int
+                        };
+                        let mut out = self.mk(ret, info.srcs);
+                        out.roots = info.roots.into_iter().map(|(id, _)| id).collect();
+                        return out;
+                    }
+                }
+                return self.mk(Ty::Int, BTreeSet::new());
+            }
+            n if n.starts_with("__for_elem#") => {
+                if let Some(Expr { kind: ExprKind::Var(vn), .. }) = args.first() {
+                    if let Some(info) = self.for_srcs.get(vn).cloned() {
+                        let ret = if info.idx2_ty.is_some() {
+                            info.elem_ty
+                        } else if info.used_idx {
+                            if let Ty::Named(pn, pargs) = self.resolve(&info.elem_ty) {
+                                if pn == "Pair" && pargs.len() == 2 {
+                                    pargs[1].clone()
+                                } else {
+                                    info.elem_ty
+                                }
+                            } else {
+                                info.elem_ty
+                            }
+                        } else {
+                            info.elem_ty
+                        };
+                        let mut out = self.mk(ret, info.srcs);
+                        out.roots = info.roots.iter().map(|(id, _)| *id).collect();
+                        return out;
+                    }
+                }
+                return self.fresh_v();
+            }
+            "__arvec_new_in" => {
+                if args.len() == 1 {
+                    let rid = match &args[0].kind {
+                        ExprKind::Var(rn) => self.arena_or_closed(rn, line),
+                        _ => 0,
+                    };
+                    let elem = self.fresh();
+                    return self.mk(Ty::Unique(Box::new(Ty::At(Box::new(Ty::Vec(Box::new(elem))), rid))), BTreeSet::new());
+                }
+                return self.fresh_v();
+            }
+            "__arvec_charge" => {
+                if args.len() == 2 {
+                    if let ExprKind::Var(rn) = &args[0].kind {
+                        self.arena_or_closed(rn, line);
+                    }
+                    let nv = self.expr(&args[1], false);
+                    self.unify_or_err(&nv.ty, &Ty::Int, args[1].line);
+                }
+                return self.mk(Ty::Unit, BTreeSet::new());
+            }
+            "__arvec_fill_in" => {
+                if args.len() == 3 {
+                    let rid = match &args[0].kind {
+                        ExprKind::Var(rn) => self.arena_or_closed(rn, line),
+                        _ => 0,
+                    };
+                    let nv = self.expr(&args[1], false);
+                    self.unify_or_err(&nv.ty, &Ty::Int, args[1].line);
+                    let xv = self.expr(&args[2], true);
+                    return self.mk(Ty::Unique(Box::new(Ty::At(Box::new(Ty::Vec(Box::new(xv.ty))), rid))), BTreeSet::new());
+                }
+                return self.fresh_v();
+            }
+            "__arvec_push_in" => {
+                if args.len() == 3 {
+                    if let ExprKind::Var(rn) = &args[0].kind {
+                        self.arena_or_closed(rn, line);
+                    }
+                    let vv = self.expr(&args[1], false);
+                    let elem = self.vec_elem_of(&vv.ty, line);
+                    let xv = self.expr(&args[2], true);
+                    self.coerce_v(&xv, &elem, args[2].line);
+                }
+                return self.mk(Ty::Unit, BTreeSet::new());
+            }
             _ => {}
         }
 
@@ -11867,6 +14498,12 @@ impl Ck {
                     "`ctx_detach` requires a non-empty string literal `reason` so every detachment boundary can be audited (R-CTX-DROP-1)".to_string(),
                     "pass a non-empty string literal as the second argument, e.g. `ctx_detach(ctx, \"outbox\")`",
                 );
+            }
+        }
+
+        if let Some(fn_var) = self.vars.iter().rev().find(|v| v.name == name).cloned() {
+            if let Ty::Fn { params, param_vars, ret, effects: _ } = self.resolve(&fn_var.ty) {
+                return self.call_fn_var(name, params, param_vars, *ret, args, line);
             }
         }
 
@@ -11905,7 +14542,7 @@ impl Ck {
                     for (v, t) in vars.iter().zip(&explicit) {
                         // Lane 473 (B-1695, D1): `check_written_regions` already checked the explicit type arguments above;
                         // `conv` reads no region, and the region is not compared with the argument's region.
-                        let mut ty = self.conv(&Type { source: None, ..t.clone() }, false, line);
+                        let mut ty = self.conv(&Type { source: crate::parser::strip_explicit_marker(t.source.as_deref()), ..t.clone() }, false, line);
                         // A type parameter met only by `borrow` parameters is bound to the type under the `unique`, as inference does
                         // (`coerce` strips it): `rd[U1](u)` names the instance `rd(u)` finds.
                         let seen: Vec<&Ty> = params.iter().map(|(_, pt)| pt).filter(|pt| vars_in(pt).iter().any(|w| matches!(v, Ty::Var(i) if i == w))).collect();
@@ -11974,7 +14611,10 @@ impl Ck {
                     _ => None,
                 };
                 match found {
-                    Some((vid, true, _)) => changed.push((i, vid)),
+                    Some((vid, true, _)) => {
+                        changed.push((i, vid));
+                        self.note_outer_mutation(vid, a.line);
+                    }
                     // A name made with `let` (layer 3 vocabulary): the same E0112 as assigning to it.
                     Some((_, false, true)) => self.err_help(
                         a.line,
@@ -12041,7 +14681,67 @@ impl Ck {
                 self.at_field(a, "passing");
             }
             let ps_from = self.param_sets.len();
-            let v = self.expr(a, !borrow_param);
+            let resolved_pty = pty.as_ref().map(|t| self.resolve(t));
+            let is_fn_param = self.non_escaping_params.contains(&(name.to_string(), i));
+            let v = if is_fn_param {
+                let prev_non_esc = self.in_non_escaping_arg;
+                let prev_exp = self.expected_fn.take();
+                self.in_non_escaping_arg = true;
+                if let Some(Ty::Fn { params, param_vars, ret, effects }) = resolved_pty.clone() {
+                    self.expected_fn = Some((params, param_vars, *ret, effects));
+                }
+                let out = self.expr(a, !borrow_param);
+                self.in_non_escaping_arg = prev_non_esc;
+                self.expected_fn = prev_exp;
+                out
+            } else {
+                let prev_non_esc = self.in_non_escaping_arg;
+                let prev_exp = self.expected_fn.take();
+                self.in_non_escaping_arg = false;
+                if let Some(Ty::Fn { params, param_vars, ret, effects }) = resolved_pty {
+                    self.expected_fn = Some((params, param_vars, *ret, effects));
+                }
+                let out = self.expr(a, !borrow_param);
+                self.in_non_escaping_arg = prev_non_esc;
+                self.expected_fn = prev_exp;
+                out
+            };
+            if self.spawned_fn_params.contains(&(name.to_string(), i)) {
+                if let Some(reason) = &v.fn_not_send {
+                    self.err(
+                        a.line,
+                        Some("E0403"),
+                        format!("{} is not Send, so it cannot be passed to `{}`: {} (R-SND-3)", self.show(&v.ty), name, reason),
+                    );
+                }
+            }
+            if sig.idempotent_fn_params.get(i).copied().unwrap_or(false) && !v.fn_is_idemp {
+                if let Some((bad_line, msg)) = &v.fn_non_idemp {
+                    self.err(*bad_line, Some("E0408"), msg.clone());
+                } else {
+                    let pname = sig.params.get(i).map(|p| p.0.as_str()).unwrap_or("callback");
+                    self.err(
+                        a.line,
+                        Some("E0408"),
+                        format!("argument to `idempotent fn` parameter `{}` of `{}` cannot be verified idempotent (R-SND-8)", pname, name),
+                    );
+                }
+            }
+            let var_caps = std::mem::take(&mut self.last_lambda_var_caps);
+            for (vid, _) in &var_caps {
+                changed.push((i, *vid));
+                self.root_check(*vid, "changed", a.line);
+                self.changes.push((*vid, "changed"));
+            }
+            if let ExprKind::Var(vn) = &a.kind {
+                if let Some(caps) = self.tmp_lam_caps.get(vn).cloned() {
+                    for (vid, _) in caps {
+                        changed.push((i, vid));
+                        self.root_check(vid, "changed", a.line);
+                        self.changes.push((vid, "changed"));
+                    }
+                }
+            }
             // Lane 899b (B-1834): an argument that is a buffer, a string or a scalar gives the callee no `Cell` to set, so its roots are
             // not roots the callee may set through.
             if !self.no_cell_leaf(&v.ty) {
@@ -12107,7 +14807,7 @@ impl Ck {
                     "bind the holder with `let` and pass that name, or set the cell where the holder is made",
                 );
             }
-            pure_args[i] = !borrow_param && matches!(self.resolve(&v.ty), Ty::Int | Ty::Float | Ty::Bool | Ty::Width(_)) && pure_scalar_read(a, &self.sigs);
+            pure_args[i] = !is_fn_param && !borrow_param && matches!(self.resolve(&v.ty), Ty::Int | Ty::Float | Ty::Bool | Ty::Width(_)) && pure_scalar_read(a, &self.sigs);
             self.lend_arg = false;
             // A lent root stays borrowed for the whole call: an argument after the lend that moves, changes or assigns it is E0118.
             self.lent_check(&mut lent, &mut reported, from, name, a.line);
@@ -12238,6 +14938,21 @@ impl Ck {
         }
         // The views an argument lent end with the call (lane 504): a later call does not inherit them.
         self.view_lent.truncate(vl_mark);
+        for idx_a in 0..changed.len() {
+            let (i1, r1) = changed[idx_a];
+            for &(i2, r2) in &changed[idx_a + 1..] {
+                if r1 == r2 && i1 != i2 && !reported.contains(&r1) {
+                    reported.push(r1);
+                    let rname = self.vars.iter().find(|v| v.id == r1).map(|v| v.name.clone()).unwrap_or_default();
+                    self.emit_e0118(
+                        r1,
+                        line,
+                        None,
+                        format!("`{}` is captured as `var` or changed in multiple arguments of `{}` (R-VAR-4)", rname, name),
+                    );
+                }
+            }
+        }
         for &(m, root) in &changed {
             if !reported.contains(&root) {
                 self.alias_check(name, "changed", root, m, &starts, &pure_args, line);
@@ -12284,7 +14999,7 @@ impl Ck {
         }
         // A call whose type-argument count is wrong keeps the site as written, so the second check pass reports E1403 again.
         if let (Some(site), Some((vars, tparams)), false) = (inst_site, inst_vars, count_mismatch) {
-            self.pending_insts.push(PendingInst { site, vars, tparams, line, explicit: wrote_types });
+            self.pending_insts.push(PendingInst { callee: name.to_string(), site, vars, tparams, line, explicit: wrote_types });
         }
         // A result that can hold a pointer is in the innermost region of its arguments (R-REG-2).
         let ret = match arg_region {
@@ -12301,6 +15016,662 @@ impl Ck {
         let mut out = self.mk(ret, result_srcs);
         out.roots = result_roots;
         out
+    }
+
+    fn call_fn_var(&mut self, name: &str, params: Vec<Ty>, param_vars: Vec<bool>, ret: Ty, args: &[Expr], line: usize) -> V {
+        let is_once = self.vars.iter().rev().find(|v| v.name == name).is_some_and(|v| v.fn_once);
+        self.var_use(name, is_once, line);
+        if params.len() != args.len() {
+            self.err_help(
+                line,
+                "E1403",
+                format!("`{}` takes {} argument(s), found {}", name, params.len(), args.len()),
+                &format!("give `{}` exactly {} value(s)", name, params.len()),
+            );
+        }
+        let mut starts = Vec::with_capacity(args.len() + 1);
+        let mut moved = Vec::new();
+        let mut changed = Vec::new();
+        let mut pure_args = vec![false; args.len()];
+        let vl_mark = self.view_lent.len();
+        let mut lent: Vec<(usize, String)> = Vec::new();
+        let mut reported: Vec<usize> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            starts.push(self.reads.len());
+            let from = self.changes.len();
+            let pty = params.get(i).cloned();
+            let var_param = param_vars.get(i).copied().unwrap_or(false);
+            let borrow_param = matches!(pty, Some(Ty::Borrow(_))) || var_param;
+            if var_param {
+                let found = match &a.kind {
+                    ExprKind::Var(n) => self.vars.iter().rev().find(|v| &v.name == n).map(|v| (v.id, v.is_var || v.is_varparam, v.is_let)),
+                    _ => None,
+                };
+                match found {
+                    Some((vid, true, _)) => {
+                        changed.push((i, vid));
+                        self.note_outer_mutation(vid, a.line);
+                    }
+                    Some((_, false, true)) => self.err_help(
+                        a.line,
+                        "E0112",
+                        format!("`{}` changes its argument, but that name was made with `let`; only a `var` may be changed (R-VAR-2)", name),
+                        "make the name with `var` instead of `let`",
+                    ),
+                    _ => self.err(
+                        a.line,
+                        Some("E0113"),
+                        format!("`{}` takes a `var` parameter, so the argument must be a bare `var` binding or `var` parameter (R-VAR-3)", name),
+                    ),
+                }
+            }
+            if !borrow_param {
+                if let ExprKind::Var(n) = &a.kind {
+                    if let Some(v) = self.vars.iter().rev().find(|v| v.name == *n) {
+                        let (vid, vty) = (v.id, v.ty.clone());
+                        if self.is_bytes_owned(&vty) || (self.holds_unique(&vty) && matches!(pty, Some(Ty::Unique(_)))) {
+                            moved.push((i, vid));
+                        }
+                    }
+                }
+            }
+            let lends = if borrow_param {
+                let mut ls = self.lent_roots(a);
+                if var_param {
+                    if let ExprKind::Var(n) = &a.kind {
+                        if let Some(&(_, vid)) = changed.last().filter(|(ci, _)| *ci == i) {
+                            if !self.moved.contains_key(&vid) && !ls.iter().any(|(id, _)| *id == vid) {
+                                ls.push((vid, n.clone()));
+                            }
+                        }
+                    }
+                }
+                ls
+            } else {
+                Vec::new()
+            };
+            if !borrow_param {
+                self.at_field(a, "passing");
+            }
+            let v = self.expr(a, !borrow_param);
+            pure_args[i] = !borrow_param && matches!(self.resolve(&v.ty), Ty::Int | Ty::Float | Ty::Bool | Ty::Width(_)) && pure_scalar_read(a, &self.sigs);
+            self.lent_check(&mut lent, &mut reported, from, name, a.line);
+            let view = if borrow_param && !var_param { self.view_lends(a, &v) } else { Vec::new() };
+            lent.extend(self.lent_kept(lends));
+            self.note_view_lent(&view);
+            lent.extend(view);
+            if let Some(pt) = &pty {
+                let pos = if var_param { CoercePos::VarParam } else { CoercePos::Param };
+                self.coerce_in(&v, pt, a.line, pos);
+            }
+        }
+        starts.push(self.reads.len());
+        self.view_lent.truncate(vl_mark);
+        for &(m, root) in &changed {
+            if !reported.contains(&root) {
+                self.alias_check(name, "changed", root, m, &starts, &pure_args, line);
+            }
+        }
+        self.changes.extend(changed.iter().map(|&(_, root)| (root, "changed")));
+        for (m, root) in moved {
+            if !reported.contains(&root) {
+                self.alias_check(name, "moved", root, m, &starts, &[], line);
+            }
+        }
+        self.mk(ret, BTreeSet::new())
+    }
+
+    fn note_outer_mutation(&mut self, id: usize, _line: usize) {
+        let var_info = self.vars.iter().rev().find(|v| v.id == id).map(|v| (v.name.clone(), v.ty.clone(), v.is_var || v.is_varparam));
+        let Some((name, ty, is_var)) = var_info else { return };
+        for scope in &mut self.capture_stack {
+            if id <= scope.outer_fn_id_max {
+                if let Some(entry) = scope.captures.get_mut(&id) {
+                    entry.mutated = true;
+                } else {
+                    scope.captures.insert(
+                        id,
+                        CaptureEntry {
+                            id,
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            is_var,
+                            moved: false,
+                            mutated: true,
+                            once_fn: false,
+                            consumed_in_body: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_unique_kind_ty(&self, t: &Ty) -> bool {
+        self.is_moved_ty(t) || self.holds_unique(t) || matches!(self.resolve(t), Ty::Dyn(_))
+    }
+
+    fn check_lambda(&mut self, _lam_name: &str, args: &[Expr], inst: &InstSite, line: usize) -> V {
+        let escaping = !self.in_non_escaping_arg;
+        let Some(Expr { kind: ExprKind::Block(b), .. }) = args.first() else {
+            return self.fresh_v();
+        };
+        let mut param_info: Vec<(String, Option<Type>, usize)> = Vec::new();
+        for s in &b.stmts {
+            if let Stmt::Let { name, ty, value, line: pline } = s {
+                if let ExprKind::Call { name: pn, .. } = &value.kind {
+                    if pn.starts_with("__lam_param#") {
+                        param_info.push((name.clone(), ty.clone(), *pline));
+                    }
+                }
+            }
+        }
+        let exp_fn = self.expected_fn.take().or_else(|| {
+            inst.borrow()
+                .as_ref()
+                .and_then(|v| v.first())
+                .filter(|t| t.name == "fn")
+                .map(|ft| {
+                    if let Ty::Fn { params, param_vars, ret, effects } = self.conv(ft, true, line) {
+                        (params, param_vars, *ret, effects)
+                    } else {
+                        (Vec::new(), Vec::new(), self.fresh(), Vec::new())
+                    }
+                })
+        });
+        let mut param_tys = Vec::with_capacity(param_info.len());
+        let mut param_vars = Vec::with_capacity(param_info.len());
+        let ret_ty;
+        let effs;
+        if let Some((ep, epv, er, ee)) = exp_fn {
+            if ep.len() != param_info.len() {
+                self.err_help(
+                    line,
+                    "E1403",
+                    format!("closure has {} parameter(s), expected {}", param_info.len(), ep.len()),
+                    &format!("write {} closure parameter(s)", ep.len()),
+                );
+            }
+            for (i, (_, p_ast, pline)) in param_info.iter().enumerate() {
+                let exp_p = ep.get(i).cloned().unwrap_or_else(|| self.fresh());
+                let exp_pv = epv.get(i).copied().unwrap_or(false);
+                if let Some(t) = p_ast {
+                    if t.name == "var" {
+                        param_vars.push(true);
+                        let inner = t.args.first().cloned().unwrap_or(Type { name: String::new(), args: vec![], source: None, region: None });
+                        let pt = if inner.name == "Slice" && !inner.args.is_empty() {
+                            self.conv_typed_slice(&inner, *pline, true)
+                        } else {
+                            self.conv(&inner, true, *pline)
+                        };
+                        if !exp_pv && i < ep.len() {
+                            self.err(*pline, Some("E0106"), "closure parameter written as `var`, but expected function type is not `var`".to_string());
+                        }
+                        self.unify_or_err(&pt, &exp_p, *pline);
+                        param_tys.push(exp_p);
+                    } else {
+                        param_vars.push(false);
+                        let mut pt = self.conv(t, true, *pline);
+                        if matches!(self.resolve(&exp_p), Ty::Borrow(_))
+                            && !matches!(self.resolve(&pt), Ty::Borrow(_))
+                            && t.name != "own"
+                            && self.is_unique_kind_ty(&pt)
+                        {
+                            pt = Ty::Borrow(Box::new(pt));
+                        }
+                        if exp_pv && i < ep.len() {
+                            self.err(*pline, Some("E0106"), "expected closure parameter to be `var`".to_string());
+                        }
+                        self.unify_or_err(&pt, &exp_p, *pline);
+                        param_tys.push(exp_p);
+                    }
+                } else {
+                    param_vars.push(exp_pv);
+                    param_tys.push(exp_p);
+                }
+            }
+            ret_ty = er;
+            effs = ee;
+        } else {
+            for (_, p_ast, pline) in &param_info {
+                if let Some(t) = p_ast {
+                    if t.name == "var" {
+                        param_vars.push(true);
+                        let inner = t.args.first().cloned().unwrap_or(Type { name: String::new(), args: vec![], source: None, region: None });
+                        let pt = if inner.name == "Slice" && !inner.args.is_empty() {
+                            self.conv_typed_slice(&inner, *pline, true)
+                        } else {
+                            self.conv(&inner, true, *pline)
+                        };
+                        param_tys.push(pt);
+                    } else {
+                        param_vars.push(false);
+                        param_tys.push(self.conv(t, true, *pline));
+                    }
+                } else {
+                    param_vars.push(false);
+                    param_tys.push(self.fresh());
+                }
+            }
+            ret_ty = self.fresh();
+            effs = Vec::new();
+        }
+        let body_expr = b.tail.as_deref();
+        let body_has_try = body_expr.is_some_and(expr_has_top_level_try);
+        let saved_ret = std::mem::replace(&mut self.cur_ret, ret_ty.clone());
+        let saved_ret_src = self.cur_ret_src.take();
+        let saved_is_result = self.cur_is_result;
+        let saved_try_stack = std::mem::take(&mut self.try_stack);
+        let saved_try_scope = std::mem::take(&mut self.try_scope);
+        let saved_try_moves = std::mem::take(&mut self.try_moves);
+        let saved_try_open_moves = std::mem::take(&mut self.try_open_moves);
+        let saved_hold = std::mem::replace(&mut self.hold, 0);
+        let saved_lift = std::mem::replace(&mut self.lift, 0);
+        let saved_temps = std::mem::take(&mut self.temps);
+        let saved_held = std::mem::take(&mut self.held);
+        let var_mark = self.vars.len();
+        let mut pushed_try = false;
+        let resolved_ret = self.resolve(&ret_ty);
+        if matches!(resolved_ret, Ty::Result(..)) {
+            self.cur_is_result = true;
+            self.try_stack.push((ret_ty.clone(), var_mark));
+            self.try_scope.push(self.regions.last().copied());
+            self.try_moves.push(Vec::new());
+            self.try_open_moves.push(Vec::new());
+            pushed_try = true;
+        } else if body_has_try && matches!(resolved_ret, Ty::Var(_)) {
+            let rt = Ty::Result(Box::new(self.fresh()), Box::new(self.fresh()));
+            self.unify(&ret_ty, &rt);
+            self.cur_ret = rt.clone();
+            self.cur_is_result = true;
+            self.try_stack.push((rt, var_mark));
+            self.try_scope.push(self.regions.last().copied());
+            self.try_moves.push(Vec::new());
+            self.try_open_moves.push(Vec::new());
+            pushed_try = true;
+        } else {
+            self.cur_is_result = false;
+        }
+        let outer_fn_id_max = self.next_id;
+        self.capture_stack.push(LambdaCaptureScope {
+            outer_fn_id_max,
+            escaping,
+            captures: BTreeMap::new(),
+            line,
+        });
+        let log_mark = self.move_log.len();
+        for (i, ((pname, _, pline), pty)) in param_info.iter().zip(&param_tys).enumerate() {
+            let srcs = if matches!(self.resolve(pty), Ty::Borrow(_)) {
+                BTreeSet::from([pname.clone()])
+            } else {
+                BTreeSet::new()
+            };
+            self.push_var(pname, pty.clone(), srcs, false, *pline);
+            if let Some(v) = self.vars.last_mut() {
+                v.is_param = true;
+                if param_vars.get(i).copied().unwrap_or(false) {
+                    v.is_varparam = true;
+                    v.is_var = false;
+                }
+            }
+        }
+        let body_v = if let Some(be) = body_expr {
+            self.expr(be, true)
+        } else {
+            self.mk(Ty::Unit, BTreeSet::new())
+        };
+        self.pop_to(var_mark);
+        if pushed_try {
+            self.try_stack.pop();
+            self.try_scope.pop();
+            self.promote_open_moves();
+            let exits = self.try_moves.pop().unwrap_or_default();
+            let open_exits = self.try_open_moves.pop().unwrap_or_default();
+            let mut joined: Option<HashMap<usize, usize>> = (self.resolve(&body_v.ty) != Ty::Never).then(|| self.moved.clone());
+            let mut open_joined: Option<HashMap<usize, usize>> = (self.resolve(&body_v.ty) != Ty::Never).then(|| self.open_moved.clone());
+            if let Some(first) = joined.clone().or_else(|| exits.first().cloned()) {
+                for m in &exits {
+                    self.one_path_closes(&first, m, line, "path of this closure");
+                }
+            }
+            for m in exits {
+                let acc = joined.get_or_insert_with(HashMap::new);
+                for (k, val) in m {
+                    acc.entry(k).or_insert(val);
+                }
+            }
+            for m in open_exits {
+                let acc = open_joined.get_or_insert_with(HashMap::new);
+                for (k, val) in m {
+                    acc.entry(k).or_insert(val);
+                }
+            }
+            if let Some(j) = joined {
+                let prev = std::mem::replace(&mut self.moved, j);
+                self.sync_moved_from(log_mark, &prev);
+            }
+            if let Some(j) = open_joined {
+                self.open_moved = j;
+            }
+        }
+        self.cur_ret = saved_ret;
+        self.cur_ret_src = saved_ret_src;
+        self.cur_is_result = saved_is_result;
+        self.try_stack = saved_try_stack;
+        self.try_scope = saved_try_scope;
+        self.try_moves = saved_try_moves;
+        self.try_open_moves = saved_try_open_moves;
+        self.hold = saved_hold;
+        self.lift = saved_lift;
+        self.temps = saved_temps;
+        self.held = saved_held;
+        let scope = self.capture_stack.pop().unwrap();
+        if matches!(self.resolve(&body_v.ty), Ty::Borrow(_)) {
+            self.err(line, Some("E0104"), "a closure cannot return a borrow; return an owned value instead (R-OWN-3)".to_string());
+        } else if body_v.lent_field && !body_v.lent_roots.is_empty() {
+            self.err(line, Some("E0104"), "a closure cannot return a borrowed unique field; return an owned value instead (R-OWN-3)".to_string());
+        } else if let Some(r) = self.arena_in(&body_v.ty) {
+            self.err_help(
+                line,
+                "E0202",
+                format!("a value of arena `{}` leaves the closure (R-REG-2)", self.arena_name(r)),
+                ARENA_REWRITES,
+            );
+        } else {
+            self.coerce_v(&body_v, &ret_ty, line);
+        }
+        let captures: Vec<CaptureEntry> = scope.captures.into_values().collect();
+        let mut is_once = false;
+        let mut not_send_reason: Option<String> = None;
+        for cap in &captures {
+            let cty = self.zonk(&cap.ty);
+            if not_send_reason.is_none() {
+                not_send_reason = self.not_send(&cty, &mut HashSet::new());
+            }
+            if not_send_reason.is_none() {
+                if let Some(vr) = self.vars.iter().rev().find(|v| v.id == cap.id) {
+                    not_send_reason = vr.fn_not_send.clone();
+                }
+            }
+            if escaping && (cap.moved || cap.once_fn) {
+                is_once = true;
+                if cap.moved && !self.moved.contains_key(&cap.id) {
+                    self.root_check(cap.id, "moved", line);
+                    self.mark_moved(cap.id, line);
+                    let cap_is_var = self.vars.iter().rev().find(|v| v.id == cap.id).is_some_and(|v| v.is_var);
+                    for lm in self.loop_moves.iter_mut().filter(|lm| cap.id <= lm.start_id) {
+                        lm.sites.insert((cap.id, line));
+                        if !cap_is_var {
+                            lm.flagged.insert((cap.id, line));
+                        }
+                    }
+                }
+            } else if cap.once_fn {
+                is_once = true;
+            }
+        }
+        let non_idemp = self.lambda_non_idemp_reason(b);
+        self.last_lambda_var_caps = captures
+            .iter()
+            .filter(|c| c.mutated && c.is_var)
+            .map(|c| (c.id, c.name.clone()))
+            .collect();
+        self.pending_lambdas.push(PendingLambda {
+            inst: inst.clone(),
+            line,
+            escaping,
+            body_has_try,
+            param_tys: param_tys.clone(),
+            param_vars: param_vars.clone(),
+            ret_ty: ret_ty.clone(),
+            effects: effs.clone(),
+            captures,
+        });
+        let fn_ty = Ty::Fn {
+            params: param_tys,
+            param_vars,
+            ret: Box::new(ret_ty),
+            effects: effs,
+        };
+        let mut out = self.mk(fn_ty, BTreeSet::new());
+        out.fn_once = is_once;
+        out.fn_not_send = not_send_reason;
+        out.fn_is_idemp = non_idemp.is_none();
+        out.fn_non_idemp = non_idemp;
+        out
+    }
+
+    fn lambda_non_idemp_reason(&self, b: &Block) -> Option<(usize, String)> {
+        let out: Option<(usize, String)> = None;
+        let mut stack_blocks: Vec<&Block> = vec![b];
+        let mut stack_exprs: Vec<&Expr> = Vec::new();
+        while !stack_blocks.is_empty() || !stack_exprs.is_empty() {
+            if let Some(blk) = stack_blocks.pop() {
+                for s in &blk.stmts {
+                    match s {
+                        Stmt::Let { value, .. }
+                        | Stmt::LetPair { value, .. }
+                        | Stmt::Var { value, .. }
+                        | Stmt::LetFields { value, .. }
+                        | Stmt::Assign { value, .. }
+                        | Stmt::SetVar { value, .. }
+                        | Stmt::Expr(value)
+                        | Stmt::Discard(value)
+                        | Stmt::Return(value, _) => stack_exprs.push(value),
+                        Stmt::IndexAssign { index, value, .. } => {
+                            stack_exprs.push(index);
+                            stack_exprs.push(value);
+                        }
+                        Stmt::While { cond, body, .. } => {
+                            stack_exprs.push(cond);
+                            stack_blocks.push(body);
+                        }
+                        Stmt::Break(_) | Stmt::Continue(_) => {}
+                    }
+                }
+                if let Some(t) = blk.tail.as_deref() {
+                    stack_exprs.push(t);
+                }
+                continue;
+            }
+            if let Some(e) = stack_exprs.pop() {
+                match &e.kind {
+                    ExprKind::Call { name, args, .. } if name.starts_with("__lam#") => {
+                        let _ = args;
+                    }
+                    ExprKind::Call { name, args, .. } => {
+                        if let Some(marker) = builtin_marker(name).filter(|_| !self.sigs.contains_key(name)) {
+                            if !marker {
+                                return Some((e.line, format!("closure calls the builtin `{}`, which is not Idempotent (R-SND-8)", name)));
+                            }
+                        } else if let Some(vr) = self.vars.iter().rev().find(|v| v.name == *name) {
+                            if !vr.fn_is_idemp {
+                                return vr.fn_non_idemp.clone().or_else(|| {
+                                    Some((e.line, format!("closure calls function value `{}`, which cannot be verified idempotent (R-SND-8)", name)))
+                                });
+                            }
+                        } else if self.sigs.contains_key(name) && !self.idempotent.contains(name) {
+                            return Some((e.line, format!("closure calls `{}`, which is not idempotent (R-SND-8)", name)));
+                        }
+                        for a in args {
+                            stack_exprs.push(a);
+                        }
+                    }
+                    ExprKind::Spawn { name, args } => {
+                        if self.sigs.contains_key(name) && !self.idempotent.contains(name) {
+                            return Some((e.line, format!("closure spawns `{}`, which is not idempotent (R-SND-8)", name)));
+                        }
+                        for a in args {
+                            stack_exprs.push(a);
+                        }
+                    }
+                    ExprKind::Method { recv, name, args, site } => {
+                        if let Some(target) = site.borrow().as_ref() {
+                            if self.sigs.contains_key(target) && !self.idempotent.contains(target) {
+                                return Some((e.line, format!("closure calls `{}`, which is not idempotent (R-SND-8)", target)));
+                            }
+                        } else if name == "set" || name == "close" || name == "clone" || name == "join" {
+                            return Some((e.line, format!("closure calls `.{}()`, which is not idempotent (R-SND-8)", name)));
+                        }
+                        stack_exprs.push(recv);
+                        for a in args {
+                            stack_exprs.push(a);
+                        }
+                    }
+                    ExprKind::StaticCall { site, args, .. } => {
+                        if let Some(target) = site.borrow().as_ref() {
+                            if self.sigs.contains_key(target) && !self.idempotent.contains(target) {
+                                return Some((e.line, format!("closure calls `{}`, which is not idempotent (R-SND-8)", target)));
+                            }
+                        }
+                        for a in args {
+                            stack_exprs.push(a);
+                        }
+                    }
+                    ExprKind::Variant { args, .. } | ExprKind::VecLit(args) => {
+                        for a in args {
+                            stack_exprs.push(a);
+                        }
+                    }
+                    ExprKind::Binary { lhs, rhs, .. } => {
+                        stack_exprs.push(lhs);
+                        stack_exprs.push(rhs);
+                    }
+                    ExprKind::Neg(x, _)
+                    | ExprKind::Not(x)
+                    | ExprKind::BitNot(x, _)
+                    | ExprKind::Try(x, _)
+                    | ExprKind::Field { base: x, .. }
+                    | ExprKind::Decode { arg: x, .. } => stack_exprs.push(x),
+                    ExprKind::Index { base, index } => {
+                        stack_exprs.push(base);
+                        stack_exprs.push(index);
+                    }
+                    ExprKind::StructLit { fields, .. } | ExprKind::NewIn { fields, .. } => {
+                        for (_, fe) in fields {
+                            stack_exprs.push(fe);
+                        }
+                    }
+                    ExprKind::If { cond, then, els } => {
+                        stack_exprs.push(cond);
+                        stack_blocks.push(then);
+                        if let Some(el) = els {
+                            stack_blocks.push(el);
+                        }
+                    }
+                    ExprKind::Match { scrut, arms } => {
+                        stack_exprs.push(scrut);
+                        for arm in arms {
+                            stack_exprs.push(&arm.body);
+                        }
+                    }
+                    ExprKind::Select { .. } => {
+                        return Some((e.line, "closure uses `select`, which is not Idempotent (R-SND-8)".to_string()));
+                    }
+                    ExprKind::Block(inner) | ExprKind::TryBlock(inner) | ExprKind::Arena { block: inner, .. } => {
+                        stack_blocks.push(inner);
+                    }
+                    ExprKind::With { value, body, .. } => {
+                        stack_exprs.push(value);
+                        stack_blocks.push(body);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn finalize_lambdas(&mut self) {
+        let pending = std::mem::take(&mut self.pending_lambdas);
+        for pl in pending {
+            let param_tys: Vec<Ty> = pl.param_tys.iter().map(|t| self.zonk(t)).collect();
+            let ret_ty = self.zonk(&pl.ret_ty);
+            let fn_ast = self.ty_to_ast_type(&Ty::Fn {
+                params: param_tys,
+                param_vars: pl.param_vars,
+                ret: Box::new(ret_ty),
+                effects: pl.effects,
+            });
+            let mut meta = vec![
+                fn_ast,
+                Type {
+                    name: if pl.body_has_try { "__lam_try".to_string() } else { "__lam_plain".to_string() },
+                    args: Vec::new(),
+                    source: Some(self.cur_fn.clone()),
+                    region: None,
+                },
+            ];
+            let mut rec_caps = Vec::new();
+            let mut all_send = true;
+            for cap in &pl.captures {
+                let cty = self.zonk(&cap.ty);
+                if self.not_send(&cty, &mut HashSet::new()).is_some() {
+                    all_send = false;
+                }
+                if all_send {
+                    if let Some(vr) = self.vars.iter().rev().find(|v| v.id == cap.id) {
+                        if vr.fn_not_send.is_some() {
+                            all_send = false;
+                        }
+                    }
+                }
+                if pl.escaping && cap.mutated && cap.is_var {
+                    self.err(
+                        pl.line,
+                        Some("E0112"),
+                        format!("cannot capture mutable `var` `{}` by reference in an escaping closure (R-VAR-2)", cap.name),
+                    );
+                }
+                let mode_str = if pl.escaping {
+                    if cap.moved || cap.once_fn {
+                        "move"
+                    } else {
+                        "copy"
+                    }
+                } else if cap.mutated && cap.is_var {
+                    "var"
+                } else if self.plain(&cty) {
+                    "copy"
+                } else {
+                    "borrow"
+                };
+                rec_caps.push((cap.name.clone(), mode_str.to_string()));
+                let inner_ast = self.ty_to_inst_ast_type(&cty);
+                let param_ast = match mode_str {
+                    "var" => {
+                        let base = if inner_ast.name == "var" && inner_ast.args.len() == 1 {
+                            inner_ast.args.into_iter().next().unwrap()
+                        } else {
+                            inner_ast
+                        };
+                        Type { name: "var".to_string(), args: vec![base], source: Some(mode_str.to_string()), region: None }
+                    }
+                    "borrow" => {
+                        let base = if matches!(inner_ast.name.as_str(), "borrow" | "unique") && inner_ast.args.len() == 1 {
+                            inner_ast.args.into_iter().next().unwrap()
+                        } else {
+                            inner_ast
+                        };
+                        Type { name: "borrow".to_string(), args: vec![base], source: Some(mode_str.to_string()), region: None }
+                    }
+                    _ => Type { source: Some(mode_str.to_string()), ..inner_ast },
+                };
+                meta.push(Type {
+                    name: cap.name.clone(),
+                    args: vec![param_ast],
+                    source: Some(mode_str.to_string()),
+                    region: None,
+                });
+            }
+            self.capture_records.push(CaptureRecord {
+                line: pl.line,
+                escaping: pl.escaping,
+                captures: rec_caps,
+                is_send: all_send,
+            });
+            *pl.inst.borrow_mut() = Some(meta);
+        }
     }
 
     /// Lane 571 (B-1855, D2): whether `e` is a field read whose base was recorded as a temporary (`temp_facts.temp_bases`)
@@ -12359,7 +15730,7 @@ impl Ck {
     fn holds_arena_in(&self, t: &Ty, seen: &mut HashSet<String>) -> bool {
         match self.resolve(t) {
             Ty::Int | Ty::Float | Ty::Width(_) | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never => false,
-            Ty::Var(_) | Ty::Param(_) | Ty::Dyn(_) | Ty::Cell(_) => true,
+            Ty::Var(_) | Ty::Param(_) | Ty::Dyn(_) | Ty::Cell(_) | Ty::Fn { .. } => true,
             Ty::Unique(x) | Ty::Borrow(x) | Ty::Channel(x) | Ty::Sender(x) | Ty::Receiver(x) | Ty::Handle(x) | Ty::Option(x) | Ty::Vec(x) | Ty::Slice(x) | Ty::At(x, _) => self.holds_arena_in(&x, seen),
             Ty::Result(e, x) => self.holds_arena_in(&e, seen) || self.holds_arena_in(&x, seen),
             Ty::Named(n, args) => {
@@ -12472,6 +15843,12 @@ impl Ck {
     }
 
     fn spawn(&mut self, name: &str, args: &[Expr], line: usize) -> V {
+        if let Some(fn_var) = self.vars.iter().rev().find(|v| v.name == name).cloned() {
+            if let Ty::Fn { params, param_vars, ret, effects: _ } = self.resolve(&fn_var.ty) {
+                return self.call_fn_var(name, params, param_vars, *ret, args, line);
+            }
+        }
+
         let sig = match self.sigs.get(name).cloned() {
             Some(s) => s,
             None => {
@@ -12481,9 +15858,29 @@ impl Ck {
                 return self.mk(Ty::Unit, BTreeSet::new());
             }
         };
-        if !sig.tparams.is_empty() {
-            self.err(line, Some("E1402"), format!("`{}` is generic, and a generic function cannot be spawned in this subset (lane 035 S1)", name));
-        }
+        let (sig, spawn_inst_vars) = if sig.tparams.is_empty() {
+            (sig, None)
+        } else {
+            let uninferable = sig
+                .tparams
+                .iter()
+                .any(|(tp, _)| !sig.params.iter().any(|(_, pt)| vars_or_params_mention(pt, tp)));
+            if uninferable {
+                self.err(
+                    line,
+                    Some("E1402"),
+                    format!("`{}` has generic type parameters not inferable from its spawn arguments", name),
+                );
+                (sig, None)
+            } else {
+                let vars: Vec<Ty> = sig.tparams.iter().map(|_| self.fresh()).collect();
+                let map: HashMap<String, Ty> = sig.tparams.iter().map(|(n, _)| n.clone()).zip(vars.iter().cloned()).collect();
+                let params: Vec<(String, Ty)> = sig.params.iter().map(|(n, t)| (n.clone(), subst_ty(t, &map))).collect();
+                let ret = subst_ty(&sig.ret, &map);
+                let tparams = sig.tparams.clone();
+                (Sig { params, ret, tparams: Vec::new(), ..sig }, Some((vars, tparams)))
+            }
+        };
         if sig.params.len() != args.len() {
             self.err_help(
                 line,
@@ -12496,7 +15893,31 @@ impl Ck {
             let pty = sig.params.get(i).map(|p| p.1.clone());
             let var_param = sig.var_params.get(i).copied().unwrap_or(false);
             let borrow_param = matches!(pty, Some(Ty::Borrow(_))) || var_param;
+            let prev_exp = self.expected_fn.take();
+            if let Some(Ty::Fn { params, param_vars, ret, effects }) = pty.as_ref().map(|t| self.resolve(t)) {
+                self.expected_fn = Some((params, param_vars, *ret, effects));
+            }
             let v = self.expr(a, !borrow_param);
+            self.expected_fn = prev_exp;
+            if let Some(reason) = &v.fn_not_send {
+                self.err(
+                    a.line,
+                    Some("E0403"),
+                    format!("{} is not Send, so it cannot be captured by spawn: {} (R-SND-3)", self.show(&v.ty), reason),
+                );
+            }
+            if sig.idempotent_fn_params.get(i).copied().unwrap_or(false) && !v.fn_is_idemp {
+                if let Some((bad_line, msg)) = &v.fn_non_idemp {
+                    self.err(*bad_line, Some("E0408"), msg.clone());
+                } else {
+                    let pname = sig.params.get(i).map(|p| p.0.as_str()).unwrap_or("callback");
+                    self.err(
+                        a.line,
+                        Some("E0408"),
+                        format!("argument to `idempotent fn` parameter `{}` of `{}` cannot be verified idempotent (R-SND-8)", pname, name),
+                    );
+                }
+            }
             if self.raw_use(&v, a.line, "captured by spawn") {
                 continue;
             }
@@ -12541,6 +15962,9 @@ impl Ck {
             } else if let Some(pt) = &pty {
                 self.coerce_in(&v, pt, a.line, CoercePos::Param);
             }
+        }
+        if let Some((vars, tparams)) = spawn_inst_vars {
+            self.pending_spawn_insts.push((name.to_string(), vars, tparams, line));
         }
         // The handle has the spawned function's result type (R-SCP-1).
         let ret = sig.ret.clone();
@@ -13557,6 +16981,7 @@ impl Ck {
                         .map(|r| format!("implementor `{}` of `dyn {}`: {}", k, tr, r))
                 })
             }
+            Ty::Fn { .. } => Some("a function value".to_string()),
             _ => None,
         }
     }
@@ -13774,6 +17199,10 @@ impl Ck {
                 out.lent_roots = tv.lent_roots;
                 out.lent_roots.extend(ev.lent_roots);
                 out.tail_spawn = tv.tail_spawn || ev.tail_spawn;
+                out.fn_once = tv.fn_once || ev.fn_once;
+                out.fn_not_send = tv.fn_not_send.or(ev.fn_not_send);
+                out.fn_non_idemp = tv.fn_non_idemp.or(ev.fn_non_idemp);
+                out.fn_is_idemp = tv.fn_is_idemp && ev.fn_is_idemp;
                 out
             }
             None => {
@@ -14511,7 +17940,7 @@ impl<'a> SetScan<'a> {
 /// with a marker here (a user function, or a builtin whose effect is checked as a declared effect).
 pub fn builtin_marker(name: &str) -> Option<bool> {
     match name {
-        "print" | "__bench" | "__unit" | "log" | "own" | "classify" | "__cls_unwrap" | "Ok" | "Err" | "Some" | "None" | "decode" | "raw_input" | "channel" | "parse_int" | "int_str" | "parse_float" | "sqrt" | "abs" | "float_bits" | "float_from_bits" => Some(true),
+        "print" | "__bench" | "__unit" | "log" | "own" | "classify" | "__cls_unwrap" | "Ok" | "Err" | "Some" | "None" | "decode" | "raw_input" | "channel" | "parse_int" | "int_str" | "parse_float" | "sqrt" | "abs" | "float_bits" | "float_from_bits" | "_par_threads" => Some(true),
         "raw_line" | "eprint" => Some(false),
         "net_call" | "disk_write" | "disk_sync" | "send" | "__cls_audit_send" | "recv" | "try_recv" | "cancel" | "yield" | "race" => Some(false),
         n if n.starts_with("__rt_ctx_") || n.starts_with("__rt_drain_") || n.starts_with("__syncx_") => Some(false),
@@ -16356,6 +19785,30 @@ mod decl_tests {
         assert_one("pub fn main() { print(bytes_hash64(1, 0, 1)) }", "E1401", 1);
         assert_one("pub fn main() { print(str_hash64(1)) }", "E1401", 1);
         assert_one("pub fn main() { print(str_hash64(\"a\", 0)) }", "E1403", 1);
+    }
+
+    #[test]
+    fn capture_report_formats_copy_borrow_var_and_send() {
+        let src = "\
+            // modes: new\n\
+            fn apply(x: Int, f: fn(Int): Int): Int { f(x) }\n\
+            fn run_unit(f: fn(): Unit): Unit { f(); }\n\
+            pub fn main() {\n\
+                let k = 10;\n\
+                let buf = bytes_new(4);\n\
+                var acc = 0;\n\
+                let _ = apply(1, x => x + k);\n\
+                let _ = apply(1, x => x + bytes_len(buf));\n\
+                run_unit(() => { acc = acc + 1; });\n\
+                print(acc);\n\
+            }\n";
+        let mut prog = crate::parser::parse(src).expect("parses");
+        normalise_modes(&mut prog).expect("normalises");
+        let lines = capture_report(&prog);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].starts_with("capture: <input>:") && lines[0].contains("non-escaping [k:copy] send"), "{}", lines[0]);
+        assert!(lines[1].starts_with("capture: <input>:") && lines[1].contains("non-escaping [buf:borrow] send"), "{}", lines[1]);
+        assert!(lines[2].starts_with("capture: <input>:") && lines[2].contains("non-escaping [acc:var] send"), "{}", lines[2]);
     }
 }
 

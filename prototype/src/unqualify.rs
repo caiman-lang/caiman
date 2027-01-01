@@ -244,19 +244,44 @@ fn sites(toks: &[Span]) -> Vec<Site> {
     let mut out = Vec::new();
     let skip = examples_ranges(toks);
     let mut i = 0;
+    let mut paren_stack: Vec<usize> = vec![0];
     while i < toks.len() {
         if let Some(&(_, end)) = skip.iter().find(|r| r.0 == i) {
             i = end;
             continue;
         }
+        let in_call_parens = *paren_stack.last().unwrap_or(&0) > 0;
+        let advance_tok = |toks: &[Span], idx: usize, stack: &mut Vec<usize>| match toks[idx].0.tok {
+            Tok::LBrace => stack.push(0),
+            Tok::RBrace => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            Tok::LParen => {
+                if let Some(top) = stack.last_mut() {
+                    *top += 1;
+                }
+            }
+            Tok::RParen => {
+                if let Some(top) = stack.last_mut() {
+                    *top = top.saturating_sub(1);
+                }
+            }
+            _ => {}
+        };
         let Some(s) = site_at(toks, i) else {
+            advance_tok(toks, i, &mut paren_stack);
             i += 1;
             continue;
         };
         if after_is(toks, i) {
             take(toks, s, &mut out);
+            for k in i..s.end {
+                advance_tok(toks, k, &mut paren_stack);
+            }
             i = s.end;
-        } else if ends_in_arm(toks, s) {
+        } else if !in_call_parens && ends_in_arm(toks, s) {
             // every variant alternative of the chain, up to the end that is followed by `=>`
             take(toks, s, &mut out);
             let mut end = s.end;
@@ -266,8 +291,12 @@ fn sites(toks: &[Span]) -> Vec<Site> {
                 }
                 end = after;
             }
+            for k in i..end {
+                advance_tok(toks, k, &mut paren_stack);
+            }
             i = end;
         } else {
+            advance_tok(toks, i, &mut paren_stack);
             i += 1;
         }
     }

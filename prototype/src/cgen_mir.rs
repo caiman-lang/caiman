@@ -212,6 +212,12 @@ struct FnGen<'c, 'a> {
     bad: bool,
     /// Blocks some branch names (they get a label).
     targets: Vec<bool>,
+    /// Position of each block in `reverse_postorder`, or `usize::MAX` if unreachable.
+    order_pos: Vec<usize>,
+    /// Loop headers with 2+ incoming backedges (emits a shared `BL{b}` latch so Clang keeps a single flat inner loop).
+    multi_back_header: Vec<bool>,
+    /// Latch labels `BL{b}` referenced by `goto(b)` on a backedge.
+    latch_targets: Vec<bool>,
     /// The variant (by name) a local is known to hold at the start of a block, from the `Switch` arm that led there.
     known: Vec<HashMap<usize, String>>,
     /// The index of the block after the one being emitted (a `goto` to it is left out).
@@ -355,6 +361,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
             ticks,
             bad: false,
             targets: vec![false; mf.blocks.len()],
+            order_pos: vec![usize::MAX; mf.blocks.len()],
+            multi_back_header: vec![false; mf.blocks.len()],
+            latch_targets: vec![false; mf.blocks.len()],
             known: vec![HashMap::new(); mf.blocks.len()],
             next: None,
             moved: Vec::new(),
@@ -1038,6 +1047,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             for (a, p) in args.iter().zip(ps.iter().skip(1)) {
                                 self.unify_op(a, p);
                             }
+                        } else if name == "__arvec_push_in" {
+                            let elem = self.cg.fresh();
+                            self.un(&lt, &Ty::Vec(Box::new(elem.clone())));
+                            self.un(&dt, &Ty::Unit);
+                            if let Some(a) = args.first() {
+                                self.unify_op(a, &Ty::Int(IntTy::Int));
+                            }
+                            if let Some(v) = args.get(1) {
+                                self.unify_op(v, &elem);
+                            }
                         } else if name == "vec_push" {
                             let elem = self.cg.fresh();
                             self.un(&lt, &Ty::Vec(Box::new(elem.clone())));
@@ -1443,7 +1462,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 ("exit", [a]) => {
                     self.unify_op(a, &int);
                 }
-                ("now" | "wall_clock_ms" | "monotonic_ms", []) => {
+                ("now" | "wall_clock_ms" | "monotonic_ms" | "_par_threads", []) => {
                     self.un(dt, &int);
                 }
                 ("int_str", [a]) => {
@@ -1490,6 +1509,23 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 }
                 ("vec_new", []) => {
                     let elem = self.cg.fresh();
+                    self.un(dt, &Ty::Vec(Box::new(elem)));
+                }
+                ("__arvec_new_in", [a]) => {
+                    self.unify_op(a, &int);
+                    let elem = self.cg.fresh();
+                    self.un(dt, &Ty::Vec(Box::new(elem)));
+                }
+                ("__arvec_charge", [a, n]) => {
+                    self.unify_op(a, &int);
+                    self.unify_op(n, &int);
+                    self.un(dt, &Ty::Unit);
+                }
+                ("__arvec_fill_in", [a, n, x]) => {
+                    self.unify_op(a, &int);
+                    self.unify_op(n, &int);
+                    let elem = self.cg.fresh();
+                    self.unify_op(x, &elem);
                     self.un(dt, &Ty::Vec(Box::new(elem)));
                 }
                 ("vec_fill", [n, x]) => {
@@ -2641,6 +2677,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn goto(&mut self, b: usize) -> String {
         self.targets[b] = true;
+        let cur = self.cur_pos.0;
+        if self.multi_back_header.get(b).copied().unwrap_or(false)
+            && self.order_pos.get(cur).copied().unwrap_or(usize::MAX) >= self.order_pos.get(b).copied().unwrap_or(usize::MAX)
+        {
+            self.latch_targets[b] = true;
+            return format!("goto BL{};", b);
+        }
         format!("goto B{};", b)
     }
 
@@ -2672,6 +2715,39 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let emit_reach = if has_tail { reachable_emit(mf) } else { reach.clone() };
         // Reverse postorder: every jump that is not a loop's back edge goes forward in the text (frame_live relies on it).
         let order = reverse_postorder(mf, &emit_reach);
+        for (k, &b) in order.iter().enumerate() {
+            self.order_pos[b] = k;
+        }
+        let mut back_edges = vec![0usize; mf.blocks.len()];
+        for &b in &order {
+            let bp = self.order_pos[b];
+            let mut note = |t: usize| {
+                if self.order_pos[t] <= bp {
+                    back_edges[t] += 1;
+                }
+            };
+            match &mf.blocks[b].term {
+                m::Terminator::Goto(t) => note(*t),
+                m::Terminator::Branch { then, els, .. } => {
+                    note(*then);
+                    if *els != *then {
+                        note(*els);
+                    }
+                }
+                m::Terminator::Switch { arms, .. } => {
+                    for (_, t) in arms {
+                        note(*t);
+                    }
+                }
+                m::Terminator::Call { target, tail: false, .. } | m::Terminator::Suspend { target, .. } => note(*target),
+                _ => {}
+            }
+        }
+        for (t, &cnt) in back_edges.iter().enumerate() {
+            if cnt >= 2 {
+                self.multi_back_header[t] = true;
+            }
+        }
         self.compute_known(&reach);
         if self.cg.fns[self.fi].rec {
             let n = c_escape(&self.cg.fns[self.fi].def.name);
@@ -2723,6 +2799,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 out.push_str(&format!("B{}: ;\n", b));
             }
             out.push_str(&t);
+        }
+        for b in 0..mf.blocks.len() {
+            if self.latch_targets[b] {
+                out.push_str(&format!("BL{b}: ; goto B{b};\n"));
+            }
         }
         self.body = out;
     }
@@ -3759,9 +3840,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         } else if let Ty::Vec(elem) = t {
             if let Some(k) = self.cg.cs_kind(elem) {
                 let d = cs_code('d', &k, &format!("{p}.data[i_]"));
-                format!("if ({p}.data != NULL) {{ for (size_t i_ = 0; i_ < {p}.len; i_++) {{ {d} }} rt_free_block({p}.data); {p}.data = NULL; }}")
+                format!("if ({p}.data != NULL) {{ for (size_t i_ = 0; i_ < {p}.len; i_++) {{ {d} }} if ({p}.cap >= 0) rt_free_block({p}.data); {p}.data = NULL; }}")
             } else {
-                format!("if ({p}.data != NULL) {{ rt_free_block({p}.data); {p}.data = NULL; }}")
+                format!("if ({p}.data != NULL) {{ if ({p}.cap >= 0) rt_free_block({p}.data); {p}.data = NULL; }}")
             }
         } else if rc && !owns_buf {
             self.release_rc_code(t, p)
@@ -4296,6 +4377,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
         match c {
             // The Bytes builtins that follow call the checked runtime functions (`rt_bytes_get` tests its own range), so the check is made
             // there, at MIR-O0 where the check stands and at MIR-O1 where the range pass proved it away (the runtime's test is then redundant, not wrong).
+            m::Check::Bounds { op: m::BoundsOp::Get, buf, idx, n: None } => {
+                if let Some(bt) = self.operand_ty(buf, line) {
+                    if matches!(self.cg.shallow(&bt), Ty::Vec(_)) {
+                        if let (Some(bp), Some(ix)) = (self.operand(buf, None, line), self.operand(idx, Some(&Ty::Int(IntTy::Int)), line)) {
+                            let iv = self.scratch(Ty::Int(IntTy::Int));
+                            self.push(&format!("{iv} = {ix};"));
+                            self.push(&format!("if ((uint64_t){iv} >= (uint64_t){bp}.len) rt_vec_oob(\"Vec\", {bp}.len, {iv});"));
+                        }
+                    }
+                }
+            }
             m::Check::Bounds { .. } => {}
             m::Check::Overflow { op, ty, l, r } => {
                 if *ty == IntTy::Float {
@@ -4769,7 +4861,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             m::Rvalue::Payload { of, idx } => self.payload(b, d, &dn, *of, *idx, line),
             m::Rvalue::Builtin { name, .. } if name == "slice" && self.mf.locals[d].class.owned() && !matches!(dt, Ty::Vec(_)) => self.refuse("builtin:slice:owned-dest", line),
-            m::Rvalue::Builtin { name, args, .. } => self.builtin(b, si, d, &dn, &dt, name, args, line),
+            m::Rvalue::Builtin { name, args, checked } => self.builtin(b, si, d, &dn, &dt, name, args, *checked, line),
             m::Rvalue::Static(name) => {
                 if self.cg.statics.iter().any(|(n, _, _)| n == name) {
                     let sn = self.cg.static_cn(name).to_string();
@@ -5352,7 +5444,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn builtin(&mut self, b: usize, si: usize, d: usize, dn: &str, dt: &Ty, name: &str, args: &[m::Operand], line: u32) {
+    fn builtin(&mut self, b: usize, si: usize, d: usize, dn: &str, dt: &Ty, name: &str, args: &[m::Operand], checked: bool, line: u32) {
         if !SUPPORTED_BUILTINS.contains(&name)
             && !name.starts_with("__select_poll_")
             && !name.starts_with("__select_take_")
@@ -5473,6 +5565,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
             ("monotonic_ms", []) => {
                 self.push(&format!("{dn} = rt_monotonic_ms();"));
             }
+            ("_par_threads", []) => {
+                self.cg.uses_par_threads = true;
+                self.push(&format!("{dn} = rt_par_threads();"));
+            }
             ("int_str", [a]) => {
                 let Some(v) = self.operand(a, Some(&Ty::Int(IntTy::Int)), line) else { return };
                 let ps = self.cg.site("int_str", line as usize, "");
@@ -5543,6 +5639,59 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.push(&format!("{st} = rt_bytes_parse_float({bp}, {o}, {len}, &{out});"));
                 self.push(&format!("memset(&{dn}, 0, sizeof {dn}); if ({st}) {{ {dn}.tag = 1; {dn}.some = {out}; }}"));
                 self.flush_moves(true);
+            }
+            ("__arvec_new_in", [a]) => {
+                let Some(av) = self.operand(a, Some(&Ty::Int(IntTy::Int)), line) else { return };
+                self.push(&format!("rt_arena_charge({av}, 0); {dn}.data = NULL; {dn}.len = 0; {dn}.cap = -1;"));
+            }
+            ("__arvec_charge", [a, n]) => {
+                let (Some(av), Some(nv)) = (
+                    self.operand(a, Some(&Ty::Int(IntTy::Int)), line),
+                    self.operand(n, Some(&Ty::Int(IntTy::Int)), line),
+                ) else { return };
+                self.push(&format!("rt_arena_charge({av}, (uint64_t)(({nv}) > 0 ? ({nv}) : 0)); {dn} = 0;"));
+            }
+            ("__arvec_fill_in", [a, n, x]) => {
+                let Ty::Vec(elem_box) = dt else {
+                    self.refuse("builtin:__arvec_fill_in:type", line);
+                    return;
+                };
+                let elem = (**elem_box).clone();
+                let elem_cs = self.cg.has_chan(&elem) || self.cg.cs_kind(&elem).is_some();
+                let Some(av_op) = self.operand(a, Some(&Ty::Int(IntTy::Int)), line) else { return };
+                let Some(nv_op) = self.operand(n, Some(&Ty::Int(IntTy::Int)), line) else { return };
+                let Some(xv) = (if elem_cs {
+                    self.ensure_owned_operand(b, Some(si), x, Some(&elem), line)
+                } else {
+                    self.operand(x, Some(&elem), line)
+                }) else { return };
+                let av = self.scratch(Ty::Int(IntTy::Int));
+                let nv = self.scratch(Ty::Int(IntTy::Int));
+                let k = self.scratch(Ty::Int(IntTy::Int));
+                self.push(&format!("{av} = {av_op}; {nv} = {nv_op};"));
+                self.push(&format!("if ({nv} < 0 || {nv} > (1 << 26)) rt_fail_s(\"vec size out of range\");"));
+                if elem_cs {
+                    let xp = self.scratch(elem.clone());
+                    self.push(&format!("{xp} = {xv};"));
+                    self.push(&format!(
+                        "if ({nv} > 0) {{ {dn}.data = rt_arena_alloc_raw({av}, (size_t){nv} * sizeof *{dn}.data, 16); {dn}.len = {nv}; {dn}.cap = ~{nv}; }} else {{ rt_arena_charge({av}, 0); {dn}.data = NULL; {dn}.len = 0; {dn}.cap = -1; }}"
+                    ));
+                    let r = self.retain_code(&elem, &xp);
+                    self.push(&format!("for ({k} = 0; {k} < {nv}; {k}++) {{ {r} {dn}.data[{k}] = {xp}; }}"));
+                    let d = self.release_rc_code(&elem, &xp);
+                    if !d.is_empty() {
+                        self.push(&d);
+                    }
+                } else {
+                    let pin = self.pin_cs_code(&elem, &xv);
+                    if !pin.is_empty() {
+                        self.push(&pin);
+                    }
+                    self.push(&format!(
+                        "if ({nv} > 0) {{ {dn}.data = rt_arena_alloc_raw({av}, (size_t){nv} * sizeof *{dn}.data, 16); {dn}.len = {nv}; {dn}.cap = ~{nv}; }} else {{ rt_arena_charge({av}, 0); {dn}.data = NULL; {dn}.len = 0; {dn}.cap = -1; }}"
+                    ));
+                    self.push(&format!("for ({k} = 0; {k} < {nv}; {k}++) {dn}.data[{k}] = {xv};"));
+                }
             }
             ("vec_new", []) => {
                 self.push(&format!("{dn}.data = NULL; {dn}.len = 0; {dn}.cap = 0;"));
@@ -5630,7 +5779,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 let iv = self.scratch(Ty::Int(IntTy::Int));
                 self.push(&format!("{iv} = {ix};"));
-                self.push(&format!("if ((uint64_t){iv} >= (uint64_t){bp}.len) rt_vec_oob(\"{}\", {bp}.len, {iv});", c_escape(name)));
+                if checked {
+                    self.push(&format!("if ((uint64_t){iv} >= (uint64_t){bp}.len) rt_vec_oob(\"{}\", {bp}.len, {iv});", c_escape(name)));
+                }
                 self.push(&format!("{dn} = {bp}.data[{iv}];"));
                 if (self.rc_own[d] || self.var_param[d]) && self.is_rc(dt) {
                     let r = self.retain_code(dt, dn);
@@ -6173,9 +6324,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
             "__rt_drain_dl_ns" => self.push(&format!("{dn} = rt_drain_dl_ns;")),
             "__rt_drain_accept_tok" => self.push(&format!("{dn} = rt_drain_accept_cancel;")),
             "__rt_drain_inflight_tok" => self.push(&format!("{dn} = rt_drain_inflight_cancel;")),
-            "__rt_drain_wait_chan" => self.push(&format!(
-                "if (rt_drain_ev_chan < 0) rt_drain_ev_chan = rt_chan_new(64, 1, sizeof(int64_t), 0, NULL); {dn} = rt_drain_ev_chan + 1;"
-            )),
+            "__rt_drain_wait_chan" => {
+                self.push(&format!(
+                    "if (rt_drain_ev_chan < 0) {{ rt_drain_ev_chan = rt_chan_new(64, 1, sizeof(int64_t), 0, NULL); rt_chan_hold(rt_drain_ev_chan); }} {dn} = rt_drain_ev_chan + 1; if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"
+                ));
+            }
             "__rt_drain_trigger" => self.push(&format!("rt_drain_trigger((int){}); {dn} = 0;", vals[0])),
             "__rt_drain_sim_schedule" => self.push(&format!("rt_sim_schedule_signal((int){}, (uint64_t){}); {dn} = 0;", vals[0], vals[1])),
             "__syncx_vault_new" => {
@@ -6192,7 +6345,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let lv = lval(self, &vals[1], &tys[1]);
                 self.push(&format!("rt_syncx_vault_put({}, &{lv}); {dn} = 0;", vals[0]));
             }
-            "__syncx_vault_wait_chan" => self.push(&format!("{dn} = rt_syncx_vault_wait_chan({});", vals[0])),
+            "__syncx_vault_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_vault_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_guard_make" => {
                 let Ok(vc) = self.cg.cty(&tys[1]) else { self.refuse("fn:type", line); return };
                 let lv = lval(self, &vals[1], &tys[1]);
@@ -6230,7 +6386,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
             "__syncx_rcu_seq" => self.push(&format!("{dn} = rt_syncx_rcu_seq({});", vals[0])),
             "__syncx_rcu_seen_seq" => self.push(&format!("{dn} = rt_syncx_rcu_seen_seq({});", vals[0])),
             "__syncx_rcu_mark_seen" => self.push(&format!("rt_syncx_rcu_mark_seen({}, {}); {dn} = 0;", vals[0], vals[1])),
-            "__syncx_rcu_wait_chan" => self.push(&format!("{dn} = rt_syncx_rcu_wait_chan({});", vals[0])),
+            "__syncx_rcu_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_rcu_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_oneshot_new" => self.push(&format!("{dn} = rt_syncx_oneshot_new();")),
             "__syncx_oneshot_tx" => self.push(&format!("{dn} = {}.f_0;", vals[0])),
             "__syncx_oneshot_rx" => self.push(&format!("{dn} = {}.f_1;", vals[0])),
@@ -6248,7 +6407,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let se = if has_syncx_err { format!("{dn}.u.err.tag = (rc_ == 2) ? {ct} : {et};") } else { String::new() };
                 self.push(&format!("{{ memset(&{dn}, 0, sizeof {dn}); int rc_ = rt_syncx_oneshot_try_recv({}, &{got}); if (rc_ == 0) {{ {dn}.tag = 0; {dn}.u.ok = {got}; }} else {{ {dn}.tag = 1; {se} }} }}", vals[0]));
             }
-            "__syncx_oneshot_wait_chan" => self.push(&format!("{dn} = rt_syncx_oneshot_wait_chan({});", vals[0])),
+            "__syncx_oneshot_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_oneshot_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_oneshot_close_rx" => self.push(&format!("rt_syncx_oneshot_close_rx(&{}); {dn} = 0;", vals[0])),
             "__syncx_once_new" => self.push(&format!("{dn} = rt_syncx_once_new();")),
             "__syncx_once_get" => {
@@ -6269,7 +6431,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let tk = self.scratch(Ty::Syncx("OnceTicket".to_string(), Vec::new()));
                 self.push(&format!("{{ memset(&{dn}, 0, sizeof {dn}); int rc_ = rt_syncx_once_start({}, &{got}, &{tk}); if (rc_ == 0) {{ {dn}.tag = 1; {dn}.some.tag = 0; {dn}.some.u.v0.a0 = {got}; }} else if (rc_ == 1) {{ {dn}.tag = 1; {dn}.some.tag = 1; {dn}.some.u.v1.a0 = {tk}; }} }}", vals[0]));
             }
-            "__syncx_once_wait_chan" => self.push(&format!("{dn} = rt_syncx_once_wait_chan({});", vals[0])),
+            "__syncx_once_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_once_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_once_commit" => {
                 let Ok(vc) = self.cg.cty(&tys[1]) else { self.refuse("fn:type", line); return };
                 let lv = lval(self, &vals[1], &tys[1]);
@@ -6301,7 +6466,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 } else { (String::new(), String::new()) };
                 self.push(&format!("{{ memset(&{dn}, 0, sizeof {dn}); int64_t ms_ = 0; int rc_ = rt_syncx_bcast_try_recv({}, &{got}, &ms_); if (rc_ == 0) {{ {dn}.tag = 0; {dn}.u.ok = {got}; }} else if (rc_ == 3) {{ {dn}.tag = 1; {le} }} else {{ {dn}.tag = 1; {oe} }} }}", vals[0]));
             }
-            "__syncx_bcast_wait_chan" => self.push(&format!("{dn} = rt_syncx_bcast_wait_chan({});", vals[0])),
+            "__syncx_bcast_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_bcast_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_pool_new" => self.push(&format!("{dn} = rt_syncx_pool_new({}, {}, {});", vals[0], vals[1], vals[2])),
             "__syncx_pool_acquire" => {
                 let ls = self.scratch(Ty::Syncx("Lease".to_string(), Vec::new()));
@@ -6310,7 +6478,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let se = if has_syncx_err { format!("{dn}.u.err.tag = {etag};") } else { String::new() };
                 self.push(&format!("{{ memset(&{dn}, 0, sizeof {dn}); int rc_ = rt_syncx_pool_acquire({}, &{ls}, &{tk}); if (rc_ == 0) {{ {dn}.tag = 0; {dn}.u.ok.tag = 0; {dn}.u.ok.u.v0.a0 = {ls}; }} else if (rc_ == 1) {{ {dn}.tag = 0; {dn}.u.ok.tag = 1; {dn}.u.ok.u.v1.a0 = {tk}; }} else {{ {dn}.tag = 1; {se} }} }}", vals[0]));
             }
-            "__syncx_pool_wait_chan" => self.push(&format!("{dn} = rt_syncx_pool_wait_chan({});", vals[0])),
+            "__syncx_pool_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_pool_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_pool_commit" => {
                 let Ok(vc) = self.cg.cty(&tys[1]) else { self.refuse("fn:type", line); return };
                 let lv = lval(self, &vals[1], &tys[1]);
@@ -6378,8 +6549,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let se = if has_syncx_err { format!("{dn}.u.err.tag = {etag};") } else { String::new() };
                 self.push(&format!("memset(&{dn}, 0, sizeof {dn}); if (rt_syncx_eg_checkout({}, &{wk})) {{ {dn}.tag = 0; {dn}.u.ok = {wk}; }} else {{ {dn}.tag = 1; {se} }}", vals[0]));
             }
-            "__syncx_eg_sem_chan" => self.push(&format!("{dn} = rt_syncx_eg_sem_chan({});", vals[0])),
-            "__syncx_eg_wait_chan" => self.push(&format!("{dn} = rt_syncx_eg_wait_chan({});", vals[0])),
+            "__syncx_eg_sem_chan" => {
+                self.push(&format!("{dn} = rt_syncx_eg_sem_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
+            "__syncx_eg_wait_chan" => {
+                self.push(&format!("{dn} = rt_syncx_eg_wait_chan({});", vals[0]));
+                self.push(&format!("if ({dn} > 0) rt_chan_hold((int)({dn} - 1));"));
+            }
             "__syncx_eg_ok" => self.push(&format!("rt_syncx_eg_ok(&{}); {dn} = 0;", vals[0])),
             "__syncx_eg_fail" => {
                 let Ok(ec) = self.cg.cty(&tys[1]) else { self.refuse("fn:type", line); return };
@@ -6511,7 +6688,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     /// `file_read_at` lower as I/O host calls (`tcp_read` and `stdin_read` suspend; `file_read_at` does not).
     fn mutate(&mut self, b: usize, dest: usize, local: usize, path: &[String], name: &str, args: &[m::Operand], line: u32) {
         let is_bytes = bytes_fn(name).filter(|_| BYTES_MUTATING.contains(&name));
-        let is_vec = matches!(name, "vec_push" | "vec_pop" | "vec_swap" | "vec_clear" | "vec_set");
+        let is_vec = matches!(name, "vec_push" | "vec_pop" | "vec_swap" | "vec_clear" | "vec_set" | "__arvec_push_in");
         let is_io = matches!(name, "tcp_read" | "stdin_read" | "file_read_at");
         if is_bytes.is_none() && !is_vec && !is_io {
             self.refuse(format!("builtin:{}", name), line);
@@ -6611,6 +6788,29 @@ impl<'c, 'a> FnGen<'c, 'a> {
             };
             self.read[local] = true;
             match name {
+                "__arvec_push_in" => {
+                    let (Some(a_arg), Some(arg)) = (args.first(), args.get(1)) else {
+                        self.refuse(format!("builtin:{}:shape", name), line);
+                        return;
+                    };
+                    let Some(av) = self.operand(a_arg, Some(&Ty::Int(IntTy::Int)), line) else { return };
+                    let elem_cs = self.cg.has_chan(&elem) || self.cg.cs_kind(&elem).is_some();
+                    let Some(x) = (if elem_cs {
+                        self.ensure_owned_operand(b, self.cur_pos.1, arg, Some(&elem), line)
+                    } else {
+                        self.operand(arg, Some(&elem), line)
+                    }) else { return };
+                    if !elem_cs {
+                        let pin = self.pin_cs_code(&elem, &x);
+                        if !pin.is_empty() {
+                            self.push(&pin);
+                        }
+                    }
+                    self.push(&format!(
+                        "{{ int64_t rc_ = ~{p}.cap; if ({p}.len == rc_) {{ {p}.data = rt_arena_vec_grow({av}, {p}.data, {p}.len, &rc_, sizeof *{p}.data); {p}.cap = ~rc_; }} {p}.data[{p}.len++] = {x}; }}"
+                    ));
+                    self.push(&format!("{dn} = 0;"));
+                }
                 "vec_push" => {
                     let Some(arg) = args.first() else {
                         self.refuse(format!("builtin:{}:shape", name), line);
@@ -7792,10 +7992,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
 /// The builtins this emitter matches with the runtime call the AST emitter makes.
 pub const SUPPORTED_BUILTINS: &[&str] = &[
-    "print", "eprint", "log", "raw_line", "arg", "exit", "now", "wall_clock_ms", "monotonic_ms",
+    "print", "eprint", "log", "raw_line", "arg", "exit", "now", "wall_clock_ms", "monotonic_ms", "_par_threads",
     "int_str", "parse_int", "parse_float", "float", "to_int", "floor", "ceil", "round", "sqrt", "abs", "float_bits", "float_from_bits",
     "channel", "cancel", "try_recv", "len", "Ok", "Err", "Some", "None", "own", "raw_input", "widen", "slice",
     "vec_new", "vec_fill", "vec_len", "vec_lit", "vec_index",
+    "__arvec_new_in", "__arvec_fill_in", "__arvec_push_in", "__arvec_charge",
     "bytes_new", "bytes_new_in", "bytes_with_cap", "bytes_cap", "bytes_clear", "bytes_truncate", "bytes_push_be",
     "bytes_push_copy", "bytes_from_str", "str_from_bytes", "path_from_bytes", "bytes_eq_str", "bytes_len", "bytes_get", "bytes_set", "bytes_copy", "bytes_get_i8", "bytes_get_u16", "bytes_get_u32", "bytes_get_u64", "bytes_get_i16", "bytes_get_i32", "bytes_get_i64",
     "bytes_put_i16", "bytes_put_i32", "bytes_put_i64", "bytes_eq", "crc32c", "crc32c_update", "bytes_get_be", "bytes_put_be", "bytes_put_text_int", "bytes_parse_float",
