@@ -1,0 +1,395 @@
+// std/tensor_metal/tensor_metal.cm (B-2533): Apple Silicon 0-copy unified-memory MTLResourceStorageModeShared (RN-D5-6),
+// non-blocking MPS compute kernels, 64-entry LRU graph plan cache, and private scrubbed Classified VRAM.
+import std.classified;
+import std.tensor.dlpack;
+import std.tensor.gpu;
+
+@foreign(lib: Metal, reason: "reads thread-local last error status from cm_tensor_metal.c", symbol: "cm_metal_last_status")
+fn _mtl_last_status(): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "opens Metal or mock-Metal DeviceContext dynamically via POSIX dlopen", symbol: "cm_metal_ctx_open")
+fn _mtl_ctx_open(device_id: Int): Option[DeviceContext] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "allocates 16 KiB page-aligned PinnedHostBuffer (or unaligned probe buffer when flag=1)", symbol: "cm_metal_pinned_alloc_ex")
+fn _mtl_pinned_alloc_ex(ctx: borrow DeviceContext, nbytes: Int, force_unaligned: Int): Option[PinnedHostBuffer] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "reads host virtual address of PinnedHostBuffer for 16 KiB alignment and 0-copy verification", symbol: "cm_metal_pinned_addr")
+pub fn metal_pinned_addr(host: borrow PinnedHostBuffer): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "reads storage virtual address of DeviceTensor for 0-copy pointer identity verification", symbol: "cm_metal_tensor_addr")
+pub fn metal_tensor_addr(tensor: borrow DeviceTensor): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "allocates shaped DeviceTensor with dtype metadata; copies shape bytes only", symbol: "cm_metal_tensor_alloc_shaped")
+fn _mtl_tensor_alloc(ctx: borrow DeviceContext, shape_b: borrow Bytes, dtype_pk: Int): Option[DeviceTensor] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "writes host bytes into shared/mock DeviceTensor; rejects private Classified VRAM", symbol: "cm_metal_tensor_write")
+fn _mtl_tensor_write(tensor: borrow DeviceTensor, src: borrow Bytes): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "reads shared/mock DeviceTensor bytes into dst; rejects private Classified VRAM", symbol: "cm_metal_tensor_read")
+fn _mtl_tensor_read(tensor: borrow DeviceTensor, dst: var Bytes): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "promotes 16 KiB page-aligned PinnedHostBuffer into MTLResourceStorageModeShared DeviceTensor with 0 byte copies", symbol: "cm_metal_from_pinned_shared_detach")
+fn _mtl_from_pinned_shared(ctx: borrow DeviceContext, host: borrow PinnedHostBuffer, shape_b: borrow Bytes, dtype_pk: Int): Option[DeviceTensor] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "reclaims idle zero-copy shared DeviceTensor back into PinnedHostBuffer with 0 byte copies", symbol: "cm_metal_reclaim_pinned_shared_detach")
+fn _mtl_reclaim_pinned_shared(ctx: borrow DeviceContext, tensor: borrow DeviceTensor): Option[PinnedHostBuffer] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "enqueues non-blocking MPSMatrixMultiplication kernel and returns InFlightTicket", symbol: "cm_metal_matmul_submit")
+fn _mtl_matmul(stream: borrow DeviceStream, a: borrow ReadOnlyTensor, b: borrow DeviceTensor, out: borrow DeviceTensor, flags: Int): Option[InFlightTicket] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "enqueues non-blocking INT8 dequantized GEMM kernel and returns InFlightTicket", symbol: "cm_metal_gemm_int8_submit")
+fn _mtl_gemm_int8(stream: borrow DeviceStream, a_i8: borrow ReadOnlyTensor, b_i8: borrow DeviceTensor, scale: Float, out_f32: borrow DeviceTensor): Option[InFlightTicket] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "enqueues non-blocking MPSGraph softmax kernel and returns InFlightTicket", symbol: "cm_metal_softmax_submit")
+fn _mtl_softmax(stream: borrow DeviceStream, x: borrow DeviceTensor, axis: Int): Option[InFlightTicket] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "enqueues non-blocking MPSGraph layernorm kernel and returns InFlightTicket", symbol: "cm_metal_layernorm_submit")
+fn _mtl_layernorm(stream: borrow DeviceStream, x: borrow DeviceTensor, gamma: borrow ReadOnlyTensor, beta: borrow ReadOnlyTensor, eps: Float): Option[InFlightTicket] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "enqueues non-blocking MPSGraph conv1d kernel and returns InFlightTicket", symbol: "cm_metal_conv1d_submit")
+fn _mtl_conv1d(stream: borrow DeviceStream, x: borrow DeviceTensor, weight: borrow ReadOnlyTensor, bias: borrow ReadOnlyTensor, stride: Int, pad: Int): Option[InFlightTicket] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "verifies ClassifiedDeviceTensor is backed by non-host-visible MTLResourceStorageModePrivate VRAM with zeroize enabled", symbol: "cm_metal_is_private_classified")
+fn _mtl_is_priv_cls(ctx: borrow DeviceContext, cls: borrow ClassifiedDeviceTensor): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "transitions Metal InFlightTicket slot (op=0 begin_await, op=1 orphan)", symbol: "cm_metal_ticket_ctrl")
+fn _mtl_ticket_ctrl(t: borrow InFlightTicket, op: Int): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "claims completed CommandBatch from Metal InFlightTicket", symbol: "cm_metal_ticket_claim")
+fn _mtl_ticket_claim(t: borrow InFlightTicket): Option[CommandBatch] with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "Stage F3 non-blocking eventfd/pipe completion wait passing scalar ticket_id only", symbol: "cm_metal_f3_await_ticket", blocking: true, deadline: 5000)
+fn _mtl_f3_await_5000(ticket_id: Int, wait_ms: Int): Result[IoError, Int] with Suspend, Foreign[Metal];
+
+@foreign(lib: Metal, reason: "queries Metal provider and 64-entry LRU cache telemetry counters", symbol: "cm_metal_stat")
+pub fn metal_stat(ctx: borrow DeviceContext, stat_id: Int): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "configures mock Metal fault injection (delay, OutOfVram, DeviceLost, out-of-order delay)", symbol: "cm_metal_test_inject")
+pub fn metal_test_inject(ctx: borrow DeviceContext, kind: Int, val: Int): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "packs Float into IEEE-754 binary16 at element index idx in var Bytes", symbol: "cm_metal_f16_set")
+pub fn metal_f16_set(buf: var Bytes, idx: Int, val: Float): Int with Foreign[Metal];
+
+@foreign(lib: Metal, reason: "unpacks IEEE-754 binary16 at element index idx in borrow Bytes into Float", symbol: "cm_metal_f16_get")
+pub fn metal_f16_get(buf: borrow Bytes, idx: Int): Float with Foreign[Metal];
+
+fn _mtl_err(code: Int): GpuError {
+    if code == -1 { return GpuError::LibraryNotFound; }
+    if code == -2 { return GpuError::BackendUnavailable; }
+    if code == -3 { return GpuError::OutOfVram; }
+    if code == -4 { return GpuError::DeviceLost; }
+    if code == -5 { return GpuError::ShapeMismatch; }
+    if code == -6 { return GpuError::DTypeMismatch; }
+    if code == -7 { return GpuError::InvalidAlignment; }
+    if code == -8 { return GpuError::Timeout; }
+    if code == -9 { return GpuError::QueueFull; }
+    if code == -10 { return GpuError::Aborted; }
+    if code == -11 { return GpuError::ForeignCrashed; }
+    if code == -12 { return GpuError::AuditRefused; }
+    GpuError::InvalidInput
+}
+
+fn _mtl_pack_dt(dt: DLDataType): Int {
+    widen(dt.code) + widen(dt.bits) * 256 + widen(dt.lanes) * 65536
+}
+
+fn _mtl_pack_shape(shape: borrow Slice[Int]): Bytes {
+    let n = vec_len(shape);
+    var out = bytes_new(n * 8);
+    var i = 0;
+    while i < n {
+        bytes_put_be(out, i * 8, 8, shape[i]);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn metal_dtype_f16(): DLDataType {
+    DLDataType { code: 2, bits: 16, lanes: 1 }
+}
+
+pub fn metal_dtype_i8(): DLDataType {
+    DLDataType { code: 0, bits: 8, lanes: 1 }
+}
+
+pub fn metal_i8_set(buf: var Bytes, idx: Int, val: Int): Int {
+    if idx < 0 || idx >= bytes_len(buf) { return 0; }
+    let u = if val < 0 { 256 + (val % 256) } else { val % 256 };
+    bytes_put_be(buf, idx, 1, u % 256);
+    1
+}
+
+pub fn metal_i8_get(buf: borrow Bytes, idx: Int): Int {
+    let raw = widen(bytes_get(buf, idx));
+    if raw >= 128 { raw - 256 } else { raw }
+}
+
+pub fn metal_ctx_open(device_id: Int): Result[GpuError, DeviceContext] with Foreign[Metal] {
+    match _mtl_ctx_open(device_id) {
+        Some(c) => Ok(c),
+        None => Err(_mtl_err(_mtl_last_status())),
+    }
+}
+
+pub fn metal_pinned_alloc_aligned(ctx: borrow DeviceContext, nbytes: Int): Result[GpuError, PinnedHostBuffer] with Foreign[Metal] {
+    match _mtl_pinned_alloc_ex(ctx, nbytes, 0) {
+        Some(p) => Ok(p),
+        None => Err(_mtl_err(_mtl_last_status())),
+    }
+}
+
+pub fn metal_pinned_alloc_unaligned_test(ctx: borrow DeviceContext, nbytes: Int): Result[GpuError, PinnedHostBuffer] with Foreign[Metal] {
+    match _mtl_pinned_alloc_ex(ctx, nbytes, 1) {
+        Some(p) => Ok(p),
+        None => Err(_mtl_err(_mtl_last_status())),
+    }
+}
+
+pub fn metal_tensor_alloc(
+    ctx: borrow DeviceContext,
+    shape: borrow Slice[Int],
+    dtype: DLDataType
+): Result[GpuError, DeviceTensor] with Foreign[Metal] {
+    let sb = _mtl_pack_shape(shape);
+    match _mtl_tensor_alloc(ctx, sb, _mtl_pack_dt(dtype)) {
+        Some(t) => Ok(t),
+        None => Err(_mtl_err(_mtl_last_status())),
+    }
+}
+
+pub fn metal_tensor_write_bytes(tensor: borrow DeviceTensor, src: borrow Bytes): Result[GpuError, Int] with Foreign[Metal] {
+    let rc = _mtl_tensor_write(tensor, src);
+    if rc < 0 { Err(_mtl_err(rc)) } else { Ok(rc) }
+}
+
+pub fn metal_tensor_read_bytes(tensor: borrow DeviceTensor, dst: var Bytes): Result[GpuError, Int] with Foreign[Metal] {
+    let rc = _mtl_tensor_read(tensor, dst);
+    if rc < 0 { Err(_mtl_err(rc)) } else { Ok(rc) }
+}
+
+pub fn metal_tensor_from_pinned_shared(
+    ctx: borrow DeviceContext,
+    own host: PinnedHostBuffer,
+    shape: borrow Slice[Int],
+    dtype: DLDataType
+): Result[GpuError, DeviceTensor] with Foreign[Metal] {
+    let sb = _mtl_pack_shape(shape);
+    match _mtl_from_pinned_shared(ctx, host, sb, _mtl_pack_dt(dtype)) {
+        Some(dev) => {
+            discard host.close();
+            Ok(dev)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard host.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_reclaim_pinned_shared(
+    ctx: borrow DeviceContext,
+    own tensor: DeviceTensor
+): Result[GpuError, PinnedHostBuffer] with Foreign[Metal] {
+    match _mtl_reclaim_pinned_shared(ctx, tensor) {
+        Some(host) => {
+            discard tensor.close();
+            Ok(host)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard tensor.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_matmul(
+    stream: borrow DeviceStream,
+    a: borrow ReadOnlyTensor,
+    own b: DeviceTensor,
+    own out: DeviceTensor,
+    trans_a: Bool,
+    trans_b: Bool
+): Result[GpuError, InFlightTicket] with Foreign[Metal] {
+    let flags = (if trans_a { 1 } else { 0 }) + (if trans_b { 2 } else { 0 });
+    match _mtl_matmul(stream, a, b, out, flags) {
+        Some(tik) => {
+            discard b.close();
+            discard out.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard b.close();
+            discard out.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_gemm_int8(
+    stream: borrow DeviceStream,
+    a_i8: borrow ReadOnlyTensor,
+    own b_i8: DeviceTensor,
+    dequant_scale: Float,
+    own out_f32: DeviceTensor
+): Result[GpuError, InFlightTicket] with Foreign[Metal] {
+    match _mtl_gemm_int8(stream, a_i8, b_i8, dequant_scale, out_f32) {
+        Some(tik) => {
+            discard b_i8.close();
+            discard out_f32.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard b_i8.close();
+            discard out_f32.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_softmax(
+    stream: borrow DeviceStream,
+    own x: DeviceTensor,
+    axis: Int
+): Result[GpuError, InFlightTicket] with Foreign[Metal] {
+    match _mtl_softmax(stream, x, axis) {
+        Some(tik) => {
+            discard x.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard x.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_layernorm(
+    stream: borrow DeviceStream,
+    own x: DeviceTensor,
+    gamma: borrow ReadOnlyTensor,
+    beta: borrow ReadOnlyTensor,
+    eps: Float
+): Result[GpuError, InFlightTicket] with Foreign[Metal] {
+    match _mtl_layernorm(stream, x, gamma, beta, eps) {
+        Some(tik) => {
+            discard x.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard x.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_conv1d(
+    stream: borrow DeviceStream,
+    own x: DeviceTensor,
+    weight: borrow ReadOnlyTensor,
+    bias: borrow ReadOnlyTensor,
+    stride: Int,
+    pad: Int
+): Result[GpuError, InFlightTicket] with Foreign[Metal] {
+    match _mtl_conv1d(stream, x, weight, bias, stride, pad) {
+        Some(tik) => {
+            discard x.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _mtl_err(_mtl_last_status());
+            discard x.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn metal_upload_classified_private(
+    ctx: borrow DeviceContext,
+    stream: borrow DeviceStream,
+    host: borrow ClassifiedHostTensor
+): Result[GpuError, ClassifiedDeviceTensor] with Foreign[Metal], Foreign[Gpu] {
+    match gpu_upload_classified(ctx, stream, host) {
+        Err(e) => Err(e),
+        Ok(cls) => {
+            if _mtl_is_priv_cls(ctx, cls) == 1 {
+                Ok(cls)
+            } else {
+                discard cls.close();
+                Err(GpuError::InvalidInput)
+            }
+        },
+    }
+}
+
+pub fn metal_is_private_classified(ctx: borrow DeviceContext, cls: borrow ClassifiedDeviceTensor): Bool with Foreign[Metal] {
+    _mtl_is_priv_cls(ctx, cls) == 1
+}
+
+pub fn metal_await_ticket(
+    own ticket: InFlightTicket,
+    deadline_ms: Int
+): Result[GpuError, CommandBatch] with Foreign[Metal], Suspend {
+    if deadline_ms <= 0 {
+        discard ticket.close();
+        return Err(GpuError::Timeout);
+    }
+    let tid = _mtl_ticket_ctrl(ticket, 0);
+    if tid <= 0 {
+        discard ticket.close();
+        return Err(GpuError::InvalidInput);
+    }
+    match _mtl_f3_await_5000(tid, deadline_ms) {
+        Ok(rc) => {
+            if rc == 0 {
+                match _mtl_ticket_claim(ticket) {
+                    Some(b) => {
+                        discard ticket.close();
+                        Ok(b)
+                    },
+                    None => {
+                        let err = _mtl_err(_mtl_last_status());
+                        discard ticket.close();
+                        Err(err)
+                    },
+                }
+            } else {
+                discard _mtl_ticket_ctrl(ticket, 1);
+                discard ticket.close();
+                Err(_mtl_err(rc))
+            }
+        },
+        Err(_) => {
+            discard _mtl_ticket_ctrl(ticket, 1);
+            discard ticket.close();
+            Err(GpuError::Timeout)
+        },
+    }
+}
+
+test "tensor_metal pure dtype, i8, shape packing, and error helpers" {
+    let f16 = metal_dtype_f16();
+    check widen(f16.code) == 2;
+    check widen(f16.bits) == 16;
+    check widen(f16.lanes) == 1;
+    let i8t = metal_dtype_i8();
+    check widen(i8t.code) == 0;
+    check widen(i8t.bits) == 8;
+    check _mtl_err(-2) is GpuError::BackendUnavailable;
+    check _mtl_err(-7) is GpuError::InvalidAlignment;
+    var b = bytes_new(4);
+    discard metal_i8_set(b, 0, -17);
+    discard metal_i8_set(b, 1, 127);
+    discard metal_i8_set(b, 2, -128);
+    check metal_i8_get(b, 0) == -17;
+    check metal_i8_get(b, 1) == 127;
+    check metal_i8_get(b, 2) == -128;
+    let sh: Vec[Int] = [4, 8];
+    let packed = _mtl_pack_shape(sh);
+    check bytes_len(packed) == 16;
+}

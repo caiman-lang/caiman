@@ -1,0 +1,379 @@
+// std/tensor_cuda/tensor_cuda.cm (B-2534): Stream-ordered cuMemAllocAsync, 0-alloc pre-allocated workspace cuBLASLt GEMM,
+// SHA-256 locked PTX kernels (softmax, layernorm, conv1d), non-blocking cuEventQuery + eventfd/pipe watcher,
+// and DMA-safe deferred cancel reclaim.
+import std.classified;
+import std.tensor.dlpack;
+import std.tensor.gpu;
+
+enum CudaComputeMode {
+    Fp32Pedantic,
+    Tf32Fast,
+    Fp16AccumFp32,
+    Bf16AccumFp32,
+    Int8AccumInt32,
+}
+
+@foreign(lib: Cuda, reason: "reads thread-local last error status from cm_tensor_cuda.c", symbol: "cm_cuda_last_status")
+fn _cu_last_status(): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "verifies embedded PTX kernel SHA-256 digests before cuModuleLoadDataEx", symbol: "cm_cuda_verify_ptx_integrity")
+fn _cu_verify_ptx(): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "opens CUDA or mock-CUDA DeviceContext via POSIX dlopen and loads SHA-256-verified PTX modules", symbol: "cm_cuda_ctx_open")
+fn _cu_ctx_open(device_id: Int): Option[DeviceContext] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "creates DeviceStream with bounded pre-allocated cuBLASLt workspace (up to 32 MiB cap)", symbol: "cm_cuda_stream_new_ws")
+fn _cu_stream_new_ws(ctx: borrow DeviceContext, ws_bytes: Int): Option[DeviceStream] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "allocates DeviceTensor via stream-ordered cuMemAllocAsync with shape and dtype metadata", symbol: "cm_cuda_alloc_async")
+fn _cu_alloc_async(stream: borrow DeviceStream, shape_b: borrow Bytes, dtype_pk: Int): Option[DeviceTensor] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "enqueues async H2D DMA transfer and records non-timing cuEvent fence", symbol: "cm_cuda_upload_async_submit")
+fn _cu_upload_async(stream: borrow DeviceStream, src: borrow PinnedHostBuffer, dst: borrow DeviceTensor): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "enqueues async D2H DMA transfer and records non-timing cuEvent fence", symbol: "cm_cuda_download_async_submit")
+fn _cu_download_async(stream: borrow DeviceStream, src: borrow DeviceTensor, dst: borrow PinnedHostBuffer): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "launches 0-alloc workspace cuBLASLt GEMM without epilogue bias and records cuEvent fence", symbol: "cm_cuda_gemm_nobias_submit")
+fn _cu_gemm_nobias(stream: borrow DeviceStream, mode_id: Int, a: borrow ReadOnlyTensor, b: borrow DeviceTensor, out: borrow DeviceTensor): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "launches 0-alloc workspace cuBLASLt GEMM with epilogue bias and records cuEvent fence", symbol: "cm_cuda_gemm_bias_submit")
+fn _cu_gemm_bias(stream: borrow DeviceStream, mode_id: Int, a: borrow ReadOnlyTensor, b: borrow DeviceTensor, out: borrow DeviceTensor, bias: borrow ReadOnlyTensor): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "launches SHA-256-locked PTX softmax kernel on stream and records cuEvent fence", symbol: "cm_cuda_softmax_submit")
+fn _cu_softmax(stream: borrow DeviceStream, x: borrow DeviceTensor, axis: Int): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "launches SHA-256-locked PTX layernorm kernel on stream and records cuEvent fence", symbol: "cm_cuda_layernorm_submit")
+fn _cu_layernorm(stream: borrow DeviceStream, x: borrow DeviceTensor, gamma: borrow ReadOnlyTensor, beta: borrow ReadOnlyTensor, eps: Float): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "launches SHA-256-locked PTX conv1d kernel on stream and records cuEvent fence", symbol: "cm_cuda_conv1d_submit")
+fn _cu_conv1d(stream: borrow DeviceStream, x: borrow DeviceTensor, weight: borrow ReadOnlyTensor, bias: borrow ReadOnlyTensor, stride: Int, pad: Int): Option[InFlightTicket] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "polls cuEventQuery non-blockingly and claims CommandBatch immediately with 0 switches if ready", symbol: "cm_cuda_ticket_try_fast_claim")
+fn _cu_try_fast_claim(t: borrow InFlightTicket): Option[CommandBatch] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "transitions CUDA InFlightTicket slot and notifies background cuEvent watcher on orphan", symbol: "cm_cuda_ticket_ctrl")
+fn _cu_ticket_ctrl(t: borrow InFlightTicket, op: Int): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "claims completed CommandBatch from CUDA InFlightTicket", symbol: "cm_cuda_ticket_claim")
+fn _cu_ticket_claim(t: borrow InFlightTicket): Option[CommandBatch] with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "Stage F3 wait over lazy pthread_once cuEvent eventfd/pipe watcher (or CAIMAN_CUDA_WAIT=f3 fallback)", symbol: "cm_cuda_f3_await_ticket", blocking: true, deadline: 5000)
+fn _cu_f3_await_5000(ticket_id: Int, wait_ms: Int): Result[IoError, Int] with Suspend, Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "queries CUDA workspace, async pool, cuEvent fast-path, watcher, and PTX telemetry counters", symbol: "cm_cuda_stat")
+pub fn cuda_stat(ctx: borrow DeviceContext, stat_id: Int): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "configures mock CUDA fault injection (DMA delay, OutOfVram, DeviceLost, out-of-order delay)", symbol: "cm_cuda_test_inject")
+pub fn cuda_test_inject(ctx: borrow DeviceContext, kind: Int, val: Int): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "packs Float into IEEE-754 binary16 at element index idx in var Bytes", symbol: "cm_cuda_f16_set")
+pub fn cuda_f16_set(buf: var Bytes, idx: Int, val: Float): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "unpacks IEEE-754 binary16 at element index idx in borrow Bytes into Float", symbol: "cm_cuda_f16_get")
+pub fn cuda_f16_get(buf: borrow Bytes, idx: Int): Float with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "packs Float into bfloat16 at element index idx in var Bytes", symbol: "cm_cuda_bf16_set")
+pub fn cuda_bf16_set(buf: var Bytes, idx: Int, val: Float): Int with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "unpacks bfloat16 at element index idx in borrow Bytes into Float", symbol: "cm_cuda_bf16_get")
+pub fn cuda_bf16_get(buf: borrow Bytes, idx: Int): Float with Foreign[Cuda];
+
+@foreign(lib: Cuda, reason: "reads native int32 element at index idx from borrow Bytes", symbol: "cm_cuda_i32_get")
+pub fn cuda_i32_get(buf: borrow Bytes, idx: Int): Int with Foreign[Cuda];
+
+fn _cu_err(code: Int): GpuError {
+    if code == -1 { return GpuError::LibraryNotFound; }
+    if code == -2 { return GpuError::BackendUnavailable; }
+    if code == -3 { return GpuError::OutOfVram; }
+    if code == -4 { return GpuError::DeviceLost; }
+    if code == -5 { return GpuError::ShapeMismatch; }
+    if code == -6 { return GpuError::DTypeMismatch; }
+    if code == -7 { return GpuError::InvalidAlignment; }
+    if code == -8 { return GpuError::Timeout; }
+    if code == -9 { return GpuError::QueueFull; }
+    if code == -10 { return GpuError::Aborted; }
+    if code == -11 { return GpuError::ForeignCrashed; }
+    if code == -12 { return GpuError::AuditRefused; }
+    GpuError::InvalidInput
+}
+
+fn _cu_mode_id(mode: CudaComputeMode): Int {
+    match mode {
+        CudaComputeMode::Fp32Pedantic => 0,
+        CudaComputeMode::Tf32Fast => 1,
+        CudaComputeMode::Fp16AccumFp32 => 2,
+        CudaComputeMode::Bf16AccumFp32 => 3,
+        CudaComputeMode::Int8AccumInt32 => 4,
+    }
+}
+
+fn _cu_pack_dt(dt: DLDataType): Int {
+    widen(dt.code) + widen(dt.bits) * 256 + widen(dt.lanes) * 65536
+}
+
+fn _cu_pack_shape(shape: borrow Slice[Int]): Bytes {
+    let n = vec_len(shape);
+    var out = bytes_new(n * 8);
+    var i = 0;
+    while i < n {
+        bytes_put_be(out, i * 8, 8, shape[i]);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn cuda_dtype_f16(): DLDataType {
+    DLDataType { code: 2, bits: 16, lanes: 1 }
+}
+
+pub fn cuda_dtype_bf16(): DLDataType {
+    DLDataType { code: 4, bits: 16, lanes: 1 }
+}
+
+pub fn cuda_dtype_i8(): DLDataType {
+    DLDataType { code: 0, bits: 8, lanes: 1 }
+}
+
+pub fn cuda_dtype_i32(): DLDataType {
+    DLDataType { code: 0, bits: 32, lanes: 1 }
+}
+
+pub fn cuda_i8_set(buf: var Bytes, idx: Int, val: Int): Int {
+    if idx < 0 || idx >= bytes_len(buf) { return 0; }
+    let u = if val < 0 { 256 + (val % 256) } else { val % 256 };
+    bytes_put_be(buf, idx, 1, u % 256);
+    1
+}
+
+pub fn cuda_verify_ptx_integrity(): Result[GpuError, Int] with Foreign[Cuda] {
+    let rc = _cu_verify_ptx();
+    if rc < 0 { Err(_cu_err(rc)) } else { Ok(rc) }
+}
+
+pub fn cuda_ctx_open(device_id: Int): Result[GpuError, DeviceContext] with Foreign[Cuda] {
+    match _cu_ctx_open(device_id) {
+        Some(c) => Ok(c),
+        None => Err(_cu_err(_cu_last_status())),
+    }
+}
+
+pub fn cuda_stream_new_ws(ctx: borrow DeviceContext, ws_bytes: Int): Result[GpuError, DeviceStream] with Foreign[Cuda] {
+    match _cu_stream_new_ws(ctx, ws_bytes) {
+        Some(s) => Ok(s),
+        None => Err(_cu_err(_cu_last_status())),
+    }
+}
+
+pub fn cuda_alloc_async(
+    stream: borrow DeviceStream,
+    shape: borrow Slice[Int],
+    dtype: DLDataType
+): Result[GpuError, DeviceTensor] with Foreign[Cuda] {
+    let sb = _cu_pack_shape(shape);
+    match _cu_alloc_async(stream, sb, _cu_pack_dt(dtype)) {
+        Some(t) => Ok(t),
+        None => Err(_cu_err(_cu_last_status())),
+    }
+}
+
+pub fn cuda_upload_async(
+    stream: borrow DeviceStream,
+    own src: PinnedHostBuffer,
+    own dst: DeviceTensor
+): Result[GpuError, InFlightTicket] with Foreign[Cuda] {
+    match _cu_upload_async(stream, src, dst) {
+        Some(tik) => {
+            discard src.close();
+            discard dst.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _cu_err(_cu_last_status());
+            discard src.close();
+            discard dst.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn cuda_download_async(
+    stream: borrow DeviceStream,
+    own src: DeviceTensor,
+    own dst: PinnedHostBuffer
+): Result[GpuError, InFlightTicket] with Foreign[Cuda] {
+    match _cu_download_async(stream, src, dst) {
+        Some(tik) => {
+            discard src.close();
+            discard dst.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _cu_err(_cu_last_status());
+            discard src.close();
+            discard dst.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn cuda_cublaslt_gemm(
+    stream: borrow DeviceStream,
+    mode: CudaComputeMode,
+    a: borrow ReadOnlyTensor,
+    own b: DeviceTensor,
+    own out: DeviceTensor,
+    epilogue_bias: Option[ReadOnlyTensor]
+): Result[GpuError, InFlightTicket] with Foreign[Cuda] {
+    let mid = _cu_mode_id(mode);
+    match epilogue_bias {
+        Some(bias) => {
+            let res = _cu_gemm_bias(stream, mid, a, b, out, bias);
+            let st = _cu_last_status();
+            discard bias.close();
+            discard b.close();
+            discard out.close();
+            match res {
+                Some(tik) => Ok(tik),
+                None => Err(_cu_err(st)),
+            }
+        },
+        None => {
+            let res = _cu_gemm_nobias(stream, mid, a, b, out);
+            let st = _cu_last_status();
+            discard b.close();
+            discard out.close();
+            match res {
+                Some(tik) => Ok(tik),
+                None => Err(_cu_err(st)),
+            }
+        },
+    }
+}
+
+pub fn cuda_softmax(
+    stream: borrow DeviceStream,
+    own x: DeviceTensor,
+    axis: Int
+): Result[GpuError, InFlightTicket] with Foreign[Cuda] {
+    match _cu_softmax(stream, x, axis) {
+        Some(tik) => {
+            discard x.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _cu_err(_cu_last_status());
+            discard x.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn cuda_layernorm(
+    stream: borrow DeviceStream,
+    own x: DeviceTensor,
+    gamma: borrow ReadOnlyTensor,
+    beta: borrow ReadOnlyTensor,
+    eps: Float
+): Result[GpuError, InFlightTicket] with Foreign[Cuda] {
+    match _cu_layernorm(stream, x, gamma, beta, eps) {
+        Some(tik) => {
+            discard x.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _cu_err(_cu_last_status());
+            discard x.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn cuda_conv1d(
+    stream: borrow DeviceStream,
+    own x: DeviceTensor,
+    weight: borrow ReadOnlyTensor,
+    bias: borrow ReadOnlyTensor,
+    stride: Int,
+    pad: Int
+): Result[GpuError, InFlightTicket] with Foreign[Cuda] {
+    match _cu_conv1d(stream, x, weight, bias, stride, pad) {
+        Some(tik) => {
+            discard x.close();
+            Ok(tik)
+        },
+        None => {
+            let err = _cu_err(_cu_last_status());
+            discard x.close();
+            Err(err)
+        },
+    }
+}
+
+pub fn cuda_await_ticket(
+    own ticket: InFlightTicket,
+    deadline_ms: Int
+): Result[GpuError, CommandBatch] with Foreign[Cuda], Suspend {
+    if deadline_ms <= 0 {
+        discard _cu_ticket_ctrl(ticket, 1);
+        discard ticket.close();
+        return Err(GpuError::Timeout);
+    }
+    match _cu_try_fast_claim(ticket) {
+        Some(fast_b) => {
+            discard ticket.close();
+            return Ok(fast_b);
+        },
+        None => {},
+    }
+    let tid = _cu_ticket_ctrl(ticket, 0);
+    if tid <= 0 {
+        discard ticket.close();
+        return Err(GpuError::InvalidInput);
+    }
+    match _cu_f3_await_5000(tid, deadline_ms) {
+        Ok(rc) => {
+            if rc == 0 {
+                match _cu_ticket_claim(ticket) {
+                    Some(b) => {
+                        discard ticket.close();
+                        Ok(b)
+                    },
+                    None => {
+                        let err = _cu_err(_cu_last_status());
+                        discard ticket.close();
+                        Err(err)
+                    },
+                }
+            } else {
+                discard _cu_ticket_ctrl(ticket, 1);
+                discard ticket.close();
+                Err(_cu_err(rc))
+            }
+        },
+        Err(_) => {
+            discard _cu_ticket_ctrl(ticket, 1);
+            discard ticket.close();
+            Err(GpuError::Timeout)
+        },
+    }
+}
+
+test "tensor_cuda pure compute mode, dtype, and shape helpers" {
+    check _cu_mode_id(CudaComputeMode::Fp32Pedantic) == 0;
+    check _cu_mode_id(CudaComputeMode::Tf32Fast) == 1;
+    check _cu_mode_id(CudaComputeMode::Fp16AccumFp32) == 2;
+    check _cu_mode_id(CudaComputeMode::Bf16AccumFp32) == 3;
+    check _cu_mode_id(CudaComputeMode::Int8AccumInt32) == 4;
+    let bf16 = cuda_dtype_bf16();
+    check widen(bf16.code) == 4;
+    check widen(bf16.bits) == 16;
+    let i32t = cuda_dtype_i32();
+    check widen(i32t.code) == 0;
+    check widen(i32t.bits) == 32;
+    let sh: Vec[Int] = [2, 4, 8];
+    let packed = _cu_pack_shape(sh);
+    check bytes_len(packed) == 24;
+    check _cu_err(-3) is GpuError::OutOfVram;
+    check _cu_err(-4) is GpuError::DeviceLost;
+}
