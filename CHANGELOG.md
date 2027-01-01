@@ -12,6 +12,13 @@ Format follows Keep a Changelog, in plain English. One entry per merge train or 
 
 - Nothing since the last merge.
 
+### PR #9: feat(imgprep,ocr_ctc,mlseq): add strip dewarping, compact CTC recognizer and trie beam search - 2027-01-01 (3cb72d90)
+
+- Validator: no verdict file in this merge, none stated in the message
+- Gate: not stated in the merge message
+- Protected paths allowed: none stated
+- Changed: 1 commit (other 1)
+
 ### PR #7: feat(err,middleware,opt): add std/err, 5-phase std/middleware, demand-zeroed calloc, and MIR check/loop opts - 2027-01-01 (8e87d116)
 
 - Validator: no verdict file in this merge, none stated in the message
