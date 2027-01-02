@@ -66,7 +66,7 @@ No other file may sit in `examples/recipes`: a file or directory whose `NNN-slug
 
 ## Masking
 
-Two substitutions only, applied to the actual output before it is compared, and already present in the stored files: the absolute path of the repository root becomes `<root>`, and on a line that starts with `test result:` the last figure of the form `1.23s` (the seconds at the end of the line) becomes `<time>`. Nothing else is masked: a message that holds another run-dependent value cannot be a recipe message.
+Three substitutions only, applied on both sides before any comparison, and already present in the stored files (the third, `<n>`, only in stored and compared text, see Checker): the absolute path of the repository root becomes `<root>`, and on a line that starts with `test result:` the last figure of the form `1.23s` (the seconds at the end of the line) becomes `<time>`. Nothing else is masked: a message that holds another run-dependent value cannot be a recipe message.
 
 ## Checker
 
@@ -74,8 +74,10 @@ Two substitutions only, applied to the actual output before it is compared, and 
 
 - `--check`: checks every recipe and prints `ok NNN-slug` or `FAIL NNN-slug: <reason>` per recipe, then `N recipes`; exit 1 on any failure. It also fails when a recipe or `docs/recipes/INDEX.md` has no `DOCS_MAP.md` row, when `INDEX.md` differs from what `--write` would write, and on an orphan. `--no-run` keeps the text checks and skips the engines.
 - `--write`: writes `docs/recipes/INDEX.md` (id, title, goal, tags, link), sorted by id.
-- `--self-test`: builds a temporary tree with one tiny good recipe, proves it passes, then breaks it nine ways, one at a time, and prints `seeded fail ok: <name>` for each break that `--check` reports with the expected reason. A checker that cannot fail would pass every recipe; this is the proof that it can.
+- `--self-test`: builds a temporary tree with one tiny good recipe, proves it passes, then breaks it in seeded ways, one at a time, and prints `seeded fail ok: <name>` for each break that `--check` reports with the expected reason. A checker that cannot fail would pass every recipe; this is the proof that it can.
 - `--root DIR` checks another tree; `--bin PATH` names the compiler (default `prototype/target/release/caiman-proto` under the root, built with `cargo build --release` in `prototype/` when missing).
+
+The checker applies three masks, on both sides of every message comparison (the stored `.wrong.expected_err` against the real message, and the `Message:` block against its file): the two of `## Masking`, and a third one for the count of a package-size warning. A line that starts with `warning[W1505]:`, `warning[W1504]:` or `warning[W1503]:` and holds a package count (`top-level items`, `depends on`, `is depended on by`) keeps its code and the rest of its text, and only that integer becomes `<n>`, because the count moves whenever a package changes and a stored message would otherwise go stale. The mask hides a number, never a line: a warning line that one side has and the other lacks still fails. `--self-test` proves both directions.
 
 A stale stored message or output is fixed by running the program again and storing what the compiler printed (after masking), never by editing the file by hand. Then `--write` and `--check`.
 

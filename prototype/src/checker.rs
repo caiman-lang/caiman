@@ -2195,3 +2195,100 @@ mod tests {
         assert_eq!(fast.inferred, slow.inferred);
     }
 }
+
+// Ambient operations can observe or change the host even when their effect list is empty.
+pub(crate) fn ambient(name: &str) -> bool {
+    matches!(name, "print" | "eprint" | "log" | "arg" | "exit" | "raw_input" | "raw_line"
+        | "channel" | "try_recv" | "cancel" | "__cls_unwrap" | "__cls_audit_send" | "__unit" | "__bench"
+        | "select" | "_par_threads") || name.starts_with("__rt_") || name.starts_with("__syncx_")
+}
+
+fn promised_pure(f: &FnDef) -> bool {
+    f.attrs.iter().any(|a| matches!(a.name.as_str(), "pure" | "#pure_domain"))
+}
+
+pub(crate) fn has_purity_contracts(prog: &Program) -> bool {
+    prog.fns.iter().any(promised_pure) || prog.traits.iter().any(|t| t.methods.iter().any(promised_pure))
+}
+
+/// Follow resolved calls starting at every contract, visiting recursive helpers once.
+/// The package boundary is checked on every edge, including edges into already visited bodies.
+pub(crate) fn purity_errors(
+    prog: &Program,
+    effects: &HashMap<&str, Vec<String>>,
+    calls: impl Fn(&FnDef, &mut Vec<(String, usize)>),
+) -> Vec<(usize, String)> {
+    let mut errors = Vec::new();
+    let mut roots = BTreeSet::new();
+    for tr in &prog.traits {
+        for m in tr.methods.iter().filter(|m| promised_pure(m)) {
+            if m.effects.iter().flatten().next().is_some() {
+                errors.push((m.line, format!("pure trait method `{}::{}` declares effects", tr.name, m.name)));
+            }
+            for imp in prog.trait_impls.iter().filter(|i| i.trait_name == tr.name) {
+                roots.insert(format!("{}::{}[{}]", tr.name, m.name, imp.type_name));
+            }
+        }
+    }
+    let functions: HashMap<_, _> = prog.fns.iter().map(|f| (f.name.as_str(), f)).collect();
+    let contract = |f: &FnDef| promised_pure(f) || roots.contains(&f.name);
+    let mut queue = std::collections::VecDeque::new();
+    for f in prog.fns.iter().filter(|f| contract(f)) {
+        queue.push_back((f, f.pkg.as_str()));
+    }
+    let mut visited = BTreeSet::new();
+    let mut edges = Vec::new();
+    while let Some((f, owner)) = queue.pop_front() {
+        if !visited.insert((f.name.as_str(), owner)) {
+            continue;
+        }
+        if let Some(es) = effects.get(f.name.as_str()).filter(|es| !es.is_empty()) {
+            errors.push((f.line, format!("pure function `{}` has effects `{}`", f.name, es.join(", "))));
+        }
+        edges.clear();
+        calls(f, &mut edges);
+        for (name, line) in edges.drain(..) {
+            if let Some(&callee) = functions.get(name.as_str()) {
+                if callee.pkg != owner && !callee.pkg.is_empty() && !contract(callee) {
+                    errors.push((line, format!("pure function `{}` calls `{}` outside its package without an explicit purity contract", f.name, name)));
+                } else {
+                    let pkg = if callee.pkg.is_empty() { owner } else { callee.pkg.as_str() };
+                    queue.push_back((callee, pkg));
+                }
+            } else if ambient(&name) {
+                errors.push((line, format!("pure function `{}` cannot call ambient host builtin `{}` (@pure / pure_domain)", f.name, name)));
+            }
+        }
+    }
+    errors
+}
+
+pub(crate) fn template_purity_error(p:&mut Program) -> Option<String> {
+    struct Scan<'a>{ users:BTreeSet<&'a str>,bad:Option<(String,usize)> }
+    impl crate::testlower::Visit for Scan<'_> {
+        fn expr(&mut self,e:&mut Expr){
+            let name=match &e.kind{
+                ExprKind::Call{name,..} if !self.users.contains(name.as_str()) => name.as_str(),
+                ExprKind::Select{..}=>"select",
+                ExprKind::Spawn{..}=>"spawn",
+                _=>return,
+            };
+            if ambient(name) || name=="spawn" || builtin_effects(name).is_some_and(|eff|!eff.is_empty()){
+                self.bad=Some((name.to_owned(),e.line));
+            }
+        }
+    }
+    if !p.fns.iter().any(|f|!f.tparams.is_empty() && promised_pure(f)){return None;}
+    let names:Vec<_>=p.fns.iter().map(|f|f.name.clone()).collect();
+    let mut scan=Scan{users:names.iter().map(String::as_str).collect(),bad:None};
+    for f in p.fns.iter_mut().filter(|f|!f.tparams.is_empty()&&promised_pure(f)) {
+        if f.effects.iter().flatten().next().is_some(){
+            return Some(format!("error[E0301]: pure function `{}` declares effects at line {}",f.name,f.line));
+        }
+        crate::testlower::walk_block(&mut f.body,&mut scan);
+        if let Some((name,line))=scan.bad.take(){
+            return Some(format!("error[E0301]: pure function `{}` cannot use `{name}` at line {line}",f.name));
+        }
+    }
+    None
+}

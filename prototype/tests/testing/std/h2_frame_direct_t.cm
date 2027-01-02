@@ -1,0 +1,176 @@
+// Direct unit tests of four public functions of std/h2/frame.cm (the RFC 9113 frame codec). The matrix gate
+// (tools/matrix_gen.py --check) fills the unit cell of a public function from the functions a unit calls directly, and the
+// `test` blocks that live inside std/h2/frame.cm are not run by the matrix runner, so each function is called in a test body
+// here. Expected answers come from the doc comments of std/h2/frame.cm and RFC 9113 sections 4 and 6.
+import std.data;
+import std.h2.frame;
+
+fn hdr(length: Int, ftype: Int, flags: Int, sid: Int): H2FrameHeader {
+    H2FrameHeader { length: length, frame_type: ftype, flags: flags, stream_id: sid }
+}
+
+// 16 zero bytes: a WINDOW_UPDATE increment of 0 and a promised stream id of 0 read from it.
+fn zeros(): Bytes { bytes_new(16) }
+
+// 5 bytes whose first byte is the pad length 2 (so the padding is 1 + 2 = 3 bytes).
+fn padded(): Bytes {
+    var p = bytes_new(5);
+    bytes_put_be(p, 0, 1, 2);
+    p
+}
+
+// 8 bytes: pad length 2, then the 4-byte dependency 3 and the weight 15 of a HEADERS priority field.
+fn pad_prio(): Bytes {
+    var p = bytes_new(8);
+    bytes_put_be(p, 0, 1, 2);
+    bytes_put_be(p, 1, 4, 3);
+    bytes_put_be(p, 5, 1, 15);
+    p
+}
+
+// 5 bytes: the 4-byte dependency `dep` and the weight 15 of a PRIORITY frame.
+fn prio(dep: Int): Bytes {
+    var p = bytes_new(5);
+    bytes_put_be(p, 0, 4, dep);
+    bytes_put_be(p, 4, 1, 15);
+    p
+}
+
+// One 6-byte SETTINGS pair.
+fn pair(id: Int, val: Int): Bytes {
+    var p = bytes_new(6);
+    bytes_put_be(p, 0, 2, id);
+    bytes_put_be(p, 2, 4, val);
+    p
+}
+
+// 8 bytes whose first 4 are `v`: the promised stream id of a PUSH_PROMISE or the increment of a WINDOW_UPDATE.
+fn quad8(v: Int): Bytes {
+    var p = bytes_new(8);
+    bytes_put_be(p, 0, 4, v);
+    p
+}
+
+test "h2_error_code maps every H2Error value to its RFC 9113 numeric code" {
+    check h2_error_code(H2Error::Truncated) == 1;
+    check h2_error_code(H2Error::ProtocolError) == 1;
+    check h2_error_code(H2Error::InternalError) == 2;
+    check h2_error_code(H2Error::FlowControlError) == 3;
+    check h2_error_code(H2Error::SettingsTimeout) == 4;
+    check h2_error_code(H2Error::StreamClosed) == 5;
+    check h2_error_code(H2Error::FrameSizeError) == 6;
+    check h2_error_code(H2Error::RefusedStream) == 7;
+    check h2_error_code(H2Error::Cancel) == 8;
+    check h2_error_code(H2Error::CompressionError) == 9;
+    check h2_error_code(H2Error::EnhanceYourCalm) == 11;
+}
+
+test "h2_frame_encode_header appends the 9-byte big-endian header and refuses a field out of range" {
+    var buf = bytes_new(0);
+    check h2_frame_encode_header(buf, 5, H2_DATA, H2_FLAG_END_STREAM, 1);
+    check bytes_len(buf) == 9;
+    check bytes_get_be(buf, 0, 3) == 5;
+    check bd_u8(buf, 3) == H2_DATA;
+    check bd_u8(buf, 4) == H2_FLAG_END_STREAM;
+    check bytes_get_be(buf, 5, 4) == 1;
+    // a second header is appended, not written over the first
+    check h2_frame_encode_header(buf, 16777215, 255, 255, 2147483647);
+    check bytes_len(buf) == 18;
+    check bytes_get_be(buf, 9, 3) == 16777215;
+    check bd_u8(buf, 12) == 255;
+    check bd_u8(buf, 13) == 255;
+    check bytes_get_be(buf, 14, 4) == 2147483647;
+    // a refused field leaves the buffer as it was
+    check h2_frame_encode_header(buf, 16777216, H2_DATA, 0, 1) == false;
+    check h2_frame_encode_header(buf, 0 - 1, H2_DATA, 0, 1) == false;
+    check h2_frame_encode_header(buf, 0, 256, 0, 1) == false;
+    check h2_frame_encode_header(buf, 0, 0 - 1, 0, 1) == false;
+    check h2_frame_encode_header(buf, 0, H2_DATA, 256, 1) == false;
+    check h2_frame_encode_header(buf, 0, H2_DATA, 0 - 1, 1) == false;
+    check h2_frame_encode_header(buf, 0, H2_DATA, 0, 2147483648) == false;
+    check h2_frame_encode_header(buf, 0, H2_DATA, 0, 0 - 1) == false;
+    check bytes_len(buf) == 18;
+    // the header it wrote is the one the decoder reads back
+    let dec = h2_frame_decode_header(buf, 0, H2_DEFAULT_MAX_FRAME_SIZE);
+    check dec is Ok(_);
+}
+
+test "h2_encode_window_update appends a 13-byte frame and refuses a zero or oversized increment" {
+    var buf = bytes_new(0);
+    check h2_encode_window_update(buf, 0, 1024);
+    check bytes_len(buf) == 13;
+    check bytes_get_be(buf, 0, 3) == 4;
+    check bd_u8(buf, 3) == H2_WINDOW_UPDATE;
+    check bd_u8(buf, 4) == 0;
+    check bytes_get_be(buf, 5, 4) == 0;
+    check bytes_get_be(buf, 9, 4) == 1024;
+    // the largest increment and the largest stream id are accepted; 0, a negative and one past the maximum are not
+    check h2_encode_window_update(buf, 2147483647, 2147483647);
+    check bytes_len(buf) == 26;
+    check bytes_get_be(buf, 18, 4) == 2147483647;
+    check bytes_get_be(buf, 22, 4) == 2147483647;
+    check h2_encode_window_update(buf, 1, 0) == false;
+    check h2_encode_window_update(buf, 1, 0 - 1) == false;
+    check h2_encode_window_update(buf, 1, 2147483648) == false;
+    // a refused increment appends nothing
+    check bytes_len(buf) == 26;
+    // the frame it wrote is the one the decoder validates
+    let dec = h2_frame_decode(buf, 0, H2_DEFAULT_MAX_FRAME_SIZE);
+    check dec is Ok(_);
+}
+
+test "h2_frame_validate_payload answers the effective length of a valid frame and the RFC error of an invalid one" {
+    let z = zeros();
+    // the bounds of the payload itself come first
+    check h2_frame_validate_payload(hdr(0 - 1, H2_DATA, 0, 1), z, 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(1, H2_DATA, 0, 1), z, 0 - 1) is Err(Truncated);
+    check h2_frame_validate_payload(hdr(17, H2_DATA, 0, 1), z, 0) is Err(Truncated);
+    check h2_frame_validate_payload(hdr(16, H2_DATA, 0, 1), z, 1) is Err(Truncated);
+    check h2_frame_validate_payload(hdr(16, H2_DATA, 0, 1), z, 0) == Ok(16);
+    // DATA: stream 0 is a protocol error; padding is subtracted; padding longer than the frame is a protocol error
+    check h2_frame_validate_payload(hdr(4, H2_DATA, 0, 0), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(4, H2_DATA, 0, 1), z, 0) == Ok(4);
+    check h2_frame_validate_payload(hdr(5, H2_DATA, H2_FLAG_PADDED, 1), padded(), 0) == Ok(2);
+    check h2_frame_validate_payload(hdr(0, H2_DATA, H2_FLAG_PADDED, 1), padded(), 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(2, H2_DATA, H2_FLAG_PADDED, 1), padded(), 0) is Err(ProtocolError);
+    // HEADERS: stream 0, a length below the priority field, and padding plus priority over the length
+    check h2_frame_validate_payload(hdr(4, H2_HEADERS, 0, 0), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(4, H2_HEADERS, H2_FLAG_PRIORITY, 1), pad_prio(), 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(6, H2_HEADERS, H2_FLAG_PADDED | H2_FLAG_PRIORITY, 1), pad_prio(), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(8, H2_HEADERS, H2_FLAG_PADDED | H2_FLAG_PRIORITY, 1), pad_prio(), 0) == Ok(0);
+    check h2_frame_validate_payload(hdr(4, H2_HEADERS, 0, 1), z, 0) == Ok(4);
+    // PRIORITY: exactly 5 bytes, not on stream 0, and a dependency on its own stream is a protocol error
+    check h2_frame_validate_payload(hdr(5, H2_PRIORITY, 0, 0), prio(3), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(4, H2_PRIORITY, 0, 1), prio(3), 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(5, H2_PRIORITY, 0, 7), prio(7), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(5, H2_PRIORITY, 0, 1), prio(7), 0) == Ok(5);
+    // SETTINGS: stream 0 only, whole 6-byte pairs, an ACK carries nothing, and the three values RFC 9113 bounds
+    check h2_frame_validate_payload(hdr(6, H2_SETTINGS, 0, 1), pair(3, 100), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(6, H2_SETTINGS, H2_FLAG_ACK, 0), pair(3, 100), 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(5, H2_SETTINGS, 0, 0), pair(3, 100), 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(6, H2_SETTINGS, 0, 0), pair(H2_SET_ENABLE_PUSH, 2), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(6, H2_SETTINGS, 0, 0), pair(H2_SET_INITIAL_WINDOW_SIZE, 2147483648), 0) is Err(FlowControlError);
+    check h2_frame_validate_payload(hdr(6, H2_SETTINGS, 0, 0), pair(H2_SET_MAX_FRAME_SIZE, 16383), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(6, H2_SETTINGS, 0, 0), pair(H2_SET_MAX_CONCURRENT_STREAMS, 100), 0) == Ok(6);
+    check h2_frame_validate_payload(hdr(0, H2_SETTINGS, H2_FLAG_ACK, 0), z, 0) == Ok(0);
+    // PUSH_PROMISE: not on stream 0, at least the promised id, and the promised id must be positive and even
+    check h2_frame_validate_payload(hdr(4, H2_PUSH_PROMISE, 0, 0), quad8(2), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(3, H2_PUSH_PROMISE, 0, 1), quad8(2), 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(4, H2_PUSH_PROMISE, 0, 1), quad8(3), 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(4, H2_PUSH_PROMISE, 0, 1), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(8, H2_PUSH_PROMISE, 0, 1), quad8(2), 0) == Ok(4);
+    // RST_STREAM, PING, GOAWAY, WINDOW_UPDATE and CONTINUATION: their fixed sizes and their stream ids
+    check h2_frame_validate_payload(hdr(4, H2_RST_STREAM, 0, 0), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(5, H2_RST_STREAM, 0, 1), z, 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(4, H2_RST_STREAM, 0, 1), z, 0) == Ok(4);
+    check h2_frame_validate_payload(hdr(8, H2_PING, 0, 1), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(7, H2_PING, 0, 0), z, 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(8, H2_PING, H2_FLAG_ACK, 0), z, 0) == Ok(8);
+    check h2_frame_validate_payload(hdr(7, H2_GOAWAY, 0, 0), z, 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(8, H2_GOAWAY, 0, 0), z, 0) == Ok(8);
+    check h2_frame_validate_payload(hdr(5, H2_WINDOW_UPDATE, 0, 1), z, 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(hdr(4, H2_WINDOW_UPDATE, 0, 1), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(4, H2_WINDOW_UPDATE, 0, 1), quad8(1024), 0) == Ok(4);
+    check h2_frame_validate_payload(hdr(4, H2_CONTINUATION, 0, 0), z, 0) is Err(ProtocolError);
+    check h2_frame_validate_payload(hdr(4, H2_CONTINUATION, 0, 1), z, 0) == Ok(4);
+}

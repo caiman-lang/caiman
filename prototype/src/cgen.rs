@@ -2012,6 +2012,7 @@ struct Cg<'a> {
     /// The arena size plan of each struct (R-REG-6), from the same table the interpreter uses (layout.rs).
     plans: HashMap<String, crate::layout::Plan>,
     types: BTreeMap<String, TypeInfo>,
+    borrowed_ports: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
     fns: Vec<FnInfo<'a>>,
     fn_idx: HashMap<String, usize>,
     /// The C name of each function (`mangle_names`).
@@ -2936,9 +2937,16 @@ fn try_checked_runtime_text<'a>(rt: &'a str, fast: bool) -> Result<std::borrow::
 }
 
 fn checked_runtime_text(rt: &'static str, fast: bool) -> std::borrow::Cow<'static, str> {
-    try_checked_runtime_text(rt, fast).unwrap_or_else(|missing| {
+    let text = try_checked_runtime_text(rt, fast).unwrap_or_else(|missing| {
         panic!("cgen: runtime text changed, no match for: {}", missing.join(", "));
-    })
+    });
+    // Preserve the end anchors in the Darwin LeakSanitizer suppression string
+    // while keeping the emitted source within the C basic character set.
+    if text.contains(r"$\n") {
+        std::borrow::Cow::Owned(text.replace(r"$\n", r"\044\n"))
+    } else {
+        text
+    }
 }
 
 thread_local! {
@@ -3104,7 +3112,15 @@ fn mangle_names(fns: &[FnInfo]) -> Vec<String> {
 fn mangle_ident_map<'a>(names: impl IntoIterator<Item = &'a str>) -> HashMap<String, String> {
     let origs: Vec<String> = names.into_iter().collect::<std::collections::BTreeSet<&str>>().into_iter().map(str::to_string).collect();
     let sanitize = |s: &str| -> String {
-        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+        let mut name = String::new();
+        for c in s.chars() {
+            if c == '$' && s.starts_with(char::is_uppercase) && !s.ends_with("$dyn") {
+                name.push_str("__");
+            } else {
+                name.push(if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' });
+            }
+        }
+        name
     };
     let mut cur: Vec<String> = origs.iter().map(|n| sanitize(n)).collect();
     for round in 0..4 {
@@ -3202,7 +3218,11 @@ pub(crate) fn prune_unreached_lib(prog: &Program) -> Option<Program> {
 /// functions, `main`, and the `on_unwind` function of each struct; the edges are the names `scan_block` records, which
 /// `Cg::new` looks up. A name it cannot find is an error at emit, so a missed edge is loud.
 pub(crate) fn prune_unreached(prog: &Program) -> Option<Program> {
-    if prog.imported_from == 0 || !tree_shake_on() {
+    // An explicitly wired binary can have several alternative roots in one
+    // file. Preserve exported interfaces but emit only the selected adapters.
+    let wired = prog.fns.iter().any(|f| f.name=="main")
+        && prog.fns.iter().any(|f|f.attrs.iter().any(|a|a.name=="wire_root"));
+    if (prog.imported_from == 0 && !wired) || !tree_shake_on() {
         return None;
     }
     fn mark(i: usize, keep: &mut [bool], work: &mut Vec<usize>) {
@@ -3214,7 +3234,8 @@ pub(crate) fn prune_unreached(prog: &Program) -> Option<Program> {
     let idx: HashMap<&str, usize> = prog.fns.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
     let (mut keep, mut work) = (vec![false; prog.fns.len()], Vec::new());
     for (i, f) in prog.fns.iter().enumerate() {
-        if f.line < prog.imported_from || f.name == "main" {
+        if f.name == "main" || f.export_attr().is_some()
+            || (!wired && f.line < prog.imported_from) {
             mark(i, &mut keep, &mut work);
         }
     }
@@ -3641,6 +3662,7 @@ where
     }
     let mut cg = Cg::new(prog)?;
     cg.split = true;
+    cg.borrowed_ports.clear();
     for i in 0..cg.fns.len() {
         let out = gen(&mut cg, i)?;
         cg.outs.push(out);
@@ -3760,6 +3782,7 @@ impl<'a> Cg<'a> {
             foreign_libs_used,
             plans: crate::layout::plans(prog),
             types: BTreeMap::new(),
+            borrowed_ports: BTreeMap::new(),
             fns: Vec::new(),
             fn_idx: HashMap::new(),
             cnames: Vec::new(),
@@ -4102,7 +4125,120 @@ impl<'a> Cg<'a> {
             }
         }
         cg.can_fail = can_fail;
+        if !lib_mode { cg.collect_borrowed_ports(prog); }
         Ok(cg)
+    }
+
+    // A borrowed open port is a pair of pointers. The caller keeps the payload
+    // alive. No box, retain, or drop is needed. The MIR switch can still use the
+    // stable ordinal in the same table when walking the lowered dispatch arms.
+    fn collect_borrowed_ports(&mut self, prog: &Program) {
+        let scalar = |ty: &Ty| matches!(ty, Ty::Int(_) | Ty::Float | Ty::Bool | Ty::Unit);
+        for en in prog.enums.iter().filter(|e| e.borrowed_port) {
+            let Some(tr) = en.name.strip_suffix("$dyn") else { continue };
+            let Some(decl) = prog.traits.iter().find(|t| t.name == tr) else {
+                continue;
+            };
+            if !en.variants.iter().all(|(name, _)| {
+                self.types.get(name).is_some_and(|info| {
+                    !info.resource && !info.is_enum && !self.group.contains(name) && info.fields.iter().all(|(_, ty)| scalar(ty))
+                })
+            }) {
+                continue;
+            }
+            let mut slots = BTreeMap::new();
+            let mut valid = true;
+            for method in &decl.methods {
+                let targets: Vec<_> = en
+                    .variants
+                    .iter()
+                    .filter_map(|(name, _)| self.fn_idx.get(&format!("{tr}::{}[{name}]", method.name)).copied())
+                    .collect();
+                // Pruning can remove methods never called through the port.
+                if targets.is_empty() {
+                    continue;
+                }
+                if targets.len() != en.variants.len()
+                    || targets.iter().any(|&i| {
+                        let f = &self.fns[i];
+                        f.sm || f.rec
+                            || self.reach[i]
+                            || !scalar(&f.ret)
+                            || !f.def.params.first().is_some_and(|p| p.name == "self" && p.ty.name == "borrow")
+                            || f.params.iter().skip(1).any(|t| !scalar(t))
+                            || f.def.params.iter().any(|p| p.ty.name == "var")
+                    })
+                {
+                    valid = false;
+                    break;
+                }
+                slots.insert(method.name.clone(), targets);
+            }
+            if valid && !slots.is_empty() {
+                self.borrowed_ports.insert(en.name.clone(), slots);
+            }
+        }
+    }
+
+    fn borrowed_layout(&mut self, n: &str) -> R<String> {
+        let slots = self.borrowed_ports[n].clone();
+        let cn = self.type_cn(n).to_owned();
+        let vt = format!("cm_vt_{cn}");
+        let mut fields = String::from("int tag;");
+        let mut adapters = String::new();
+        let mut rows: Vec<_> = (0..self.types[n].variants.len()).map(|vi| vi.to_string()).collect();
+        for (method, targets) in slots {
+            let result = self.cty(&self.fns[targets[0]].ret.clone())?;
+            let params = self.fns[targets[0]].params.clone();
+            let mut extra = String::new();
+            let mut values = String::new();
+            for (i, ty) in params.iter().enumerate().skip(1) {
+                extra.push_str(&format!(", {} a{i}", self.cty(ty)?));
+                values.push_str(&format!(", a{i}"));
+            }
+            fields.push_str(&format!(" {result} (*m_{method})(void *data{extra});"));
+            for (vi, fi) in targets.iter().copied().enumerate() {
+                let recv = self.cty(&self.fns[fi].params[0].clone())?;
+                let target = &self.cnames[fi];
+                let thunk = format!("cm_dispatch_{cn}_{vi}_{method}");
+                adapters.push_str(&format!("{result} {target}({recv} self{extra});\nstatic {result} {thunk}(void *data{extra}) {{ return {target}(*({recv}*)data{values}); }}\n"));
+                rows[vi].push_str(&format!(", {thunk}"));
+            }
+        }
+        self.tydefs.push(format!("typedef struct {vt} {{ {fields} }} {vt};\n{adapters}"));
+        for (vi, row) in rows.into_iter().enumerate() {
+            self.tydefs.push(format!("static const {vt} {vt}_{vi} = {{ {row} }};\n"));
+        }
+        Ok(format!("void *data; const {vt} *vt;"))
+    }
+
+    fn borrowed_call(&mut self, n: &str, sp: &str, arms: &'a [Arm], line: usize) -> R<(String, Ty)> {
+        let Some(ExprKind::Call { name, args, .. }) = arms.first().map(|arm| &arm.body.kind) else {
+            return unsup("malformed open dispatch", line);
+        };
+        let Some(method) = name.split_once("::").and_then(|(_, m)| m.split_once('[')).map(|(m, _)| m) else {
+            return unsup("missing open method", line);
+        };
+        let Some(targets) = self.borrowed_ports[n].get(method).cloned() else {
+            return unsup("open method table", line);
+        };
+        let mut call_args = format!("{sp}.data");
+        for arg in args.iter().skip(1) {
+            let (val, ty) = self.expr(arg)?;
+            if ty == Ty::Never {
+                return Ok((String::new(), Ty::Never));
+            }
+            call_args.push_str(&format!(", {val}"));
+        }
+        for &fi in &targets {
+            self.facts.calls.push((self.cur_fi, fi));
+            self.plain_called.insert(fi);
+            self.plain_edges.insert((self.cur_fi, fi));
+        }
+        let ty = self.fns[targets[0]].ret.clone();
+        let dest = self.tmp(ty.clone());
+        self.emit(format!("{dest} = {sp}.vt->m_{method}({call_args});"));
+        Ok((dest, ty))
     }
 
     pub(crate) fn plain_needs_clean(&self, fi: usize) -> bool {
@@ -4627,7 +4763,9 @@ impl<'a> Cg<'a> {
                         let fields = info.fields.clone();
                         let variants = info.variants.clone();
                         let resource = info.resource;
-                        let body = if is_enum {
+                        let body = if self.borrowed_ports.contains_key(&n) {
+                            self.borrowed_layout(&n)?
+                        } else if is_enum {
                             let mut members = String::new();
                             let mut any = false;
                             for (vi, (_, tys)) in variants.iter().enumerate() {
@@ -8956,7 +9094,7 @@ impl<'a> Cg<'a> {
         // owned value keeps its owned copy, and each borrowed tail empties the copy it gives (`scrub_copy`).
         let tag_only = arms.iter().all(|a| match &a.pat {
             Pat::Wild => true,
-            Pat::Variant { binds, .. } => binds.iter().all(|b| b == "_"),
+            Pat::Variant { binds, .. } => binds.iter().all(|b| b == "_" || crate::patlower::inspection(b)),
             _ => false,
         });
         let lent = tmp_scrut
@@ -9056,6 +9194,11 @@ impl<'a> Cg<'a> {
             None => None,
         };
         // An `Option` whose element type is not known yet is decided when the program is finished (placeholders N and M).
+        if let Some(n) = kind.as_deref().filter(|n|self.borrowed_ports.contains_key(*n)) {
+            self.fx.read_tail = rd;
+            self.fx.take_call_field = tk;
+            return self.borrowed_call(n, &sp, arms, line);
+        }
         let st0 = st.clone();
         let late = self.opt_unresolved(&st0);
         let st = self.zonk(&st)?;
@@ -9229,6 +9372,12 @@ impl<'a> Cg<'a> {
                         let place = self.local(pty.clone());
                         self.emit(format!("{} = {};", place, src));
                         self.emit(format!("(void){};", place));
+                        if crate::patlower::inspection(b) {
+                            // The enclosing match keeps the payload alive until the test ends.
+                            self.fx.borrowed.insert(place.clone());
+                            self.fx.scopes.push((b.clone(), place, pty));
+                            continue;
+                        }
                         // Lane 451 D2: a late Option/Result payload that owns a value is refused when the program is finished.
                         if matches!(kind.as_deref(), Some("Option" | "Result")) && matches!(self.shallow(&pty), Ty::Var(_)) {
                             let k = self.ph_arg('K', pty.clone(), arm.line.to_string());
@@ -10707,7 +10856,85 @@ impl<'a> Cg<'a> {
         }
     }
 
+    /// Recover only the comparison chain built by lower_lit_match. Its hidden
+    /// local contains the once-evaluated scrutinee. Jump to the arm bodies so
+    /// a source `break` still targets its enclosing loop.
+    fn integer_switch(&mut self, cond: &'a Expr, then: &'a Block, els: &'a Block, line: usize) -> R<Option<(String, Ty)>> {
+        fn case(cond: &Expr) -> Option<(&str, i64)> {
+            let ExprKind::Binary { op: BinOp::Eq, lhs, rhs, .. } = &cond.kind else { return None };
+            let (ExprKind::Var(key), ExprKind::Int(n, _)) = (&lhs.kind, &rhs.kind) else { return None };
+            key.starts_with("#lit").then_some((key, *n))
+        }
+        let Some((key, n)) = case(cond) else { return Ok(None) };
+        let mut arms = vec![(Some(n), then)];
+        let mut last = els;
+        while last.stmts.is_empty() {
+            let Some(ExprKind::If { cond, then, els: Some(next) }) = last.tail.as_deref().map(|e| &e.kind) else { break };
+            let Some((k, v)) = case(cond) else { break };
+            if k != key { break; }
+            arms.push((Some(v), then));
+            last = next;
+        }
+        if arms.len() < 3 { return Ok(None); }
+        let Some((place, _)) = self.lookup(key) else { return Ok(None) };
+        arms.push((None, last));
+        let rd = std::mem::take(&mut self.fx.read_tail);
+        let tk = std::mem::take(&mut self.fx.take_call_field);
+        self.fx.counter += 1;
+        let id = self.fx.counter;
+        self.emit(format!("switch ({place}) {{"));
+        for (i, (n, _)) in arms.iter().enumerate() {
+            let label = n.map_or_else(|| "default".to_owned(), |n| format!("case {n}"));
+            self.emit(format!("{label}: goto S{id}_{i};"));
+        }
+        self.emit("}".to_owned());
+        let res = self.fresh();
+        let rp = self.tmp(res.clone());
+        let mark = self.fx.owned.len();
+        let mut yields = false;
+        let mut fresh = true;
+        let mut field = false;
+        for (i, (n, body)) in arms.into_iter().enumerate() {
+            self.emit(format!("S{id}_{i}: ;"));
+            // The interpreter pays Load, Push, Eq and JumpIfNot per test.
+            self.tk(4 * (i + usize::from(n.is_some())));
+            self.fx.read_tail = rd;
+            self.fx.take_call_field = tk;
+            let (value, ty) = self.block(body)?;
+            self.unify(&res, &ty, line)?;
+            if ty != Ty::Never {
+                yields = true;
+                let ff = self.fx.fresh_fields.contains(&value);
+                fresh &= ff || self.fresh_block_yield(body, &[], true);
+                field |= ff;
+                self.assign_rc(&rp, &value, &ty);
+                if let Some(t) = &body.tail {
+                    self.scrub_copy(t, &rp, &ty)?;
+                }
+                if n.is_some() { self.tk(1); }
+            }
+            self.release_branch(mark);
+            if ty != Ty::Never {
+                self.emit(format!("goto S{id}_end;"));
+            }
+        }
+        if !yields {
+            self.unify(&res, &Ty::Unit, line)?;
+            return Ok(Some((String::new(), Ty::Never)));
+        }
+        if fresh && field {
+            self.fx.fresh_fields.insert(rp.clone());
+        }
+        self.emit(format!("S{id}_end: ;"));
+        Ok(Some((rp, res)))
+    }
+
     fn if_expr(&mut self, cond: &'a Expr, then: &'a Block, els: Option<&'a Block>, line: usize) -> R<(String, Ty)> {
+        if let Some(last) = els {
+            if let Some(result) = self.integer_switch(cond, then, last, line)? {
+                return Ok(result);
+            }
+        }
         let rd = std::mem::take(&mut self.fx.read_tail);
         let tk = std::mem::take(&mut self.fx.take_call_field);
         // The temporaries of the condition live as long as its evaluation: they are released before the branches, so
@@ -11522,6 +11749,11 @@ impl<'a> Cg<'a> {
         self.tk(1);
         let rty = Ty::Named(ty.to_string());
         let t = self.tmp(rty.clone());
+        if self.borrowed_ports.contains_key(ty) {
+            let cn = self.type_cn(ty);
+            self.emit(format!("{t}.data = (void*)&{}; {t}.vt = &cm_vt_{cn}_{vi};", vals[0]));
+            return Ok((t, rty));
+        }
         if self.is_node(&rty) {
             let cn = self.type_cn(ty).to_string();
             // A nullary variant of a node type is a static immortal node: no allocation (L2).

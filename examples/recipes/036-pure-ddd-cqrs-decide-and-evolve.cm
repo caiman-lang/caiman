@@ -1,0 +1,74 @@
+// Recipe 036: decide and evolve a ledger aggregate with `std.cqrs`. `ledger_decide` turns state and a command into
+// events without touching the world, `ledger_evolve` folds them, and `ledger_decide_into` writes the same decision
+// into a POD batch for the event store. A stale fencing epoch and an over-large capture are refused as values.
+import std.cqrs.core;
+
+fn apply_all(state: var LedgerAccount, evs: Vec[LedgerEvent]) {
+    var i = 0;
+    while i < vec_len(evs) {
+        ledger_evolve(state, evs[i]);
+        i = i + 1;
+    }
+}
+
+// The pure decision: state and command in, events out. No clock, no disk, no network.
+fn decide_deposit(acct: borrow LedgerAccount, amt: Int, epoch: Int, seq: Int): Result[CqrsErr, Vec[LedgerEvent]] {
+    ledger_decide(acct, LedgerCmd::Deposit(amt, epoch, seq))
+}
+
+pub fn main() {
+    var acct = ledger_account_init();
+    match ledger_decide(acct, LedgerCmd::OpenAccount(10, 840)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("open refused", e); },
+    }
+    match decide_deposit(acct, 1000, 3, 1) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("deposit refused", e); },
+    }
+
+    // An epoch older than the one the state already saw is refused.
+    match decide_deposit(acct, 100, 2, 2) {
+        Ok(_) => { print("stale epoch accepted"); },
+        Err(e) => { print("stale epoch", e); },
+    }
+
+    match ledger_decide(acct, LedgerCmd::PlaceHold(7, 400, 840, 3, 3)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("hold refused", e); },
+    }
+    match ledger_decide(acct, LedgerCmd::CaptureHold(7, 150, 3, 4)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("capture refused", e); },
+    }
+    match ledger_decide(acct, LedgerCmd::TransferOut(2, 100, 3, 5)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("transfer refused", e); },
+    }
+
+    // A capture larger than the held amount is refused before any event exists.
+    match ledger_decide(acct, LedgerCmd::CaptureHold(7, 9999, 3, 6)) {
+        Ok(_) => { print("over-capture accepted"); },
+        Err(e) => { print("over-capture", e); },
+    }
+
+    print("state", acct.account_id, acct.ccy, acct.posted_minor, acct.held_minor, acct.active_epoch, acct.version, acct.opened);
+
+    // The same decision written straight into a POD batch for the event store (no Vec allocated).
+    var batch = bytes_with_cap(128);
+    match ledger_decide_into(acct, LedgerCmd::ReleaseHold(7, 50, 3, 6), batch) {
+        Ok(n) => {
+            print("queued", n, cqrs_batch_count(batch));
+            match cqrs_batch_read_at(batch, 0) {
+                Ok(rec) => { print("record", rec.version, rec.event_type, rec.arg0, rec.arg1, rec.arg2, rec.arg3); },
+                Err(e) => { print("record refused", e); },
+            }
+        },
+        Err(e) => { print("queue refused", e); },
+    }
+
+    match stream_version_new(acct.version) {
+        Ok(v) => { print("version", stream_version_get(v), stream_version_get(stream_version_next(v))); },
+        Err(e) => { print("version refused", e); },
+    }
+}

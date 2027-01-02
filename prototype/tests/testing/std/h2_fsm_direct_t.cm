@@ -1,0 +1,182 @@
+// Direct unit tests of six public functions of std/h2/fsm.cm (the RFC 9113 connection and stream state machine). The matrix
+// gate (tools/matrix_gen.py --check) fills the unit cell of a public function from the functions a unit calls directly, so each
+// function is called in a test body here. Expected answers come from the doc comments of std/h2/fsm.cm and RFC 9113 section 5.
+import std.data;
+import std.h2.frame;
+import std.h2.fsm;
+
+fn hdr(length: Int, ftype: Int, flags: Int, sid: Int): H2FrameHeader {
+    H2FrameHeader { length: length, frame_type: ftype, flags: flags, stream_id: sid }
+}
+
+// One 6-byte SETTINGS pair (id 3 is MAX_CONCURRENT_STREAMS, which RFC 9113 does not bound).
+fn settings_pair(): Bytes {
+    var p = bytes_new(6);
+    bytes_put_be(p, 0, 2, 3);
+    bytes_put_be(p, 2, 4, 100);
+    p
+}
+
+// The 8 opaque bytes of a PING.
+fn ping_payload(): Bytes {
+    var p = bytes_new(8);
+    bytes_put_be(p, 0, 8, 0);
+    bytes_put_be(p, 0, 1, 1);
+    bytes_put_be(p, 1, 1, 2);
+    bytes_put_be(p, 2, 1, 3);
+    bytes_put_be(p, 3, 1, 4);
+    bytes_put_be(p, 4, 1, 5);
+    bytes_put_be(p, 5, 1, 6);
+    bytes_put_be(p, 6, 1, 7);
+    bytes_put_be(p, 7, 1, 8);
+    p
+}
+
+// An 8-byte GOAWAY payload: the last stream id and the error code 0.
+fn goaway_payload(last_sid: Int): Bytes {
+    var p = bytes_new(8);
+    bytes_put_be(p, 0, 4, last_sid);
+    p
+}
+
+test "h2_conn_clear_settings_ack clears a pending SETTINGS ACK once and answers false when none is pending" {
+    var fresh = h2_conn_new(true, 8, 1000);
+    check h2_conn_clear_settings_ack(fresh) == false;
+    let fresh_info = h2_conn_info(fresh);
+    check fresh_info.settings_ack_pending == false;
+    // a SETTINGS frame from the peer arms the pending ACK
+    var st = h2_conn_new(true, 8, 1000);
+    check h2_fsm_on_frame(st, hdr(6, H2_SETTINGS, 0, 0), settings_pair()) == Ok(1);
+    let armed = h2_conn_info(st);
+    check armed.settings_ack_pending == true;
+    check h2_conn_clear_settings_ack(st) == true;
+    let cleared = h2_conn_info(st);
+    check cleared.settings_ack_pending == false;
+    check h2_conn_clear_settings_ack(st) == false;
+    // an ACK from the peer is a different flag and arms nothing
+    var ack = h2_conn_new(true, 8, 1000);
+    check h2_fsm_on_frame(ack, hdr(0, H2_SETTINGS, H2_FLAG_ACK, 0), bytes_new(0)) == Ok(0);
+    let ack_info = h2_conn_info(ack);
+    check ack_info.peer_settings_acked == true;
+    check ack_info.settings_ack_pending == false;
+    check h2_conn_clear_settings_ack(ack) == false;
+    // clearing the SETTINGS ACK leaves a pending PING ACK alone
+    var both = h2_conn_new(true, 8, 1000);
+    check h2_fsm_on_frame(both, hdr(6, H2_SETTINGS, 0, 0), settings_pair()) == Ok(1);
+    check h2_fsm_on_frame(both, hdr(8, H2_PING, 0, 0), ping_payload()) == Ok(2);
+    check h2_conn_clear_settings_ack(both) == true;
+    var out = bytes_new(0);
+    check h2_conn_take_ping_ack(both, out) == true;
+}
+
+test "h2_conn_take_ping_ack hands the 8 opaque bytes over once and leaves the buffer alone when nothing is pending" {
+    var st = h2_conn_new(false, 8, 1000);
+    var out = bytes_from_str("abc");
+    check h2_conn_take_ping_ack(st, out) == false;
+    check bytes_len(out) == 3;
+    check h2_fsm_on_frame(st, hdr(8, H2_PING, 0, 0), ping_payload()) == Ok(2);
+    check h2_conn_take_ping_ack(st, out) == true;
+    check bytes_len(out) == 8;
+    check out == ping_payload();
+    // the pending ACK is taken once
+    check h2_conn_take_ping_ack(st, out) == false;
+    check bytes_len(out) == 8;
+    // a PING that carries the ACK flag arms nothing
+    var ack = h2_conn_new(false, 8, 1000);
+    check h2_fsm_on_frame(ack, hdr(8, H2_PING, H2_FLAG_ACK, 0), ping_payload()) == Ok(0);
+    var out2 = bytes_new(0);
+    check h2_conn_take_ping_ack(ack, out2) == false;
+    check bytes_len(out2) == 0;
+}
+
+test "h2_conn_mark_goaway_sent refuses a last stream id out of range and sets the flag otherwise" {
+    var st = h2_conn_new(true, 8, 1000);
+    let before = h2_conn_info(st);
+    check before.goaway_sent == false;
+    check h2_conn_mark_goaway_sent(st, 0 - 1) == false;
+    check h2_conn_mark_goaway_sent(st, 2147483648) == false;
+    let refused = h2_conn_info(st);
+    check refused.goaway_sent == false;
+    check h2_conn_mark_goaway_sent(st, 0) == true;
+    let sent = h2_conn_info(st);
+    check sent.goaway_sent == true;
+    check h2_conn_mark_goaway_sent(st, 2147483647) == true;
+    // marking it again keeps the flag and leaves the other flags alone
+    check h2_fsm_on_frame(st, hdr(6, H2_SETTINGS, 0, 0), settings_pair()) == Ok(1);
+    check h2_conn_mark_goaway_sent(st, 7) == true;
+    let again = h2_conn_info(st);
+    check again.goaway_sent == true;
+    check again.settings_ack_pending == true;
+    check again.goaway_recv == false;
+}
+
+test "h2_recv_window_replenish adds to the receive window and refuses a bad increment, an idle stream and an overflow" {
+    var st = h2_conn_new(true, 8, 1000);
+    check h2_stream_recv_win(st, 0) == 65535;
+    check h2_recv_window_replenish(st, 0, 100) == Ok(65635);
+    check h2_stream_recv_win(st, 0) == 65635;
+    check h2_recv_window_replenish(st, 0, 0) is Err(ProtocolError);
+    check h2_recv_window_replenish(st, 0, 0 - 5) is Err(ProtocolError);
+    check h2_recv_window_replenish(st, 0, 2147483648) is Err(ProtocolError);
+    check h2_recv_window_replenish(st, 0 - 1, 10) is Err(ProtocolError);
+    // the connection window would pass the maximum: refused, and the window stays as it was
+    check h2_recv_window_replenish(st, 0, 2147483647) is Err(FlowControlError);
+    check h2_stream_recv_win(st, 0) == 65635;
+    // an idle stream is a protocol error, an open stream takes the increment, an overflow is refused
+    check h2_recv_window_replenish(st, 3, 10) is Err(ProtocolError);
+    check h2_stream_open_local(st, 1, false) == Ok(1);
+    check h2_stream_recv_win(st, 1) == 1000;
+    check h2_recv_window_replenish(st, 1, 500) == Ok(1500);
+    check h2_stream_recv_win(st, 1) == 1500;
+    check h2_recv_window_replenish(st, 1, 2147483647) is Err(FlowControlError);
+    check h2_stream_recv_win(st, 1) == 1500;
+    // a closed stream is refused as a closed stream
+    check h2_fsm_on_frame(st, hdr(4, H2_RST_STREAM, 0, 1), bytes_new(4)) == Ok(0);
+    check h2_recv_window_replenish(st, 1, 10) is Err(StreamClosed);
+}
+
+test "h2_stream_open_local opens increasing local ids within the concurrency limit and refuses the rest" {
+    var st = h2_conn_new(true, 2, 1000);
+    check h2_stream_open_local(st, 1, false) == Ok(1);
+    check h2_stream_state(st, 1) == H2StreamState::Open;
+    check h2_stream_open_local(st, 3, true) == Ok(3);
+    check h2_stream_state(st, 3) == H2StreamState::HalfClosedLocal;
+    let info = h2_conn_info(st);
+    check info.active_streams == 2;
+    check info.last_local_sid == 3;
+    // a client opens odd ids only, and they must increase
+    check h2_stream_open_local(st, 2, false) is Err(ProtocolError);
+    check h2_stream_open_local(st, 3, false) is Err(ProtocolError);
+    check h2_stream_open_local(st, 1, false) is Err(ProtocolError);
+    check h2_stream_open_local(st, 0, false) is Err(ProtocolError);
+    check h2_stream_open_local(st, 0 - 1, false) is Err(ProtocolError);
+    check h2_stream_open_local(st, 2147483648, false) is Err(ProtocolError);
+    // the third stream is past the concurrency limit of two
+    check h2_stream_open_local(st, 5, false) is Err(RefusedStream);
+    let after = h2_conn_info(st);
+    check after.active_streams == 2;
+    // a server opens even ids
+    var srv = h2_conn_new(false, 8, 1000);
+    check h2_stream_open_local(srv, 2, false) == Ok(2);
+    check h2_stream_open_local(srv, 3, false) is Err(ProtocolError);
+    // after a GOAWAY from the peer no new stream opens
+    var gone = h2_conn_new(true, 8, 1000);
+    check h2_fsm_on_frame(gone, hdr(8, H2_GOAWAY, 0, 0), goaway_payload(0)) == Ok(0);
+    check h2_stream_open_local(gone, 1, false) is Err(ProtocolError);
+}
+
+test "h2_stream_recv_win reads the connection window, the window of a stream and 0 for a closed stream" {
+    var st = h2_conn_new(true, 8, 1000);
+    check h2_stream_recv_win(st, 0) == 65535;
+    // an idle stream reads the local initial window
+    check h2_stream_recv_win(st, 1) == 1000;
+    check h2_stream_open_local(st, 1, false) == Ok(1);
+    check h2_stream_recv_win(st, 1) == 1000;
+    check h2_recv_window_replenish(st, 1, 250) == Ok(1250);
+    check h2_stream_recv_win(st, 1) == 1250;
+    // the connection window is a different counter
+    check h2_stream_recv_win(st, 0) == 65535;
+    // a stream the peer reset is closed and reads 0
+    check h2_fsm_on_frame(st, hdr(4, H2_RST_STREAM, 0, 1), bytes_new(4)) == Ok(0);
+    check h2_stream_recv_win(st, 1) == 0;
+}

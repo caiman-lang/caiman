@@ -14,7 +14,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "tools", "cheap_steps.sh")
 DEFAULT_STEPS = ["platform_boundary", "platform_rule_seeded", "unchecked_guard_seeded", "decisions_index", "core_map",
                  "complexity_ratchet", "docs_board_backlog", "cheap_steps_tests", "core_map_tests", "printed_sweep_tests",
-                 "labels_check", "labels_tests"]
+                 "labels_check", "labels_tests", "tour_check"]
 # Lane 910: a cheap run sets CHEAP_STEPS_NESTED for its children, and this file runs as the cheap_steps_tests step. Its seeded-red tests
 # run cheap_steps on scratch copies of this file, and each copy runs them again: so under the variable they are skipped (NESTED), which
 # keeps the step short and the recursion at zero. Run by hand (`python3 tools/test_cheap_steps.py`) they all run.
@@ -106,7 +106,12 @@ GATE_EXCEPTIONS = {}
 # Lane 910: commands of whole cheap steps that tools/gate.sh does not run yet, each mapped to (step, reason); the step must be the
 # one that lists the command. Like GATE_EXCEPTIONS, an entry is stale, and this test fails, once gate.sh contains its command.
 # Empty since lane 929 (B-2257): gate.sh has a `run` line for each of the five helper-tool steps (class GateSteps pins them).
-NOT_IN_GATE = {}
+NOT_IN_GATE = {
+    "bash tools/check_tour.sh --self-test": (
+        "tour_check",
+        "the cheap step runs the tour checker self-test before the tour checker",
+    ),
+}
 
 
 class ListMatchesGate(unittest.TestCase):

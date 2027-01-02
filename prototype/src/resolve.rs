@@ -217,8 +217,9 @@ struct Cx<'a> {
     variants_of: Vec<BTreeSet<String>>,
     /// Per file: the plain names of its traits.
     traits_of: Vec<BTreeSet<String>>,
-    /// Per file: the plain names of its structs, enums and traits: a type cannot be qualified (R5, E1402).
+    /// Per file: the plain names of its structs, enums and traits.
     types_of: Vec<BTreeSet<String>>,
+    constants: Vec<BTreeMap<String, parser::Lit>>,
 }
 
 impl Cx<'_> {
@@ -300,8 +301,12 @@ fn context<'a>(world: &'a World, defs: &'a [BTreeSet<String>], progs: &[Option<P
     let mut variants_of = vec![BTreeSet::new(); n];
     let mut traits_of = vec![BTreeSet::new(); n];
     let mut types_of = vec![BTreeSet::new(); n];
+    let mut constants = vec![BTreeMap::new(); n];
     for (m, p) in progs.iter().enumerate() {
         let Some(p) = p else { continue };
+        constants[m].extend(p.statics.iter()
+            .filter(|s| !s.mutable && !matches!(s.value, parser::Lit::Float(_)))
+            .map(|s| (s.name.clone(), s.value.clone())));
         structs_of[m].extend(p.structs.iter().map(|s| s.name.clone()));
         variants_of[m].extend(p.enums.iter().flat_map(|e| e.variants.iter().map(|(v, _)| v.clone())));
         traits_of[m].extend(p.traits.iter().map(|t| t.name.clone()));
@@ -309,7 +314,7 @@ fn context<'a>(world: &'a World, defs: &'a [BTreeSet<String>], progs: &[Option<P
         types_of[m].extend(p.enums.iter().map(|e| e.name.clone()));
         types_of[m].extend(p.traits.iter().map(|t| t.name.clone()));
     }
-    (Cx { world, defs, modules_of, visible, quals, internal, display, structs_of, variants_of, traits_of, types_of }, errors)
+    (Cx { world, defs, modules_of, visible, quals, internal, display, structs_of, variants_of, traits_of, types_of, constants }, errors)
 }
 
 /// The walk over one file's program (design 5). It binds the uses, collects the refs and the E1402s, and
@@ -397,21 +402,74 @@ impl<'c, 'a> Walk<'c, 'a> {
             _ => {
                 let mods: Vec<String> = vis.iter().map(|&m| format!("`{}`", import_path(cx.world, self.file, m))).collect();
                 let fixes: Vec<String> = vis.iter().map(|&m| format!("`{}.{}`", cx.qual_as_seen(self.file, m), name)).collect();
-                // A type cannot be qualified yet, so the form `m.T` is no help for a struct, enum or trait name (R5).
-                let help = if vis.iter().any(|&m| cx.types_of[m].contains(name.as_str())) {
-                    "a type cannot be qualified yet: import only one of these modules in this file, or rename one of the types".to_string()
-                } else {
-                    format!("write {}", list(&fixes, "or"))
-                };
+                let help = format!("write {}", list(&fixes, "or"));
                 self.errors.push(format!("error[E1402]: `{}` is defined by modules {} (R-TYP-2) at line {}\nhelp: {}", name, list(&mods, "and"), self.line, help));
             }
         }
     }
 
+    /// Keep type and value lookup distinct. The recorded reference always names
+    /// the defining module, even when several imports export the same spelling.
+    fn use_type_name(&mut self, name: &mut String) {
+        if name.contains('[') && name.ends_with(']') {
+            let mut t = crate::mono::data::head(name);
+            self.ty(&mut t);
+            *name = crate::mono::type_text(&t);
+            return;
+        }
+        let Some((q, item)) = name.split_once('.') else {
+            self.use_name(name);
+            return;
+        };
+        let Some(&m) = self.cx.quals[self.file].get(q) else {
+            self.errors.push(format!("error[E1402]: unknown module qualifier `{q}` at line {}", self.line));
+            return;
+        };
+        if !self.cx.types_of[m].contains(item) {
+            self.errors.push(format!("error[E1402]: module `{q}` defines no type `{item}` at line {}", self.line));
+            return;
+        }
+        self.record(m, item);
+        *name = self.cx.internal.get(&(m, item.to_owned())).cloned().unwrap_or_else(|| item.to_owned());
+    }
+
+    /// Resolve an immutable static before opening the pattern's binder scope.
+    /// An unrelated bare name remains a variant or a new local.
+    fn const_pat(&mut self, name: &str) -> Option<Pat> {
+        let cx = self.cx;
+        let (m, item) = if let Some((q, n)) = name.split_once('.') {
+            let Some(&m) = cx.quals[self.file].get(q) else {
+                self.errors.push(format!("error[E1402]: unknown module qualifier `{q}` at line {}", self.line));
+                return None;
+            };
+            if !cx.constants[m].contains_key(n) {
+                self.errors.push(format!("error[E1402]: module `{q}` defines no matchable constant `{n}` at line {}", self.line));
+                return None;
+            }
+            (m, n)
+        } else {
+            if self.is_local(name) {
+                return None;
+            }
+            let mut visible = cx.modules_of.get(name)?.iter().copied().filter(|m| cx.visible[self.file].contains(m));
+            let m = visible.next()?;
+            if let Some(other) = visible.next() {
+                if [m, other].into_iter().chain(visible).any(|k| cx.constants[k].contains_key(name)) {
+                    self.use_name(&mut name.to_owned());
+                }
+                return None;
+            }
+            (m, name)
+        };
+        let lit = cx.constants[m].get(item)?.clone();
+        self.record(m, item);
+        Some(Pat::Lit(lit, parser::int_site()))
+    }
+
     /// A type (design 5): its name is a use unless it is a type parameter or `Self`; then its arguments.
     fn ty(&mut self, t: &mut Type) {
         if !self.tparams.contains(&t.name) && t.name != "Self" {
-            self.use_name(&mut t.name);
+            self.use_type_name(&mut t.name);
         }
         for a in t.args.iter_mut() {
             self.ty(a);
@@ -423,28 +481,37 @@ impl<'c, 'a> Walk<'c, 'a> {
     /// payload (`Circle(c) =>`) names its struct, while a bare name (`Hidden => ..`) is a binder (lane 132, `ref_1_ok_*`).
     /// A type arm of a trait (`Shape::Sq(s)`) names its struct too (R2).
     fn pat(&mut self, p: &mut Pat) {
+        let folded = match p {
+            Pat::Variant { ty, name, binds } if ty.is_empty() && binds.is_empty() => self.const_pat(name),
+            Pat::Bind(name) => self.const_pat(name),
+            _ => None,
+        };
+        if let Some(literal) = folded {
+            *p = literal;
+            return;
+        }
         match p {
             Pat::Wild | Pat::Bind(_) | Pat::Lit(..) => {}
             Pat::Variant { ty, name, binds } => {
                 if !ty.is_empty() {
                     let of_trait = self.is_trait(ty.as_str());
-                    self.use_name(ty);
+                    self.use_type_name(ty);
                     if of_trait {
                         self.use_name(name);
                     }
-                } else if !binds.is_empty() && self.type_arm(name.as_str()) {
-                    self.use_name(name);
+                } else if !binds.is_empty() && (name.contains('.') || self.type_arm(name.as_str())) {
+                    self.use_type_name(name);
                 }
             }
             Pat::Nest { ty, name, subs } => {
                 if !ty.is_empty() {
                     let of_trait = self.is_trait(ty.as_str());
-                    self.use_name(ty);
+                    self.use_type_name(ty);
                     if of_trait {
                         self.use_name(name);
                     }
-                } else if !subs.is_empty() && self.type_arm(name.as_str()) {
-                    self.use_name(name);
+                } else if !subs.is_empty() && (name.contains('.') || self.type_arm(name.as_str())) {
+                    self.use_type_name(name);
                 }
                 for sub in subs.iter_mut() {
                     self.pat(sub);
@@ -461,6 +528,9 @@ impl<'c, 'a> Walk<'c, 'a> {
     /// Whether `name`, as this file sees it, is a trait: its one visible definer defines a trait of that name (R2).
     fn is_trait(&self, name: &str) -> bool {
         let cx = self.cx;
+        if let Some((q, item)) = name.split_once('.') {
+            return cx.quals[self.file].get(q).is_some_and(|&m| cx.traits_of[m].contains(item));
+        }
         let vis = &cx.visible[self.file];
         let defs: Vec<usize> = cx.modules_of.get(name).map_or_else(Vec::new, |ms| ms.iter().copied().filter(|m| vis.contains(m)).collect());
         matches!(defs.as_slice(), [m] if cx.traits_of[*m].contains(name))
@@ -478,9 +548,46 @@ impl<'c, 'a> Walk<'c, 'a> {
 
     /// A function (design 5): its signature (types, bounds) with no function in scope, then its body with the function's
     /// name in scope.
+    fn provider_name(&mut self, name: &mut String) {
+        let Some((module, item)) = name.split_once('.') else {
+            self.use_name(name);
+            return;
+        };
+        if let Some(&m) = self.cx.quals[self.file].get(module) {
+            if self.cx.defs_of(m).contains(item) {
+                self.record(m, item);
+                *name = self.cx.internal.get(&(m, item.to_owned())).cloned().unwrap_or_else(|| item.to_owned());
+                return;
+            }
+        }
+        self.errors.push(format!("error[E0601]: unknown provider `{name}` at line {}", self.line));
+    }
+
     fn fn_def(&mut self, f: &mut FnDef) {
         self.line = f.line;
-        self.tparams = f.tparams.iter().map(|t| t.name.clone()).collect();
+        for attr in &mut f.attrs {
+            if !matches!(attr.name.as_str(), "wire" | "wire_test" | "wire_root") { continue; }
+            for arg in &mut attr.args {
+                match &mut arg.value {
+                    parser::AttrVal::Providers(items) => for (key, target) in items {
+                        if let Some(value) = target {
+                            self.use_type_name(key);
+                            self.provider_name(value);
+                        } else {
+                            self.provider_name(key);
+                        }
+                    },
+                    parser::AttrVal::Path(path) if matches!(arg.key.as_deref(), Some("base" | "bind")) => {
+                        let mut name = path.join(".");
+                        if arg.key.as_deref() == Some("base") { self.provider_name(&mut name); }
+                        else { self.use_type_name(&mut name); }
+                        *path = vec![name];
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.tparams.extend(f.tparams.iter().map(|t| t.name.clone()));
         self.in_fn = None;
         for p in f.params.iter_mut() {
             self.ty(&mut p.ty);
@@ -490,7 +597,7 @@ impl<'c, 'a> Walk<'c, 'a> {
         }
         for tp in f.tparams.iter_mut() {
             for b in tp.bounds.iter_mut() {
-                self.use_name(b);
+                self.use_type_name(b);
             }
         }
         let params: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
@@ -555,7 +662,7 @@ impl<'c, 'a> Walk<'c, 'a> {
             }
             Stmt::LetFields { ty, fields, value, line, .. } => {
                 self.line = *line;
-                self.use_name(ty);
+                self.use_type_name(ty);
                 self.expr(value);
                 for f in fields.iter() {
                     self.bind(f);
@@ -632,7 +739,18 @@ impl<'c, 'a> Walk<'c, 'a> {
                     self.use_name(n);
                 }
             }
-            ExprKind::Call { name, args, .. } | ExprKind::Spawn { name, args } => {
+            ExprKind::Call { name, args, inst } => {
+                self.use_name(name);
+                if let Some(ts) = inst.borrow_mut().as_mut() {
+                    for t in ts {
+                        self.ty(t);
+                    }
+                }
+                for a in args.iter_mut() {
+                    self.expr(a);
+                }
+            }
+            ExprKind::Spawn { name, args } => {
                 self.use_name(name);
                 for a in args.iter_mut() {
                     self.expr(a);
@@ -671,7 +789,7 @@ impl<'c, 'a> Walk<'c, 'a> {
                 self.pop();
             }
             ExprKind::StructLit { name, fields } => {
-                self.use_name(name);
+                self.use_type_name(name);
                 for (_, x) in fields.iter_mut() {
                     self.expr(x);
                 }
@@ -684,7 +802,7 @@ impl<'c, 'a> Walk<'c, 'a> {
                 self.block(block);
             }
             ExprKind::NewIn { ty, fields, .. } => {
-                self.use_name(ty);
+                self.use_type_name(ty);
                 for (_, x) in fields.iter_mut() {
                     self.expr(x);
                 }
@@ -707,7 +825,7 @@ impl<'c, 'a> Walk<'c, 'a> {
             }
             ExprKind::Variant { ty, args, .. } => {
                 if !ty.is_empty() {
-                    self.use_name(ty);
+                    self.use_type_name(ty);
                 }
                 for a in args.iter_mut() {
                     self.expr(a);
@@ -717,8 +835,8 @@ impl<'c, 'a> Walk<'c, 'a> {
                 self.expr(scrut);
                 for arm in arms.iter_mut() {
                     let outer = std::mem::replace(&mut self.line, arm.line);
-                    self.push(pat_binders(&arm.pat));
                     self.pat(&mut arm.pat);
+                    self.push(pat_binders(&arm.pat));
                     self.expr(&mut arm.body);
                     self.pop();
                     self.line = outer;
@@ -773,42 +891,64 @@ impl<'c, 'a> Walk<'c, 'a> {
 
     /// The items of the file, its tests and its examples (design 5).
     fn program(&mut self, p: &mut Program) {
+        let mut enclosing = BTreeMap::new();
+        for ti in p.trait_impls.iter().filter(|ti| !ti.tparams.is_empty()) {
+            for method in &ti.methods {
+                enclosing.insert(format!("{}::{method}[{}]", ti.trait_name, ti.type_name), &ti.tparams);
+            }
+        }
+        for s in p.structs.iter().filter(|s| !s.tparams.is_empty()) {
+            if let Some(u) = &s.unwind {
+                enclosing.insert(u.fn_name.clone(), &s.tparams);
+            }
+        }
         for f in p.fns.iter_mut() {
+            if let Some(params) = enclosing.get(&f.name) {
+                self.tparams.extend(params.iter().map(|p| p.name.clone()));
+            }
             self.fn_def(f);
         }
         for i in p.impls.iter_mut() {
             self.line = i.line;
-            self.use_name(&mut i.type_name);
+            self.use_type_name(&mut i.type_name);
         }
         for c in p.converts.iter_mut() {
             self.line = c.line;
             let old = (c.from.clone(), c.to.clone());
-            self.use_name(&mut c.from);
-            self.use_name(&mut c.to);
+            self.use_type_name(&mut c.from);
+            self.use_type_name(&mut c.to);
             self.derived.insert(format!("convert[{},{}]", old.0, old.1), format!("convert[{},{}]", c.from, c.to));
         }
         for t in p.traits.iter_mut() {
             self.line = t.line;
             for m in t.methods.iter_mut() {
+                self.tparams.extend(t.tparams.iter().map(|p| p.name.clone()));
                 self.fn_def(m);
             }
         }
         for ti in p.trait_impls.iter_mut() {
             self.line = ti.line;
             let old = (ti.trait_name.clone(), ti.type_name.clone());
-            self.use_name(&mut ti.trait_name);
-            self.use_name(&mut ti.type_name);
+            self.use_type_name(&mut ti.trait_name);
+            self.use_type_name(&mut ti.type_name);
+            self.tparams.extend(ti.tparams.iter().map(|p| p.name.clone()));
+            for ty in ti.trait_args.iter_mut().chain(ti.for_ty.args.iter_mut()) {
+                self.ty(ty);
+            }
+            self.tparams.clear();
             for m in &ti.methods {
                 self.derived.insert(format!("{}::{}[{}]", old.0, m, old.1), format!("{}::{}[{}]", ti.trait_name, m, ti.type_name));
             }
         }
         for s in p.structs.iter_mut() {
             self.line = s.line;
+            self.tparams.extend(s.tparams.iter().map(|p| p.name.clone()));
             for (_, t) in s.fields.iter_mut() {
                 self.ty(t);
             }
+            self.tparams.clear();
             if let Some(c) = s.closes.as_mut() {
-                self.use_name(c);
+                self.use_type_name(c);
             }
             if s.unwind.is_some() {
                 let new = self.cx.internal.get(&(self.file, s.name.clone())).cloned().unwrap_or_else(|| s.name.clone());
@@ -817,11 +957,13 @@ impl<'c, 'a> Walk<'c, 'a> {
         }
         for e in p.enums.iter_mut() {
             self.line = e.line;
+            self.tparams.extend(e.tparams.iter().map(|p| p.name.clone()));
             for (_, ts) in e.variants.iter_mut() {
                 for t in ts.iter_mut() {
                     self.ty(t);
                 }
             }
+            self.tparams.clear();
         }
         for s in p.statics.iter_mut() {
             self.line = s.line;
@@ -963,6 +1105,12 @@ pub fn resolve_world(world: &World) -> Resolution {
         for r in prog.registries.iter_mut() {
             if let Some(new) = ren(&r.name) {
                 r.name = new;
+            }
+        }
+        // Mark only the functions of this manifest. The internal marker cannot be written in source.
+        if world.manifests.iter().any(|m| m.pure_domain && m.name == world.files[g].pkg) {
+            for f in &mut prog.fns {
+                f.attrs.push(parser::Attr { name: "#pure_domain".into(), args: vec![], line: f.line });
             }
         }
         for f in prog.fns.iter_mut() {

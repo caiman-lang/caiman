@@ -4,15 +4,14 @@ Status: current
 Area: guide
 Covers: docs/spec/LANGUAGE_GUIDE.md, docs/spec/ERROR_CODES.md, tools/check_recipes.py
 
-Load this skill before writing `.cm` code; check errors with `$CAIMAN_PROTO --diagnostics=json`, never guess Rust/Go/TS syntax.
-Concepts & architecture: see `docs/design/LANGUAGE_GLOSSARY_AND_CONCEPTS.md` and `docs/research/CAIMAN_FLOOR2_SYSTEMS_WHITEPAPER.md`.
+Run `caiman doctor` to check the toolchain. Before writing a `.cm` file, find a working example with `caiman recipe search <query>` and `caiman recipe show 005`. Compare the wrong attempt with the fix. Use `caiman search <name>` for signatures and `caiman explain E0118` for diagnostics.
 
 ## 1. Layer 0-3 vs Layer 4 Split
 
 - **Layer 0-3 (Plain, value-like — never move, copy freely):** `Int` (64-bit), `Float` (64-bit), `UInt8`..`UInt64`, `Int8`..`Int64`, `Bool`, `Str`, plain `struct`, plain `enum`, and `Option[T]` / `Result[E, T]` with plain payloads. Passing or returning these never moves or invalidates a binding.
 - **Layer 4 (Owned / linear / scoped):** `Bytes`, `Vec[T]`, `unique type`, `resource type`, foreign handles, `arena` regions (`T@a`), and any `struct`/`enum`/`Option`/`Result` holding one. Only Layer 4 types follow ownership, mode, and region rules.
 
-**Syntax quick-check (no Rust/Go/TS):** No `0xFF` hex literals, `/* */` comments, tuples, bare `return;` in `Unit` fns, `if let`/`while let`/`let ... else`, or `Int`+`Float`/`UInt8` mixing (`widen`, `cv_to_u8`, `float`, `to_int`). `Str` has only `+` and `len(s)` (UTF-8 bytes; use `Bytes` for slicing). Keep `std.*` imports lean (`warning[W1505]` > 400 `std` items).
+**Syntax quick-check.** Avoid `0xFF` hex literals, `/* */` comments, bare `return;` in `Unit` fns, `if let`/`while let`/`let ... else`, or `Int`+`Float`/`UInt8` mixing (`widen`, `cv_to_u8`, `float`, `to_int`). `Str` has only `+` and `len(s)` (UTF-8 bytes; use `Bytes` for slicing). Keep `std.*` imports lean (`warning[W1505]` > 400 `std` items).
 
 ## 2. Top 10 Rust / Go / TS Habits That Fail in Caiman
 
@@ -149,46 +148,7 @@ pub fn main() with Spawn, Suspend {
 }
 ```
 
-`map_cpu` (pure loop, 0 heap alloc) vs `map_io` (`idempotent fn` + `IdempotencyKey`, `E0408`) + `channel(..., Block)` + `std.obs`:
-
-```cm
-import std.obs;
-
-struct IdempotencyKey { req_id: Int, chunk_id: Int }
-
-fn map_cpu(n: Int): Int {
-    var s = 0;
-    for i in 0..n { s = s + i; }
-    s
-}
-
-idempotent fn map_io(key: IdempotencyKey, v: Int): Int {
-    key.req_id + key.chunk_id + v
-}
-
-fn worker(req: Int, jobs: Channel[Int], out: Channel[Int]) with Suspend {
-    while true {
-        let cid = recv(jobs);
-        if cid < 0 { break; }
-        let v = map_cpu(cid + 1);
-        discard send(out, map_io(IdempotencyKey { req_id: req, chunk_id: cid }, v));
-    }
-}
-
-pub fn main() with Spawn, Suspend {
-    var reg = obs_reg_new(2);
-    let done = obs_counter(reg, "chunks_total");
-    let lag = obs_gauge(reg, "queue_lag");
-    let jobs = channel(2, Block);
-    let out = channel(2, Block);
-    spawn worker(10, jobs.clone(), out.clone());
-    for i in 1..3 { discard send(jobs, i); obs_set(reg, lag, i); }
-    discard send(jobs, -1);
-    var acc = 0;
-    for k in 0..2 { acc = acc + recv(out); obs_add(reg, done, 1); obs_set(reg, lag, 1 - k); }
-    print(acc, obs_value(reg, done), obs_value(reg, lag));
-}
-```
+Keep CPU work pure. For repeatable I/O, use an `idempotent fn` and pass an `IdempotencyKey` that stays stable across retries. Give each chunk its own key. Use bounded channels for backpressure and `std.obs` gauges for queue lag. Recipe 021 includes the worker, rollback and counters.
 
 `Classified[T]` (`Int`/`Str`, not a `with` effect): `classify(x)` blocks `print`/`log` (`E0406`), `disk_write` (`E1002`), `==` (`E1401`); use `std.classified` (`cls_mask_last`, `cls_same_*`, `cls_reveal_*` -> `RevealEntry`):
 
@@ -200,18 +160,40 @@ pub fn main() {
 }
 ```
 
-## 4. Agent Verification Loop
+## 4. Collections and service boundaries
 
-Run from repo root (`CAIMAN_STD_ROOT="$PWD/std"` for an external `$CAIMAN_PROTO`):
+Use `x => expression` for a closure. Consume a lazy `std/iter` pipeline with a terminal operation such as `fold`. Prefer a named function for a callback shared across sites.
 
-```bash
-export CAIMAN_STD_ROOT="$PWD/std"
-caiman-proto --diagnostics=json file.cm               # structured compile/run errors
-caiman-proto test file.cm --engine both               # interp + C parity
-caiman-proto test file.cm --engine c --leaks          # live == 0 on non-panic units
-CAIMAN_SEED=1 caiman-proto --run-c file.cm            # deterministic schedule/clock (also try 2)
-caiman-proto --run-c --test-clock file.cm             # virtual clock via test_clock_advance(ms)
-caiman-proto --audit --json file.cm                   # effects, peers, discards, reveals (--audit --diff on PV-3A)
+```cm
+pub fn main() {
+    let samples = [2, 5, 8];
+    let total = samples.iter()
+        .filter(x => x > 2)
+        .map(x => x * 2)
+        .fold(0, (acc, x) => acc + x);
+    print(total);
+}
 ```
 
-**Non-hollow test rules (`PV-3B`):** Assert computed results across empty, min, max, malformed, and compile-fail (`// expect: compile E####`, `=> panics "msg"`) cases. Never write tautologies (`check true`, `check 1 == 1`, `check x == x`, `let v = 1; check v == 1`, `if false`), and never leave a `channel(...)` unowned at `--leaks` exit without finishing workers or closing resources.
+- For independent work, `import std.par.par;` gives `par_map` over a borrowed vector. Declare `with Spawn, Suspend`. For I/O use `par_map_io` with a context and bounded concurrency. Only retry operations safe to repeat.
+- In `std/ctx`, borrow the caller's `Context`. Inside `with ds = ctx_timeout(ctx, 5000)? { ... }` pass `scope_ctx(ds)` to the next call. Check cancellation before expensive work.
+- Use `select` with `v <- recv(rx) => v`, `_e <- ctx_done(ctx) => -1` and `after 50 => -2` arms when the result is an `Int`. For `std/syncx`, use `Singleflight` to share one in-flight result per key and `ErrGroup` for a bounded group of operations.
+- Preserve causes in `std/err`. Map errors to a safe `Problem` at the edge. Keep private fields out of logs and wire responses. Use `std/middleware` for admission, authorization and outbound filtering.
+- Choose `Decimal128` in `std/decimal` for scaled values and specify the rounding rule, e.g. `HalfEven`. In `std/cqrs`, follow `ledger_decide` to validate a command and `ledger_evolve` to apply each accepted event. Keep I/O outside those functions.
+- Use `std/h2_server` for HTTP/2 connections and `std/grpc_net` for streaming RPCs. Test with `grpc_loopback_new` before using sockets. Check schemas with `caiman proto check service.proto` and generate codecs with `caiman proto generate service.proto --out gen`.
+- Pass dependencies as explicit parameters. For code using `@wire`, check compiler support first and keep request-scoped values out of application-wide objects. Use `dyn Trait` when the caller must choose an implementation at runtime.
+- Inspect headers with `caiman bind inspect api.h`. Review ownership and error contracts before binding. Use `caiman lock-check DIR` to verify vendored C sources.
+
+## 5. Verify each change
+
+```sh
+caiman check --diagnostics=json file.cm
+caiman test file.cm --engine both --seed 42
+caiman test file.cm --engine c --leaks
+caiman sim --seed 42 file.cm
+caiman audit --json file.cm
+```
+
+Keep the failing seed. Check the same case with a second seed. Assert computed results for empty, minimum, maximum, malformed and overflow inputs. Use `// expect: compile E####` for rejection examples and `=> panics "msg"` for expected traps. Finish workers and close resources before checking for leaks.
+
+An MCP client can read `caiman://skill/author` and `caiman://recipes/index`, then call `caiman_search_recipes` with a string `query`. In a new workspace review the generated `AGENTS.md` and `.mcp.json` before enabling tools.

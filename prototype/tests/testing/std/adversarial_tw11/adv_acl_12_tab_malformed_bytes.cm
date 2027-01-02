@@ -1,30 +1,94 @@
-// Adversarial test for std/acl.cm: malformed subject table bytes handled without stop.
+// Adversarial test for std/acl.cm: a malformed subject table is refused without stopping the program.
+// The table is an opaque SubjectTab whose bytes are private, so a test can no longer hand a hand-built buffer to
+// acl_tab_add or acl_tab_find (raw Bytes is rejected with E1401). What is left of "malformed" outside std is (1) a
+// table that is not a valid SubjectTab, (2) an entry the API refuses to write, which leaves the table byte-identical,
+// and (3) a malformed subject argument to a lookup.
 import std.data;
 import std.acl;
 
-test "malformed subject table bytes reject additions and lookups cleanly" {
+test "an invalid table refuses additions, lookups and role updates and answers its sentinels" {
+    var bad = acl_tab_new_id(-1);
     let key = bytes_from_str("alice");
 
-    // 1. Zero-length entry
-    var t0 = bytes_new(18);
-    check !acl_tab_add(t0, key, 1, 1);
-    check bytes_len(t0) == 18;
-    check !(acl_tab_find(t0, key) is Some(_));
+    check !acl_tab_add(bad, key, 1, 1);
+    check !(acl_tab_find(bad, key) is Some(_));
+    check !acl_tab_set_roles(bad, 1, 1);
+    check acl_tab_count(bad) == -1;
+    check acl_tab_epoch(bad) == 0;
+    check acl_tab_digest(bad) == 0;
 
-    // 2. Entry claiming length past buffer end
-    var t_over = bytes_new(10);
-    bytes_put_be(t_over, 0, 1, 20);
-    check !acl_tab_add(t_over, key, 1, 1);
-    check bytes_len(t_over) == 10;
-    check !(acl_tab_find(t_over, key) is Some(_));
+    // an empty subject and a subject over 255 bytes are refused the same way
+    var s256 = bytes_new(256);
+    bytes_put_be(s256, 0, 1, 65);
+    check !acl_tab_add(bad, bytes_new(0), 1, 1);
+    check !acl_tab_add(bad, s256, 1, 1);
+    check !(acl_tab_find(bad, bytes_new(0)) is Some(_));
+    check !(acl_tab_find(bad, s256) is Some(_));
+}
 
-    // 3. Valid entry followed by truncated 5-byte trailing entry
-    var t_trunc = acl_tab_new();
-    check acl_tab_add(t_trunc, bytes_from_str("bob"), 2, 1);
-    let good_len = bytes_len(t_trunc);
-    bytes_push_be(t_trunc, 1, 1);
-    bytes_push_be(t_trunc, 1, 99);
-    check !acl_tab_add(t_trunc, key, 1, 1);
-    check bytes_len(t_trunc) == good_len + 2;
-    check !(acl_tab_find(t_trunc, key) is Some(_));
+test "malformed entries are rejected cleanly and leave the table byte-identical" {
+    var t = acl_tab_new();
+    check acl_tab_add(t, bytes_from_str("bob"), 2, 1);
+    let n = acl_tab_count(t);
+    let d = acl_tab_digest(t);
+    let e = acl_tab_epoch(t);
+    let key = bytes_from_str("alice");
+
+    // 1. an empty subject (the old zero-length entry)
+    check !acl_tab_add(t, bytes_new(0), 1, 1);
+    // 2. a subject over 255 bytes (the old entry that claimed a length past the end of the buffer)
+    var s256 = bytes_new(256);
+    bytes_put_be(s256, 0, 1, 65);
+    check !acl_tab_add(t, s256, 1, 1);
+    // 3. an id below 0 and a role set out of range
+    check !acl_tab_add(t, key, -1, 1);
+    check !acl_tab_add(t, key, 1, 4611686018427387904);
+    check !acl_tab_add(t, key, 1, -1);
+    // 4. a duplicate subject, and a duplicate id with a divergent role mask
+    check !acl_tab_add(t, bytes_from_str("bob"), 2, 1);
+    check !acl_tab_add(t, bytes_from_str("bob2"), 2, 2);
+
+    // nothing was written: the same count, the same bytes and the same epoch
+    check acl_tab_count(t) == n;
+    check acl_tab_digest(t) == d;
+    check acl_tab_epoch(t) == e;
+
+    // lookups of the refused subjects and of malformed subjects answer None
+    check !(acl_tab_find(t, key) is Some(_));
+    check !(acl_tab_find(t, bytes_new(0)) is Some(_));
+    check !(acl_tab_find(t, s256) is Some(_));
+    check !(acl_tab_find(t, bytes_from_str("bob2")) is Some(_));
+
+    // the entry that was there is untouched, and the table still takes a valid add
+    match acl_tab_find(t, bytes_from_str("bob")) {
+        Some(who) => { check acl_principal_id(who) == 2 && acl_principal_roles(who) == 1; },
+        None => { check false; },
+    }
+    check acl_tab_add(t, bytes_from_str("carol"), 3, 4);
+    check acl_tab_count(t) == n + 1;
+}
+
+test "a table at its 1,024 entries refuses the next add and stays usable" {
+    var t = acl_tab_new();
+    var i = 0;
+    while i < 1024 {
+        var nm = bytes_new(4);
+        bytes_put_be(nm, 0, 4, i);
+        check acl_tab_add(t, nm, i, 1);
+        i = i + 1;
+    }
+    let n = acl_tab_count(t);
+    let d = acl_tab_digest(t);
+
+    check !acl_tab_add(t, bytes_from_str("alice"), 2000, 1);
+    check acl_tab_count(t) == n;
+    check acl_tab_digest(t) == d;
+    check !(acl_tab_find(t, bytes_from_str("alice")) is Some(_));
+    // the full table still answers a lookup
+    var first = bytes_new(4);
+    bytes_put_be(first, 0, 4, 0);
+    match acl_tab_find(t, first) {
+        Some(who) => { check acl_principal_id(who) == 0 && acl_principal_roles(who) == 1; },
+        None => { check false; },
+    }
 }

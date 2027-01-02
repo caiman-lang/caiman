@@ -23,25 +23,279 @@ jobs:
           - runner: macos-15
             target_label: aarch64-macos
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Build relocatable Caiman SDK archive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and stage the relocatable SDK
         env:
           TARGET_LABEL: ${{ matrix.target_label }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          set -eu
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           (cd prototype && cargo build --release --bins --color never)
           pkg="caiman-${TAG_NAME}-${TARGET_LABEL}"
-          mkdir -p "dist/${pkg}/bin" "dist/${pkg}/share/caiman"
-          cp prototype/target/release/caiman-proto "dist/${pkg}/bin/"
-          if [ -x prototype/target/release/caiman ]; then cp prototype/target/release/caiman "dist/${pkg}/bin/"; fi
-          cp -R std runtime LICENSE NOTICE README.md "dist/${pkg}/share/caiman/"
-          tar -C dist -czf "${pkg}.tar.gz" "${pkg}"
-          shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
-      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+          stage="dist/${pkg}"
+          mkdir -p "${stage}/bin" "${stage}/share/caiman/editors" "${stage}/share/caiman/docs"
+          cp prototype/target/release/caiman-proto "${stage}/bin/"
+          cp prototype/target/release/caiman "${stage}/bin/"
+          cp -R std runtime LICENSE NOTICE README.md "${stage}/share/caiman/"
+          cp -R docs/recipes "${stage}/share/caiman/docs/recipes"
+          cp -R editors/vscode "${stage}/share/caiman/editors/vscode"
+          (cd dist && GZIP=-n tar -czf "${pkg}.tar.gz" "${pkg}" && zip -qrX "${pkg}.zip" "${pkg}")
+      - name: Install the rpm build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y rpm
+      - name: Build the native Linux packages
+        if: runner.os == 'Linux'
+        env:
+          TARGET_LABEL: ${{ matrix.target_label }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          sh tools/packaging/linux/build_deb_rpm.sh \
+            --root "dist/caiman-${TAG_NAME}-${TARGET_LABEL}" \
+            --version "${TAG_NAME}" \
+            --target-label "${TARGET_LABEL}" \
+            --out dist
+      - name: Smoke-test the native .deb package
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sudo dpkg -i dist/*.deb
+          /usr/bin/caiman --version
+          sudo dpkg -r caiman
+      - name: Build the native macOS package
+        if: runner.os == 'macOS'
+        env:
+          TARGET_LABEL: ${{ matrix.target_label }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          sh tools/packaging/macos/build_pkg.sh \
+            --root "dist/caiman-${TAG_NAME}-${TARGET_LABEL}" \
+            --version "${TAG_NAME}" \
+            --out dist
+      - name: Checksum every artifact
+        shell: bash
+        run: |
+          set -eu
+          cd dist
+          for f in *; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              *.sha256) continue ;;
+            esac
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$f" > "$f.sha256"
+            else
+              shasum -a 256 "$f" > "$f.sha256"
+            fi
+          done
+          ls -1
+      - name: Offline install.sh smoke
+        env:
+          TARGET_LABEL: ${{ matrix.target_label }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          pkg="caiman-${TAG_NAME}-${TARGET_LABEL}"
+          cp "dist/${pkg}.tar.gz.sha256" dist/SHA256SUMS.smoke
+          dest="${RUNNER_TEMP}/caiman-sh"
+          sh tools/packaging/install/install.sh \
+            --tarball "dist/${pkg}.tar.gz" \
+            --sha256sums dist/SHA256SUMS.smoke \
+            --install-dir "${dest}"
+          "${dest}/bin/caiman" --version
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: sdk-${{ matrix.target_label }}
           path: |
-            caiman-*.tar.gz
-            caiman-*.tar.gz.sha256
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg
+            dist/*.sha256
+          if-no-files-found: error
+
+  package-windows:
+    if: github.repository == 'caiman-lang/caiman'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and stage the relocatable SDK
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location prototype
+          cargo build --release --bins --color never
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          Pop-Location
+          $pkg = "caiman-$env:TAG_NAME-x86_64-windows"
+          $stage = "dist\$pkg"
+          New-Item -ItemType Directory -Path "$stage\bin" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\share\caiman\editors" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\share\caiman\docs" -Force | Out-Null
+          Copy-Item prototype\target\release\caiman-proto.exe "$stage\bin\"
+          Copy-Item prototype\target\release\caiman.exe "$stage\bin\"
+          Copy-Item -Path std, runtime, LICENSE, NOTICE, README.md -Destination "$stage\share\caiman" -Recurse
+          Copy-Item -Path docs\recipes -Destination "$stage\share\caiman\docs\recipes" -Recurse
+          Copy-Item -Path editors\vscode -Destination "$stage\share\caiman\editors\vscode" -Recurse
+          Compress-Archive -Path $stage -DestinationPath "dist\$pkg.zip" -Force
+          $hash = (Get-FileHash "dist\$pkg.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\dist\$pkg.zip.sha256", "$hash  $pkg.zip`n")
+          [System.IO.File]::WriteAllText("$PWD\dist\SHA256SUMS.windows", "$hash  $pkg.zip`n")
+      - name: Install the WiX Toolset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 5.0.2
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix --version
+      - name: Build the .msi
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          $pkg = "caiman-$env:TAG_NAME-x86_64-windows"
+          $msiVersion = (($env:TAG_NAME -replace '^v', '') -split '-')[0]
+          $msi = "dist\caiman-$env:TAG_NAME-x86_64.msi"
+          wix build -arch x64 -ext WixToolset.Util.wixext `
+            -d "StageDir=dist\$pkg" `
+            -d "ProductVersion=$msiVersion" `
+            -o $msi `
+            tools\packaging\windows\caiman.wxs
+          if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\$msi.sha256", "$hash  $(Split-Path -Leaf $msi)`n")
+      - name: Install, smoke test and uninstall the .msi
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Resolve-Path "dist\caiman-$env:TAG_NAME-x86_64.msi").Path
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "msiexec /i failed with $($install.ExitCode)" }
+          $exe = "C:\Program Files\Caiman\bin\caiman.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "the .msi did not install $exe" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'caiman.exe --version failed' }
+          $work = Join-Path $env:RUNNER_TEMP 'caiman-msi-sample'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          Push-Location $work
+          & $exe new sample
+          if ($LASTEXITCODE -ne 0) { throw 'caiman.exe new failed' }
+          Push-Location sample
+          & $exe check --lint-deny app/main.cm
+          if ($LASTEXITCODE -ne 0) { throw 'caiman.exe check failed' }
+          Pop-Location
+          Pop-Location
+          $remove = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($remove.ExitCode -ne 0) { throw "msiexec /x failed with $($remove.ExitCode)" }
+          if (Test-Path -LiteralPath 'C:\Program Files\Caiman') { throw 'uninstall left the install directory behind' }
+      - name: Offline install.ps1 smoke
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = "caiman-$env:TAG_NAME-x86_64-windows"
+          $dest = Join-Path $env:RUNNER_TEMP 'caiman-ps1'
+          pwsh -File tools\packaging\install\install.ps1 -Zip "dist\$pkg.zip" -Sha256sums dist\SHA256SUMS.windows -InstallDir $dest
+          if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed' }
+          & "$dest\bin\caiman.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'the installed caiman.exe did not run' }
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: sdk-x86_64-windows
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish-release:
+    needs: [package, package-windows]
+    if: github.repository == 'caiman-lang/caiman' && startsWith(github.ref, 'refs/tags/v0.')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate the release tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG_NAME#v}"
+          if ! printf '%s' "$version" | grep -Eq '^0\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::tag ${TAG_NAME} does not match ^v0.[0-9]+.[0-9]+(-[0-9A-Za-z.]+)?$"
+            exit 1
+          fi
+          echo "release_version=${version}" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          pattern: sdk-*
+          merge-multiple: true
+      - name: Build one SHA256SUMS and render the manifests
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          cd artifacts
+          rm -f SHA256SUMS
+          ls -1 | grep -E '\.(tar\.gz|zip|deb|rpm|pkg|msi)$' | LC_ALL=C sort | while read -r f; do
+            sha256sum "$f" >> SHA256SUMS
+          done
+          cat SHA256SUMS
+          base="https://github.com/caiman-lang/caiman/releases/download/${TAG_NAME}"
+          sha_of() { awk -v want="$1" '$2 == want { print $1; exit }' SHA256SUMS; }
+          mac_name="caiman-${TAG_NAME}-aarch64-macos.tar.gz"
+          win_name="caiman-${TAG_NAME}-x86_64.msi"
+          mac_sha=$(sha_of "$mac_name")
+          win_sha=$(sha_of "$win_name")
+          [ -n "$mac_sha" ] || { echo "::error::no digest for ${mac_name}"; exit 1; }
+          [ -n "$win_sha" ] || { echo "::error::no digest for ${win_name}"; exit 1; }
+          sed -e "s|@@VERSION@@|${release_version}|g" \
+              -e "s|@@URL_aarch64-macos@@|${base}/${mac_name}|g" \
+              -e "s|@@SHA256_aarch64-macos@@|${mac_sha}|g" \
+              ../tools/packaging/homebrew/caiman.rb > caiman.rb
+          sed -e "s|@@VERSION@@|${release_version}|g" \
+              -e "s|@@URL_x86_64-windows@@|${base}/${win_name}|g" \
+              -e "s|@@SHA256_x86_64-windows@@|${win_sha}|g" \
+              ../tools/packaging/winget/caiman.yaml > CaimanLang.Caiman.yaml
+          if grep -q '@@' caiman.rb CaimanLang.Caiman.yaml; then
+            echo "::error::a placeholder survived rendering"
+            exit 1
+          fi
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          # Upload only the intended release files: the per-file *.sha256 digests and the Windows job's
+          # SHA256SUMS.windows are build leftovers next to the one SHA256SUMS that covers every asset.
+          set --
+          for f in artifacts/*.tar.gz artifacts/*.zip artifacts/*.deb artifacts/*.rpm artifacts/*.pkg artifacts/*.msi \
+                   artifacts/SHA256SUMS artifacts/caiman.rb artifacts/CaimanLang.Caiman.yaml; do
+            [ -f "$f" ] || continue
+            set -- "$@" "$f"
+          done
+          [ "$#" -gt 0 ] || { echo "::error::no release files to upload"; exit 1; }
+          gh release create "${TAG_NAME}" "$@" \
+            --verify-tag \
+            --title "Caiman ${release_version}" \
+            --notes "Relocatable SDK archives (.tar.gz and .zip), native installers (.deb, .rpm, .pkg, .msi), the offline bootstrap scripts and one SHA256SUMS covering every asset. Verify a download with \`sha256sum -c SHA256SUMS\` before installing. Platform tiers: macOS aarch64 and Linux x86_64/aarch64 are Tier 1; Windows x86_64 is Tier 2 (built and installed, not a validated runtime platform)."

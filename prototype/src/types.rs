@@ -91,6 +91,31 @@ fn is_host_type_name(name: &str) -> bool {
     HOST_RESOURCES.contains(&name) || matches!(name, "IoError" | "ConvertError" | "DecodeError" | "Full" | "arena" | "Handle" | "Classified" | "Raw")
 }
 
+fn builtin_arity(name: &str, declared: bool) -> Option<usize> {
+    match name {
+        "Int" | "Float" | "Bool" | "Str" | "String" | "Unit" => Some(0),
+        n if Width::from_name(n).is_some() => Some(0),
+        "Result" => Some(2),
+        "Option" => Some(1),
+        "Vec" => Some(1),
+        "Iter" => Some(1),
+        "Iter2" | "Map" => Some(2),
+        "Pair" if !declared => Some(2),
+        "Bytes" => Some(0),
+        "Channel" | "Cell" | "Sender" | "Receiver" => Some(1),
+        // A program that declares its own `Handle` keeps it (a file handle is a natural name).
+        "Handle" if !declared => Some(1),
+        n if !declared => syncx_builtin_spec(n).map(|sp| sp.arity),
+        _ => None,
+    }
+}
+
+/// Validate names in templates before unused declarations are removed.
+pub(crate) fn template_type_name(name: &str) -> bool {
+    is_host_type_name(name) || builtin_arity(name, false).is_some()
+        || matches!(name, "fn" | "borrow" | "unique" | "own" | "dyn" | "var" | "Slice" | "Self")
+}
+
 /// The variants of the built-in `IoError` (R-IO-4, lane 192), in tag order: `Failed` is the zeroed one and means any other
 /// cause; `TimedOut` is a socket wait that ended by its `net_deadline` (lane 369). The runtime (`rt_io_cause`), the interpreter and the C backend use the same order.
 pub const IO_CAUSES: [&str; 5] = ["Failed", "NotFound", "Denied", "Closed", "TimedOut"];
@@ -646,8 +671,9 @@ struct Ck {
     tbounds: Vec<(String, Vec<String>)>,
     /// Each user trait's method signatures, for the bound-method signatures of a generic body.
     trait_fns: HashMap<String, Vec<FnDef>>,
-    /// The sealed traits (lane 035 S3, R-TRT-9): the only traits a `dyn` may name in this slice.
+    /// The sealed traits (lane 035 S3, R-TRT-9): the only traits whose implementors can be matched by name.
     sealed: HashSet<String>,
+    send_traits: HashSet<String>,
     /// Lane 447 (B-868, B-774): the facts the package rules read after the type check.
     pkg_facts: PkgFacts,
     /// The registries of `// modes: new` files (G1): their generated `R$call` lends a read `dyn` on to the entry.
@@ -1242,6 +1268,9 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
                 ck.err(m.line, Some("E1402"), format!("trait `{}` declares `{}` twice (R-TYP-2)", t.name, m.name));
             }
         }
+        if t.send {
+            ck.send_traits.insert(t.name.clone());
+        }
         if t.sealed {
             ck.sealed.insert(t.name.clone());
         }
@@ -1399,6 +1428,9 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
             ck.err_help(st.line, "E1401", format!("type mismatch: expected Float, found a whole number for `{}`", st.name), "write the value with a decimal point, such as `5.0`");
         } else {
             ck.unify_or_err(&lit, &t, st.line);
+        }
+        if let Lit::Int(n) = st.value {
+            ck.pending.push((i128::from(n), t.clone(), st.line));
         }
         ck.statics.insert(st.name.clone(), t);
     }
@@ -1592,6 +1624,41 @@ fn build_decl_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
     }
     ck.check_type_attrs(prog);
     ck
+}
+
+/// Check the obligations left by generic type and impl declarations after their
+/// concrete fields have been expanded. Use the same Send and Error rules as calls.
+pub(crate) fn check_data_bounds(prog: &Program, obligations: &[(Type, String, usize)]) -> Result<(), Vec<String>> {
+    if obligations.is_empty() {
+        return Ok(());
+    }
+    let mut ck = build_decl_ck(prog, &BTreeMap::new(), None);
+    // The normal mode and declaration passes report errors in the program itself.
+    ck.errs.clear();
+    for (arg, bound, line) in obligations {
+        let ty = ck.conv(arg, false, *line);
+        if bound == "Send" {
+            ck.send_check(&ty, *line, "used as a Send type argument");
+            continue;
+        }
+        let ok = if bound == "Error" && !ck.trait_decls.contains_key(bound) {
+            ck.is_error(&ty)
+        } else {
+            ck.trait_impls.contains(&(bound.clone(), arg.name.clone()))
+        };
+        if !ok {
+            ck.err(
+                *line,
+                Some("E0601"),
+                format!("trait `{bound}` is not implemented for `{}` (R-TRT-5)", written(arg)),
+            );
+        }
+    }
+    if ck.errs.is_empty() {
+        Ok(())
+    } else {
+        Err(ck.errs)
+    }
 }
 
 /// One checker pass; returns the checker, whose declarations a test can query (lane 122 guard test), and the inferred returns.
@@ -1896,6 +1963,14 @@ fn check_pass_ck(prog: &Program, inferred: &BTreeMap<String, Vec<String>>, live_
             (f.name.as_str(), eff)
         })
         .collect();
+    // Resolved conversion and dispatch sites are available only after type checking.
+    if crate::checker::has_purity_contracts(prog) {
+        let mut names = CallNames::for_idempotence(prog);
+        names.for_purity = true;
+        for (line, msg) in crate::checker::purity_errors(prog, &effects, |f, out| calls_in_block(&f.body, &names, out)) {
+            ck.err(line, Some("E0301"), msg);
+        }
+    }
     // R-SND-8: an idempotent body declares no Clock or Rand, and calls only idempotent user functions,
     // spawned callees, `?`/`with` Convert::convert impls, and trait/static calls (B-2300).
     let names = CallNames::for_idempotence(prog);
@@ -3668,6 +3743,7 @@ impl Ck {
             tbounds: Vec::new(),
             trait_fns: HashMap::new(),
             sealed: HashSet::new(),
+            send_traits: HashSet::new(),
             pkg_facts: PkgFacts::default(),
             read_registries: HashSet::new(),
             reported: HashSet::new(),
@@ -4306,7 +4382,7 @@ impl Ck {
 
     // ----- surface types and modes -----
 
-    /// `dyn Trait` (lane 035 S3, R-TRT-9): the trait must be a sealed user trait (E0601), and object-safe (E0606,
+    /// `dyn Trait` (lane 035 S3, R-TRT-9): the trait must be a user trait (E0601), and object-safe (E0606,
     /// R-TRT-6). The mode comes from the wrapper around it (`unique dyn T`), as for any type.
     fn dyn_type(&mut self, tr: &str, line: usize) -> Ty {
         match self.trait_fns.get(tr).cloned() {
@@ -4314,7 +4390,7 @@ impl Ck {
                 line,
                 "E0601",
                 format!("`dyn {}`: `{}` is not a user trait (R-TRT-9)", tr, tr),
-                "declare the trait with `sealed trait`, and write `dyn` only for a sealed trait",
+                "declare the trait with `trait` or `sealed trait`",
             ),
             Some(ms) => {
                 // A `dyn` type is converted once per use, so each diagnostic is reported once per line.
@@ -4323,14 +4399,6 @@ impl Ck {
                     if self.reported.insert(format!("{}@{}", msg, line)) {
                         self.err(line, Some("E0606"), msg);
                     }
-                }
-                if !self.sealed.contains(tr) && self.reported.insert(format!("unsealed {}@{}", tr, line)) {
-                    self.err_help(
-                        line,
-                        "E0601",
-                        format!("`dyn {}`: unsealed dyn not supported yet (R-TRT-9)", tr),
-                        "mark the trait `sealed trait`; unsealed traits need vtables (lane 035 S5)",
-                    );
                 }
             }
         }
@@ -4484,22 +4552,7 @@ impl Ck {
                 Ty::Named("Classified".to_string(), vec![arg])
             }
             name => {
-                let want = match name {
-                    "Int" | "Float" | "Bool" | "Str" | "String" | "Unit" => Some(0),
-                    n if Width::from_name(n).is_some() => Some(0),
-                    "Result" => Some(2),
-                    "Option" => Some(1),
-                    "Vec" => Some(1),
-                    "Iter" => Some(1),
-                    "Iter2" | "Map" => Some(2),
-                    "Pair" if !self.adts.contains_key("Pair") => Some(2),
-                    "Bytes" => Some(0),
-                    "Channel" | "Cell" | "Sender" | "Receiver" => Some(1),
-                    // A program that declares its own `Handle` keeps it (a file handle is a natural name).
-                    "Handle" if !self.adts.contains_key("Handle") => Some(1),
-                    n if !self.adts.contains_key(n) => syncx_builtin_spec(n).map(|sp| sp.arity),
-                    _ => None,
-                };
+                let want = builtin_arity(name, self.adts.contains_key(name));
                 if let Some(n) = want {
                     if t.args.len() != n {
                         self.err(
@@ -5185,11 +5238,11 @@ impl Ck {
             Ty::Cell(_) => Some("a Cell".to_string()),
             // R-REG-2: a value of an arena region is never Send; the arena ends with its block.
             Ty::At(_, r) => Some(format!("a value of arena `{}`", self.arenas[r].0)),
-            // Lane 035b (B5): v1 has no Send bound on a trait, so no `dyn` value is Send.
-            Ty::Dyn(t) => Some(format!("a `dyn {}`, and a trait has no Send bound in v1", t)),
+            Ty::Dyn(t) if self.send_traits.contains(&t) => None,
+            Ty::Dyn(t) => Some(format!("a `dyn {}` without a Send bound", t)),
             Ty::Unique(x) | Ty::Borrow(x) => self.not_send(&x, seen),
             // Lane 035c (A4): after `mono.rs` lowers a `dyn` to the enum `Trait$dyn`, the instance recheck still sees one.
-            Ty::Named(n, _) if n.ends_with("$dyn") => Some(format!("a `dyn {}`, and a trait has no Send bound in v1", n.trim_end_matches("$dyn"))),
+            Ty::Named(n, _) if n.ends_with("$dyn") && !self.send_traits.contains(n.trim_end_matches("$dyn")) => Some(format!("a `dyn {}` without a Send bound", n.trim_end_matches("$dyn"))),
             // Lane 520 (D2, B-1844, R-DER-7): untyped input cannot be sent on a channel; `Raw` is no declared record, so it is named here.
             Ty::Named(n, _) if n == "Raw" => Some("untyped `Raw` input".to_string()),
             // Lane 315 D2: a foreign handle belongs to the shard that made it; the C object is not shared across shards.
@@ -5723,7 +5776,6 @@ impl Ck {
             let is_moved = mv && self.is_moved_ty(&ty);
             let is_var = self.vars[idx].is_var || self.vars[idx].is_varparam;
             let is_varparam = self.vars[idx].is_varparam;
-            let is_plain_scalar = matches!(self.resolve(&ty), Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Width(_));
             let is_borrow = matches!(self.resolve(&ty), Ty::Borrow(_) | Ty::Slice(_));
             let arena_reg = self.arena_in(&ty);
             let arena_rname = arena_reg
@@ -5755,7 +5807,7 @@ impl Ck {
                     });
                     if esc {
                         if !reported_esc_borrow {
-                            if is_varparam && !is_plain_scalar {
+                            if is_varparam {
                                 defer_errs.push((
                                     Some("E0103"),
                                     format!("`{}` is a var parameter; it cannot be captured by an escaping closure (R-VAR-3)", name),
@@ -5823,7 +5875,7 @@ impl Ck {
                 self.open_moved.remove(&id);
             }
         }
-        if mv && self.vars[idx].is_varparam && !self.plain(&ty) {
+        if mv && self.vars[idx].is_varparam {
             // A `var` parameter is a borrow of the caller's buffer for the call (R-VAR-3): it is never moved.
             self.err(line, Some("E0103"), format!("`{}` is a var parameter; it may not be moved, returned, stored or sent (R-VAR-3)", name));
         } else if !captured_outer && mv && (self.is_moved_ty(&ty) || self.vars[idx].fn_once) {
@@ -7778,7 +7830,7 @@ impl Ck {
     /// (R-CHN-2, R-CHN-5).
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], line: usize, site: &TraitSite) -> V {
         match (name, args.is_empty()) {
-            ("close", true) => self.close_method(recv, line),
+            ("close", true) => self.close_method(recv, line, site),
             ("clone", true) => self.clone_end(recv, line),
             ("join", true) => self.join_method(recv, line),
             ("set", false) if args.len() == 1 => self.set_method(recv, &args[0], line),
@@ -9016,7 +9068,10 @@ impl Ck {
             && in_arena.is_none()
             && !self.is_resource(&src)
             && matches!(&base, Ty::Named(n, _) if !self.is_unique_name(n) && self.trait_impls.contains(&(tr.clone(), n.clone())) && self.plain(&base) && !self.holds_arena_memory(&base) && !self.holds_shared_cell(&base, &mut HashSet::new()));
-        if borrowed && !lent_value {
+        let lent_unique = borrowed && lend && !self.sealed.contains(&tr) && in_arena.is_none()
+            && matches!(&base, Ty::Named(n, _) if self.is_unique_name(n) && self.trait_impls.contains(&(tr.clone(), n.clone())))
+            && !self.is_resource(&src);
+        if borrowed && !lent_value && !lent_unique {
             self.err_help(line, "E0601", "a value is borrowed as a `dyn` in this slice; only a `dyn` value of the same trait can be passed (R-TRT-9)".to_string(), "pass a `dyn` value, or move the value into a `dyn`");
             return self.fresh_v();
         }
@@ -9030,6 +9085,10 @@ impl Ck {
         };
         // lane 035 review (B6): the `Cell` part is defensive. A sealed trait has only nominal implementors (E0608), so a `Cell`
         // value never reaches here with an implementor; the arena part and the resource part are reached (tests trt_9).
+        if in_arena.is_some() && !self.sealed.contains(&tr) {
+            self.err(line, Some("E0202"), format!("arena value cannot escape via open `dyn {tr}` (R-REG-2)"));
+            return self.fresh_v();
+        }
         if self.is_resource(&src) || matches!(base, Ty::Cell(_)) || in_arena.is_some() {
             self.err_help(
                 line,
@@ -9039,7 +9098,7 @@ impl Ck {
             );
             return self.fresh_v();
         }
-        if src_unique != unique {
+        if src_unique != unique && !lent_unique {
             let msg = if unique {
                 format!("a counted `{}` cannot become a `unique dyn {}`; the mode of a value is kept (R-TRT-9, R-OWN-6)", implementor, tr)
             } else {
@@ -9328,7 +9387,7 @@ impl Ck {
     /// and a `@foreign` signature uses only types that are stable across the C ABI (E1505, R-CTX-5; an arena in it is E0203,
     /// reported by `check_sig_names_no_arena`).
     fn check_foreign(&mut self, f: &FnDef) {
-        for a in f.attrs.iter().filter(|a| a.name != "foreign" && a.name != "export") {
+        for a in f.attrs.iter().filter(|a| !matches!(a.name.as_str(), "foreign" | "export" | "pure" | "#pure_domain" | "wire" | "wire_root" | "wire_test")) {
             self.err(
                 a.line,
                 Some("E0707"),
@@ -9467,6 +9526,21 @@ impl Ck {
         let Some(attr) = f.export_attr() else {
             return;
         };
+        // An exported signature has no closed set of implementations. A suspended
+        // call needs that set to determine the set of possible child frames.
+        fn dyn_name(ty: &Type) -> Option<&str> {
+            if ty.name == "dyn" {
+                return ty.args.first().map(|t| t.name.as_str());
+            }
+            ty.args.iter().find_map(dyn_name)
+        }
+        for ty in f.params.iter().map(|p| &p.ty).chain(f.ret.iter()) {
+            let Some(tr) = dyn_name(ty).filter(|n| !self.sealed.contains(*n)) else { continue };
+            if self.trait_fns.get(tr).is_some_and(|ms| ms.iter().any(|m| m.effects.iter().flatten().any(|e| e == "Suspend"))) {
+                self.err(f.line, Some("E0611"), format!("open `dyn {tr}` with Suspend cannot cross a C export boundary (R-RVR-5)"));
+                return;
+            }
+        }
         if f.foreign_attr().is_some() {
             self.err(
                 attr.line,
@@ -9732,6 +9806,9 @@ impl Ck {
                 );
                 continue;
             }
+            if decl.send {
+                self.send_check(&Ty::Named(ti.type_name.clone(), Vec::new()), ti.line, "implementor of a Send trait");
+            }
             if !self.trait_impls.insert((ti.trait_name.clone(), ti.type_name.clone())) {
                 self.err(ti.line, Some("E0603"), format!("`{}` is implemented for `{}` twice (R-TRT-3)", ti.trait_name, ti.type_name));
                 continue;
@@ -9910,7 +9987,7 @@ impl Ck {
     /// error type the resource type names (R-OWN-7). A resource with resource fields closes them in
     /// its `on_unwind` (checked there, with the declared order), so `close` itself needs no check.
     /// The result falls under R-RES-4.
-    fn close_method(&mut self, recv: &Expr, line: usize) -> V {
+    fn close_method(&mut self, recv: &Expr, line: usize, site: &TraitSite) -> V {
         let vid = self.var_id_of(recv);
         let r = self.expr(recv, true);
         if self.is_resource(&r.ty) {
@@ -9922,6 +9999,9 @@ impl Ck {
                 Ty::Unique(x) => self.struct_name(&x).unwrap_or_default(),
                 _ => String::new(),
             };
+            // Generated application scopes consume their fields in reverse construction order.
+            let close = format!("wire$close${owner}");
+            if self.sigs.contains_key(&close) { *site.borrow_mut() = Some(close); }
             let closes = self.adts.get(&owner).and_then(|d| d.closes.clone()).unwrap_or(Ty::Unit);
             return self.mk(Ty::Result(Box::new(closes), Box::new(Ty::Unit)), BTreeSet::new());
         }
@@ -11260,6 +11340,10 @@ impl Ck {
         }
         let owning = self.owning_result(&s.ty) || self.owning_enum(&s.ty);
         let dyn_scrut = self.dyn_scrutinee(&s.ty);
+        if let Some((tr, _)) = dyn_scrut.as_ref().filter(|(tr, _)| !self.sealed.contains(tr)) {
+            self.err(line, Some("E0601"), format!("cannot match an open `dyn {tr}`; use a sealed trait for exhaustive matching (R-TRT-10)"));
+            return self.fresh_v();
+        }
         if !self.plain(&s.ty) && !owning && dyn_scrut.is_none() && lowered_dyn.is_none() {
             if let Some(n) = self.read_holder(scrut, &s.ty) {
                 self.err_help(
@@ -17621,7 +17705,7 @@ impl Ck {
         let names_bound = match pat {
             Pat::Wild | Pat::Lit(..) => false,
             Pat::Bind(_) => true,
-            Pat::Variant { binds, .. } => binds.iter().any(|b| b != "_"),
+            Pat::Variant { binds, .. } => binds.iter().any(|b| b != "_" && !crate::patlower::inspection(b)),
             Pat::Or(_) | Pat::Nest { .. } => unreachable!("patlower.rs leaves flat patterns (lane 153)"),
         };
         // A binder on an owning `Result` consumes the scrutinee, as the `match` arm does (R-MAT-6, R-MAT-3).
@@ -17634,6 +17718,16 @@ impl Ck {
         // Lane 507 (B-1474, D1, D2): the same reading of a `borrow` of a plain type as the `match` arm has.
         if let Some(inner) = self.borrow_copy(&s.ty).or_else(|| self.read_dyn_copy(&s.ty, &[pat])) {
             s.ty = inner;
+        }
+        // A pure tag check projects through a borrow without taking its payload.
+        if !names_bound {
+            if let Ty::Borrow(t) = self.resolve(&s.ty) {
+                s.ty = *t;
+            }
+        }
+        if let Some((tr, _)) = self.dyn_scrutinee(&s.ty).filter(|(tr, _)| !self.sealed.contains(tr)) {
+            self.err(line, Some("E0601"), format!("cannot downcast an open `dyn {tr}` (R-TRT-10)"));
+            return None;
         }
         let owning = self.owning_result(&s.ty) || self.owning_enum(&s.ty);
         if names_bound && !self.plain(&s.ty) && !owning {
@@ -17855,6 +17949,7 @@ struct CallNames<'a> {
     methods: HashMap<&'a str, Vec<String>>,
     with_methods: bool,
     for_idem: bool,
+    for_purity: bool,
 }
 
 impl<'a> CallNames<'a> {
@@ -17869,7 +17964,7 @@ impl<'a> CallNames<'a> {
                 }
             }
         }
-        CallNames { fns, methods, with_methods, for_idem: false }
+        CallNames { fns, methods, with_methods, for_idem: false, for_purity: false }
     }
 
     fn for_idempotence(prog: &'a Program) -> Self {
@@ -18517,8 +18612,14 @@ fn calls_in_expr(e: &Expr, names: &CallNames, out: &mut Vec<(String, usize)>) {
                 calls_in_expr(a, names, out);
             }
         }
-        ExprKind::Call { name, args, .. } => {
-            if names.fns.contains(name.as_str()) || builtin_marker(name) == Some(false) {
+        ExprKind::Call { name, args, inst } => {
+            if names.for_purity && name == "convert" && !names.fns.contains("convert") {
+                if let Some(target) = inst.borrow().as_ref().and_then(|ts| ts.first()) {
+                    out.push((target.name.clone(), e.line));
+                }
+            }
+            if names.fns.contains(name.as_str()) || builtin_marker(name) == Some(false)
+                || (names.for_purity && crate::checker::ambient(name)) {
                 out.push((name.clone(), e.line));
             }
             if names.with_methods && !names.fns.contains(name.as_str()) {
@@ -18646,8 +18747,11 @@ fn calls_in_expr(e: &Expr, names: &CallNames, out: &mut Vec<(String, usize)>) {
                     if let Some(full) = borrowed_site.as_deref() {
                         out.push((full.to_string(), e.line));
                     }
+                    let owner = borrowed_site.as_deref().and_then(impl_method_parts).map(|(tr,_)|tr);
                     for f in names.methods.get(name.as_str()).into_iter().flatten() {
-                        out.push((f.clone(), e.line));
+                        if !names.for_purity || owner.is_none() || impl_method_parts(f).map(|(tr,_)|tr)==owner {
+                            out.push((f.clone(), e.line));
+                        }
                     }
                 } else {
                     let node = match borrowed_site.as_deref().and_then(impl_method_parts) {
@@ -18667,6 +18771,7 @@ fn calls_in_expr(e: &Expr, names: &CallNames, out: &mut Vec<(String, usize)>) {
         }
         ExprKind::Select { arms, .. } => {
             use crate::parser::SelectArmKind;
+            if names.for_purity { out.push(("select".to_string(),e.line)); }
             for arm in arms {
                 match &arm.kind {
                     SelectArmKind::Recv { chan, .. }

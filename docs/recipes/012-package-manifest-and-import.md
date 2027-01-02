@@ -51,11 +51,11 @@ pub fn main() {
 }
 ```
 
-The compiler stops with the same message on both engines, and its path is masked as `<root>`:
+The compiler stops with the same message on both engines, and names the file by its path from the repository root:
 
 Message: `examples/recipes/012-package-manifest-and-import/app/main.wrong.expected_err`
 ```
-error[E1501]: `secret` is not exposed by package `lib` (used from package `app`) at line 5 of <root>/examples/recipes/012-package-manifest-and-import/app/main.wrong.cm
+error[E1501]: `secret` is not exposed by package `lib` (used from package `app`) at line 5 of examples/recipes/012-package-manifest-and-import/app/main.wrong.cm
 ```
 
 ## Fix

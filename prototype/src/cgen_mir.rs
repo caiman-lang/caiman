@@ -520,6 +520,55 @@ fn variant_names(cg: &Cg<'_>, t: &Ty) -> Option<Vec<String>> {
     }
 }
 
+/// One linear chain of integer comparisons emitted by lower_lit_match.
+/// Only single-entry comparison blocks may be bypassed. All real arm
+/// blocks, joins, drops and source evaluations stay in the normal emitter.
+struct IntegerSwitch {
+    key: usize,
+    arms: Vec<(i64, usize, usize)>, // value, target, comparison block
+    default: usize,
+}
+
+fn integer_switches(mf: &m::MirFn, order: &mut Vec<usize>) -> HashMap<usize, IntegerSwitch> {
+    fn case(mf: &m::MirFn, b: usize) -> Option<(usize, i64, usize, usize)> {
+        let bl = &mf.blocks[b];
+        let m::Terminator::Branch { cond: m::Operand::Move(c), then, els } = &bl.term else { return None };
+        let m::StmtKind::Assign(d, m::Rvalue::Bin {
+            op: BinOp::Eq, l: m::Operand::Copy(key), r: m::Operand::Const(m::Const::Int(n)), ..
+        }) = &bl.stmts.last()?.kind else { return None };
+        (d == c && mf.locals[*key].name.starts_with("#lit")).then_some((*key, *n, *then, *els))
+    }
+
+    let mut plans = HashMap::new();
+    if !mf.locals.iter().any(|l| l.name.starts_with("#lit")) { return plans; }
+    let mut incoming = vec![0usize; mf.blocks.len()];
+    for &b in order.iter() {
+        for t in mf.blocks[b].term.successors() {
+            incoming[t] += 1;
+        }
+    }
+    let mut skip = vec![false; mf.blocks.len()];
+    for &b in order.iter() {
+        if skip[b] { continue; }
+        let Some((key, n, target, mut next)) = case(mf, b) else { continue };
+        let mut arms = vec![(n, target, b)];
+        while next != b && incoming[next] == 1 && mf.blocks[next].stmts.len() == 1 {
+            let Some((k, value, t, els)) = case(mf, next) else { break };
+            if key != k { break; }
+            arms.push((value, t, next));
+            next = els;
+        }
+        if arms.len() >= 3 {
+            for &(_, _, bb) in &arms[1..] {
+                skip[bb] = true;
+            }
+            plans.insert(b, IntegerSwitch { key, arms, default: next });
+        }
+    }
+    order.retain(|&b| !skip[b]);
+    plans
+}
+
 impl<'c, 'a> FnGen<'c, 'a> {
     fn new(cg: &'c mut Cg<'a>, mf: &'c m::MirFn, fi: usize, refused: &'c Refusals) -> Self {
         let ticks = cg.reach.get(fi).copied().unwrap_or(false);
@@ -2900,7 +2949,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.self_musttail = !self.sm && mf.blocks.iter().enumerate().any(|(b, bl)| reach[b] && matches!(&bl.term, m::Terminator::Call { tail: true, callee, .. } if callee != &mf.name));
         let emit_reach = if has_tail { reachable_emit(mf) } else { reach.clone() };
         // Reverse postorder: every jump that is not a loop's back edge goes forward in the text (frame_live relies on it).
-        let order = reverse_postorder(mf, &emit_reach);
+        let mut order = reverse_postorder(mf, &emit_reach);
         for (k, &b) in order.iter().enumerate() {
             self.order_pos[b] = k;
         }
@@ -2970,9 +3019,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let head = std::mem::take(&mut self.body);
         let mut texts: Vec<(usize, String)> = Vec::new();
+        let switches = integer_switches(mf, &mut order);
         for (k, &b) in order.iter().enumerate() {
             self.next = order.get(k + 1).copied();
-            self.block(b);
+            self.block(b, switches.get(&b));
             texts.push((b, std::mem::take(&mut self.body)));
         }
         // A label goes in front of a block some branch names, once all branches are known.
@@ -4332,7 +4382,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     // ----- blocks -----
 
-    fn block(&mut self, b: usize) {
+    fn block(&mut self, b: usize, switch: Option<&IntegerSwitch>) {
         let mf = self.mf;
         let bl = &mf.blocks[b];
         let rc_after = self.block_rc_liveness(b);
@@ -4350,6 +4400,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             self.dir(st.line);
             self.tick(st.ticks);
+            if switch.is_some() && i + 1 == bl.stmts.len() {
+                // The switch reads the key directly, with the comparison's ticks.
+                continue;
+            }
             // A check and the plain operation it guards, side by side, are the AST emitter's one statement (`{ r_; if (overflow) fail; t = r_; }`):
             // one overflow test and one operation for gcc to compile instead of two (fewer bytes, and the same text the AST emitter writes).
             if let (m::StmtKind::Check(c @ m::Check::Overflow { .. }), Some(next)) = (&st.kind, bl.stmts.get(i + 1)) {
@@ -4384,7 +4438,32 @@ impl<'c, 'a> FnGen<'c, 'a> {
             _ => bl.ticks,
         };
         self.tick(term_ticks);
-        self.term(b, bl, &rc_after[bl.stmts.len()]);
+        let live = &rc_after[bl.stmts.len()];
+        if let Some(plan) = switch {
+            self.cur_pos = (b, None);
+            self.moved_here.clear();
+            let key = self.local(plan.key, false);
+            self.push(&format!("switch ({key}) {{"));
+            let mut ticks = 0usize;
+            for &(n, target, comparison) in &plan.arms {
+                if comparison != b {
+                    let next = &mf.blocks[comparison];
+                    ticks += usize::from(next.stmts[0].ticks) + usize::from(next.ticks);
+                }
+                self.push(&format!("case {n}:"));
+                if self.ticks && ticks != 0 { self.push(&format!("rt_tick({ticks});")); }
+                let drops = self.rc_edge_drops(live, target);
+                let jump = self.goto(target);
+                self.push(&format!("{drops}{jump}"));
+            }
+            self.push("default:");
+            if self.ticks && ticks != 0 { self.push(&format!("rt_tick({ticks});")); }
+            let drops = self.rc_edge_drops(live, plan.default);
+            let jump = self.goto(plan.default);
+            self.push(&format!("{drops}{jump} }}"));
+        } else {
+            self.term(b, bl, live);
+        }
     }
 
     fn stmt(&mut self, b: usize, si: usize, st: &m::Stmt, detach: bool, live_before: &[u64], live_after: &[u64]) {
@@ -5009,6 +5088,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     };
                     (vi, ptys)
                 };
+                if self.cg.borrowed_ports.contains_key(ty) {
+                    let Some(v) = self.operand(&args[0], ptys.first(), line) else { return };
+                    let cn = self.cg.type_cn(ty);
+                    self.push(&format!("{dn}.data = (void*)&{v}; {dn}.vt = &cm_vt_{cn}_{vi};"));
+                    return;
+                }
                 let rty_manages = self.manages(&rty);
                 if self.is_node(&rty) {
                     let cn = self.cg.type_cn(ty).to_string();
@@ -5332,6 +5417,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
             (Ty::Opt(..), "Some") if self.is_niche(&st) => src.clone(),
             (Ty::Opt(..), "Some") => format!("{src}.some"),
             (Ty::Named(n), _) => match self.cg.types.get(n).and_then(|i| i.variants.iter().position(|(x, _)| *x == v)) {
+                Some(vi) if self.cg.borrowed_ports.contains_key(n) => {
+                    let pt = self.cg.types[n].variants[vi].1[idx].clone();
+                    let Ok(ct) = self.cg.cty(&pt) else { self.refuse("open:payload",line); return; };
+                    format!("(*({ct}*){src}.data)")
+                }
                 Some(vi) if self.is_node(&st) => {
                     self.assume_nodes_for(&src);
                     format!("(*{src}).u.v{vi}.a{idx}")
@@ -7391,7 +7481,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                     return;
                 }
-                let head = if self.is_node(&st) {
+                let head = if matches!(&st, Ty::Named(n) if self.cg.borrowed_ports.contains_key(n)) {
+                    format!("switch ({sv}.vt->tag) {{")
+                } else if self.is_node(&st) {
                     self.assume_nodes_for(&sv);
                     format!("switch ((*{sv}).tag) {{")
                 } else {

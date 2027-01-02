@@ -205,9 +205,27 @@ def close(seed, graph):
     return seen
 
 
+def unit_spawns(root, key, u, cache):
+    """True when the body of the test unit `key` (file:line) holds a `spawn <fn>(...)` expression, the `spawn` builtin.
+    testlower::reached_of_test records the name of the spawned function and never the builtin (prototype/src/testlower.rs), so
+    a unit that spawns shows no edge to what `spawn` lowers to: cgen emits a call of runtime.rt_sched.rt_spawn for it
+    (prototype/src/cgen_mir.rs:7226, prototype/src/cgen.rs:13690). Read at token level, as prototype/src/parser.rs reads it
+    (the word, a name, then `(`), so a comment or a string that holds the word is not an edge. `cache` maps a file to its
+    tokens, so each file is tokenized once."""
+    import matrix_gen as mg
+    if u["kind"] != "test":
+        return False
+    if u["file"] not in cache:
+        cache[u["file"]] = mg.cm_tokens(mg.read(root, u["file"]))
+    body = mg.test_body(cache[u["file"]], int(key.split(":")[1]))
+    return body is not None and any(body[k][:2] == ("id", "spawn") and body[k + 1][0] == "id" and body[k + 2][:2] == ("op", "(")
+                                   for k in range(len(body) - 2))
+
+
 def test_sources(root):
     """The tests whose reach counts: (id, direct names called or reached, kinds). Legacy std tests and corpus programs by static
-    calls; runner units by their reach records (passing units only); Rust test files by the identifiers they mention."""
+    calls; runner units by their reach records (passing units only) plus the `spawn` builtin when the unit's body spawns;
+    Rust test files by the identifiers they mention."""
     import matrix_gen as mg
     out = []
     for tid, t in std_tests(root).items():
@@ -220,12 +238,16 @@ def test_sources(root):
                     text = open(os.path.join(dd, f), encoding="utf-8", errors="replace").read()
                     m = re.match(r"// expect: (.*)", text.split("\n", 1)[0])
                     out.append((group, set(IDENT_CALL.findall(text)), kinds_of(m.group(1).strip() if m else "?")))
+    tokens = {}
     for key, u in sorted(mg.filling_units(root).items()):
         if u["kind"] == "compile_fail":
             continue
         stem = os.path.splitext(os.path.basename(u["file"]))[0]
         m = re.match(r"([a-z][a-z0-9]*_[a-z]+_\d+)", stem)
-        out.append((m.group(1) if m else stem, set(u["reached"]), {"unit"} | ({"diff"} if len(u["engines"]) >= 2 else set())))
+        seed = set(u["reached"])
+        if unit_spawns(root, key, u, tokens):
+            seed.add("spawn")  # the builtin; close() reaches rt_spawn through it, as it reaches rt_X from a builtin X
+        out.append((m.group(1) if m else stem, seed, {"unit"} | ({"diff"} if len(u["engines"]) >= 2 else set())))
     rust = sorted(glob.glob(os.path.join(root, "prototype/tests/*.rs")) + glob.glob(os.path.join(root, "prototype/src/*_tests.rs")))
     for f in rust:
         text = open(f, encoding="utf-8", errors="replace").read()

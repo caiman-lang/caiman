@@ -237,6 +237,52 @@ class NotHotAlias(unittest.TestCase):
         self.assertEqual(cm.baselines_main(d, ["--reason", "runtime.rt_x.rt_f=not-hotter", "--write"]), 2)
 
 
+class SpawnEdge(unittest.TestCase):
+    """A test body that holds `spawn f(...)` reaches runtime.rt_sched.rt_spawn: testlower::reached_of_test records the name of
+    the spawned function and never the builtin, so core_map adds that edge (cgen lowers `spawn` to a call of rt_spawn)."""
+
+    REL = "prototype/tests/t_spawn_01.cm"
+    SRC = "fn worker(a: Int): Int {\n    a\n}\n// expect: ok, allocs<=8\ntest \"spawns\" {\n%s\n}\n"
+
+    def tree(self, body):
+        import json, shutil, tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, "runtime")); os.makedirs(os.path.join(d, "bench"))
+        os.makedirs(os.path.join(d, "prototype", "tests"))
+        open(os.path.join(d, "runtime", "rt_sched.h"), "w").write(
+            "// core: id=runtime.rt_sched.rt_spawn cost=alloc alloc=yes syscalls=0 hot=none tune=x\n"
+            "static inline int64_t rt_spawn(const char* name, rt_fhdr* fr) {\n return 0;\n}\n")
+        json.dump({"runtime.rt_sched.rt_spawn": {"none": "no-bench"}}, open(os.path.join(d, "bench", "core_baselines.json"), "w"))
+        src = self.SRC % body
+        open(os.path.join(d, self.REL), "w").write(src)
+        line = src.split("\n").index('test "spawns" {') + 1
+        with open(os.path.join(d, "prototype", "tests", "test_index.jsonl"), "w") as f:
+            for engine in ("c", "interp"):
+                f.write(json.dumps({"unit": "%s:%d" % (self.REL, line), "file": self.REL, "line": line, "name": "spawns",
+                                    "kind": "test", "engine": engine, "verdict": "pass", "agree": True,
+                                    "reached": ["worker"], "codes": []}) + "\n")
+        return d
+
+    def piece(self, body):
+        res = cm.scan(self.tree(body))
+        return [p for p in res["pieces"] if p["id"] == "runtime.rt_sched.rt_spawn"][0]
+
+    def test_a_spawning_unit_reaches_rt_spawn_on_both_engines(self):
+        p = self.piece("    let h = spawn worker(1);\n    check h == 1;")
+        self.assertEqual(p["tests"], ["t_spawn_01"])
+        self.assertIn("diff", p["test_kinds"])
+
+    def test_a_unit_that_only_calls_does_not_reach_it(self):
+        p = self.piece("    let h = worker(1);\n    check h == 1;")
+        self.assertEqual(p["tests"], [])
+        self.assertNotIn("diff", p["test_kinds"])
+
+    def test_the_word_in_a_string_or_a_comment_is_not_an_edge(self):
+        p = self.piece('    let s = "spawn worker(1)";\n    // spawn worker(2)\n    check s == "x";')
+        self.assertEqual(p["tests"], [])
+
+
 class RecordedLines(unittest.TestCase):
     """Lane 908 (B-1414, C3): `--check` reports a recorded line number of CORE_MAP.json that no longer matches the source."""
 

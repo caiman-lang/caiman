@@ -156,7 +156,7 @@ struct OrtApi {
     void *s32_35[4];
     OrtStatus *(*SessionGetInputName)(const OrtSession *sess, size_t index, OrtAllocator *allocator, char **value);
     OrtStatus *(*SessionGetOutputName)(const OrtSession *sess, size_t index, OrtAllocator *allocator, char **value);
-    void *s38_47[10];
+    void *s38_48[11];
     OrtStatus *(*CreateTensorWithDataAsOrtValue)(const OrtMemoryInfo *info, void *p_data, size_t p_data_len,
                                                  const int64_t *shape, size_t shape_len, int type, OrtValue **out);
     OrtStatus *(*IsTensor)(const OrtValue *value, int *out);
@@ -185,7 +185,7 @@ struct OrtApi {
     void (*ReleaseTypeInfo)(OrtTypeInfo *input);
     void (*ReleaseTensorTypeAndShapeInfo)(OrtTensorTypeAndShapeInfo *input);
     void (*ReleaseSessionOptions)(OrtSessionOptions *input);
-    void *s100_121[22];
+    void *s101_132[32];
     OrtStatus *(*RunWithBinding)(OrtSession *sess, const OrtRunOptions *run_options, const OrtIoBinding *binding_ptr);
     OrtStatus *(*CreateIoBinding)(OrtSession *sess, OrtIoBinding **out);
     void (*ReleaseIoBinding)(OrtIoBinding *input);

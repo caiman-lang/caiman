@@ -32,6 +32,8 @@ pub(crate) const LINT_FILE: &str = "caiman-lint.toml";
 pub struct Manifest {
     pub name: String,
     pub layer: Option<i64>,
+    pub role: Option<String>,
+    pub pure_domain: bool,
     pub depends: Vec<String>,
     pub exposes: Vec<String>,
     pub shared: Vec<String>,
@@ -144,6 +146,7 @@ impl Default for Limits {
 
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
+    pub(crate) wiring: Vec<crate::wirelower::Row>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     /// package name -> (layer, items, exposed count, declared depends)
@@ -169,6 +172,8 @@ pub struct TypedCtx {
     traits: BTreeMap<String, (Owner, String, bool)>,
     /// The opaque types (`opaque` and `aggregates` of every manifest) by internal name: (owner, plain name). Empty without a key.
     opaque: BTreeMap<String, (Owner, String)>,
+    /// Original names of declarations, before specialization adds a type suffix.
+    declared_adts: BTreeSet<String>,
     /// Packages whose manifest enables `[limits] strict = true`.
     strict_pkgs: BTreeSet<String>,
     /// Packages whose manifest enables `[limits] deny_ctx_dropped = true`.
@@ -282,7 +287,15 @@ pub fn typed_checks(ctx: &TypedCtx, facts: &crate::types::PkgFacts) -> Vec<Strin
                 ));
                 continue;
             }
-            let Some((owner, plain)) = ctx.opaque.get(ty) else { continue };
+            // A specialized type keeps its template's visibility. Both module names
+            // and nested type arguments may contain '$', so use the longest declared
+            // prefix and always prefer an exact declaration.
+            let declared = if ty.contains('$') && !ctx.declared_adts.contains(ty) {
+                ty.rmatch_indices('$').map(|(i, _)| &ty[..i]).find(|n| ctx.declared_adts.contains(*n)).unwrap_or(ty)
+            } else {
+                ty
+            };
+            let Some((owner, plain)) = ctx.opaque.get(declared) else { continue };
             let Some((path, user_owner, in_line)) = ctx.locate(*line) else { continue };
             if user_owner == owner || !done.insert((path.to_string(), in_line, ty.clone(), form, member.clone())) {
                 continue;
@@ -464,6 +477,10 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         match (k.as_str(), v) {
             ("package", TomlVal::Str(s)) => m.name = s,
             ("layer", TomlVal::Int(n)) => m.layer = Some(n),
+            ("role", TomlVal::Str(role)) => m.role = Some(role),
+            ("role", _) => return Err("manifest key `role` must be a string".to_string()),
+            ("pure_domain", TomlVal::Bool(b)) => m.pure_domain = b,
+            ("pure_domain", _) => return Err("manifest key `pure_domain` must be true or false".to_string()),
             ("stack_mb", TomlVal::Int(n)) if (1..=1_048_576).contains(&n) => m.stack_mb = Some(n as u32),
             ("stack_mb", _) => return Err(STACK_MB_MSG.to_string()),
             ("depends", TomlVal::List(l)) => m.depends = l,
@@ -623,7 +640,14 @@ pub fn parse_limits(text: &str) -> Result<Limits, String> {
 /// the loader's (loader.rs, `load_world`). A world with no manifest anywhere has only the default package, which
 /// `analyze` finds nothing to report in.
 pub fn load(entry: &str) -> Result<(World, Limits), String> {
-    crate::loader::load_world(entry)
+    let (world,limits) = crate::loader::load_world(entry)?;
+    // Context export has no type-checking stage. Refuse an invalid wiring
+    // graph here so it cannot be printed as a verified composition.
+    if world.files.iter().any(|f| f.text.contains("@wire")) {
+        let loaded = crate::loader::load_program(entry).map_err(|e| e.message())?;
+        crate::front_end_loaded(loaded.prog, &loaded.typed).map_err(|errors| errors.join("\n"))?;
+    }
+    Ok((world,limits))
 }
 
 /// The foreign libraries of the packages that own a file of the program, in manifest order, with `c_sources` joined to the
@@ -735,6 +759,7 @@ type Ident = (usize, String);
 /// The identity of the type or trait `name` as file `f` writes it: the module it resolves to, and the plain name (an
 /// internal name gives back the name the source writes).
 fn identity(world: &World, res: &crate::loader::Resolution, f: usize, name: &str) -> Option<Ident> {
+    let name = name.split_once('[').map_or(name, |(base, _)| base);
     res.lookup(world, f, name).map(|m| (m, res.plain(name).to_string()))
 }
 
@@ -839,6 +864,21 @@ pub fn analyze_resolved(world: &World, res: &crate::loader::Resolution, limits: 
     let mut manifests: BTreeMap<String, &Manifest> = BTreeMap::new();
     for m in &world.manifests {
         manifests.insert(m.name.clone(), m);
+    }
+    let highest = world.manifests.iter().filter_map(|m| m.layer).max();
+    for (file, prog) in world.files.iter().zip(&res.progs) {
+        let (Some(m), Some(p)) = (manifests.get(&file.pkg), prog) else { continue };
+        if matches!(m.role.as_deref(), Some("app" | "test")) || file.path.ends_with("_t.cm")
+            || (m.role.is_none() && m.layer.is_some() && m.layer == highest) { continue; }
+        for f in &p.fns {
+            if f.attrs.iter().any(|a| matches!(a.name.as_str(), "wire_root" | "wire_test")) {
+                a.errors.push(format!("error[E1504]: wiring root `{}` belongs in an application or test package at line {}", f.name, f.line));
+            }
+        }
+    }
+    match crate::wirelower::evidence(res.progs.iter().flatten().flat_map(|p| &p.fns)) {
+        Ok(rows) => a.wiring = rows,
+        Err(e) => a.errors.push(e),
     }
     // Items per package (the plain names of each file's resolved items); signatures kept for the exposed-signature check.
     let mut items: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1575,6 +1615,7 @@ pub fn analyze_resolved(world: &World, res: &crate::loader::Resolution, limits: 
             .filter_map(|(fi, f)| res.progs[fi].as_ref().map(|prog| (f, prog)))
             .flat_map(|(f, prog)| prog.traits.iter().map(move |t| (t.name.clone(), ((f.pkg.clone(), f.dir.clone()), res.plain(&t.name).to_string(), t.sealed))))
             .collect(),
+        declared_adts: adts.values().map(|(internal, _, _)| internal.clone()).collect(),
         opaque: adts
             .iter()
             .filter(|((fi, n), _)| manifests.get(&world.files[*fi].pkg).is_some_and(|m| m.opaque.contains(n) || m.aggregates.contains(n)))
@@ -2209,6 +2250,10 @@ pub fn emit_text(a: &Analysis) -> String {
             s.push_str(&format!("uses {} -> {}: {}\n", from, to, names.iter().cloned().collect::<Vec<_>>().join(", ")));
         }
     }
+    for r in &a.wiring {
+        s.push_str(&format!("wire {}: {} lifetime={} lazy={} bind={} dependencies={}\n",
+            r.root,r.provider,r.lifetime,r.lazy,r.bind.as_deref().unwrap_or("-"),r.dependencies.join(",")));
+    }
     s
 }
 
@@ -2256,6 +2301,15 @@ pub fn emit_json(a: &Analysis) -> String {
             names.iter().map(|x| jstr(x)).collect::<Vec<_>>().join(", "),
             if i + 1 < m { "," } else { "" }
         ));
+    }
+    if !a.wiring.is_empty() {
+        s.push_str("  ],\n  \"wire\": [\n");
+        for (i,r) in a.wiring.iter().enumerate() {
+            if i>0 { s.push_str(",\n"); }
+            s.push_str(&format!("    {{\"root\":{},\"provider\":{},\"lifetime\":{},\"lazy\":{},\"bind\":{},\"dependencies\":[{}]}}",
+                jstr(&r.root),jstr(&r.provider),jstr(&r.lifetime),r.lazy,r.bind.as_deref().map(jstr).unwrap_or_else(||"null".into()),list(&r.dependencies)));
+        }
+        s.push('\n');
     }
     s.push_str("  ]\n}\n");
     s

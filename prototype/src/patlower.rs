@@ -206,6 +206,7 @@ fn refuse_reserved_lines(prog: &mut Program) -> Result<(), Vec<String>> {
 }
 
 pub fn run(prog: &mut Program) -> Result<(), Vec<String>> {
+    crate::mono::specialize_data(prog)?;
     CATCHALL_LETS.with(|c| c.borrow_mut().clear());
     refuse_reserved_lines(prog)?;
     // The first declaration of a name is the one the checker reads, and the prelude `Result` and `Option` are compared by
@@ -262,7 +263,7 @@ impl Visit for Pass {
                     Err(msg) => self.errs.push(msg),
                 }
             }
-            ExprKind::Is { pat, .. } if rich(pat) => {
+            ExprKind::Is { pat, .. } if rich(pat) || matches!(pat, Pat::Lit(..)) => {
                 let ExprKind::Is { scrut, pat, negated } = std::mem::replace(&mut e.kind, ExprKind::Bool(false)) else { unreachable!("matched an is") };
                 match self.is_expr(*scrut, &pat, negated, line) {
                     Ok(c) => *e = c,
@@ -425,6 +426,12 @@ fn check_slot_types(alts: &[Pat], n: &str, line: usize, enums: &Enums) -> Result
 
 // ----- `x is P` -----
 
+/// Synthetic projection used only by the generated tag/literal conjunction.
+/// Neither '?' nor '#' can occur in a source identifier.
+pub(crate) fn inspection(name: &str) -> bool {
+    name.starts_with("p?_")
+}
+
 impl Pass {
     fn fresh(&mut self) -> String {
         self.next += 1;
@@ -440,13 +447,13 @@ impl Pass {
             return Err(diag("E1414", &format!("{} bound by `is not` in a nested pattern: write a `match`, or test with `is` (R-MAT-7)", list), line));
         }
         let mut conj = Vec::new();
-        self.is_chain(scrut, pat, line, &mut conj)?;
+        self.is_chain(scrut, pat, line, bound.is_empty(), &mut conj)?;
         let all = and_all(conj);
         Ok(if negated { Expr { line, kind: ExprKind::Not(Box::new(all)) } } else { all })
     }
 
     /// `scrut is pat` as a list of conjuncts: one `is` per variant level, a `==` per literal.
-    fn is_chain(&mut self, scrut: Expr, pat: &Pat, line: usize, out: &mut Vec<Expr>) -> Result<(), String> {
+    fn is_chain(&mut self, scrut: Expr, pat: &Pat, line: usize, inspect: bool, out: &mut Vec<Expr>) -> Result<(), String> {
         match pat {
             Pat::Or(_) => Err(diag("E1406", "an or-pattern is allowed only in the arm of a `match`; after `is` write `x is A || x is B` (R-MAT-1)", line)),
             Pat::Variant { .. } => {
@@ -461,7 +468,13 @@ impl Pass {
                         Pat::Wild => binds.push("_".to_string()),
                         Pat::Bind(n) => binds.push(n.clone()),
                         other => {
-                            let f = self.fresh();
+                            // Retain the generated-name marker for binder scope checks.
+                            let f = if inspect {
+                                self.next += 1;
+                                format!("p?_#{}", self.next)
+                            } else {
+                                self.fresh()
+                            };
                             binds.push(f.clone());
                             later.push((f, other));
                         }
@@ -469,7 +482,7 @@ impl Pass {
                 }
                 out.push(Expr { line, kind: ExprKind::Is { scrut: Box::new(scrut), pat: Pat::Variant { ty: ty.clone(), name: name.clone(), binds }, negated: false } });
                 for (f, sub) in later {
-                    self.is_chain(var(&f, line), sub, line, out)?;
+                    self.is_chain(var(&f, line), sub, line, inspect, out)?;
                 }
                 Ok(())
             }

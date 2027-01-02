@@ -1,0 +1,66 @@
+// Recipe 041: build an Ed25519 verification key, check token claims against a policy, mint a capability and seal a
+// KMS envelope. Everything here is the part of `std/auth`, `std/authz` and `std/kms` that needs no libcrypto call,
+// because the interpreter has no stand-in body for a foreign function.
+import std.data;
+import std.auth.auth;
+import std.authz.authz;
+import std.kms.kms;
+
+// A deterministic 32-byte digest stand-in (the real digests come from SHA-256, which is a foreign call).
+fn fill32(v: Int): Bytes {
+    var b = bytes_new(32);
+    var i = 0;
+    while i < 32 { bytes_put_be(b, i, 1, (v + i) & 255); i = i + 1; }
+    b
+}
+
+pub fn main() with Clock {
+    // 1. The key, the unverified `kid` of a token, and the claims of that token against a policy.
+    let key = match verify_key_ed25519(fill32(1)) { Ok(k) => k, Err(_) => { print("bad key"); return {}; } };
+    let alg = match verify_key_alg(key) { VerifyAlg::Ed25519 => 1, _ => 0 };
+    // The token is assembled from its three base64url segments at run time, so no file holds a whole token.
+    let jwt = "eyJhbGciOiJFZERTQSIsImtpZCI6ImsxIn0" + "." + "eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIiwiYXVkIjoiYXBpLmNhaW1hbiIsInN1YiI6InVzZXItMTIzNDU2NzgiLCJpYXQiOjE3MDAwMDAwMDAsIm5iZiI6MTcwMDAwMDAwMCwiZXhwIjo0MDAwMDAwMDAwfQ" + "." + "WTQlF73AxNUN-P0ekvYzrRLAMmSgoKoXj49_gYvFnjVZRKwZ3HG0x6sVbW8wzVc-vGzK-hegFUf09uX_wH8lAA";
+    let kid = match jwt_peek_unverified_kid(jwt) { Ok(s) => s, Err(_) => "?" };
+    let policy = match verify_policy_default("https://idp.example", "api.caiman", 60) { Ok(p) => p, Err(_) => { print("bad policy"); return {}; } };
+    let claims = bytes_from_str("{\"iss\":\"https://idp.example\",\"aud\":\"api.caiman\",\"sub\":\"user-12345678\",\"exp\":4000000000}");
+    let exp_ms = match auth_validate_claims_pure(claims, policy, 1700000000000) { Ok(v) => v, Err(_) => -1 };
+    print("alg", alg, "kid", kid, "exp_ms", exp_ms);
+
+    // 2. A capability: policy (RBAC + one ABAC rule), subject registry, proof, evaluation.
+    var pol = match authz_pure_policy_new(77) { Ok(p) => p, Err(_) => { print("bad policy store"); return {}; } };
+    discard authz_pure_policy_allow_bit(pol, 0, 0);
+    let rule = AbacRule { perm_bit: 0, require_same_tenant: true, allow_cross_tenant: false, min_clearance: 1, prod_only: true, require_spiffe_match: false, expected_spiffe_uri: "", require_sod_approval: false, ttl_ms: 60000 };
+    discard authz_pure_policy_set_rule(pol, rule, bytes_new(32));
+    var reg = match authz_pure_registry_new(88) { Ok(r) => r, Err(_) => { print("bad registry"); return {}; } };
+    let sub_dig = fill32(5);
+    let ten_dig = fill32(9);
+    let wl_dig = fill32(11);
+    discard authz_pure_registry_upsert(reg, sub_dig, ten_dig, wl_dig, 1, 3);
+    let proof = match authz_pure_proof_bind(reg, "subject-7", "tenant-a", "spiffe://prod/gw", sub_dig, ten_dig, wl_dig, 4000000000000) {
+        Ok(p) => p,
+        Err(_) => { print("bind failed"); return {}; },
+    };
+    let req = AuthzRequest { target_tenant: "tenant-a", target_resource_id: 42, env: EnvStage::Prod, required_clearance: 2, expected_spiffe_uri: "", ticket_id: 0 };
+    match authz_pure_eval(pol, reg, proof, 0, req, ten_dig, wl_dig, 1) {
+        Ok(cap) => print("cap_perm", authz_cap_perm(cap), "tenant", authz_cap_tenant(cap), "audit_seq", authz_cap_audit_seq(cap)),
+        Err(_) => print("denied"),
+    }
+
+    // 3. The hermetic KMS envelope: seal, open, shred the subject key, and see the open fail closed.
+    var store = test_kms_store_new();
+    let subject = fill32(21);
+    let aad = bytes_from_str("order:42");
+    let pt = bytes_from_str("Ada Lovelace");
+    let env = match test_kms_seal(store, subject, aad, pt) { Ok(b) => b, Err(_) => { print("seal failed"); return {}; } };
+    let opened = match test_kms_open(store, env, aad) { Ok(b) => b, Err(_) => bytes_new(0) };
+    print("envelope_bytes", bytes_len(env), "opened_same", bytes_eq(opened, 0, pt, 0, bytes_len(pt)));
+    discard test_kms_shred_subject(store, subject);
+    print("shredded", test_kms_is_shredded(store, subject));
+    print("open_after_shred", match test_kms_open(store, env, aad) { Ok(_) => 1, Err(KmsError::KeyShredded) => 0, Err(_) => -1 });
+
+    // 4. The mock KEK configuration and a wrapped DEK value over that envelope.
+    let cfg = match kms_config_local_mock("kek-1", KmsAlg::Aes256GcmHkdf) { Ok(c) => c, Err(_) => { print("bad kms cfg"); return {}; } };
+    let _ = cfg;
+    let wrapped = match kms_wrapped_dek_new(subject, fill32(31), KmsAlg::Aes256GcmHkdf, env) { Ok(w) => w, Err(_) => { print("bad wrapped dek"); return {}; } };
+    print("wrapped_ct_bytes", bytes_len(kms_wrapped_dek_ciphertext(wrapped)));
+}

@@ -2,7 +2,7 @@
 
 Status: current
 Area: tooling
-Covers: prototype/src/audit.rs, prototype/src/main.rs, prototype/tests/audit_343.rs, prototype/tests/audit_343/
+Covers: prototype/src/audit.rs, prototype/src/wirelower.rs, prototype/src/main.rs, prototype/tests/audit_343.rs, prototype/tests/audit_343/
 
 Written 2026-10-31 (lane 343, B-985; DECISIONS 117.343). ARCHITECTURE.md section 5 and BANKING_FRAMEWORK 2.2 and 2.4 call this command `lang audit`; the built name is `caiman-proto --audit` (ARCHITECTURE.md is not edited). Built, not validated.
 
@@ -20,6 +20,8 @@ One row per line, sorted by package, function, line, then kind, with no absolute
 
 | Row | Meaning |
 |---|---|
+| `audit: pure <package> <function> source=<source>` | A checked purity promise. The source is `@pure` or the manifest setting `pure_domain`. |
+| `audit: wire <package> <provider> root=<name> lifetime=<kind> lazy=<bool> bind=<port> dependencies=<names>` | Direct provider dependencies in the selected root. Test replacements appear under the test root and omit unreachable adapters. |
 | `audit: fn <package> <function> pub=<yes\|no> effects=<A,B\|none> source=<declared\|inferred>` | One per function. A public function shows what its `with` clause declares (`none` when it has none). A private function with a clause shows the clause. A private function without one shows the set the checker inferred (`Report.inferred`). Effects are sorted. |
 | `audit: fns std count=<n>` | The functions of package `std` are one count line (a program that imports std lists hundreds). `--include-std-fns` prints them as `fn` rows instead. The summary count is the same either way. |
 | `audit: site <package> <function> line=<n> effect=<E> via=<callee>` | One per call of a callee that carries `Disk`, `Net`, `Clock`, `Rand` or `Foreign[X]` (one row per effect). `via` is the builtin or the user function; a user function carries the effects it declares or the checker inferred. A `spawn` is a site of the spawned function. Rows inside std are included. |

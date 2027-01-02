@@ -1,4 +1,4 @@
-//! Native `caiman build` driver and `zig cc -target <triple>` cross-compilation hook (`B-2531`).
+//! Native `caiman build` driver and `zig cc -target <triple>` cross-compilation hook (`ref`).
 //!
 //! Compiles verified MIR -> C11 (`#pragma STDC FP_CONTRACT OFF`) into `.caiman-cache/gen/`,
 //! compiles transitive `[foreign.X]` `c_sources` into `.caiman-cache/obj/<sha256>.o` after
@@ -643,6 +643,34 @@ pub(crate) fn resolve_default_entry() -> Result<PathBuf, String> {
 const BUILD_USAGE: &str =
     "usage: caiman build [--release] [--lib | --c-lib] [--target <triple>] [-o <out>] [--lint-deny] [--diagnostics=json] [<entry.cm>]";
 
+/// Every flag `caiman build` accepts, with one line of help each: `build_help` prints them, one flag per line, and
+/// `tests::build_help_names_every_flag_the_parser_accepts` derives the same set from the two arg loops.
+const BUILD_FLAGS: &[(&str, &str)] = &[
+    ("-h", "print this help and exit"),
+    ("--help", "print this help and exit"),
+    ("--release", "build with optimisations (default: debug)"),
+    ("--lib", "build a freestanding static library (.a and .h)"),
+    ("--c-lib", "build a C-callable library"),
+    ("--emit-c", "emit C source instead of a native binary"),
+    ("--emit-c-lib", "emit a C library (source and header)"),
+    ("--out-dir", "<dir>: where the emitted C is written"),
+    ("--from-mir", "build through the MIR pipeline"),
+    ("--target", "<triple>: cross-build for a target triple"),
+    ("--target=", "<triple>: the --target form with an equals sign"),
+    ("-o", "<path>: the output file"),
+    ("--lint-deny", "turn size-lint warnings into errors"),
+    ("--diagnostics=json", "print diagnostics as JSON"),
+];
+
+/// The text `caiman build --help` prints: one line per flag the parser accepts.
+fn build_help() -> String {
+    let mut out = String::from("usage: caiman build [flags] [<entry.cm>]\n");
+    for (flag, what) in BUILD_FLAGS {
+        out.push_str(&format!("  {:<24} {}\n", flag, what));
+    }
+    out
+}
+
 /// CLI entrypoint for `caiman build`.
 pub fn build_cli(args: &[String]) -> ExitCode {
     if args
@@ -662,7 +690,7 @@ pub fn build_cli(args: &[String]) -> ExitCode {
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => {
-                println!("{}", BUILD_USAGE);
+                println!("{}", build_help());
                 return ExitCode::SUCCESS;
             }
             "--release" => release = true,
@@ -770,5 +798,76 @@ mod tests {
         assert_eq!(resolve_cache_dir(&p), PathBuf::from("/tmp/work/.caiman-cache"));
         let p2 = PathBuf::from("/tmp/work/out/app");
         assert_eq!(resolve_cache_dir(&p2), PathBuf::from("/tmp/work/out/.caiman-cache"));
+    }
+
+    /// The arg loop of `pub fn build_cli` in `src`: from the function up to the end of its `while` loop.
+    fn arg_loop(src: &str) -> &str {
+        let start = src.find("pub fn build_cli").expect("build_cli in the source");
+        let rest = &src[start..];
+        let loop_at = rest.find("while ").expect("the arg loop of build_cli");
+        let end = rest[loop_at..].find("\n    }\n").expect("the end of the arg loop") + loop_at;
+        &rest[..end]
+    }
+
+    /// Every flag-shaped string literal of the `build_cli` arg loop in `src`: a double-quoted literal made of `-`, ASCII
+    /// letters, digits, `_` and `=` only. The loops of `sdk_build::build_cli` and of `sdk_new::build_cli` (which the first
+    /// delegates to for `--emit-c` and friends) are the parser of `caiman build`, so this list cannot drift from it.
+    fn parser_flags(src: &str) -> Vec<String> {
+        let chars: Vec<char> = arg_loop(src).chars().collect();
+        let mut flags = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '"' {
+                i += 1;
+                continue;
+            }
+            let mut lit = String::new();
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                }
+                lit.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            let flag_shaped =
+                lit.starts_with('-') && lit.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '='));
+            if flag_shaped {
+                flags.push(lit);
+            }
+        }
+        flags
+    }
+
+    /// ref: `caiman build --help` must name every flag the parser accepts, one flag per line, and no flag it does not
+    /// accept. The flag list is derived from the two arg loops, so a flag added to a loop fails here until the help has a
+    /// line for it. Before the fix the runtime help omitted `--emit-c`, `--emit-c-lib`, `--out-dir` and `--from-mir`.
+    #[test]
+    fn build_help_names_every_flag_the_parser_accepts() {
+        let mut flags = parser_flags(include_str!("sdk_build.rs"));
+        flags.extend(parser_flags(include_str!("sdk_new.rs")));
+        flags.sort();
+        flags.dedup();
+        assert!(flags.iter().any(|f| f == "--emit-c-lib"), "the parser must accept --emit-c-lib: {flags:?}");
+
+        let help = build_help();
+        let first: Vec<&str> = help.lines().map(|l| l.split_whitespace().next().unwrap_or("")).collect();
+        let named: Vec<&str> = first.iter().copied().filter(|t| t.starts_with('-')).collect();
+        let expected: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let missing: Vec<&str> = expected.iter().copied().filter(|f| !named.contains(f)).collect();
+        assert!(missing.is_empty(), "`caiman build --help` has no line for {missing:?}; help:\n{help}");
+
+        let mut sorted = named.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, expected, "help must name exactly the accepted flags, one line each; help:\n{help}");
+        assert_eq!(named.len(), expected.len(), "a flag is named on two lines; help:\n{help}");
+
+        // The runtime `--help` arm prints `build_help()`; a help text nobody prints would pin nothing.
+        let src = include_str!("sdk_build.rs");
+        let arm = &src[src.find("\"-h\" | \"--help\" =>").expect("the --help arm")..];
+        let arm = &arm[..arm.find("return ExitCode::SUCCESS").expect("the end of the --help arm")];
+        assert!(arm.contains("build_help()"), "the `--help` arm must print build_help(): {arm}");
     }
 }

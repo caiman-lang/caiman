@@ -437,28 +437,22 @@ fn b1472_ok_check_is_err_on_result_vec_and_bytes_temps() {
 }
 
 #[test]
-fn b1472_fail_real_use_after_move_in_same_shape_is_e0102() {
-    // 1. Plain function: nested `is Err(Bad)` moves `r`; second `r is Err(_)` is E0102.
-    rejects(
-        "fn mkv(n: Int): Result[E1, Vec[Int]] { if n > 0 { Ok([n]) } else { Err(E1::Bad) } }\npub fn main() { let r = mkv(0); let ok = r is Err(E1::Bad); print(ok); print(r is Err(_)); }",
-        "E0102",
-    );
-    // 2. Test block: two checks on the same `r` where the first moves `r`.
-    let e = check_lowered(
-        "fn mkv(n: Int): Result[E1, Vec[Int]] { if n > 0 { Ok([n]) } else { Err(E1::Bad) } }\ntest \"uam\" { let r = mkv(0); check r is Err(E1::Bad); check r is Err(_); }",
-    )
-    .expect_err("second check on moved r must be E0102");
-    assert!(e.iter().any(|m| m.starts_with("error[E0102]:")), "{:?}", e);
-    // 3. Test block: `check r is Err(E1::Bad)` followed by `match r`.
-    let e2 = check_lowered(
-        "fn mkv(n: Int): Result[E1, Vec[Int]] { if n > 0 { Ok([n]) } else { Err(E1::Bad) } }\ntest \"uam2\" { let r = mkv(0); check r is Err(E1::Bad); match r { Ok(v) => { check vec_len(v) == 1; }, Err(_) => { check true; } } }",
-    )
-    .expect_err("match after moving check must be E0102");
-    assert!(e2.iter().any(|m| m.starts_with("error[E0102]:")), "{:?}", e2);
-    // 4. Test block: `&&` chain using moved `r` on the right side.
-    let e3 = check_lowered(
-        "fn mkv(n: Int): Result[E1, Vec[Int]] { if n > 0 { Ok([n]) } else { Err(E1::Bad) } }\ntest \"uam3\" { let r = mkv(0); check r is Err(E1::Bad) && r is Err(_); }",
-    )
-    .expect_err("rhs after moving lhs must be E0102");
-    assert!(e3.iter().any(|m| m.starts_with("error[E0102]:")), "{:?}", e3);
+fn b1472_nested_checks_only_move_when_the_pattern_binds() {
+    let make = "fn mkv(n: Int): Result[E1, Vec[Int]] { if n > 0 { Ok([n]) } else { Err(E1::Bad) } }\n";
+    let cases = [
+        "pub fn main() { let r = mkv(0); let ok = r is Err(E1::Bad); print(ok); print(r is Err(_)); }",
+        "test \"again\" { let r = mkv(0); check r is Err(E1::Bad); check r is Err(_); }",
+        "test \"match\" { let r = mkv(0); check r is Err(E1::Bad); match r { Ok(v) => { check vec_len(v) == 1; }, Err(_) => { check true; } } }",
+        "test \"chain\" { let r = mkv(0); check r is Err(E1::Bad) && r is Err(_); }",
+    ];
+    for case in cases {
+        let check = |body: &str| {
+            let src = format!("{make}{body}");
+            if case.starts_with("test") { check_lowered(&src) } else { front_end(&prog(&src)) }
+        };
+        check(case).unwrap_or_else(|errors| panic!("{case}: {errors:?}"));
+        let moved = case.replace("is Err(E1::Bad)", "is Err(reason)");
+        let errors = check(&moved).expect_err("binding the payload must consume the owning result");
+        assert!(errors.iter().any(|m| m.starts_with("error[E0102]:")), "{moved}: {errors:?}");
+    }
 }

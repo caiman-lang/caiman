@@ -125,11 +125,12 @@ step_cmds() {
       echo 'python3 tools/labels_check.py'
       echo 'python3 tools/labels_check.py --self-test' ;;
     labels_tests) echo 'python3 tools/test_labels.py' ;;
+    tour_check) echo 'bash tools/check_tour.sh --self-test && bash tools/check_tour.sh' ;;
     *) return 1 ;;
   esac
 }
 
-STEPS="platform_boundary platform_rule_seeded unchecked_guard_seeded decisions_index core_map complexity_ratchet docs_board_backlog cheap_steps_tests core_map_tests printed_sweep_tests labels_check labels_tests"
+STEPS="platform_boundary platform_rule_seeded unchecked_guard_seeded decisions_index core_map complexity_ratchet docs_board_backlog cheap_steps_tests core_map_tests printed_sweep_tests labels_check labels_tests tour_check"
 [ "$MATRIX" = 1 ] && STEPS="$STEPS coverage_matrix"
 [ "$LEAKS" = 1 ] && STEPS="$STEPS leaks_baseline"
 if [ -n "$ONLY" ]; then

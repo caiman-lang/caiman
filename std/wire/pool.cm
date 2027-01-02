@@ -1,0 +1,114 @@
+// A lease borrows one prewarmed item until its owner returns it or is cancelled.
+enum PoolErr { AcquireTimeout, PoolClosed, ResetFailed }
+impl Error for PoolErr { code: "E_POOL", retryable: true, personal: false }
+
+resource type Pool[T] closes PoolErr {
+    slots: Channel[T],
+    reset: fn(T): T,
+    on_unwind(self) {
+        let Pool[T] { slots, reset } = self;
+        discard slots;
+        discard reset;
+    }
+}
+
+resource type Lease[T] closes PoolErr {
+    slots: Channel[T],
+    reset: fn(T): T,
+    item: T,
+    on_unwind(self) {
+        discard lease_close[T](self);
+    }
+}
+
+// core: id=std.pool.pool_new cost=On alloc=yes syscalls=0 hot=none
+pub fn pool_new[T](capacity: Int, _wire_make_item: fn(Int): T, reset: fn(T): T): Result[PoolErr, Pool[T]] {
+    if capacity < 1 || capacity > 65536 { return Err(PoolErr::PoolClosed); }
+    let slots: Channel[T] = channel(capacity, Block);
+    var i = 0;
+    while i < capacity {
+        let value = _wire_make_item(i);
+        select { send(slots, value) => {}, default => { return Err(PoolErr::PoolClosed); } }
+        i = i + 1;
+    }
+    Ok(Pool[T] { slots: slots, reset: reset })
+}
+
+// core: id=std.pool.pool_acquire cost=O1 alloc=no syscalls=0 hot=none tune=may suspend until timeout
+pub fn pool_acquire[T](pool: borrow Pool[T], deadline_ms: Int): Result[PoolErr, Lease[T]] with Clock, Suspend {
+    match try_recv(pool.slots) {
+        Some(v) => { return Ok(Lease[T] { slots: pool.slots.clone(), reset: pool.reset, item: v }); },
+        None => {},
+    }
+    if deadline_ms <= 0 { return Err(PoolErr::AcquireTimeout); }
+    select {
+        v <- recv(pool.slots) => Ok(Lease[T] { slots: pool.slots.clone(), reset: pool.reset, item: v }),
+        after deadline_ms + 0 => Err(PoolErr::AcquireTimeout),
+    }
+}
+
+// core: id=std.pool.lease_borrow cost=O1 alloc=no syscalls=0 hot=none
+pub fn lease_borrow[T](lease: borrow Lease[T]): borrow[lease] T { lease.item }
+
+// core: id=std.pool.lease_close cost=O1 alloc=no syscalls=0 hot=none tune=plus the caller's reset
+pub fn lease_close[T](own lease: Lease[T]): Result[PoolErr, Unit] {
+    let _wire_scrub = lease.reset;
+    let Lease[T] { slots, item, .. } = lease;
+    let clean = _wire_scrub(item);
+    select {
+        send(slots, clean) => Ok({}),
+        default => Err(PoolErr::ResetFailed),
+    }
+}
+
+// core: id=std.pool.pool_close cost=O1 alloc=no syscalls=0 hot=none
+pub fn pool_close[T](own pool: Pool[T]): Result[PoolErr, Unit] {
+    let Pool[T] { slots, reset } = pool;
+    discard slots;
+    discard reset;
+    Ok({})
+}
+
+fn _wire_slot(i: Int): Int { i + 1 }
+fn _wire_reset_slot(x: Int): Int { x & 0 }
+
+examples _wire_slot { (0) => 1; (65535) => 65536; }
+
+test "one-slot pool scrubs before the next acquire" {
+    match pool_new[Int](1, _wire_slot, _wire_reset_slot) {
+        Err(_) => { check false; },
+        Ok(pool) => {
+            var expected = 1;
+            while expected >= 0 {
+                match pool_acquire[Int](pool, 1000) {
+                    Err(_) => { check false; },
+                    Ok(l) => {
+                        check own(lease_borrow[Int](l)) == expected;
+                        check lease_close[Int](l) is Ok(_);
+                    },
+                }
+                expected = expected - 1;
+            }
+            check pool_close[Int](pool) is Ok(_);
+        },
+    }
+}
+
+fn _wire_lease_loop(n: Int): Int with Clock, Suspend {
+    let pool = match pool_new[Int](1, _wire_slot, _wire_reset_slot) {
+        Err(_) => { return -1; },
+        Ok(p) => p,
+    };
+    var i = 0;
+    while i < n {
+        match pool_acquire[Int](pool, 1000) {
+            Ok(l) => { discard lease_close[Int](l); },
+            Err(_) => { break; },
+        }
+        i = i + 1;
+    }
+    discard pool_close[Int](pool);
+    i
+}
+
+bench _wire_lease_loop { (1) => 1; (1000) => 1000; }

@@ -388,10 +388,9 @@ fn r4_p7_a_module_defining_a_builtins_name_leaves_the_builtin_to_a_module_that_d
     assert_eq!(run(&dir.join("shadow.cm")), Ok(vec!["999".to_string()]));
 }
 
-/// Lane 158 review R5 (probe p4): a type that two imported modules define cannot be qualified yet, so its help names no
-/// `m.T` form.
+/// Both type names remain available even when the bare name is ambiguous.
 #[test]
-fn r5_p4_a_type_clash_names_no_qualified_form() {
+fn r5_p4_a_type_clash_suggests_both_qualified_forms() {
     let dir = tree(
         "r5_p4",
         &[
@@ -401,8 +400,9 @@ fn r5_p4_a_type_clash_names_no_qualified_form() {
         ],
     );
     let err = run(&dir.join("main.cm")).expect_err("P is defined by two modules");
-    assert!(err.contains("help: a type cannot be qualified yet: import only one of these modules in this file, or rename one of the types"), "{}", err);
-    assert!(!err.contains("write `"), "no qualified form is named for a type: {}", err);
+    assert!(err.contains("error[E1402]") && err.contains("help: write `a.P` or `b.P`"), "{}", err);
+    std::fs::write(dir.join("main.cm"), "import a.a;\nimport b.b;\nfn f(p: a.P, q: b.P): Int { p.x + q.x }\npub fn main() { print(f(a.mk(1), b.mk2(2))); }\n").unwrap();
+    assert_eq!(run(&dir.join("main.cm")), Ok(vec!["3".to_string()]));
 }
 
 // ---------- lane 390: which manifests a program reads ----------

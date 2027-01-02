@@ -200,6 +200,8 @@ pub struct ConvertImpl {
 /// receiver is the first parameter, typed `Self` (or `borrow Self` / `unique Self`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDef {
+    pub send: bool,
+    pub tparams: Vec<TypeParam>,
     pub name: String,
     pub methods: Vec<FnDef>,
     pub line: usize,
@@ -211,6 +213,9 @@ pub struct TraitDef {
 /// name `Trait::m[Type]`; `methods` lists the method names as written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitImpl {
+    pub trait_args: Vec<Type>,
+    pub for_ty: Type,
+    pub tparams: Vec<TypeParam>,
     pub trait_name: String,
     pub type_name: String,
     pub line: usize,
@@ -294,6 +299,7 @@ pub fn trait_site() -> TraitSite {
 /// `resource type Name closes E { ... }` (a linear OS resource, R-OWN-7; `on_unwind` is required, R-OWN-9).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
+    pub tparams: Vec<TypeParam>,
     pub name: String,
     /// `unique` or `resource`: the values of this type are unique (R-OWN-10).
     pub unique: bool,
@@ -364,6 +370,9 @@ pub struct Unwind {
 /// `enum Name { V(T, U), W }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDef {
+    /// Lowered open trait whose coercions are all call-scoped borrows.
+    pub borrowed_port: bool,
+    pub tparams: Vec<TypeParam>,
     pub name: String,
     pub unique: bool,
     pub variants: Vec<(String, Vec<Type>)>,
@@ -431,6 +440,8 @@ pub struct AttrArg {
 pub enum AttrVal {
     Lit(Lit),
     Path(Vec<String>),
+    /// A list of provider names, or port => provider pairs.
+    Providers(Vec<(String, Option<String>)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -833,6 +844,7 @@ fn parse_core(src: &str, first_line: usize, for_start: usize) -> Result<(Program
         lam_count: 0,
         in_lambda: false,
         in_lambda_loop: false,
+        row_cell_head: None,
     };
     let prog = p.program()?;
     Ok((prog, p.for_count, p.sites))
@@ -889,6 +901,9 @@ struct Parser {
     in_lambda: bool,
     /// True inside a `while` or `for` nested inside a lambda body.
     in_lambda_loop: bool,
+    /// The token index where the cells of the current `examples` or `bench` row start (R-TST-3): a bare name written
+    /// there is a cell and the `=>` after it is the row's arrow, never the arrow of a one-parameter lambda.
+    row_cell_head: Option<usize>,
 }
 
 /// The deepest nesting the parser accepts (blocks, parentheses, prefix operators, types), and the longest chain of one
@@ -989,6 +1004,22 @@ impl Parser {
         }
     }
 
+    /// A single module prefix before an upper-case type or constant.
+    fn type_suffix_at(&self, dot: usize) -> bool {
+        matches!(self.toks.get(dot).map(|t| &t.tok), Some(Tok::Dot))
+            && matches!(self.toks.get(dot + 1).map(|t| &t.tok), Some(Tok::Ident(n)) if n.starts_with(|c: char| c.is_ascii_uppercase()))
+    }
+
+    fn type_ident(&mut self, label: &str) -> Result<String, String> {
+        let mut name = self.ident(label)?;
+        if self.type_suffix_at(self.pos) {
+            self.advance();
+            name.push('.');
+            name.push_str(&self.ident(label)?);
+        }
+        Ok(name)
+    }
+
     /// The token at `i` as a `Word` (lane 119, `fix --modes`).
     fn word(&self, i: usize) -> Word {
         let t = &self.toks[i];
@@ -1038,6 +1069,16 @@ impl Parser {
 
     /// `@name(key: value, ...)` before an item (lane 221, GRAMMAR.ebnf `Attribute`): zero or more, each an `@`, a name and,
     /// when `(` follows, the arguments up to `)` (a trailing comma is allowed). A key is a name followed by `:`.
+    fn provider_path(&mut self) -> Result<String, String> {
+        let mut name = self.ident("a provider or port name")?;
+        if *self.peek() == Tok::Dot {
+            self.advance();
+            name.push('.');
+            name.push_str(&self.ident("an item name")?);
+        }
+        Ok(name)
+    }
+
     fn attrs(&mut self) -> Result<Vec<Attr>, String> {
         let mut out = Vec::new();
         while *self.peek() == Tok::At {
@@ -1057,6 +1098,22 @@ impl Parser {
                         _ => None,
                     };
                     let value = match self.peek().clone() {
+                        Tok::LBracket if matches!(name.as_str(), "wire_root" | "wire_test") => {
+                            self.advance();
+                            let mut items = Vec::new();
+                            while *self.peek() != Tok::RBracket {
+                                let item = self.provider_path()?;
+                                let target = if *self.peek() == Tok::FatArrow {
+                                    self.advance();
+                                    Some(self.provider_path()?)
+                                } else { None };
+                                items.push((item, target));
+                                if *self.peek() != Tok::Comma { break; }
+                                self.advance();
+                            }
+                            self.expect(Tok::RBracket, "`]`")?;
+                            AttrVal::Providers(items)
+                        }
                         Tok::Str(s) => {
                             self.advance();
                             AttrVal::Lit(Lit::Str(s))
@@ -1149,7 +1206,18 @@ impl Parser {
                 // Lane 221: attributes before a `fn` (`@foreign`, DECISIONS 116.183 D1). Lane 315: and before a `struct`, a
                 // `resource type` (a foreign handle, `@foreign`) and an `enum` (so `@repr(c)` on it is refused by the checker).
                 let attrs = self.attrs()?;
-                if self.is_kw("enum") || (self.is_kw("unique") && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(s)) if s == "enum")) {
+                if self.is_kw("trait") || self.is_kw("sealed") {
+                    if attrs.len() != 1 || attrs[0].name != "pure" || !attrs[0].args.is_empty() {
+                        return Err(format!("error[E0707]: a trait accepts only `@pure` without arguments at line {}", attrs[0].line));
+                    }
+                    let mut tr = self.trait_def()?;
+                    for method in &mut tr.methods {
+                        if !method.attrs.iter().any(|a| a.name == "pure") {
+                            method.attrs.extend(attrs.clone());
+                        }
+                    }
+                    traits.push(tr);
+                } else if self.is_kw("enum") || (self.is_kw("unique") && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(s)) if s == "enum")) {
                     // No attribute applies to an enum: the parser refuses it here (EnumDef carries none), `@repr(c)` by name.
                     if let Some(a) = attrs.first() {
                         return Err(if a.name == "repr" {
@@ -1300,12 +1368,83 @@ impl Parser {
         Ok(RegistryDef { name, read_default: self.read_default, key, params, ret, effects, entries, line })
     }
 
+    fn type_params(&mut self) -> Result<Vec<TypeParam>, String> {
+        // `[T: Ord, U: A + B]`: the type parameters of a generic function (lane 035 S1).
+        let mut tparams = Vec::new();
+        if *self.peek() == Tok::LBracket {
+            self.advance();
+            loop {
+                let tname = self.ident("a type parameter name")?;
+                if *self.peek() == Tok::LBracket {
+                    return Err(format!(
+                        "error[E0601]: type parameter `{}` cannot have higher-kinded parameters `[...]`; Caiman type parameters have kind * (R-TRT-7) at line {}",
+                        tname,
+                        self.line()
+                    ));
+                }
+                let mut bounds = Vec::new();
+                if *self.peek() == Tok::Colon {
+                    self.advance();
+                    let bound = self.type_ident("a trait name after `:`")?;
+                    bounds.push(self.applied_name(bound)?);
+                    while *self.peek() == Tok::Plus {
+                        self.advance();
+                        let bound = self.type_ident("a trait name after `+`")?;
+                        bounds.push(self.applied_name(bound)?);
+                    }
+                }
+                tparams.push(TypeParam { name: tname, bounds });
+                if *self.peek() == Tok::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(Tok::RBracket, "`]`")?;
+        }
+        Ok(tparams)
+    }
+
+    fn type_args(&mut self) -> Result<Vec<Type>, String> {
+        let mut args = Vec::new();
+        if *self.peek() == Tok::LBracket {
+            self.advance();
+            loop {
+                args.push(self.ty()?);
+                if *self.peek() != Tok::Comma {
+                    break;
+                }
+                self.advance();
+            }
+            self.expect(Tok::RBracket, "`]`")?;
+        }
+        Ok(args)
+    }
+
+    // Constructor and pattern heads are names in the AST. Keep the arguments until
+    // monomorphization, including any parameters of the surrounding function.
+    fn applied_name(&mut self, name: String) -> Result<String, String> {
+        let args = self.type_args()?;
+        if args.is_empty() {
+            return Ok(name);
+        }
+        Ok(crate::mono::instance_name(&name, &args))
+    }
+
     /// `trait Name { fn m(self): T; ... }` (R-TRT-1): method signatures, each ended by `;`.
     fn trait_def(&mut self) -> Result<TraitDef, String> {
         let line = self.line();
         let sealed = self.eat_kw("sealed");
         self.expect_kw("trait")?;
         let name = self.ident("trait name")?;
+        let tparams = self.type_params()?;
+        let send = if *self.peek() == Tok::Colon {
+            self.advance();
+            self.expect_kw("Send")?;
+            true
+        } else {
+            false
+        };
         self.expect(Tok::LBrace, "`{`")?;
         let saved_self = self.self_ty.replace("Self".to_string());
         let saved_sig = std::mem::replace(&mut self.sig_only, true);
@@ -1316,17 +1455,20 @@ impl Parser {
         self.sig_only = saved_sig;
         self.self_ty = saved_self;
         self.expect(Tok::RBrace, "`}`")?;
-        Ok(TraitDef { name, methods, line, sealed })
+        Ok(TraitDef { send, tparams, name, methods, line, sealed })
     }
 
     /// `impl Trait for Type { fn m(self): T { ... } }` for a user trait (R-TRT-1). Each method is renamed
     /// `Trait::m[Type]`, the name the checker resolves a call to.
     fn trait_impl(&mut self, line: usize) -> Result<ImplItem, String> {
-        let trait_name = self.ident("trait name")?;
+        let tparams = self.type_params()?;
+        let trait_name = self.type_ident("trait name")?;
+        let trait_args = self.type_args()?;
         if !self.eat_kw("for") {
             return self.err("`for`");
         }
-        let type_name = self.ident("type name")?;
+        let type_name = self.type_ident("type name")?;
+        let for_ty = Type { name: type_name.clone(), args: self.type_args()?, source: None, region: None };
         self.expect(Tok::LBrace, "`{`")?;
         self.self_ty = Some(type_name.clone());
         self.impl_trait = Some(trait_name.clone());
@@ -1342,7 +1484,7 @@ impl Parser {
         self.self_ty = None;
         self.impl_trait = None;
         self.expect(Tok::RBrace, "`}`")?;
-        Ok(ImplItem::Trait(TraitImpl { trait_name, type_name, line, methods: names }, methods))
+        Ok(ImplItem::Trait(TraitImpl { tparams, trait_args, for_ty, trait_name, type_name, line, methods: names }, methods))
     }
 
     /// `test "name" { ... }` (R-TST-1).
@@ -1506,7 +1648,11 @@ impl Parser {
             }
             self.pos = save;
         }
-        Ok((vec![self.expr()?], each))
+        // A bare name at the head of the row is a cell: `Line => 1;` and `None => false;` end at the row's `=>`.
+        let saved_head = std::mem::replace(&mut self.row_cell_head, Some(self.pos));
+        let cell = self.expr();
+        self.row_cell_head = saved_head;
+        Ok((vec![cell?], each))
     }
 
     /// The token after `pub` starts a type declaration (`struct`, `unique`, `resource`, `enum`).
@@ -1583,9 +1729,10 @@ impl Parser {
         };
         let line = self.line();
         let name = self.ident("type name")?;
+        let tparams = self.type_params()?;
         let closes = if resource {
             self.expect_kw("closes")?;
-            Some(self.ident("close error type")?)
+            Some(self.type_ident("close error type")?)
         } else {
             None
         };
@@ -1696,7 +1843,7 @@ impl Parser {
                 line,
             });
         }
-        let def = StructDef { name, unique, resource, closes, fields, line, unwind, attrs, synth_unwind };
+        let def = StructDef { tparams, name, unique, resource, closes, fields, line, unwind, attrs, synth_unwind };
         Ok((def, unwind_fn))
     }
 
@@ -1715,6 +1862,7 @@ impl Parser {
         let unique = self.eat_kw("unique");
         self.eat_kw("enum");
         let name = self.ident("enum name")?;
+        let tparams = self.type_params()?;
         self.expect(Tok::LBrace, "`{`")?;
         let mut variants = Vec::new();
         while *self.peek() != Tok::RBrace {
@@ -1742,7 +1890,7 @@ impl Parser {
             }
         }
         self.expect(Tok::RBrace, "`}`")?;
-        Ok(EnumDef { name, unique, variants, line })
+        Ok(EnumDef { borrowed_port: false, tparams, name, unique, variants, line })
     }
 
     /// `impl Error for X { key: literal, ... }` (R-RES-1) or `impl Convert[A, B] for A { }` (R-RES-3).
@@ -1752,14 +1900,14 @@ impl Parser {
         if self.is_kw("Convert") {
             self.advance();
             self.expect(Tok::LBracket, "`[`")?;
-            let from = self.ident("source error type")?;
+            let from = self.type_ident("source error type")?;
             self.expect(Tok::Comma, "`,`")?;
-            let to = self.ident("target error type")?;
+            let to = self.type_ident("target error type")?;
             self.expect(Tok::RBracket, "`]`")?;
             if !self.eat_kw("for") {
                 return self.err("`for`");
             }
-            let for_ty = self.ident("type name")?;
+            let for_ty = self.type_ident("type name")?;
             if for_ty != from {
                 return self.err("the source type of `Convert` after `for`");
             }
@@ -1853,7 +2001,7 @@ impl Parser {
         if !self.eat_kw("for") {
             return self.err("`for`");
         }
-        let type_name = self.ident("type name")?;
+        let type_name = self.type_ident("type name")?;
         self.expect(Tok::LBrace, "`{`")?;
         let mut fields = Vec::new();
         while *self.peek() != Tok::RBrace {
@@ -1886,11 +2034,21 @@ impl Parser {
     }
 
     fn fn_def(&mut self) -> Result<FnDef, String> {
-        self.fn_def_attrs(Vec::new())
+        let attrs = self.attrs()?;
+        if self.self_ty.is_some() && attrs.iter().any(|a| a.name != "pure") {
+            return Err(format!("error[E0707]: a method accepts only `@pure` at line {}", attrs[0].line));
+        }
+        self.fn_def_attrs(attrs)
     }
 
     /// A function item after its attributes (lane 221; `attrs` is empty for most functions).
     fn fn_def_attrs(&mut self, attrs: Vec<Attr>) -> Result<FnDef, String> {
+        let mut pure = attrs.iter().filter(|a| a.name == "pure");
+        if let Some(a) = pure.next() {
+            if !a.args.is_empty() || pure.next().is_some() {
+                return Err(format!("error[E0707]: write `@pure` once without arguments at line {}", a.line));
+            }
+        }
         let mut is_pub = false;
         let mut idempotent = false;
         let mut nocancel = false;
@@ -1910,37 +2068,7 @@ impl Parser {
             return self.err("`fn`");
         }
         let name = self.ident("a name after `fn`")?;
-        // `[T: Ord, U: A + B]`: the type parameters of a generic function (lane 035 S1).
-        let mut tparams = Vec::new();
-        if *self.peek() == Tok::LBracket {
-            self.advance();
-            loop {
-                let tname = self.ident("a type parameter name")?;
-                if *self.peek() == Tok::LBracket {
-                    return Err(format!(
-                        "error[E0601]: type parameter `{}` cannot have higher-kinded parameters `[...]`; Caiman type parameters have kind * (R-TRT-7) at line {}",
-                        tname,
-                        self.line()
-                    ));
-                }
-                let mut bounds = Vec::new();
-                if *self.peek() == Tok::Colon {
-                    self.advance();
-                    bounds.push(self.ident("a trait name after `:`")?);
-                    while *self.peek() == Tok::Plus {
-                        self.advance();
-                        bounds.push(self.ident("a trait name after `+`")?);
-                    }
-                }
-                tparams.push(TypeParam { name: tname, bounds });
-                if *self.peek() == Tok::Comma {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            self.expect(Tok::RBracket, "`]`")?;
-        }
+        let tparams = self.type_params()?;
         self.tparams_in_scope = tparams.iter().map(|t: &TypeParam| t.name.clone()).collect();
         self.expect(Tok::LParen, "`(`")?;
         let mut params = Vec::new();
@@ -2069,6 +2197,10 @@ impl Parser {
             // A trait method is a signature: `fn m(self): T;`.
             self.expect(Tok::Semi, "`;` (a trait method is a signature)")?;
             (Block { stmts: Vec::new(), tail: None }, false)
+        } else if *self.peek() == Tok::Semi && attrs.iter().any(|a| matches!(a.name.as_str(), "wire_root" | "wire_test")) {
+            self.advance();
+            bodyless = true;
+            (Block { stmts: vec![], tail: None }, false)
         } else if *self.peek() == Tok::Semi && attrs.iter().any(|a| a.name == "foreign") {
             // Lane 221 (DECISIONS 116.183 D1, D7; docs/design/FFI_DESIGN.md section 9): `;` in place of the body of a
             // `@foreign` function means no stand-in. The C backend calls the symbol; the interpreter and the simulator stop
@@ -2127,7 +2259,7 @@ impl Parser {
 
     /// Whether the `[` at the cursor closes with a `]` that is followed by `(` (lane 459): then the bracket holds the type arguments of
     /// a call. The scan counts brackets only and stops at the end of the tokens; it reads nothing.
-    fn bracket_then_call(&self) -> bool {
+    fn bracket_follower(&self) -> Option<usize> {
         // A list of type arguments is short; a bracket that is not closed within this many tokens is an index (and the scan stays linear
         // on a hostile `a[a[a[...]]]`).
         const SCAN_LIMIT: usize = 512;
@@ -2143,15 +2275,15 @@ impl Parser {
                 Tok::RBracket => {
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(self.toks.get(i + 1).map(|t| &t.tok), Some(Tok::LParen));
+                        return Some(i + 1);
                     }
                 }
-                Tok::Semi | Tok::LBrace | Tok::RBrace => return false,
+                Tok::Semi | Tok::LBrace | Tok::RBrace => return None,
                 _ => {}
             }
             i += 1;
         }
-        false
+        None
     }
 
     fn ty(&mut self) -> Result<Type, String> {
@@ -2185,7 +2317,7 @@ impl Parser {
         if *self.peek() == Tok::LParen {
             return self.err::<Type>("type name").map_err(|e| format!("{}\nhelp: {}", e, STRUCT_FORM_FIX));
         }
-        let mut name = self.ident("type name")?;
+        let mut name = self.type_ident("type name")?;
         // `Self` in an impl is the implementing type (lane 035 S1); in a trait declaration it stays `Self`.
         if name == "Self" {
             if let Some(me) = self.self_ty.as_ref().filter(|m| *m != "Self") {
@@ -2205,19 +2337,7 @@ impl Parser {
             let inner = self.ty()?;
             return Ok(Type { name, args: vec![inner], source, region: None });
         }
-        let mut args = Vec::new();
-        if *self.peek() == Tok::LBracket {
-            self.advance();
-            loop {
-                args.push(self.ty()?);
-                if *self.peek() == Tok::Comma {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            self.expect(Tok::RBracket, "`]`")?;
-        }
+        let args = self.type_args()?;
         let region = if *self.peek() == Tok::At {
             self.advance();
             // `T@a` names the arena; a bare `T@` (in a struct field) means the holder's arena.
@@ -2326,8 +2446,10 @@ impl Parser {
             let line = self.line();
             if self.eat_kw("let") {
                 // `let T { a, .. } = x;`: a type name followed by `{` is field destructuring (R-OWN-11).
-                if matches!(self.peek(), Tok::Ident(_)) && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::LBrace)) {
-                    let ty = self.ident("type name")?;
+                let after_ty = self.pos + if self.type_suffix_at(self.pos + 1) { 3 } else { 1 };
+                if matches!(self.peek(), Tok::Ident(_)) && matches!(self.toks.get(after_ty).map(|t| &t.tok), Some(Tok::LBrace | Tok::LBracket)) {
+                    let ty = self.type_ident("type name")?;
+                    let ty = self.applied_name(ty)?;
                     self.expect(Tok::LBrace, "`{`")?;
                     let mut fields = Vec::new();
                     let mut rest = false;
@@ -2714,29 +2836,30 @@ impl Parser {
 
     /// The pattern after `is`: `|` is parsed so that `patlower.rs` can refuse an or-pattern here with E1406 (P1).
     fn is_pattern(&mut self) -> Result<Pat, String> {
-        let first = self.pattern()?;
+        let first = self.arm_atom()?;
         if *self.peek() != Tok::Pipe {
             return Ok(first);
         }
         let mut alts = vec![first];
         while *self.peek() == Tok::Pipe {
             self.advance();
-            alts.push(self.pattern()?);
+            alts.push(self.arm_atom()?);
         }
         Ok(Pat::Or(alts))
     }
 
     fn pattern(&mut self) -> Result<Pat, String> {
-        let name = self.ident("a pattern")?;
+        let name = self.type_ident("a pattern")?;
         if name == "_" {
             return Ok(Pat::Wild);
         }
+        let name = self.applied_name(name)?;
         if *self.peek() == Tok::ColonColon {
             self.advance();
             let vname = self.ident("variant name")?;
             return self.variant_pat(name, vname);
         }
-        if name.chars().next().map_or(false, |c| c.is_uppercase()) {
+        if name.contains('.') || name.chars().next().map_or(false, |c| c.is_uppercase()) {
             // `Ok` and `Err` too (P3): the checker resolves them against the scrutinee type, so a user enum may declare them.
             return self.variant_pat(String::new(), name);
         }
@@ -3174,11 +3297,33 @@ impl Parser {
                 }
                 _ if KEYWORDS.contains(&word.as_str()) => self.err("an expression"),
                 _ => {
-                    self.advance();
-                    if *self.peek() == Tok::FatArrow {
+                    // Leave ordinary dotted expressions to postfix parsing and lexical shadowing.
+                    let at_row_head = self.row_cell_head == Some(self.pos);
+                    let after = |i: usize| self.toks.get(self.pos + i).map(|t| &t.tok);
+                    let qualified = self.type_suffix_at(self.pos + 1)
+                        && (matches!(after(3), Some(Tok::ColonColon | Tok::LBracket))
+                            || matches!((after(3), after(4), after(5)), (Some(Tok::LBrace), Some(Tok::Ident(_)), Some(Tok::Colon)))
+                            || matches!((after(3), after(4), after(5)), (Some(Tok::Dot), Some(Tok::Ident(m)), Some(Tok::LParen)) if m == "new_in"));
+                    let word = if qualified {
+                        self.type_ident("type name")?
+                    } else {
+                        self.advance();
+                        word
+                    };
+                    if *self.peek() == Tok::FatArrow && !at_row_head && !qualified {
                         self.advance();
                         return self.parse_lambda(line, vec![(word, None, line)]);
                     }
+                    let after = if *self.peek() == Tok::LBracket { self.bracket_follower() } else { None };
+                    let token = |i: usize| self.toks.get(i).map(|t| &t.tok);
+                    let call = matches!(after.and_then(token), Some(Tok::LParen));
+                    let applied = after.is_some_and(|i| match token(i) {
+                        Some(Tok::ColonColon) => true,
+                        Some(Tok::LBrace) => matches!(token(i + 2), Some(Tok::Colon)),
+                        Some(Tok::Dot) => matches!(token(i + 1), Some(Tok::Ident(m)) if m == "new_in"),
+                        _ => false,
+                    });
+                    let word = if applied { self.applied_name(word)? } else { word };
                     if *self.peek() == Tok::Dot
                         && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(m)) if m == "new_in")
                         && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::LParen))
@@ -3209,7 +3354,7 @@ impl Parser {
                         let args = if *self.peek() == Tok::LParen { self.args()? } else { Vec::new() };
                         return Ok(Expr { line, kind: ExprKind::Variant { ty: word, name, args } });
                     }
-                    if *self.peek() == Tok::LBracket && self.bracket_then_call() {
+                    if call {
                         // `f[T1, T2](args)` (lane 459, B-1044, SYNTAX.md S2): the bracket is a comma list of types only when its matching
                         // `]` is followed by `(`; any other `name [` stays an index read.
                         self.advance();
@@ -4031,5 +4176,54 @@ mod tests {
         assert!(parse("fn main() { let a = f[](1); }").is_err());
         assert!(parse("fn main() { let a = f[Int, ](1); }").is_err());
         assert!(parse("fn main() { let a = f[Int(1); }").is_err());
+    }
+
+    #[test]
+    fn a_bare_name_before_the_arrow_of_an_examples_row_is_a_cell_not_a_lambda() {
+        // R-TST-3: a bare unit-variant name at the head of a row (`Line => 1;`, `None => false;`) is the cell, and the
+        // `=>` is the row's arrow, never the arrow of a one-parameter lambda.
+        let src = "enum Shape { Circle(Int), Line, Dot }\n\
+                   fn area(s: Shape): Int { match s { Circle(r) => r, Line => 1, Dot => 7 } }\n\
+                   fn is_none(x: Option[Int]): Bool { match x { None => true, Some(_) => false } }\n\
+                   examples area { Circle(3) => 3; Line => 1; Dot => 7; Shape::Line => 1; }\n\
+                   examples is_none { None => true; None() => true; Some(1) => false; }\n\
+                   bench area { Line => 1; }\n";
+        let prog = parse(src).unwrap();
+        let area = &prog.examples[0];
+        assert_eq!(area.rows.len(), 4, "{:?}", area.rows);
+        assert!(matches!(&area.rows[1].cells[0].kind, ExprKind::Var(n) if n == "Line"), "{:?}", area.rows[1].cells[0].kind);
+        assert!(matches!(&area.rows[1].want, Want::Value(Expr { kind: ExprKind::Int(1, _), .. })), "{:?}", area.rows[1].want);
+        assert!(matches!(&area.rows[2].cells[0].kind, ExprKind::Var(n) if n == "Dot"), "{:?}", area.rows[2].cells[0].kind);
+        assert!(
+            matches!(&area.rows[3].cells[0].kind, ExprKind::Variant { ty, name, args } if ty == "Shape" && name == "Line" && args.is_empty()),
+            "{:?}",
+            area.rows[3].cells[0].kind
+        );
+        // A bare `None` is the builtin Option constructor, exactly as `None()`.
+        let is_none = &prog.examples[1];
+        assert_eq!(is_none.rows.len(), 3, "{:?}", is_none.rows);
+        for row in [&is_none.rows[0], &is_none.rows[1]] {
+            assert!(
+                matches!(&row.cells[0].kind, ExprKind::Call { name, args, .. } if name == "None" && args.is_empty()),
+                "{:?}",
+                row.cells[0].kind
+            );
+        }
+        assert!(matches!(&is_none.rows[2].cells[0].kind, ExprKind::Call { name, args, .. } if name == "Some" && args.len() == 1));
+        // A `bench` row reads the same cells.
+        assert!(matches!(&prog.benches[0].rows[0].cells[0].kind, ExprKind::Var(n) if n == "Line"), "{:?}", prog.benches[0].rows[0].cells[0].kind);
+    }
+
+    #[test]
+    fn a_bare_name_lambda_still_parses_away_from_the_head_of_a_row() {
+        let prog = parse("fn main() { let f = x => x + 1; }\n").unwrap();
+        let main = prog.fns.iter().find(|f| f.name == "main").unwrap();
+        let Stmt::Let { value, .. } = &main.body.stmts[0] else { panic!() };
+        assert!(matches!(&value.kind, ExprKind::Call { name, .. } if name.starts_with("__lam#")), "{:?}", value.kind);
+        // Inside the arguments of a row cell the arrow is a lambda again.
+        let prog = parse("fn apply(n: Int, f: Int): Int { f }\nexamples apply { apply(1, x => x) => 1; }\n").unwrap();
+        let row = &prog.examples[0].rows[0];
+        let ExprKind::Call { args, .. } = &row.cells[0].kind else { panic!("{:?}", row.cells[0].kind) };
+        assert!(matches!(&args[1].kind, ExprKind::Call { name, .. } if name.starts_with("__lam#")), "{:?}", args[1].kind);
     }
 }

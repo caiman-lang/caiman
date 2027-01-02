@@ -3,14 +3,16 @@
 
 Each recipe is a markdown file whose program, output, wrong program and error message are fenced blocks quoted from files
 (a marker line, then the block); this tool compares every block with its file, runs the program on the interpreter and with
---run-c, runs the wrong program (it must fail with exactly the stored message), and checks the index, the orphans and
-DOCS_MAP.md. The format is docs/recipes/README.md, which wins on any detail. DECISIONS 117.312.
+--run-c, runs the wrong program (it must fail with exactly the stored message), and checks the index, the orphans,
+DOCS_MAP.md and the minimum number of verified recipes. The format is docs/recipes/README.md, which wins on any detail.
+DECISIONS 117.312.
 
 usage:
   python3 tools/check_recipes.py                 same as --check
-  python3 tools/check_recipes.py --check         check every recipe; exit 1 on any failure; last line "N recipes"
+  python3 tools/check_recipes.py --check         check every recipe; exit 1 on any failure or when fewer than MIN_RECIPES
+                                                 recipes verify; last line "N recipes"
   python3 tools/check_recipes.py --write         write docs/recipes/INDEX.md (id, title, goal, tags, link)
-  python3 tools/check_recipes.py --self-test     prove the checker can fail: one good tree, nine seeded breakages
+  python3 tools/check_recipes.py --self-test     prove the checker can fail: one good tree, ten seeded breakages
   options: --root DIR (default: the repository top level), --bin PATH (default: CAIMAN_PROTO env var, else
            prototype/target/release/caiman-proto under the root, built with cargo build --release when missing),
            --no-run (text checks only)
@@ -46,6 +48,15 @@ HEADER_REQUIRED = ["Status", "Area", "Covers", "Tags", "Goal", "Guide", "Wrong"]
 HEADER_KEYS = {"Status", "Area", "Covers", "Tags", "Goal", "Guide", "Mode", "Args", "Run", "Wrong"}
 MAX_FIX_LINES = 8
 TIMEOUT = 120
+MIN_RECIPES = 45  # the batch this checker enforces: fewer verified recipes than this fails the run
+# The package-size warnings of prototype/src/pkg.rs (W1503, W1504, W1505): their counts move whenever a package changes,
+# so a stored message would go stale on every std edit. Only the count is masked; the code and the rest of the line stay,
+# and a line one side has and the other lacks still fails.
+COUNT_WARN_RES = (
+    re.compile(r"^(warning\[W1505\]: package `[^`\n]*` has )\d+( top-level items\b.*)$"),
+    re.compile(r"^(warning\[W1504\]: package `[^`\n]*` depends on )\d+( packages\b.*)$"),
+    re.compile(r"^(warning\[W1503\]: package `[^`\n]*` is depended on by )\d+( packages\b.*)$"),
+)
 
 
 def repo_root():
@@ -67,7 +78,8 @@ def ensure_nl(text):
 
 
 def mask(text, root):
-    """The two masks of docs/recipes/README.md: the repository root, and the seconds at the end of a `test result:` line."""
+    """The three masks of docs/recipes/README.md: the repository root, the seconds at the end of a `test result:` line,
+    and the count of a package-size warning (W1503, W1504, W1505), which moves whenever a package changes."""
     text = text.replace(root, "<root>")
     out = []
     for line in text.split("\n"):
@@ -76,8 +88,21 @@ def mask(text, root):
             if matches:
                 m = matches[-1]
                 line = line[:m.start()] + "<time>" + line[m.end():]
+        for rx in COUNT_WARN_RES:
+            m = rx.match(line)
+            if m:
+                line = m.group(1) + "<n>" + m.group(2)
+                break
         out.append(line)
     return "\n".join(out)
+
+
+def block_matches(marker, block, file_text, root):
+    """A block equals its file. The `Message:` block and its file are compared through mask() on both sides, so the
+    package-size counts of a stored message need not be the ones the compiler prints today."""
+    if marker == "Message":
+        return mask(block, root) == mask(ensure_nl(file_text), root)
+    return block == ensure_nl(file_text)
 
 
 def parse_recipe(text):
@@ -286,7 +311,7 @@ def check_recipe(root, rid, binary, run, docs_text):
         path, block = seen[mk]
         if path != rel:
             why.append("%s marker names %s, expected %s" % (mk, path, rel))
-        elif texts[key] is not None and block != ensure_nl(texts[key]):
+        elif texts[key] is not None and not block_matches(mk, block, texts[key], root):
             why.append("%s block differs from %s" % (mk, rel))
     if "Fix diff" in seen:
         block = seen["Fix diff"][1]
@@ -318,7 +343,7 @@ def check_recipe(root, rid, binary, run, docs_text):
         if len(got) == 2 and got[0][1] != got[1][1]:
             why.append("the two engines print different messages for the wrong program")
         for name, msg in got:
-            if msg != texts["message"]:
+            if msg != mask(texts["message"], root):
                 why.append(".wrong.expected_err differs from the real message of the %s engine (got: %s)" % (name, short(msg)))
                 break
     return why
@@ -479,17 +504,25 @@ def check_skill(root, binary, run, docs_text):
     return why, len(blocks)
 
 
-def check_tree(root, binary, run=True):
-    """Check every recipe of a tree. Returns (output lines, failed)."""
+def check_tree(root, binary, run=True, min_recipes=MIN_RECIPES):
+    """Check every recipe of a tree. Returns (output lines, failed).
+
+    `min_recipes` is the number of verified recipes the tree must reach; a recipe another session is still writing
+    counts as not verified and must not stop the run."""
     ids = list_recipes(root)
     docs_text = read_text(root, "DOCS_MAP.md") or ""
     lines, failed = [], False
+    verified = 0
     for rid in ids:
-        why = check_recipe(root, rid, binary, run, docs_text)
+        try:
+            why = check_recipe(root, rid, binary, run, docs_text)
+        except Exception as exc:  # a half-written recipe is a failure of that recipe, never of the run
+            why = ["unexpected error: %s: %s" % (type(exc).__name__, exc)]
         if why:
             failed = True
             lines.append("FAIL %s: %s" % (rid, "; ".join(why)))
         else:
+            verified += 1
             lines.append("ok %s" % rid)
     index = read_text(root, INDEX)
     if index is None:
@@ -512,6 +545,9 @@ def check_tree(root, binary, run=True):
             lines.append("FAIL skill: %s" % "; ".join(skill_why))
         else:
             lines.append("ok skill (%d blocks)" % n_blocks)
+    if verified < min_recipes:
+        failed = True
+        lines.append("FAIL count: %d verified recipes, at least %d required" % (verified, min_recipes))
     lines.append("%d recipes" % len(ids))
     return lines, failed
 
@@ -567,7 +603,7 @@ def write_tree(root, files):
 
 
 def self_test(binary):
-    """Prove the checker passes a good tree and fails nine seeded breakages, each for the expected reason."""
+    """Prove the checker passes a good tree and fails every seeded breakage, each for the expected reason."""
     base = os.path.join(repo_root(), "scratch")
     os.makedirs(base, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="recipes_self_", dir=base)
@@ -637,19 +673,53 @@ def self_test(binary):
             ("DOCS_MAP row missing", no_docs_map, "no DOCS_MAP.md row", False),
         ]
         write_tree(root, good())
-        lines, failed = check_tree(root, binary, True)
+        lines, failed = check_tree(root, binary, True, min_recipes=0)
         if failed:
             print("self-test: the good tree fails:\n  " + "\n  ".join(lines))
             return 1
         print("good tree ok")
         for name, mutate, reason, needs_run in cases:
             write_tree(root, mutate(good()))
-            lines, failed = check_tree(root, binary, needs_run)
+            lines, failed = check_tree(root, binary, needs_run, min_recipes=0)
             if failed and any(reason in l for l in lines if l.startswith("FAIL")):
                 print("seeded fail ok: " + name)
             else:
                 ok = False
                 print("seeded fail MISSED: %s (expected %r; got %s)" % (name, reason, "; ".join(lines)))
+
+        # The minimum count, at its real default: the tiny tree holds one verified recipe.
+        write_tree(root, good())
+        lines, failed = check_tree(root, binary, False)
+        if failed and any("verified recipes, at least" in l for l in lines if l.startswith("FAIL")):
+            print("seeded fail ok: fewer verified recipes than the minimum")
+        else:
+            ok = False
+            print("seeded fail MISSED: count check (got %s)" % "; ".join(lines))
+
+        # The count of a package-size warning moves whenever std changes, so a stored count must not fail against a newer
+        # real one. A stand-in compiler prints the real message with today's count; the stored file holds another one.
+        stub = os.path.join(tmp, "stub_caiman.py")
+        warn = "warning[W1505]: package `std` has %d top-level items (limit 400)\n"
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!%s\nimport sys\nif any(a.endswith('.wrong.cm') for a in sys.argv[1:]):\n"
+                     "    sys.stderr.write(%r + %r)\n    sys.exit(1)\nsys.stdout.write('hello\\n')\n"
+                     % (sys.executable, warn % 602, msg))
+        os.chmod(stub, 0o755)
+        write_tree(root, tiny_files(msg=(warn % 575) + msg))
+        lines, failed = check_tree(root, stub, True, min_recipes=0)
+        if not failed:
+            print("count mask ok: a stored std count passes against a newer real count")
+        else:
+            ok = False
+            print("count mask MISSED: the tree with a changed count failed (%s)" % "; ".join(lines))
+        # The mask hides a number, never a line: a warning line the real message lacks still fails.
+        write_tree(root, tiny_files(msg=msg))
+        lines, failed = check_tree(root, stub, True, min_recipes=0)
+        if failed and any(".wrong.expected_err differs from the real message" in l for l in lines if l.startswith("FAIL")):
+            print("seeded fail ok: a stored message without the warning line the compiler prints")
+        else:
+            ok = False
+            print("seeded fail MISSED: a missing warning line (got %s)" % "; ".join(lines))
 
         good_skill = "\n".join([
             "# Caiman Authoring Skill", "", "Status: current", "Area: guide",
@@ -667,7 +737,7 @@ def self_test(binary):
             return files
 
         write_tree(root, good_with_skill())
-        lines, failed = check_tree(root, binary, True)
+        lines, failed = check_tree(root, binary, True, min_recipes=0)
         if failed or "ok skill (3 blocks)" not in lines:
             ok = False
             print("skill good tree MISSED: got %s" % "; ".join(lines))
@@ -686,7 +756,7 @@ def self_test(binary):
         ]
         for name, mutate, reason, needs_run in skill_cases:
             write_tree(root, mutate(good_with_skill()))
-            lines, failed = check_tree(root, binary, needs_run)
+            lines, failed = check_tree(root, binary, needs_run, min_recipes=0)
             if failed and any(reason in l for l in lines if l.startswith("FAIL skill:")):
                 print("seeded fail ok: " + name)
             else:
