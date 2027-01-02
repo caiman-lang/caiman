@@ -1161,7 +1161,8 @@ fn expr(e: &Expr, ops: &mut Vec<Op>, cx: &Cx) {
                     }
                 };
                 arm_tests.push(ops.len());
-                ops.push(Op::Arm { scrut: scrut_slot, emptied: emptied.clone(), pat, next: 0 });
+                let inspect = matches!(&arm.pat, Pat::Variant { binds, .. } if binds.iter().any(|b| crate::patlower::inspection(b)));
+                ops.push(Op::Arm { scrut: scrut_slot, emptied: if inspect { Vec::new() } else { emptied.clone() }, pat, next: 0 });
                 if mv {
                     expr_move(&arm.body, ops, cx);
                 } else {

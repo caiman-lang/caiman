@@ -1,0 +1,49 @@
+// Recipe 032: run one request through the five-phase middleware firewall (`mw_firewall_execute_pure`), which seals
+// the only `SafeWireResponse` witness, and shed the next request with a pre-baked 503 while the edge bulkhead is
+// full. The step marks the scope sensitive and applies the Phase 5 security headers itself.
+import std.ctx.ctx;
+import std.resilience.bulkhead;
+import std.err.err;
+import std.middleware.types;
+import std.middleware.phase5_outbound;
+import std.text;
+
+struct EchoStep { body: Str }
+
+impl PureMwStep for EchoStep {
+    fn step_pure(
+        borrow self, sim: borrow SimAppDeps, ctx: borrow Context,
+        scope: var ReqScope, cb: var CauseBuf, req: var WireRequest
+    ): Result[AppError, WireResponse] with Clock, Suspend {
+        let _ = sim.firewall_epoch;
+        let _ = ctx_is_done(ctx);
+        let _ = cause_buf_allocated_bytes(cb);
+        let _ = bytes_len(req.body);
+        mw_scope_mark_sensitive(scope);
+        var resp = mw_resp_ok(200, "application/json", bytes_from_str(self.body));
+        mw_apply_outbound_headers(scope, resp);
+        Ok(resp)
+    }
+}
+
+pub fn main() with Clock, Suspend {
+    let cfg = BulkheadConfig { max_concurrent: 1, queue_capacity: 0, policy: BulkheadQueuePolicy::FailImmediate, retry_after_ms: 1000 };
+    let bh = match bulkhead_new(cfg) { Ok(b) => b, Err(_) => { return {}; } };
+    let sim = mw_sim_deps_new(bh, 2000, 7, 1);
+    let step = EchoStep { body: "{\"ok\":true}" };
+
+    // A free slot: the step runs and the firewall seals the response.
+    var req = mw_req_new(ProtocolKind::Http1, 1, 1, "/v1/orders", bytes_new(0));
+    let ok = mw_firewall_execute_pure(sim, ctx_background(), req, step);
+    print("ok", mw_safe_http_status(ok), "epoch", mw_safe_epoch(ok), "flags", mw_safe_flags(ok));
+    // The header block is CRLF-terminated; drop the CR bytes so the printed lines end in LF only.
+    match str_from_bytes(text_replace_all(mw_safe_headers_copy(ok), bytes_from_str("\r"), bytes_new(0))) { Ok(s) => print(s), Err(_) => print("bad headers") }
+
+    // Hold the only slot: the next request never reaches the step and is shed with a static 503.
+    let held = match bulkhead_try_acquire(sim.edge_bulkhead) { Ok(p) => p, Err(_) => { return {}; } };
+    var req2 = mw_req_new(ProtocolKind::Http1, 1, 1, "/v1/orders", bytes_new(0));
+    let shed = mw_firewall_execute_pure(sim, ctx_background(), req2, step);
+    print("shed", mw_safe_http_status(shed), "grpc", mw_safe_grpc_status(shed), "retry_after", mw_safe_retry_after(shed), "total", mw_sim_shed_total(sim));
+    match str_from_bytes(mw_safe_body_copy(shed)) { Ok(s) => print(s), Err(_) => print("bad body") }
+    discard bulkhead_release(sim.edge_bulkhead, held);
+}

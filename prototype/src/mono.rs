@@ -348,11 +348,11 @@ fn dyn_trait(t: &Type) -> Option<String> {
 }
 
 /// `t` with each `dyn Trait` replaced by the enum `Trait$dyn`; the modes around it are kept.
-fn lower_type(t: &Type) -> Type {
+fn lower_type(t: &Type, direct: &HashMap<String, String>) -> Type {
     if t.name == "dyn" && t.args.len() == 1 {
-        return Type { name: dyn_enum(&t.args[0].name), args: Vec::new(), source: None, region: None };
+        return Type { name: direct.get(&t.args[0].name).cloned().unwrap_or_else(|| dyn_enum(&t.args[0].name)), args: Vec::new(), source: None, region: None };
     }
-    Type { name: t.name.clone(), args: t.args.iter().map(lower_type).collect(), source: t.source.clone(), region: t.region.clone() }
+    Type { name: t.name.clone(), args: t.args.iter().map(|a| lower_type(a, direct)).collect(), source: t.source.clone(), region: t.region.clone() }
 }
 
 /// Wraps a value of the declared type `t` in the coercion call (`dyn` whose site is `[t]`). A value under an `if`,
@@ -389,6 +389,28 @@ fn coerce_into(e: &mut Expr, t: &Type) {
 fn coerce_tail(b: &mut Block, t: &Type) {
     if let Some(tail) = b.tail.as_mut() {
         coerce_into(tail, t);
+    }
+}
+
+/// An internal, typed place projection. MIR treats binding a payload from a
+/// named owner as a move. Project the place through a borrow confined to
+/// this tag test so every backend sees a borrowed scrutinee.
+const PATTERN_READ: &str = "#pattern_read";
+
+fn pattern_read(name: String, ty: Type) -> FnDef {
+    let param = simple_type("borrow", vec![ty]);
+    let mut ret = param.clone();
+    ret.source = Some("x".into());
+    FnDef {
+        name, pkg: String::new(), read_default: false, tparams: Vec::new(),
+        is_pub: false, idempotent: false, nocancel: false,
+        params: vec![Param { name: "x".into(), ty: param, read: false }],
+        ret: Some(ret), infer_ret: false, effects: Some(Vec::new()),
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(Expr { line: 0, kind: ExprKind::Var("x".into()) })),
+        },
+        attrs: Vec::new(), bodyless: false, impl_method: false, line: 0,
     }
 }
 
@@ -494,21 +516,203 @@ pub fn insert_coercions(prog: &mut Program) {
     }
 }
 
+// Wrapping a borrowed unique operand in an ordinary variant would move it.
+// Specialize the receiving function instead, so all engines see a plain
+// borrow of the concrete type. Keep identity coercions for owned dyn values.
+fn specialize_unique_lends(prog: &mut Program, multi: &HashSet<String>) {
+    if multi.is_empty() {
+        return;
+    }
+    let unique: HashSet<String> = prog
+        .structs
+        .iter()
+        .filter(|s| s.unique)
+        .map(|s| s.name.clone())
+        .chain(prog.enums.iter().filter(|e| e.unique).map(|e| e.name.clone()))
+        .collect();
+    if unique.is_empty() {
+        return;
+    }
+    struct Lends<'a> {
+        multi: &'a HashSet<String>,
+        unique: &'a HashSet<String>,
+        signatures: &'a HashMap<String, FnDef>,
+        received: HashMap<String, String>,
+        queued: HashSet<String>,
+        pending: VecDeque<(String, String, Vec<(usize, String)>)>,
+    }
+    impl Visit for Lends<'_> {
+        fn expr(&mut self, e: &mut Expr) {
+            if let ExprKind::Method { recv, args, site, .. } = &mut e.kind {
+                let ExprKind::Var(param) = &recv.kind else { return };
+                let Some(ty) = self.received.get(param) else { return };
+                let Some(target) = site.borrow().as_deref().and_then(|t| t.strip_suffix("[dyn]")).map(str::to_owned) else {
+                    return;
+                };
+                let mut all = vec![(**recv).clone()];
+                all.append(args);
+                e.kind = ExprKind::Call {
+                    name: format!("{target}[{ty}]"),
+                    args: all,
+                    inst: inst_site(),
+                };
+                return;
+            }
+            let ExprKind::Call { name, args, .. } = &mut e.kind else { return };
+            if !self.signatures.contains_key(name) {
+                return;
+            }
+            let mut bindings = Vec::new();
+            for (i, arg) in args.iter_mut().enumerate() {
+                let ExprKind::Call {
+                    name: op,
+                    args: wrapped,
+                    inst,
+                } = &mut arg.kind
+                else {
+                    continue;
+                };
+                if op != "dyn" || wrapped.len() != 1 {
+                    continue;
+                }
+                let Some(ts) = inst.borrow().clone() else { continue };
+                let Some(target) = ts.first().filter(|t| t.name == "borrow") else {
+                    continue;
+                };
+                if !dyn_trait(target).is_some_and(|tr| self.multi.contains(&tr)) {
+                    continue;
+                }
+                let actual = match &wrapped[0].kind {
+                    ExprKind::Var(param) if self.received.contains_key(param) => &self.received[param],
+                    _ => match ts.get(1) {
+                        Some(t) if self.unique.contains(&t.name) => &t.name,
+                        _ => continue,
+                    },
+                };
+                bindings.push((i, actual.clone()));
+                *arg = wrapped.remove(0);
+            }
+            if bindings.is_empty() {
+                return;
+            }
+            let original = name.clone();
+            for (i, ty) in &bindings {
+                name.push_str(&format!("#lend{i}_{}_{ty}", ty.len()));
+            }
+            if self.queued.insert(name.clone()) {
+                self.pending.push_back((original, name.clone(), bindings));
+            }
+        }
+    }
+    let signatures: HashMap<_, _> = prog
+        .fns
+        .iter()
+        .filter(|f| {
+            f.params
+                .iter()
+                .any(|p| p.ty.name == "borrow" && dyn_trait(&p.ty).is_some_and(|tr| multi.contains(&tr)))
+        })
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+    let mut pass = Lends {
+        multi,
+        unique: &unique,
+        signatures: &signatures,
+        received: HashMap::new(),
+        queued: HashSet::new(),
+        pending: VecDeque::new(),
+    };
+    for f in &mut prog.fns {
+        walk_block(&mut f.body, &mut pass);
+    }
+    for t in &mut prog.tests {
+        walk_block(&mut t.body, &mut pass);
+    }
+    while let Some((old, new, bindings)) = pass.pending.pop_front() {
+        let mut f = signatures[&old].clone();
+        f.name = new;
+        f.is_pub = false;
+        pass.received.clear();
+        for (i, ty) in bindings {
+            let p = &mut f.params[i];
+            p.ty = simple_type("borrow", vec![simple_type(&ty, vec![])]);
+            pass.received.insert(p.name.clone(), ty);
+        }
+        walk_block(&mut f.body, &mut pass);
+        prog.fns.push(f);
+    }
+}
+
 /// Lowers the `dyn` forms of the program (lane 035 S3): one enum `Trait$dyn` per sealed trait with its implementors as
 /// variants, each coercion call becomes its variant constructor (or the value itself, for the identity), each method
 /// call on a `dyn` becomes a match whose arm calls `Trait::m[Type]`, and every `dyn` type becomes the enum.
 fn lower_dyn(prog: &mut Program) {
-    let sealed: Vec<String> = prog.traits.iter().filter(|t| t.sealed).map(|t| t.name.clone()).collect();
-    if sealed.is_empty() {
-        return;
+    if prog.traits.is_empty() { return; }
+    // Restrict an open port to the concrete types actually coerced to it. When a single
+    // adapter reaches the program we can erase the wrapper and dispatch directly.
+    #[derive(Default)]
+    struct Active(HashMap<String, BTreeSet<String>>, HashSet<String>);
+    impl Visit for Active {
+        fn expr(&mut self, e: &mut Expr) {
+            if let ExprKind::Call { name, inst, .. } = &e.kind {
+                if name != "dyn" { return; }
+                let site = inst.borrow();
+                if let Some(ts) = site.as_ref() {
+                    if let (Some(tr), Some(impl_ty)) = (ts.first().and_then(dyn_trait), ts.get(1)) {
+                        if ts[0].name != "borrow" { self.1.insert(tr.clone()); }
+                        if !impl_ty.name.is_empty() {
+                            self.0.entry(tr).or_default().insert(impl_ty.name.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
-    // An enum that has the name of a sealed trait makes `Shape::Sq(..)` ambiguous: its arms stay as the user wrote them (as on the base).
-    let shadowed: HashSet<String> = prog.enums.iter().map(|e| e.name.clone()).filter(|n| sealed.contains(n)).collect();
-    let mut impls: HashMap<String, Vec<String>> = HashMap::new();
-    for s in &sealed {
-        let list: Vec<String> = prog.trait_impls.iter().filter(|ti| &ti.trait_name == s).map(|ti| ti.type_name.clone()).collect();
-        if !list.is_empty() {
+    let mut active = Active::default();
+    // Unused helpers also need a representable signature in both C backends.
+    // Record open ports mentioned by declarations separately from coercions.
+    fn declared(ty: &Type, seen: &mut HashSet<String>) {
+        if ty.name == "dyn" {
+            if let Some(port) = ty.args.first() { seen.insert(port.name.clone()); }
+        }
+        for arg in &ty.args { declared(arg, seen); }
+    }
+    let mut ports = HashSet::new();
+    for f in &mut prog.fns {
+        for ty in f.params.iter().map(|p| &p.ty).chain(f.ret.iter()) { declared(ty, &mut ports); }
+        walk_block(&mut f.body, &mut active);
+    }
+    for s in &prog.structs {
+        for (_, ty) in &s.fields { declared(ty, &mut ports); }
+    }
+    for en in &prog.enums {
+        for (_, ts) in &en.variants {
+            for ty in ts { declared(ty, &mut ports); }
+        }
+    }
+    for t in &mut prog.tests { walk_block(&mut t.body, &mut active); }
+    let multi = prog.traits.iter().filter(|tr| !tr.sealed && active.0.get(&tr.name).is_some_and(|types|types.len()>1))
+        .map(|tr|tr.name.clone()).collect();
+    specialize_unique_lends(prog,&multi);
+    let shadowed: HashSet<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
+    let mut impls = HashMap::new();
+    let mut direct = HashMap::new();
+    for tr in &prog.traits {
+        let s = &tr.name;
+        let list: Vec<String> = if tr.sealed || (!active.0.contains_key(s) && ports.contains(s)) {
+            prog.trait_impls.iter().filter(|ti| &ti.trait_name == s).map(|ti| ti.type_name.clone()).collect()
+        } else {
+            let Some(types) = active.0.get(s) else { continue };
+            types.iter().cloned().collect()
+        };
+        if !tr.sealed && list.len() == 1 {
+            direct.insert(s.clone(), list[0].clone());
+            continue;
+        }
+        if !list.is_empty() || !tr.sealed {
             prog.enums.push(EnumDef {
+                borrowed_port: !tr.sealed && !active.1.contains(s),
+                tparams: Vec::new(),
                 name: dyn_enum(s),
                 unique: false,
                 variants: list.iter().map(|t| (t.clone(), vec![Type { name: t.clone(), args: Vec::new(), source: None, region: None }])).collect(),
@@ -517,12 +721,13 @@ fn lower_dyn(prog: &mut Program) {
         }
         impls.insert(s.clone(), list);
     }
-    struct Lower {
+    struct Lower<'a> {
+        direct: &'a HashMap<String, String>,
         impls: HashMap<String, Vec<String>>,
         shadowed: HashSet<String>,
         next: usize,
     }
-    impl Lower {
+    impl Lower<'_> {
         /// Lane 454 (B-870): a variant pattern the user wrote with the name of a sealed trait (`Shape::Sq(s)`) names the enum
         /// `Shape$dyn`, like the arms generated below. An empty `ty` (the unqualified spelling) and any other name stay as they are.
         fn qualify(&self, pat: &mut Pat) {
@@ -533,7 +738,7 @@ fn lower_dyn(prog: &mut Program) {
             }
         }
     }
-    impl Visit for Lower {
+    impl Visit for Lower<'_> {
         fn expr(&mut self, e: &mut Expr) {
             let line = e.line;
             match &mut e.kind {
@@ -548,7 +753,7 @@ fn lower_dyn(prog: &mut Program) {
                     let trait_name = site.first().and_then(dyn_trait).unwrap_or_default();
                     let ExprKind::Call { mut args, .. } = std::mem::replace(&mut e.kind, ExprKind::Bool(false)) else { return };
                     let inner = args.remove(0);
-                    if implementor.is_empty() {
+                    if implementor.is_empty() || self.direct.contains_key(&trait_name) {
                         *e = inner;
                     } else {
                         e.kind = ExprKind::Variant { ty: dyn_enum(&trait_name), name: implementor, args: vec![inner] };
@@ -559,6 +764,12 @@ fn lower_dyn(prog: &mut Program) {
                     let trait_name = target.split("::").next().unwrap_or_default().to_string();
                     let method = target.split("::").nth(1).and_then(|m| m.split('[').next()).unwrap_or_default().to_string();
                     let ExprKind::Method { recv, args, .. } = std::mem::replace(&mut e.kind, ExprKind::Bool(false)) else { return };
+                    if let Some(ty) = self.direct.get(&trait_name) {
+                        let mut all = vec![*recv];
+                        all.extend(args);
+                        e.kind = ExprKind::Call { name: format!("{trait_name}::{method}[{ty}]"), args: all, inst: inst_site() };
+                        return;
+                    }
                     // `dyn#N` cannot be a user identifier (the `#` is lexed only in generated names), so no user variable is captured (lane 035 review, B2).
                     let binder = format!("dyn#{}", self.next);
                     self.next += 1;
@@ -582,39 +793,39 @@ fn lower_dyn(prog: &mut Program) {
         fn block(&mut self, b: &mut Block) {
             for s in b.stmts.iter_mut() {
                 if let Stmt::Let { ty: Some(t), .. } | Stmt::Var { ty: Some(t), .. } = s {
-                    *t = lower_type(t);
+                    *t = lower_type(t, self.direct);
                 }
             }
         }
     }
     for f in prog.fns.iter_mut() {
         for p in f.params.iter_mut() {
-            p.ty = lower_type(&p.ty);
+            p.ty = lower_type(&p.ty, &direct);
         }
-        f.ret = f.ret.as_ref().map(lower_type);
-        walk_block(&mut f.body, &mut Lower { impls: impls.clone(), shadowed: shadowed.clone(), next: 0 });
+        f.ret = f.ret.as_ref().map(|t| lower_type(t, &direct));
+        walk_block(&mut f.body, &mut Lower { direct: &direct, impls: impls.clone(), shadowed: shadowed.clone(), next: 0 });
     }
     for t in prog.tests.iter_mut() {
-        walk_block(&mut t.body, &mut Lower { impls: impls.clone(), shadowed: shadowed.clone(), next: 0 });
+        walk_block(&mut t.body, &mut Lower { direct: &direct, impls: impls.clone(), shadowed: shadowed.clone(), next: 0 });
     }
     // lane 129 (B-649): the trait's own method signatures too, so the instance recheck compares an impl (lowered above) with them.
     for tr in prog.traits.iter_mut() {
         for m in tr.methods.iter_mut() {
             for p in m.params.iter_mut() {
-                p.ty = lower_type(&p.ty);
+                p.ty = lower_type(&p.ty, &direct);
             }
-            m.ret = m.ret.as_ref().map(lower_type);
+            m.ret = m.ret.as_ref().map(|t| lower_type(t, &direct));
         }
     }
     for s in prog.structs.iter_mut() {
         for (_, t) in s.fields.iter_mut() {
-            *t = lower_type(t);
+            *t = lower_type(t, &direct);
         }
     }
     for e in prog.enums.iter_mut() {
         for (_, payload) in e.variants.iter_mut() {
             for t in payload.iter_mut() {
-                *t = lower_type(t);
+                *t = lower_type(t, &direct);
             }
         }
     }
@@ -627,13 +838,13 @@ pub struct MonoStats {
 }
 
 /// The name of an instance: `max[Int]`, `pair[Int,Str]`. `mangle_names` in cgen.rs makes it a valid C name.
-fn instance_name(generic: &str, targs: &[Type]) -> String {
+pub(crate) fn instance_name(generic: &str, targs: &[Type]) -> String {
     let parts: Vec<String> = targs.iter().map(type_text).collect();
     format!("{}[{}]", generic, parts.join(","))
 }
 
 /// A type as written in an instance name.
-fn type_text(t: &Type) -> String {
+pub(crate) fn type_text(t: &Type) -> String {
     if t.args.is_empty() {
         t.name.clone()
     } else {
@@ -1146,7 +1357,22 @@ impl Rewrite<'_> {
                 self.rewrite_expr(value);
                 self.rewrite_block(body);
             }
-            ExprKind::Is { scrut, .. } => self.rewrite_expr(scrut),
+            ExprKind::Is { scrut, pat, .. } => {
+                self.rewrite_expr(scrut);
+                if matches!(pat, Pat::Variant { binds, .. } if binds.iter().any(|n| crate::patlower::inspection(n))) {
+                    let ty = self.infer_expr_ty(scrut);
+                    self.bind_pat(pat, ty.as_ref());
+                    if let (ExprKind::Var(_), Some(t)) = (&scrut.kind, ty) {
+                        if t.name != "borrow" && !t.args.iter().any(|a| a.name == "_") {
+                            let args = vec![peel_wrapper_ty(&t).clone()];
+                            let name = instance_name(PATTERN_READ, &args);
+                            self.requests.push((PATTERN_READ.into(), args));
+                            let read = ExprKind::Call { name, args: vec![(**scrut).clone()], inst: inst_site() };
+                            scrut.kind = read;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3734,6 +3960,8 @@ fn defunctionalize_escaping_closures(
             });
         }
         synth_enums.push(EnumDef {
+            borrowed_port: false,
+            tparams: Vec::new(),
             name: enum_name,
             unique: is_once,
             variants,
@@ -10036,6 +10264,8 @@ fn fuse_chains(prog: &mut Program) -> usize {
 
     if need_ordering && !prog.enums.iter().any(|e| e.name == "Ordering") {
         prog.enums.push(EnumDef {
+            borrowed_port: false,
+            tparams: Vec::new(),
             name: "Ordering".to_string(),
             unique: false,
             variants: vec![
@@ -10053,6 +10283,7 @@ fn fuse_chains(prog: &mut Program) -> usize {
         if !existing_structs.contains(&sname) {
             let unique = a.holds_unique(&cat.struct_unique) || b.holds_unique(&cat.struct_unique);
             prog.structs.push(StructDef {
+                tparams: Vec::new(),
                 name: sname,
                 unique,
                 resource: false,
@@ -10073,6 +10304,7 @@ fn fuse_chains(prog: &mut Program) -> usize {
                 fields.push(("vals".to_string(), MTy::Vec(Box::new(v)).to_ast_type()));
             }
             prog.structs.push(StructDef {
+                tparams: Vec::new(),
                 name: sname,
                 unique: true,
                 resource: false,
@@ -10096,6 +10328,7 @@ fn fuse_chains(prog: &mut Program) -> usize {
                 ("items".to_string(), MTy::Vec(Box::new(a)).to_ast_type()),
             ];
             prog.structs.push(StructDef {
+                tparams: Vec::new(),
                 name: sname,
                 unique: true,
                 resource: false,
@@ -10957,6 +11190,10 @@ pub fn monomorphize(prog: &mut Program) -> MonoStats {
 
     while let Some(iname) = queue.pop_front() {
         let (gname, targs) = instances[&iname].clone();
+        if gname == PATTERN_READ {
+            fns.push(pattern_read(iname, targs[0].clone()));
+            continue;
+        }
         let g = &generic[&gname];
         let value_tps = &generic_tparams[&gname];
         let env: HashMap<String, Type> = value_tps.iter().cloned().zip(targs.iter().cloned()).collect();
@@ -11161,4 +11398,658 @@ mod tests {
         let inner = Type { name: "Option".to_string(), args: vec![placed.clone()], source: None, region: None };
         assert_eq!(names_region(&inner), Some("a".to_string()));
     }
+}
+
+// Expand named type constructors before pattern lowering. Each concrete definition is
+// subsequently checked by the same ownership, resource and trait checks as a handwritten one.
+pub(crate) mod data {
+    use super::*;
+    use crate::parser::{mark_explicit_type_arg, strip_explicit_marker, TraitDef, TraitImpl};
+
+    type Bindings = HashMap<String, Type>;
+    #[derive(Default)]
+    struct Templates {
+        records: HashMap<String, StructDef>,
+        enums: HashMap<String, EnumDef>,
+        traits: HashMap<String, TraitDef>,
+        functions: HashMap<String, FnDef>,
+        impls: Vec<(TraitImpl, Vec<FnDef>)>,
+        unwinds: HashMap<String, FnDef>,
+    }
+
+    #[derive(Default)]
+    struct Requests {
+        queue: VecDeque<(Type, usize, usize)>,
+        seen: HashMap<String, Type>,
+        obligations: Vec<(Type, String, usize)>,
+        errors: Vec<String>,
+    }
+
+    // The expression AST stores constructor heads as strings. Split only commas
+    // at the current nesting level so that e.g. A[B[Int,Int],C] has two arguments.
+    pub(crate) fn head(name: &str) -> Type {
+        let Some((base, rest)) = name.split_once('[') else {
+            return simple_type(name, vec![]);
+        };
+        let Some(body) = rest.strip_suffix(']') else {
+            return simple_type(name, vec![]);
+        };
+        let mut args = Vec::new();
+        let mut start = 0;
+        let mut depth = 0;
+        for (i, c) in body.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    args.push(head(&body[start..i]));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        args.push(head(&body[start..]));
+        simple_type(base, args)
+    }
+
+    fn mangled(t: &Type) -> String {
+        let parts: Vec<_> = t.args.iter().map(type_text).collect();
+        let tail = if parts.iter().all(|s| s.bytes().all(|c| c.is_ascii_alphanumeric())) {
+            parts.join("_")
+        } else {
+            parts.iter().map(|s| format!("{}_{s}", s.len())).collect::<Vec<_>>().join("_")
+        };
+        format!("{}${tail}", t.name)
+    }
+
+    impl Templates {
+        fn params(&self, key: &str) -> Option<&[TypeParam]> {
+            if let Some(d) = self.records.get(key) {
+                Some(&d.tparams)
+            } else if let Some(d) = self.enums.get(key) {
+                Some(&d.tparams)
+            } else {
+                self.traits.get(key).map(|d| d.tparams.as_slice())
+            }
+        }
+    }
+
+    struct Expand<'a> {
+        templates: &'a Templates,
+        reqs: &'a mut Requests,
+        env: Bindings,
+        depth: usize,
+        line: usize,
+    }
+
+    impl Expand<'_> {
+        fn request(&mut self, t: Type, function: bool) -> String {
+            let key = if function { type_text(&t) } else { mangled(&t) };
+            if self.reqs.seen.contains_key(&key) {
+                return key;
+            }
+            // A nonregular constructor can double the encoded type at every
+            // level. Bound its spelling too, before the next substitution.
+            if self.depth >= 32 || key.len() > 65536 {
+                self.reqs.errors.push(format!(
+                    "error[E0108]: expansion of `{}` exceeds 32 levels at line {}",
+                    t.name, self.line
+                ));
+            } else {
+                self.reqs.seen.insert(key.clone(), t.clone());
+                self.reqs.queue.push_back((t, self.depth + 1, self.line));
+            }
+            key
+        }
+
+        fn ty(&mut self, t: &mut Type) {
+            if !self.reqs.errors.is_empty() {
+                return;
+            }
+            if t.args.is_empty() {
+                if let Some(actual) = self.env.get(&t.name) {
+                    *t = actual.clone();
+                    return;
+                }
+            }
+            let constructor = self.templates.params(&t.name).is_some();
+            self.depth += usize::from(constructor);
+            for a in &mut t.args {
+                self.ty(a);
+            }
+            self.depth -= usize::from(constructor);
+            let Some(params) = self.templates.params(&t.name) else {
+                return;
+            };
+            if params.len() != t.args.len() {
+                self.reqs.errors.push(format!(
+                    "error[E0601]: `{}` takes {} type arguments, found {} at line {}",
+                    t.name,
+                    params.len(),
+                    t.args.len(),
+                    self.line
+                ));
+                return;
+            }
+            if t.args.iter().any(|a| names_region(a).is_some()) {
+                self.reqs.errors.push(format!(
+                    "error[E0202]: a region cannot escape in `{}` at line {}",
+                    t.name, self.line
+                ));
+                return;
+            }
+            let name = self.request(t.clone(), false);
+            t.name = name;
+            t.args.clear();
+        }
+
+        fn name(&mut self, name: &mut String) {
+            if !name.contains('[') && !self.env.contains_key(name) {
+                return;
+            }
+            let mut t = head(name);
+            self.ty(&mut t);
+            *name = type_text(&t);
+        }
+
+        fn pat(&mut self, p: &mut Pat) {
+            match p {
+                Pat::Variant { ty, .. } => self.name(ty),
+                Pat::Nest { ty, subs, .. } => {
+                    self.name(ty);
+                    for sub in subs {
+                        self.pat(sub);
+                    }
+                }
+                Pat::Or(subs) => {
+                    for sub in subs {
+                        self.pat(sub);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn bounds(&mut self, params: &[TypeParam]) {
+            for param in params {
+                let Some(ty) = self.env.get(&param.name).cloned() else { continue };
+                for mut bound in param.bounds.clone() {
+                    self.name(&mut bound);
+                    self.reqs.obligations.push((ty.clone(), bound, self.line));
+                }
+            }
+        }
+
+        fn function(&mut self, f: &mut FnDef) {
+            self.line = f.line;
+            for param in &mut f.params {
+                self.ty(&mut param.ty);
+            }
+            if let Some(ret) = &mut f.ret {
+                self.ty(ret);
+            }
+            for tp in &mut f.tparams {
+                for b in &mut tp.bounds {
+                    self.name(b);
+                }
+            }
+            walk_block(&mut f.body, self);
+        }
+    }
+
+    impl Visit for Expand<'_> {
+        fn expr(&mut self, e: &mut Expr) {
+            self.line = e.line;
+            match &mut e.kind {
+                ExprKind::Call { name, inst, .. } => {
+                    let mut args = inst.borrow().clone();
+                    if let Some(ts) = &mut args {
+                        for t in ts.iter_mut() {
+                            t.source = strip_explicit_marker(t.source.as_deref());
+                            self.ty(t);
+                        }
+                        if let Some(f) = self.templates.functions.get(name) {
+                            if f.tparams.len() != ts.len() {
+                                self.reqs.errors.push(format!(
+                                    "error[E0601]: `{name}` takes {} type arguments at line {}",
+                                    f.tparams.len(),
+                                    e.line
+                                ));
+                            } else {
+                                *name = self.request(simple_type(name, std::mem::take(ts)), true);
+                            }
+                            args = None;
+                        } else {
+                            ts.iter_mut().for_each(mark_explicit_type_arg);
+                        }
+                    } else if self.templates.functions.contains_key(name) {
+                        self.reqs.errors.push(format!(
+                            "error[E0601]: supply explicit type arguments for `{name}` at line {}",
+                            e.line
+                        ));
+                    }
+                    // Cloned templates must not share inference cells between instances.
+                    *inst = inst_site();
+                    *inst.borrow_mut() = args;
+                }
+                ExprKind::Int(_, site) | ExprKind::Binary { ty: site, .. } | ExprKind::Neg(_, site) | ExprKind::BitNot(_, site) => {
+                    *site = int_site()
+                }
+                ExprKind::Method { site, .. } | ExprKind::StaticCall { site, .. } => *site = crate::parser::trait_site(),
+                ExprKind::StructLit { name, .. } | ExprKind::Variant { ty: name, .. } | ExprKind::NewIn { ty: name, .. } => {
+                    self.name(name)
+                }
+                ExprKind::Decode { target, .. } => self.ty(target),
+                ExprKind::Match { arms, .. } => {
+                    for arm in arms {
+                        self.pat(&mut arm.pat);
+                    }
+                }
+                ExprKind::Is { pat, .. } => self.pat(pat),
+                _ => {}
+            }
+        }
+
+        fn block(&mut self, b: &mut Block) {
+            for s in &mut b.stmts {
+                match s {
+                    Stmt::Let { ty: Some(t), line, .. } | Stmt::Var { ty: Some(t), line, .. } => {
+                        self.line = *line;
+                        self.ty(t);
+                    }
+                    Stmt::LetFields { ty, .. } => self.name(ty),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn bindings(params: &[TypeParam], args: &[Type]) -> Bindings {
+        params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect()
+    }
+
+    fn match_type(pattern: &Type, concrete: &Type, params: &[TypeParam], env: &mut Bindings) -> bool {
+        if params.iter().any(|p| p.name == pattern.name) && pattern.args.is_empty() {
+            if let Some(earlier) = env.get(&pattern.name) {
+                return same_shape(earlier, concrete);
+            }
+            env.insert(pattern.name.clone(), concrete.clone());
+            return true;
+        }
+        pattern.name == concrete.name
+            && pattern.args.len() == concrete.args.len()
+            && pattern.args.iter().zip(&concrete.args).all(|(a, b)| match_type(a, b, params, env))
+    }
+
+    fn instantiate_impl(im: &TraitImpl, methods: &[FnDef], concrete: &Type, program: &mut Program, pass: &mut Expand<'_>) {
+        pass.env.clear();
+        if !match_type(&im.for_ty, concrete, &im.tparams, &mut pass.env) {
+            return;
+        }
+        pass.bounds(&im.tparams);
+        let mut instance = im.clone();
+        let mut tr = simple_type(&im.trait_name, im.trait_args.clone());
+        pass.ty(&mut tr);
+        instance.trait_name = tr.name;
+        instance.trait_args.clear();
+        instance.tparams.clear();
+        instance.for_ty = concrete.clone();
+        pass.ty(&mut instance.for_ty);
+        instance.type_name = instance.for_ty.name.clone();
+        pass.env.insert(im.type_name.clone(), instance.for_ty.clone());
+        for (method, original) in instance.methods.iter().zip(methods) {
+            let mut f = original.clone();
+            f.name = format!("{}::{method}[{}]", instance.trait_name, instance.type_name);
+            pass.function(&mut f);
+            program.fns.push(f);
+        }
+        program.trait_impls.push(instance);
+    }
+
+    fn refers(t: &Type, data: &Templates) -> bool {
+        data.params(&t.name).is_some() || t.args.iter().any(|arg| refers(arg, data))
+    }
+
+    // A type parameter may appear only in a local annotation or constructor.
+    // Include transitive calls between these functions even if the outer
+    // signature itself does not mention a type constructor.
+    fn needs_specialization(f: &mut FnDef, data: &Templates) -> bool {
+        struct Uses<'a>(&'a Templates, bool);
+        impl Visit for Uses<'_> {
+            fn expr(&mut self, e: &mut Expr) {
+                self.1 |= match &e.kind {
+                    ExprKind::Call { name, inst, .. } => {
+                        self.0.functions.contains_key(name) || inst.borrow().iter().flatten().any(|ty| refers(ty, self.0))
+                    }
+                    ExprKind::StructLit { name, .. } | ExprKind::Variant { ty: name, .. } | ExprKind::NewIn { ty: name, .. } => {
+                        name.split_once('[').is_some_and(|(n, _)| self.0.params(n).is_some())
+                    }
+                    ExprKind::Decode { target, .. } => refers(target, self.0),
+                    _ => false,
+                };
+            }
+            fn block(&mut self, b: &mut Block) {
+                self.1 |= b.stmts.iter().any(|s| match s {
+                    Stmt::Let { ty: Some(ty), .. } | Stmt::Var { ty: Some(ty), .. } => refers(ty, self.0),
+                    Stmt::LetFields { ty, .. } => ty.split_once('[').is_some_and(|(n, _)| self.0.params(n).is_some()),
+                    _ => false,
+                });
+            }
+        }
+        if f.params.iter().any(|param| refers(&param.ty, data)) || f.ret.as_ref().is_some_and(|r| refers(r, data)) {
+            return true;
+        }
+        let mut uses = Uses(data, false);
+        walk_block(&mut f.body, &mut uses);
+        uses.1
+    }
+
+    // Check overlap at declaration time, including pairs that have no call sites.
+    // Rename the two parameter sets apart, then unify the trait and receiver
+    // together. Repeated variables must agree and cannot contain themselves.
+    fn overlap(a: &TraitImpl, b: &TraitImpl) -> bool {
+        if a.trait_name != b.trait_name || a.trait_args.len() != b.trait_args.len() {
+            return false;
+        }
+        fn terms(i: &TraitImpl, side: char) -> Vec<Type> {
+            let vars = i
+                .tparams
+                .iter()
+                .map(|p| (p.name.clone(), simple_type(&format!("#{side}{}", p.name), vec![])))
+                .collect();
+            let mut ts = i.trait_args.clone();
+            let mut recv = i.for_ty.clone();
+            recv.name = i.type_name.clone();
+            ts.push(recv);
+            ts.iter().map(|t| subst_type(t, &vars)).collect()
+        }
+        fn deref<'a>(mut t: &'a Type, env: &'a Bindings) -> &'a Type {
+            while let Some(next) = env.get(&t.name) {
+                t = next;
+            }
+            t
+        }
+        fn occurs(var: &str, t: &Type, env: &Bindings) -> bool {
+            let t = deref(t, env);
+            t.name == var || t.args.iter().any(|a| occurs(var, a, env))
+        }
+        let mut env = Bindings::new();
+        let mut pairs: Vec<_> = terms(a, 'a').into_iter().zip(terms(b, 'b')).collect();
+        while let Some((l, r)) = pairs.pop() {
+            let (l, r) = (deref(&l, &env), deref(&r, &env));
+            if l.name == r.name && l.args.len() == r.args.len() {
+                pairs.extend(l.args.iter().cloned().zip(r.args.iter().cloned()));
+            } else {
+                let (v, t) = if l.name.starts_with('#') { (l, r) } else { (r, l) };
+                if !v.name.starts_with('#') || occurs(&v.name, t, &env) {
+                    return false;
+                }
+                env.insert(v.name.clone(), t.clone());
+            }
+        }
+        true
+    }
+
+    fn validate_declarations(p: &Program) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (i, im) in p.trait_impls.iter().enumerate() {
+            if p.trait_impls[..i].iter().any(|other| overlap(other, im)) {
+                errors.push(format!(
+                    "error[E0603]: overlapping impls of `{}` for `{}` (R-TRT-3) at line {}",
+                    im.trait_name, im.type_name, im.line
+                ));
+            }
+        }
+        let mut names = HashSet::new();
+        for (key, params, line) in p
+            .structs
+            .iter()
+            .map(|d| (&d.name, &d.tparams, d.line))
+            .chain(p.enums.iter().map(|d| (&d.name, &d.tparams, d.line)))
+            .chain(p.traits.iter().map(|d| (&d.name, &d.tparams, d.line)))
+        {
+            if !names.insert(key) && !params.is_empty() {
+                errors.push(format!("error[E1402]: duplicate type `{key}` at line {line}"));
+            }
+            let mut vars = HashSet::new();
+            for tp in params {
+                if !vars.insert(&tp.name) {
+                    errors.push(format!("error[E0601]: duplicate type parameter `{}` at line {line}", tp.name));
+                }
+            }
+        }
+        let is_error = |name: &str| p.impls.iter().any(|e| e.type_name == name)
+            || crate::types::builtin_error_meta().iter().any(|(builtin,_)| *builtin == name);
+        let mut check_fields = |params:&[TypeParam], fields:Vec<&Type>, line:usize| {
+            let mut pending=fields;
+            while let Some(t)=pending.pop() {
+                if !names.contains(&t.name) && !params.iter().any(|p|p.name==t.name)
+                    && !crate::types::template_type_name(&t.name) && !is_error(&t.name) {
+                    errors.push(format!("error[E1402]: unknown type `{}` in generic declaration at line {line}", t.name));
+                }
+                pending.extend(&t.args);
+            }
+        };
+        for s in p.structs.iter().filter(|s| !s.tparams.is_empty()) {
+            check_fields(&s.tparams,s.fields.iter().map(|(_,t)|t).collect(),s.line);
+        }
+        for e in p.enums.iter().filter(|e| !e.tparams.is_empty()) {
+            check_fields(&e.tparams,e.variants.iter().flat_map(|(_,ts)|ts).collect(),e.line);
+        }
+        for s in p.structs.iter().filter(|s| s.resource && !s.tparams.is_empty()) {
+            if let Some(name)=s.closes.as_deref().filter(|n| !is_error(n) && !s.tparams.iter().any(|p| p.name==*n)) {
+                errors.push(format!("error[E0501]: close error `{name}` does not implement Error at line {}",s.line));
+            }
+            if s.unwind.is_none() {
+                errors.push(format!(
+                    "error[E0805]: resource type `{}` needs on_unwind(self) at line {}",
+                    s.name, s.line
+                ));
+            }
+        }
+        errors
+    }
+    pub(super) fn expand(p: &mut Program) -> Result<(), Vec<String>> {
+        if !p.structs.iter().any(|s| !s.tparams.is_empty())
+            && !p.enums.iter().any(|s| !s.tparams.is_empty())
+            && !p.traits.iter().any(|t| !t.tparams.is_empty())
+            && !p
+                .trait_impls
+                .iter()
+                .any(|i| !i.tparams.is_empty() || !i.trait_args.is_empty() || !i.for_ty.args.is_empty())
+        {
+            return Ok(());
+        }
+        // Generic bodies can disappear before a concrete instance is requested.
+        // Enforce their direct purity promises even when no instance is needed.
+        if let Some(e) = crate::checker::template_purity_error(p) {return Err(vec![e]);}
+        let errors = validate_declarations(p);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut data = Templates::default();
+        let mut reqs = Requests::default();
+        for s in std::mem::take(&mut p.structs) {
+            if s.tparams.is_empty() {
+                p.structs.push(s);
+                continue;
+            }
+            if let Some(u) = &s.unwind {
+                if let Some(i) = p.fns.iter().position(|f| f.name == u.fn_name) {
+                    data.unwinds.insert(s.name.clone(), p.fns.remove(i));
+                }
+            }
+            data.records.insert(s.name.clone(), s);
+        }
+        for s in std::mem::take(&mut p.enums) {
+            if s.tparams.is_empty() {
+                p.enums.push(s);
+                continue;
+            }
+            data.enums.insert(s.name.clone(), s);
+        }
+        for s in std::mem::take(&mut p.traits) {
+            if s.tparams.is_empty() {
+                p.traits.push(s);
+                continue;
+            }
+            data.traits.insert(s.name.clone(), s);
+        }
+        for mut im in std::mem::take(&mut p.trait_impls) {
+            if im.tparams.is_empty() && im.trait_args.is_empty() && im.for_ty.args.is_empty() {
+                p.trait_impls.push(im);
+                continue;
+            }
+            im.for_ty.name = im.type_name.clone();
+            let mut methods = Vec::new();
+            for m in &im.methods {
+                let full = format!("{}::{m}[{}]", im.trait_name, im.type_name);
+                if let Some(i) = p.fns.iter().position(|f| f.name == full) {
+                    methods.push(p.fns.remove(i));
+                }
+            }
+            data.impls.push((im, methods));
+        }
+        loop {
+            let before = data.functions.len();
+            for mut f in std::mem::take(&mut p.fns) {
+                if !f.tparams.is_empty() && needs_specialization(&mut f, &data) {
+                    data.functions.insert(f.name.clone(), f);
+                } else {
+                    p.fns.push(f);
+                }
+            }
+            if data.functions.len() == before {
+                break;
+            }
+        }
+        let mut pass = Expand {
+            templates: &data,
+            reqs: &mut reqs,
+            env: Bindings::new(),
+            depth: 0,
+            line: 0,
+        };
+        for s in &mut p.structs {
+            pass.line = s.line;
+            for (_, t) in &mut s.fields {
+                pass.ty(t);
+            }
+        }
+        for s in &mut p.enums {
+            pass.line = s.line;
+            for (_, ts) in &mut s.variants {
+                for t in ts {
+                    pass.ty(t);
+                }
+            }
+        }
+        for tr in &mut p.traits {
+            for f in &mut tr.methods {
+                pass.function(f);
+            }
+        }
+        for f in &mut p.fns {
+            pass.function(f);
+        }
+        for t in &mut p.tests {
+            walk_block(&mut t.body, &mut pass);
+        }
+        for reg in &mut p.registries {
+            pass.line = reg.line;
+            for t in &mut reg.params {
+                pass.ty(t);
+            }
+            pass.ty(&mut reg.ret);
+        }
+        for (im, methods) in &data.impls {
+            if im.tparams.is_empty() {
+                instantiate_impl(im, methods, &im.for_ty, p, &mut pass);
+            }
+        }
+        while let Some((t, depth, line)) = pass.reqs.queue.pop_front() {
+            if !pass.reqs.errors.is_empty() {
+                break;
+            }
+            pass.depth = depth;
+            pass.line = line;
+            if let Some(template) = data.functions.get(&t.name) {
+                let mut f = template.clone();
+                f.name = type_text(&t);
+                f.tparams.clear();
+                pass.env = bindings(&template.tparams, &t.args);
+                pass.bounds(&template.tparams);
+                pass.function(&mut f);
+                // A normal close on a library lease must recycle its item just
+                // as cancellation does. Only the declaring package owns this hook.
+                if f.pkg == "wire" && t.name == "lease_close" && f.params.len() == 1 {
+                    let mut receiver = &f.params[0].ty;
+                    if matches!(receiver.name.as_str(), "unique" | "own") && receiver.args.len()==1 {
+                        receiver=&receiver.args[0];
+                    }
+                    if receiver.name.starts_with("Lease$") {
+                        let mut closer=f.clone();
+                        closer.name=format!("wire$close${}",receiver.name);
+                        closer.is_pub=false;
+                        p.fns.push(closer);
+                    }
+                }
+                p.fns.push(f);
+                continue;
+            }
+            let name = mangled(&t);
+            let params = data.params(&t.name).unwrap();
+            pass.env = bindings(params, &t.args);
+            pass.bounds(params);
+            if let Some(template) = data.records.get(&t.name) {
+                let mut s = template.clone();
+                s.tparams.clear();
+                s.name = name.clone();
+                for (_, ty) in &mut s.fields {
+                    pass.ty(ty);
+                }
+                if let (Some(u), Some(original)) = (&mut s.unwind, data.unwinds.get(&t.name)) {
+                    let mut f = original.clone();
+                    u.fn_name = format!("on_unwind[{name}]");
+                    f.name = u.fn_name.clone();
+                    pass.env.insert(t.name.clone(), simple_type(&name, vec![]));
+                    pass.function(&mut f);
+                    p.fns.push(f);
+                }
+                p.structs.push(s);
+            } else if let Some(template) = data.enums.get(&t.name) {
+                let mut s = template.clone();
+                s.tparams.clear();
+                s.name = name;
+                for (_, ts) in &mut s.variants {
+                    for ty in ts {
+                        pass.ty(ty);
+                    }
+                }
+                p.enums.push(s);
+            } else if let Some(template) = data.traits.get(&t.name) {
+                let mut s = template.clone();
+                s.tparams.clear();
+                s.name = name;
+                for f in &mut s.methods {
+                    pass.function(f);
+                }
+                p.traits.push(s);
+            }
+            for (im, methods) in &data.impls {
+                if !im.tparams.is_empty() && im.type_name == t.name {
+                    instantiate_impl(im, methods, &t, p, &mut pass);
+                }
+            }
+        }
+        if reqs.errors.is_empty() {
+            crate::types::check_data_bounds(p, &reqs.obligations)
+        } else {
+            Err(reqs.errors)
+        }
+    }
+}
+
+pub(crate) fn specialize_data(prog: &mut Program) -> Result<(), Vec<String>> {
+    data::expand(prog)
 }

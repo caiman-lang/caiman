@@ -105,7 +105,7 @@ The compiler prints the same message on both engines:
 Message: `examples/recipes/018-with-linear-resource-and-try.wrong.expected_err`
 ```
 error[E0107]: resource `h` (declared at line 20) is not closed before this exit at line 21
-help: call `h.close()` before this exit, or move it
+help: call `h.close()` before this exit, or move it; or bind it in a `with` scope (`with r = ... { ... }`)
 ```
 
 ## Fix

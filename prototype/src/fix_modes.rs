@@ -2393,18 +2393,12 @@ mod tests {
     }
 
     #[test]
-    fn borrow_of_a_dyn_is_kept_with_its_review_line() {
+    fn borrow_of_an_open_dyn_preserves_the_receiver_diagnostic() {
         let src = "trait Shape {\n    fn area(self): Int;\n}\nstruct Sq {\n    side: Int\n}\nimpl Shape for Sq {\n    fn area(self): Int {\n        self.side\n    }\n}\nfn take(s: borrow dyn Shape): Int {\n    s.area()\n}\npub fn main() {\n    print(take(Sq { side: 3 }));\n}\n";
-        // Lane 322 (G1): `borrow dyn` has a spelling now (`s: dyn Shape`), but this trait is unsealed, so the program fails the
-        // front end and the rewrite changes a later diagnostic of it: the file is kept as written, with that reason.
+        // An open trait is valid. Calling its consuming method through a borrow still fails.
         let plan = plan_source(src, false);
-        assert!(!lines(&plan).iter().any(|l| l.starts_with("edit")), "{:?}", lines(&plan));
-        assert!(
-            lines(&plan).iter().any(|l| l.starts_with("review:2 kept-file the rewrite changes a later diagnostic of a failing program:")),
-            "{:?}",
-            lines(&plan)
-        );
-        assert!(!lines(&plan).iter().any(|l| l.contains("borrow of a dyn")), "{:?}", lines(&plan));
+        assert_eq!(plan.text, format!("{}{}", MARKER, src.replace("area(self)", "area(own self)").replace("s: borrow dyn Shape", "s: dyn Shape")));
+        assert!(lines(&plan).iter().any(|l| l == "compile-fail:13 same (E0106 at line 13)"), "{:?}", lines(&plan));
     }
 
     #[test]
@@ -2660,18 +2654,18 @@ mod tests {
         assert!(!plan.changed && plan.text.starts_with("import b;"));
     }
 
+    // The wrong return type stays the first diagnostic. Consuming a unique receiver
+    // twice changes a later diagnostic when rewritten in either import direction.
+    const KEPT_RECEIVER: &str = "sealed trait Use {\n    fn m(self): Int;\n}\nunique type Sq { side: Int, data: Bytes }\nimpl Use for Sq {\n    fn m(self): Int { let Sq { side, data } = self; side + bytes_len(data) }\n}\nfn wrong(): Int { true }\nfn take(): Int {\n    let u: unique dyn Use = Sq{side: 3, data: bytes_new(8)};\n    print(u.m());\n    u.m()\n}\n";
+
     #[test]
     fn fix_import_a_kept_file_does_not_pin_its_imports() {
-        // `bad.cm` cannot be rewritten (its `borrow dyn Shape` parameter has no spelling under the marker, a kept shape of
-        // lane 119c), so it is kept as written, which holds: it pins nothing it imports (only a file that breaks does, see
-        // the test below). `lib.cm` is rewritten under its own marker, and `good.cm`, which imports it too, is rewritten
-        // as well.
         let dir = scratch_dir("import_not_pinned");
         let lib_src = "fn total(b: borrow Bytes): Int {\n    bytes_len(b)\n}\n";
-        let bad_src = "import lib;\ntrait Shape {\n    fn area(self): Int;\n}\nstruct Sq {\n    side: Int\n}\nimpl Shape for Sq {\n    fn area(self): Int {\n        self.side\n    }\n}\nfn take(s: borrow dyn Shape): Int {\n    s.area()\n}\npub fn main() {\n    print(take(Sq { side: 3 }));\n}\n";
+        let bad_src = format!("import lib;\n{KEPT_RECEIVER}pub fn main() {{ print(take()); }}\n");
         let good_src = "import lib;\nfn use_it(c: borrow Bytes): Int {\n    total(c)\n}\npub fn main() {\n    let b = bytes_new(2);\n    print(use_it(b));\n}\n";
         fs::write(dir.join("lib.cm"), lib_src).unwrap();
-        fs::write(dir.join("bad.cm"), bad_src).unwrap();
+        fs::write(dir.join("bad.cm"), &bad_src).unwrap();
         fs::write(dir.join("good.cm"), good_src).unwrap();
         let mut world = World::default();
         let bad = world.load(&dir.join("bad.cm")).unwrap();
@@ -2681,9 +2675,7 @@ mod tests {
         plan_file(&mut world, good, Flags::default());
         let _ = fs::remove_dir_all(&dir);
         let plan = |f: usize| &world.done[f].as_ref().expect("planned").plan;
-        // `bad.cm` is kept as written: no marker, its `r` is left as written and it is unchanged.
         assert!(!plan(bad).changed && plan(bad).tally.broken == 0 && plan(bad).text == bad_src, "{:?}", lines(plan(bad)));
-        // Lane 322 (G1): kept as written because the unsealed trait fails the front end and the rewrite would change a later diagnostic.
         assert!(lines(plan(bad)).iter().any(|l| l.starts_with("review:3 kept-file the rewrite changes a later diagnostic of a failing program:")), "{:?}", lines(plan(bad)));
         // `lib.cm` is not pinned by `bad.cm`: it is rewritten under its own marker.
         assert!(plan(lib).changed && plan(lib).tally.broken == 0, "{:?}", lines(plan(lib)));
@@ -2836,12 +2828,9 @@ mod tests {
 
     #[test]
     fn fix_import_a_rewritten_file_may_import_a_kept_file() {
-        // `lib.cm` cannot be rewritten (its `borrow dyn Shape` parameter has no spelling under the marker, a kept shape of
-        // lane 119c), so it is kept as written. Each file has its own marker (lane 158), so `main.cm` takes the marker without
-        // changing how `lib.cm` is read.
         let dir = scratch_dir("import_kept");
-        let lib_src = "trait Shape {\n    fn area(self): Int;\n}\nstruct Sq {\n    side: Int\n}\nimpl Shape for Sq {\n    fn area(self): Int {\n        self.side\n    }\n}\nfn take(s: borrow dyn Shape): Int {\n    s.area()\n}\n";
-        let main_src = "import lib;\nfn use_it(c: borrow Bytes): Int {\n    bytes_len(c)\n}\npub fn main() {\n    let b = bytes_new(2);\n    print(use_it(b));\n    print(take(Sq { side: 3 }));\n}\n";
+        let lib_src = KEPT_RECEIVER;
+        let main_src = "import lib;\nfn use_it(c: borrow Bytes): Int {\n    bytes_len(c)\n}\npub fn main() {\n    let b = bytes_new(2);\n    print(use_it(b));\n    print(take());\n}\n";
         fs::write(dir.join("lib.cm"), lib_src).unwrap();
         fs::write(dir.join("main.cm"), main_src).unwrap();
         let (world, me) = plan_in(&dir, "main.cm");

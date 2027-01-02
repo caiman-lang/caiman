@@ -79,6 +79,7 @@ run core_map_tests python3 tools/test_core_map.py
 run printed_sweep_tests python3 tools/test_printed_sweep.py
 run labels_check bash -c 'python3 tools/labels_check.py && python3 tools/labels_check.py --self-test'
 run labels_tests python3 tools/test_labels.py
+run tour_check bash tools/check_tour.sh
 # the second load generator under bench/ (std only, no network): its unit tests (golden request bytes, murmur2 vectors, key spread, per-partition
 # verification) and clippy with warnings as errors (lane 410, B-950)
 loadgen2_tests() {

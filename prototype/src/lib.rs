@@ -12,6 +12,7 @@ mod audit;
 mod cbind;
 mod diag;
 mod doc;
+pub mod doctor;
 mod each;
 mod fix_modes;
 mod fix_snippets;
@@ -35,6 +36,7 @@ pub mod lexer;
 pub mod loader;
 mod lower;
 mod patlower;
+mod wirelower;
 mod mir;
 mod mir_cli;
 mod mir_dump;
@@ -49,6 +51,7 @@ mod lint_size;
 pub mod lint_style;
 mod pkg;
 mod proto_gen;
+pub mod recipes_cli;
 mod resolve;
 mod rewrite_imports;
 mod rodata_lib;
@@ -176,6 +179,7 @@ fn front_end_mono(prog: parser::Program) -> Result<(parser::Program, Vec<String>
 }
 
 fn run_pre_pkg_checks(prog: &mut parser::Program) -> Result<(checker::Report, Vec<String>, Vec<String>, Vec<(String, parser::Type)>, types::PkgFacts), Vec<String>> {
+    wirelower::run(prog)?;
     // Or-patterns and nested patterns become flat ones first, so every later stage sees only the old forms (lane 153).
     patlower::run(prog)?;
     // `T::A(1)` with an enum `T` beside a type parameter `T` and no bound declaring `A` is the enum's variant (lane 448, B-1087).
@@ -1773,6 +1777,12 @@ fn real_proto_main(mut args: Vec<String>) -> ExitCode {
     if args.len() >= 2 && args[1] == "complete" {
         return ide_complete::complete_cli(&args[2..]);
     }
+    if args.len() >= 2 && args[1] == "doctor" {
+        return doctor::main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "recipe" {
+        return recipes_cli::main(&args[2..]);
+    }
     if args.len() >= 2 && args[1] == "new" {
         return sdk_new::main(&args[2..]);
     }
@@ -1948,6 +1958,8 @@ const SDK_USAGE: &str = "\
 usage: caiman [--std-root <dir>] [--runtime-root <dir>] <command> [options]
 
 commands:
+  doctor   Check the SDK, C toolchain and editor services [--json] [--verbose]
+  recipe   Browse offline examples (list | search <query> | show <id_or_slug>) [--json]
   new      Scaffold a new Caiman project (ddd-service, grpc-service, cli, c-lib)
   build    Compile verified MIR and foreign C sources to a native binary or C library
   run      Run a program in the interpreter (or native cached C binary with --c)
@@ -2453,6 +2465,8 @@ fn real_sdk_main(mut args: Vec<String>) -> ExitCode {
             println!("caiman 0.1.0");
             ExitCode::SUCCESS
         }
+        "doctor" => doctor::main(sub_args),
+        "recipe" => recipes_cli::main(sub_args),
         "new" => sdk_new::main(sub_args),
         "build" => sdk_build::build_cli(sub_args),
         "run" => sdk_run_cli(sub_args),

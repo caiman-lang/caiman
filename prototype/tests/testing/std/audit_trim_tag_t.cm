@@ -1,0 +1,110 @@
+// Direct unit tests of four public functions of std/audit.cm (the tamper-evident audit log): the canonical checkpoint MAC
+// input, and the trim mode of the verifier with the first sequence number it reports. The matrix gate
+// (tools/matrix_gen.py --check) fills the unit cell of a public function from the functions a unit calls directly, so each
+// function is called in a test body here. Expected answers come from the doc comments of std/audit.cm.
+import std.audit;
+import std.data;
+
+fn mk(seq: Int, act: AuAction, link: Int): AuEntry {
+    AuEntry { seq: seq, time_utc: 1700000000 + seq, principal: 7, action: act, object: 40 + seq, link: link, outcome: 0, reason: 5, input_digest: 99 }
+}
+
+fn enc(seq: Int, act: AuAction, link: Int, prev: Int): Bytes {
+    au_encode(mk(seq, act, link), bytes_new(0), prev)
+}
+
+// 32 bytes of the value v.
+fn fill32(v: Int): Bytes {
+    var w = bytes_new(32);
+    var i = 0;
+    while i < 32 {
+        bytes_put_be(w, i, 1, v);
+        i = i + 1;
+    }
+    w
+}
+
+// The image of one algorithm 1 segment: a header (segno, prev_last, first_seq) and one entry at first_seq, both framed.
+fn image(segno: Int, prev_last: Int, first_seq: Int): Bytes {
+    var img = bytes_with_cap(512);
+    let hb = au_header_body(1, segno, prev_last, first_seq);
+    bytes_push_copy(img, au_frame(hb), 0, 8 + bytes_len(hb));
+    let eb = enc(first_seq, AuAction::Read, 0, prev_last);
+    bytes_push_copy(img, au_frame(eb), 0, 8 + bytes_len(eb));
+    img
+}
+
+test "au_checkpoint_tag_input is the label, the sequence number and the hash" {
+    let h = fill32(34);
+    let inp = au_checkpoint_tag_input(7, h);
+    check bytes_len(inp) == 53;
+    check bd_sub(inp, 0, 13) == bytes_from_str("CAIMAUD1-CKPT");
+    check bytes_get_be(inp, 13, 8) == 7;
+    check bd_sub(inp, 21, 32) == h;
+    // the same arguments give the same bytes, another sequence number gives other bytes
+    check au_checkpoint_tag_input(7, h) == inp;
+    check au_checkpoint_tag_input(8, h) != inp;
+    check bytes_get_be(au_checkpoint_tag_input(8, h), 13, 8) == 8;
+    // the sequence number is 8 bytes big-endian, so 0 and a value above 32 bits both round-trip
+    check bytes_get_be(au_checkpoint_tag_input(0, h), 13, 8) == 0;
+    check bytes_get_be(au_checkpoint_tag_input(4294967296, h), 13, 8) == 4294967296;
+    // an algorithm 1 head is an 8-byte hash and an empty hash leaves only the label and the sequence number
+    var h8 = bytes_new(8);
+    bytes_put_be(h8, 0, 8, 258);
+    let short = au_checkpoint_tag_input(1, h8);
+    check bytes_len(short) == 29;
+    check bd_sub(short, 0, 13) == bytes_from_str("CAIMAUD1-CKPT");
+    check bytes_get_be(short, 13, 8) == 1;
+    check bd_sub(short, 21, 8) == h8;
+    let bare = au_checkpoint_tag_input(1, bytes_new(0));
+    check bytes_len(bare) == 21;
+    check bytes_get_be(bare, 13, 8) == 1;
+}
+
+test "au_vs_set_trim turns trim mode on and off, au_trim reads it and au_first_seq reports the first sequence number" {
+    // a fresh state is not in trim mode and has no first sequence number yet
+    var st0 = au_vs_new(true);
+    check au_trim(st0) == false;
+    check au_first_seq(st0) == 0;
+    // an ordinary log starts at 1
+    var st = au_vs_new(true);
+    var op = au_open_new();
+    check au_verify_image(st, op, image(1, 0, 1), true) == AU_OK;
+    check au_trim(st) == false;
+    check au_first_seq(st) == 1;
+    check au_entries(st) == 1;
+    check au_last_seq(st) == 1;
+    // a log that starts mid-chain is refused without trim mode
+    var refused = au_vs_new(true);
+    var op_r = au_open_new();
+    check au_verify_image(refused, op_r, image(3, 123456789, 40), true) == AU_E_SEGMENT;
+    check au_first_seq(refused) == 0;
+    // with trim mode the same image verifies, and the first sequence number is the one of its first segment
+    var trimmed = au_vs_new(true);
+    var op_t = au_open_new();
+    au_vs_set_trim(trimmed, true);
+    check au_trim(trimmed) == true;
+    check au_verify_image(trimmed, op_t, image(3, 123456789, 40), true) == AU_OK;
+    check au_trim(trimmed) == true;
+    check au_first_seq(trimmed) == 40;
+    check au_last_seq(trimmed) == 40;
+    check au_segment(trimmed) == 3;
+    check au_entries(trimmed) == 1;
+    // trim mode can be turned off again before any record is fed, and the mid-chain image is refused once more
+    var off = au_vs_new(true);
+    var op_off = au_open_new();
+    au_vs_set_trim(off, true);
+    check au_trim(off) == true;
+    au_vs_set_trim(off, false);
+    check au_trim(off) == false;
+    check au_verify_image(off, op_off, image(3, 123456789, 40), true) == AU_E_SEGMENT;
+    // trim mode does not relax the first header: segment 0 or a first sequence number below 1 is still refused
+    var bad = au_vs_new(true);
+    var op_b = au_open_new();
+    au_vs_set_trim(bad, true);
+    check au_verify_image(bad, op_b, image(0, 123456789, 40), true) == AU_E_SEGMENT;
+    var bad2 = au_vs_new(true);
+    var op_b2 = au_open_new();
+    au_vs_set_trim(bad2, true);
+    check au_verify_image(bad2, op_b2, image(3, 123456789, 0), true) == AU_E_SEGMENT;
+}

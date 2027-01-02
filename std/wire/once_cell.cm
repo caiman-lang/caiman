@@ -1,0 +1,112 @@
+// One owner keeps a cell alive. Readers join the current initialization attempt.
+enum _OnceErr { Aborted }
+impl Error for _OnceErr { code: "E_ONCE_ABORTED", retryable: true, personal: false }
+
+struct Lazy[E, T] { slot_id: Int }
+struct _OnceReply[E, T] { mailbox: Channel[Option[Result[E, T]]] }
+struct _OnceState[E, T] {
+    value: Option[T],
+    pending: Option[_OnceReply[E, T]],
+}
+struct OnceRef[E, T] { token: Channel[_OnceState[E, T]] }
+unique type OnceCell[E, T] { reader: OnceRef[E, T] }
+
+resource type _OnceLeader[E, T] closes _OnceErr {
+    reader: OnceRef[E, T],
+    on_unwind(self) deadline 4096 {
+        let _OnceLeader[E, T] { reader } = self;
+        _once_finish[E, T](reader, None);
+    }
+}
+
+// core: id=std.once_cell.once_new cost=O1 alloc=yes syscalls=0 hot=none
+pub fn once_new[E, T](): OnceCell[E, T] {
+    let token: Channel[_OnceState[E, T]] = channel(1, Block);
+    let state = _OnceState[E, T] { value: None, pending: None };
+    select { send(token, state) => {}, default => {} }
+    OnceCell[E, T] { reader: OnceRef[E, T] { token: token } }
+}
+
+// core: id=std.once_cell.once_share cost=O1 alloc=no syscalls=0 hot=none
+pub fn once_share[E, T](cell: borrow OnceCell[E, T]): OnceRef[E, T] { cell.reader }
+
+// All waiters in one attempt share a mailbox. Later attempts use a fresh one.
+// No suspension between taking the token and publishing its replacement.
+// core: id=std.once_cell._once_finish cost=O1 alloc=no syscalls=0 hot=none
+fn _once_finish[E, T](reader: OnceRef[E, T], answer: Option[Result[E, T]]) with Suspend {
+    let previous = recv(reader.token);
+    let value: Option[T] = match answer {
+        Some(Ok(v)) => Some(v),
+        _ => None,
+    };
+    let state = _OnceState[E, T] { value: value, pending: None };
+    select { send(reader.token, state) => {}, default => {} }
+    match previous.pending {
+        Some(reply) => { select { send(reply.mailbox, answer) => {}, default => {} } },
+        None => {},
+    }
+}
+
+// core: id=std.once_cell.once_get cost=O1 alloc=bounded syscalls=0 hot=none tune=one mailbox per attempt
+pub fn once_get[E, T](reader: OnceRef[E, T], provider: fn(): Result[E, T] with Suspend): Result[E, T] with Suspend {
+    var lead = false;
+    while !lead {
+        let state = recv(reader.token);
+        match state.value {
+            Some(v) => {
+                select { send(reader.token, state) => {}, default => {} }
+                return Ok(v);
+            },
+            None => {},
+        }
+        match state.pending {
+            Some(reply) => {
+                select { send(reader.token, state) => {}, default => {} }
+                let answer = recv(reply.mailbox);
+                select { send(reply.mailbox, answer) => {}, default => {} }
+                match answer {
+                    Some(result) => { return result; },
+                    None => {},
+                }
+            },
+            None => {
+                let reply: Channel[Option[Result[E, T]]] = channel(1, Block);
+                let running = _OnceState[E, T] { value: None, pending: Some(_OnceReply[E, T] { mailbox: reply }) };
+                select { send(reader.token, running) => {}, default => {} }
+                lead = true;
+            },
+        }
+    }
+    let guard = _OnceLeader[E, T] { reader: reader };
+    let answer = provider();
+    _once_finish[E, T](reader, Some(answer));
+    let _OnceLeader[E, T] { reader, .. } = guard;
+    discard reader;
+    answer
+}
+
+fn _wire_fail(): Result[_OnceErr, Int] with Suspend { yield(); Err(_OnceErr::Aborted) }
+fn _wire_ok(): Result[_OnceErr, Int] with Suspend { yield(); Ok(42) }
+
+test "only a successful provider fills the cell" {
+    let c = once_new[_OnceErr, Int]();
+    let r = once_share[_OnceErr, Int](c);
+    check once_get[_OnceErr, Int](r, _wire_fail) is Err(_);
+    check once_get[_OnceErr, Int](r, _wire_ok) == Ok(42);
+    check once_get[_OnceErr, Int](r, _wire_fail) == Ok(42);
+}
+
+fn _wire_cached_reads(n: Int): Int with Suspend {
+    let c = once_new[_OnceErr, Int]();
+    let r = once_share[_OnceErr, Int](c);
+    discard once_get[_OnceErr, Int](r, _wire_ok);
+    var i = 0;
+    var total = 0;
+    while i < n {
+        total = total + match once_get[_OnceErr, Int](r, _wire_fail) { Ok(x) => x, Err(_) => 0 };
+        i = i + 1;
+    }
+    total
+}
+
+bench _wire_cached_reads { (1) => 42; (1000) => 42000; }

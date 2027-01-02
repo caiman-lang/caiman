@@ -1,0 +1,1 @@
+/* not shipped in the playground build: the open-loop rate runtime text is unreachable from this crate (cgen::emit_profile, cgen::emit_for_runner and cgen::emit_for_bench_rate are never called, and cgen is crate-private) */

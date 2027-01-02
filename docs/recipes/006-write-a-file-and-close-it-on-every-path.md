@@ -114,7 +114,7 @@ The compiler stops with the same message on both engines:
 Message: `examples/recipes/006-write-a-file-and-close-it-on-every-path.wrong.expected_err`
 ```
 error[E0107]: resource `f` (declared at line 9) is not closed before this exit at line 10
-help: call `f.close()` before this exit, or move it
+help: call `f.close()` before this exit, or move it; or bind it in a `with` scope (`with r = ... { ... }`)
 ```
 
 ## Fix

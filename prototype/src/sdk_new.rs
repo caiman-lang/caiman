@@ -89,7 +89,8 @@ pub fn main(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let files = template_files(template);
+    let mut files = template_files(template);
+    files.extend([("AGENTS.md", AGENT_GUIDE), (".mcp.json", MCP_CONFIG)]);
     if let Err(e) = write_template_tree(root, &files) {
         eprintln!("error: {}", e);
         return ExitCode::from(2);
@@ -486,6 +487,40 @@ fn build_cflags(release: bool) -> Vec<String> {
 }
 
 // ---------- Embedded Project Templates ----------
+
+pub(crate) const MCP_CONFIG: &str = r#"{"mcpServers":{"caiman":{"command":"caiman","args":["mcp"]}}}
+"#;
+
+const AGENT_GUIDE: &str = r#"# Working on this Caiman project
+
+Read the README for this template's entry file and build command.
+Run these commands from the project root.
+
+1. Run `caiman doctor` to check the installation.
+2. Try `caiman recipe search ownership` and `caiman recipe show 005` for a
+   working program, a rejected version and its fix.
+3. Run `caiman check --lint-deny` after edits. Use `caiman explain E0102`
+   to look up a diagnostic by code.
+4. Add a test beside the change. Run `caiman test --seed 42` and keep
+   the seed when reporting a failure.
+5. Run `caiman audit <entry.cm>` on the entry file and review changes
+   to effects and network access.
+
+## Language rules
+
+- Plain values copy. In default mode, passing an owned buffer by value
+  moves it. Use `borrow Bytes` to read it or `var Bytes` to mutate it.
+  Keep arena values in their region and close resources on every path.
+- Declare effects on public functions, for example `with Disk` for file I/O.
+- In `Result[E, T]` the error comes first. Match both `Ok` and `Err`, or
+  use `?` to propagate the error in a function returning a compatible Result.
+
+## Editor help
+
+The local MCP server runs `caiman mcp`. Read `caiman://skill/author`
+for language rules and `caiman://recipes/index` for examples.
+Use `caiman_search_recipes` with a query such as `channels`.
+"#;
 
 fn template_files(t: Template) -> Vec<(&'static str, &'static str)> {
     match t {

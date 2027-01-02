@@ -91,26 +91,37 @@ fn _hc_h1_build_req(
         discard http_w_content_length(w, bytes_len(body));
     }
     http_w_head_end(w);
+    if bytes_len(w) > 65536 { return Err(HttpsError::ProtocolError); }
     if bytes_len(body) > 0 { io_w_bytes(w, body); }
     Ok(w)
 }
 
-fn _hc_h1_collect_headers(st: borrow Bytes): Bytes {
+/// Every field line of the parsed response head as a `vb_` `[name, value, ...]` list with lower-cased names; the list is
+/// sized from the head itself (one exact allocation), so no field is ever dropped. A field that cannot be read back, or a
+/// push that does not fit, is `Err(HttpsError::ProtocolError)`: a truncated header list is never handed to the caller.
+fn _hc_h1_collect_headers(st: borrow Bytes): Result[HttpsError, Bytes] {
     let cnt = http_header_count(st);
-    var out = vb_new(256);
     var nm = bytes_with_cap(64);
     var vl = bytes_with_cap(128);
+    var need = 0;
     var i = 0;
     while i < cnt {
         bytes_clear(nm);
         bytes_clear(vl);
-        if http_header_at_into(st, i, nm, vl) {
-            discard vb_push(out, tx_to_lower(nm));
-            discard vb_push(out, vl);
-        }
+        if !http_header_at_into(st, i, nm, vl) { return Err(HttpsError::ProtocolError); }
+        need = need + 8 + bytes_len(nm) + bytes_len(vl);
         i = i + 1;
     }
-    out
+    var out = vb_new(need);
+    i = 0;
+    while i < cnt {
+        bytes_clear(nm);
+        bytes_clear(vl);
+        if !http_header_at_into(st, i, nm, vl) { return Err(HttpsError::ProtocolError); }
+        if !vb_push(out, tx_to_lower(nm)) || !vb_push(out, vl) { return Err(HttpsError::ProtocolError); }
+        i = i + 1;
+    }
+    Ok(out)
 }
 
 fn _hc_h1_read_step(
@@ -174,7 +185,7 @@ pub fn hc_h1_exchange(
                 http_reset(st);
                 http_set_head_request(st, cmd.method == "HEAD");
             } else {
-                let hdrs = _hc_h1_collect_headers(st);
+                let hdrs = _hc_h1_collect_headers(st)?;
                 let ka = status >= 200 && http_keep_alive(st) && !ended && pos == have && http_buffered(st) == 0;
                 return Ok(_HcRawResp { status: status, headers: hdrs, body: body, keep_alive: ka, proto: HttpsProto::Http11 });
             }
@@ -184,4 +195,107 @@ pub fn hc_h1_exchange(
         }
     }
     Err(HttpsError::ProtocolError)
+}
+
+test "_hc_h1_collect_headers keeps every response field past 256 bytes" {
+    // 0 field lines: an empty list, not an error
+    var st0 = http_new(1, 65536, 16384, 64, 1048576, 0);
+    var raw0 = bytes_with_cap(64);
+    io_w_text(raw0, "HTTP/1.1 200 OK\r\n\r\n");
+    discard http_feed(st0, raw0, 0, bytes_len(raw0));
+    http_end(st0);
+    var ev = 0;
+    var guard = 0;
+    while ev != 5 && ev >= 0 && guard < 128 { ev = http_next(st0); guard = guard + 1; }
+    check ev == 5;
+    match _hc_h1_collect_headers(st0) {
+        Ok(h0) => { check vb_len(h0) == 0; },
+        Err(_) => { check false; },
+    }
+
+    // 1 field line, name lower-cased
+    var st1 = http_new(1, 65536, 16384, 64, 1048576, 0);
+    var raw1 = bytes_with_cap(64);
+    io_w_text(raw1, "HTTP/1.1 200 OK\r\nX-One: v\r\n\r\n");
+    discard http_feed(st1, raw1, 0, bytes_len(raw1));
+    http_end(st1);
+    ev = 0;
+    guard = 0;
+    while ev != 5 && ev >= 0 && guard < 128 { ev = http_next(st1); guard = guard + 1; }
+    check ev == 5;
+    match _hc_h1_collect_headers(st1) {
+        Ok(h1) => {
+            check vb_len(h1) == 2;
+            check bytes_eq_str(vb_get(h1, 0), "x-one") && bytes_eq_str(vb_get(h1, 1), "v");
+        },
+        Err(_) => { check false; },
+    }
+
+    // a list of exactly 256 bytes, then one field past it
+    var big = bytes_with_cap(256);
+    var k = 0;
+    while k < 15 { io_w_text(big, "0123456789abcdef"); k = k + 1; }
+    io_w_text(big, "ab");
+    var st2 = http_new(1, 65536, 16384, 64, 1048576, 0);
+    var raw2 = bytes_with_cap(512);
+    io_w_text(raw2, "HTTP/1.1 200 OK\r\nx-exact: ");
+    io_w_bytes(raw2, bd_sub(big, 0, 241));
+    io_w_text(raw2, "\r\n\r\n");
+    discard http_feed(st2, raw2, 0, bytes_len(raw2));
+    http_end(st2);
+    ev = 0;
+    guard = 0;
+    while ev != 5 && ev >= 0 && guard < 128 { ev = http_next(st2); guard = guard + 1; }
+    check ev == 5;
+    match _hc_h1_collect_headers(st2) {
+        Ok(h2) => {
+            check vb_len(h2) == 2 && vb_total_bytes(h2) == 256;
+            check bytes_eq_str(vb_get(h2, 0), "x-exact") && bytes_len(vb_get(h2, 1)) == 241;
+        },
+        Err(_) => { check false; },
+    }
+    var st3 = http_new(1, 65536, 16384, 64, 1048576, 0);
+    var raw3 = bytes_with_cap(512);
+    io_w_text(raw3, "HTTP/1.1 200 OK\r\nx-exact: ");
+    io_w_bytes(raw3, big);
+    io_w_text(raw3, "\r\n\r\n");
+    discard http_feed(st3, raw3, 0, bytes_len(raw3));
+    http_end(st3);
+    ev = 0;
+    guard = 0;
+    while ev != 5 && ev >= 0 && guard < 128 { ev = http_next(st3); guard = guard + 1; }
+    check ev == 5;
+    match _hc_h1_collect_headers(st3) {
+        Ok(h3) => {
+            check vb_len(h3) == 2 && vb_total_bytes(h3) == 257;
+            check bytes_len(vb_get(h3, 1)) == 242;
+        },
+        Err(_) => { check false; },
+    }
+
+    // 64 field lines: the last pair is the one a 256-byte buffer used to drop
+    var st4 = http_new(1, 65536, 16384, 64, 1048576, 0);
+    var raw4 = bytes_with_cap(8192);
+    io_w_text(raw4, "HTTP/1.1 200 OK\r\n");
+    var i = 0;
+    while i < 64 {
+        io_w_text(raw4, "x-pad-");
+        io_w_text(raw4, int_str(i));
+        io_w_text(raw4, ": 0123456789012345678901234567890123456789\r\n");
+        i = i + 1;
+    }
+    io_w_text(raw4, "\r\n");
+    discard http_feed(st4, raw4, 0, bytes_len(raw4));
+    http_end(st4);
+    ev = 0;
+    guard = 0;
+    while ev != 5 && ev >= 0 && guard < 128 { ev = http_next(st4); guard = guard + 1; }
+    check ev == 5;
+    match _hc_h1_collect_headers(st4) {
+        Ok(h4) => {
+            check vb_len(h4) == 128;
+            check bytes_eq_str(vb_get(h4, 126), "x-pad-63") && bytes_len(vb_get(h4, 127)) == 40;
+        },
+        Err(_) => { check false; },
+    }
 }

@@ -2389,9 +2389,9 @@ fn trt_9_fail_resource_into_a_dyn_is_e0610() {
 }
 
 #[test]
-fn trt_9_fail_dyn_of_an_unsealed_trait_is_e0613() {
-    let src = "trait Shape {\n    fn area(borrow self): Int;\n}\nstruct Circle { r: Int }\nimpl Shape for Circle {\n    fn area(borrow self): Int { self.r }\n}\npub fn main() {\n    let d: dyn Shape = Circle{r: 1};\n}\n";
-    rejects(src, "E0601");
+fn trt_9_open_trait_dispatches_on_a_counted_dyn() {
+    let src = "trait Shape {\n    fn area(borrow self): Int;\n}\nstruct Circle { r: Int }\nimpl Shape for Circle {\n    fn area(borrow self): Int { self.r }\n}\npub fn main() {\n    let d: dyn Shape = Circle{r: 1};\n    print(d.area());\n}\n";
+    runs_with(src, "prints: 1");
 }
 
 #[test]
@@ -8032,10 +8032,10 @@ fn pat457_b934_ok_wildcards_in_a_value_position() {
 const PAT457_OWNED_WHY: &str = "enum Why { NoUnit, Bad(Int) }\nimpl Error for Why { code: \"E_W\", retryable: false, personal: false }\nfn mk(n: Int): Result[Why, Bytes] { if n > 0 { Ok(bytes_new(n)) } else if n == 0 { Err(Why::NoUnit) } else { Err(Why::Bad(n)) } }\n";
 
 #[test]
-fn pat457_pin_nested_is_consumes_an_owned_result_p21() {
-    // The nested test binds the payload through a synthetic binder, so the owning scrutinee is moved (R-MAT-6, R-MAT-3).
+fn pat457_nested_is_without_a_binder_preserves_an_owned_result() {
     let src = format!("{PAT457_OWNED_WHY}pub fn main() {{\n    let r = mk(0);\n    let t = r is Err(Why::NoUnit);\n    print(t);\n    match r {{ Ok(b) => print(bytes_len(b)), Err(_) => print(\"err\") }}\n}}\n");
-    rejects_text(&src, "E0102", "`r` is used after it was moved");
+    let trace = runs_with(&src, "prints: true");
+    assert!(trace.iter().any(|line| line.ends_with("prints: err")), "{:?}", trace);
 }
 
 #[test]
@@ -8050,11 +8050,10 @@ fn pat457_pin_flat_wild_is_moves_nothing() {
 }
 
 #[test]
-fn pat457_pin_nested_is_on_a_value_that_cannot_be_matched_is_e0115() {
-    // The nested test binds the payload through a synthetic binder, so a borrowed `Result` cannot be tested this way (g2 of lane 457);
-    // the flat tag-only test of the same value is not a binder at all.
+fn pat457_nested_is_reads_a_borrowed_result_without_captures() {
     let src = "enum Why { NoUnit, Bad(Int) }\nimpl Error for Why { code: \"E_W\", retryable: false, personal: false }\nfn f(r: borrow Result[Why, Int]): Bool { r is Err(Why::NoUnit) }\npub fn main() { let a: Result[Why, Int] = Err(Why::Bad(2)); print(f(a)); }\n";
-    rejects_text(src, "E0115", "`is` binds a payload of a value of type `borrow Result[Why, Int]`");
+    runs_with(src, "prints: false");
+    runs_with(&src.replace("Why::NoUnit", "Why::Bad(_)"), "prints: true");
 }
 
 #[test]
@@ -17290,22 +17289,24 @@ fn b1753_qualified_pattern_on_unique_dyn_with_generic_fn_hides_dyn_suffix() {
 // ----- B-934: nested `is` refusal help names `match` + chain binder rules -----
 
 #[test]
-fn b934_nested_is_on_non_matchable_scrutinee_has_match_help() {
+fn b934_nested_is_with_a_payload_binder_on_a_borrow_has_match_help() {
     let head = "enum Why { NoUnit, Bad(Int) }\nimpl Error for Why { code: \"E_W\", retryable: false, personal: false }\n";
-    // `borrow Result[Why, Int]` with `r is Err(Why::NoUnit)`: E0115 with help naming `match`.
-    let s1 = format!("{head}fn f(r: borrow Result[Why, Int]): Bool {{ r is Err(Why::NoUnit) }}\npub fn main() {{ let a: Result[Why, Int] = Err(Why::Bad(2)); print(f(a)); }}\n");
+    let s1 = format!("{head}fn f(r: borrow Result[Why, Int]): Bool {{ if r is Err(Why::Bad(n)) {{ n > 0 }} else {{ false }} }}\npub fn main() {{ let a: Result[Why, Int] = Err(Why::Bad(2)); print(f(a)); }}\n");
     let errs1 = crate::front_end(&s1).expect_err("E0115 expected");
     assert!(errs1.iter().any(|m| m.contains("E0115") && m.contains("help:") && m.contains("match")), "got: {:?}", errs1);
 
-    // `borrow` unique enum with `u is U::A(Why::NoUnit)`: E0115 with help naming `match`.
-    let s2 = format!("{head}unique enum U {{ A(Why), B(Bytes) }}\nfn f(u: borrow U): Bool {{ u is U::A(Why::NoUnit) }}\npub fn main() {{ let u: unique U = U::B(bytes_new(2)); print(f(u)); }}\n");
+    let s2 = format!("{head}unique enum U {{ A(Why), B(Bytes) }}\nfn f(u: borrow U): Bool {{ if u is U::A(Why::Bad(n)) {{ n > 0 }} else {{ false }} }}\npub fn main() {{ let u: unique U = U::B(bytes_new(2)); print(f(u)); }}\n");
     let errs2 = crate::front_end(&s2).expect_err("E0115 expected");
     assert!(errs2.iter().any(|m| m.contains("E0115") && m.contains("help:") && m.contains("match")), "got: {:?}", errs2);
 
-    // `Result[Why, Doc]` (`borrow Result[Why, Doc]`) with `r is Err(Why::NoUnit)`: E0115 with help naming `match`.
-    let s3 = format!("{head}{IO_ERROR}{FILE}fn f(r: borrow Result[Why, Doc]): Bool {{ r is Err(Why::NoUnit) }}\npub fn main() {{ let r: Result[Why, Doc] = Err(Why::NoUnit); print(f(r)); match r {{ Ok(d) => {{ discard d.close(); }}, Err(_) => {{}} }} }}\n");
+    let s3 = format!("{head}{IO_ERROR}{FILE}fn f(r: borrow Result[Why, Doc]): Bool {{ if r is Err(Why::Bad(n)) {{ n > 0 }} else {{ false }} }}\npub fn main() {{ let r: Result[Why, Doc] = Err(Why::NoUnit); print(f(r)); match r {{ Ok(d) => {{ discard d.close(); }}, Err(_) => {{}} }} }}\n");
     let errs3 = crate::front_end(&s3).expect_err("E0115 expected");
     assert!(errs3.iter().any(|m| m.contains("E0115") && m.contains("help:") && m.contains("match")), "got: {:?}", errs3);
+
+    // The same borrows can be inspected without capturing the inner value.
+    for src in [&s1, &s2, &s3] {
+        accepts(&src.replace("Why::Bad(n)", "Why::Bad(_)").replace("n > 0", "true"));
+    }
 
     // Control: flat `r is Err(_)` moves nothing and works on an owning `Result`, and `match` handles the payload.
     accepts(&format!("{head}{IO_ERROR}{FILE}pub fn main() {{ let a: Result[Why, Doc] = Err(Why::NoUnit); print(a is Err(_)); match a {{ Ok(d) => {{ discard d.close(); }}, Err(_) => {{}} }} }}\n"));

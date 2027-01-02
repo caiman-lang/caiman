@@ -188,7 +188,7 @@ fn foreign_rows_both(loaded: &Loaded) -> (Vec<(String, String, String, String)>,
 // ---------- rows ----------
 
 /// Order of kinds on one line of one function.
-const KINDS: &[&str] = &["fns", "fn", "site", "peer", "marker", "discard", "reveal", "compare", "auditchan", "ctx-detach", "foreign", "classified-fields", "error-meta", "claim-std"];
+const KINDS: &[&str] = &["fns", "fn", "site", "peer", "marker", "discard", "reveal", "compare", "auditchan", "ctx-detach", "foreign", "classified-fields", "error-meta", "claim-std", "pure", "wire"];
 
 pub struct AuditRow {
     pub kind: &'static str,
@@ -1468,9 +1468,26 @@ fn collect(loaded: &Loaded, inferred: &BTreeMap<String, Vec<String>>, peers: Opt
     let reg_map: HashMap<&str, &RegistryDef> = prog.registries.iter().map(|r| (r.name.as_str(), r)).collect();
     let mut cx = Ctx { loaded, effects, trait_impls, registries, statics, locals: BTreeSet::new(), peers, unresolved: 0 };
     let mut rows: Vec<Row> = Vec::new();
+    if let Ok(graph) = crate::wirelower::evidence(prog.fns.iter()) {
+        for r in graph {
+            let (pkg,line) = locate(loaded,r.line);
+            rows.push(Row::new("wire",&pkg,&r.provider,line,vec![
+                ("root",r.root),("lifetime",r.lifetime),("lazy",r.lazy.to_string()),
+                ("bind",r.bind.unwrap_or_default()),("dependencies",r.dependencies.join(",")),
+            ]));
+        }
+    }
     let mut std_fns = 0usize;
     for f in &prog.fns {
         let (pkg, line) = locate(loaded, f.line);
+        for a in &f.attrs {
+            let source = match a.name.as_str() {
+                "pure" => "@pure",
+                "#pure_domain" => "pure_domain",
+                _ => continue,
+            };
+            rows.push(Row::new("pure", &pkg, &f.name, line, vec![("source", source.into())]));
+        }
         // A function in the foreign shim has a row like any other.
         let set = &cx.effects[f.name.as_str()];
         let source = if f.effects.is_none() && !f.is_pub && inferred.contains_key(&f.name) { "inferred" } else { "declared" };

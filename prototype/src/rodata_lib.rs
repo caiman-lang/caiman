@@ -4404,7 +4404,8 @@ fn build_freestanding_runtime(
          __asm__(\"\" : \"+r\"(p));\n\
          #endif\n\
          rt_blk* blk=(rt_blk*)p-1;rt_unlink_blk(blk);rt_stat_free(blk->size);rt_blk_release(blk);}\n\
-         static inline void* rt_alloc(size_t n){rt_blk* b=rt_blk_get(n,1);if(b==NULL){fprintf(stderr,\"error: out of memory\\n\");exit(1);}rt_stat_alloc(n,0,1,RT_SITE_BLOCK);rt_link_blk(b);return(void*)(b+1);}\n",
+         static inline void* rt_alloc(size_t n){rt_blk* b=rt_blk_get(n,1);if(b==NULL){fprintf(stderr,\"error: out of memory\\n\");exit(1);}rt_stat_alloc(n,0,1,RT_SITE_BLOCK);rt_link_blk(b);return(void*)(b+1);}\n\
+         static inline void* rt_calloc_zeroed(size_t count,size_t elem_size){if(elem_size!=0&&count>(SIZE_MAX-sizeof(rt_blk))/elem_size){fprintf(stderr,\"error: out of memory\\n\");exit(1);}size_t n=count*elem_size;rt_blk* b=rt_blk_get(n,1);if(b==NULL){fprintf(stderr,\"error: out of memory\\n\");exit(1);}rt_stat_alloc(n,0,1,RT_SITE_BLOCK);rt_link_blk(b);return(void*)(b+1);}\n",
     );
     if uses_arena {
         rt.push_str("#ifdef RT_ARENA_GUARD\nstatic inline void rt_quar_drain(void);\n#endif\n");

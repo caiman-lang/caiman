@@ -69,8 +69,8 @@ typedef struct OrtIoBinding OrtIoBinding;
 typedef struct OrtApiBase OrtApiBase;
 typedef struct OrtApi OrtApi;
 
-/* Binary-compatible ONNX Runtime 1.x OrtApiBase / OrtApi vtable prefix (slots 0..131).
-   Note: legacy 100-slot mocks ("1.17.0-mock") are never dereferenced past slot 99. */
+/* Binary-compatible ONNX Runtime 1.x OrtApiBase / OrtApi vtable prefix (slots 0..138).
+   Note: legacy 101-slot mocks ("1.17.0-mock") are never dereferenced past slot 100. */
 struct OrtApiBase {
     const OrtApi *(*GetApi)(uint32_t version);
     const char *(*GetVersionString)(void);
@@ -130,81 +130,87 @@ struct OrtApi {
     void *RunOptionsGetRunLogSeverityLevel;                                         /* 44 */
     void *RunOptionsGetRunTag;                                                      /* 45 */
     void *RunOptionsSetTerminate;                                                   /* 46 */
-    void *CreateTensorAsOrtValue;                                                   /* 47 */
+    void *RunOptionsUnsetTerminate;                                                 /* 47 */
+    void *CreateTensorAsOrtValue;                                                   /* 48 */
     OrtStatus *(*CreateTensorWithDataAsOrtValue)(const OrtMemoryInfo *info,
                                                  void *p_data, size_t p_data_len,
                                                  const int64_t *shape,
                                                  size_t shape_len, int type,
-                                                 OrtValue **out);                   /* 48 */
-    OrtStatus *(*IsTensor)(const OrtValue *value, int *out);                        /* 49 */
-    OrtStatus *(*GetTensorMutableData)(OrtValue *value, void **out);                /* 50 */
-    void *FillStringTensor;                                                         /* 51 */
-    void *GetStringTensorDataLength;                                                /* 52 */
-    void *GetStringTensorContent;                                                   /* 53 */
-    void *CastTypeInfoToTensorInfo;                                                 /* 54 */
-    void *GetOnnxTypeFromTypeInfo;                                                  /* 55 */
-    void *CreateTensorTypeAndShapeInfo;                                             /* 56 */
-    void *SetTensorElementType;                                                     /* 57 */
-    void *SetDimensions;                                                            /* 58 */
+                                                 OrtValue **out);                   /* 49 */
+    OrtStatus *(*IsTensor)(const OrtValue *value, int *out);                        /* 50 */
+    OrtStatus *(*GetTensorMutableData)(OrtValue *value, void **out);                /* 51 */
+    void *FillStringTensor;                                                         /* 52 */
+    void *GetStringTensorDataLength;                                                /* 53 */
+    void *GetStringTensorContent;                                                   /* 54 */
+    void *CastTypeInfoToTensorInfo;                                                 /* 55 */
+    void *GetOnnxTypeFromTypeInfo;                                                  /* 56 */
+    void *CreateTensorTypeAndShapeInfo;                                             /* 57 */
+    void *SetTensorElementType;                                                     /* 58 */
+    void *SetDimensions;                                                            /* 59 */
     OrtStatus *(*GetTensorElementType)(const OrtTensorTypeAndShapeInfo *info,
-                                       int *out);                                   /* 59 */
+                                       int *out);                                   /* 60 */
     OrtStatus *(*GetDimensionsCount)(const OrtTensorTypeAndShapeInfo *info,
-                                     size_t *out);                                  /* 60 */
+                                     size_t *out);                                  /* 61 */
     OrtStatus *(*GetDimensions)(const OrtTensorTypeAndShapeInfo *info,
-                                int64_t *dim_values, size_t dim_values_length);     /* 61 */
-    void *GetSymbolicDimensions;                                                    /* 62 */
+                                int64_t *dim_values, size_t dim_values_length);     /* 62 */
+    void *GetSymbolicDimensions;                                                    /* 63 */
     OrtStatus *(*GetTensorShapeElementCount)(const OrtTensorTypeAndShapeInfo *info,
-                                             size_t *out);                          /* 63 */
+                                             size_t *out);                          /* 64 */
     OrtStatus *(*GetTensorTypeAndShape)(const OrtValue *value,
-                                        OrtTensorTypeAndShapeInfo **out);           /* 64 */
-    void *GetTypeInfo;                                                              /* 65 */
-    void *GetValueType;                                                             /* 66 */
+                                        OrtTensorTypeAndShapeInfo **out);           /* 65 */
+    void *GetTypeInfo;                                                              /* 66 */
+    void *GetValueType;                                                             /* 67 */
     OrtStatus *(*CreateMemoryInfo)(const char *name, int type, int id,
-                                   int mem_type, OrtMemoryInfo **out);              /* 67 */
-    OrtStatus *(*CreateCpuMemoryInfo)(int type, int mem_type, OrtMemoryInfo **out); /* 68 */
-    void *CompareMemoryInfo;                                                        /* 69 */
-    void *MemoryInfoGetName;                                                        /* 70 */
-    void *MemoryInfoGetId;                                                          /* 71 */
-    void *MemoryInfoGetMemType;                                                     /* 72 */
-    void *MemoryInfoGetType;                                                        /* 73 */
-    void *AllocatorAlloc;                                                           /* 74 */
-    OrtStatus *(*AllocatorFree)(OrtAllocator *allocator, void *p);                  /* 75 */
-    void *AllocatorGetInfo;                                                         /* 76 */
-    OrtStatus *(*GetAllocatorWithDefaultOptions)(OrtAllocator **out);               /* 77 */
-    void *AddFreeDimensionOverride;                                                 /* 78 */
-    void *GetValue;                                                                 /* 79 */
-    void *GetValueCount;                                                            /* 80 */
-    void *CreateValue;                                                              /* 81 */
-    void *CreateOpaqueValue;                                                        /* 82 */
-    void *GetOpaqueValue;                                                           /* 83 */
-    void *KernelInfoGetAttribute_float;                                             /* 84 */
-    void *KernelInfoGetAttribute_int64;                                             /* 85 */
-    void *KernelInfoGetAttribute_string;                                            /* 86 */
-    void *KernelContext_GetInputCount;                                              /* 87 */
-    void *KernelContext_GetOutputCount;                                             /* 88 */
-    void *KernelContext_GetInput;                                                   /* 89 */
-    void *KernelContext_GetOutput;                                                  /* 90 */
-    void (*ReleaseEnv)(OrtEnv *input);                                              /* 91 */
-    void (*ReleaseStatus)(OrtStatus *input);                                        /* 92 */
-    void (*ReleaseMemoryInfo)(OrtMemoryInfo *input);                                /* 93 */
-    void (*ReleaseSession)(OrtSession *input);                                      /* 94 */
-    void (*ReleaseValue)(OrtValue *input);                                          /* 95 */
-    void (*ReleaseRunOptions)(OrtRunOptions *input);                                /* 96 */
-    void (*ReleaseTypeInfo)(OrtTypeInfo *input);                                    /* 97 */
-    void (*ReleaseTensorTypeAndShapeInfo)(OrtTensorTypeAndShapeInfo *input);        /* 98 */
-    void (*ReleaseSessionOptions)(OrtSessionOptions *input);                        /* 99 */
-    void *slots_100_to_121[22];                                                     /* 100..121 */
+                                   int mem_type, OrtMemoryInfo **out);              /* 68 */
+    OrtStatus *(*CreateCpuMemoryInfo)(int type, int mem_type, OrtMemoryInfo **out); /* 69 */
+    void *CompareMemoryInfo;                                                        /* 70 */
+    void *MemoryInfoGetName;                                                        /* 71 */
+    void *MemoryInfoGetId;                                                          /* 72 */
+    void *MemoryInfoGetMemType;                                                     /* 73 */
+    void *MemoryInfoGetType;                                                        /* 74 */
+    void *AllocatorAlloc;                                                           /* 75 */
+    OrtStatus *(*AllocatorFree)(OrtAllocator *allocator, void *p);                  /* 76 */
+    void *AllocatorGetInfo;                                                         /* 77 */
+    OrtStatus *(*GetAllocatorWithDefaultOptions)(OrtAllocator **out);               /* 78 */
+    void *AddFreeDimensionOverride;                                                 /* 79 */
+    void *GetValue;                                                                 /* 80 */
+    void *GetValueCount;                                                            /* 81 */
+    void *CreateValue;                                                              /* 82 */
+    void *CreateOpaqueValue;                                                        /* 83 */
+    void *GetOpaqueValue;                                                           /* 84 */
+    void *KernelInfoGetAttribute_float;                                             /* 85 */
+    void *KernelInfoGetAttribute_int64;                                             /* 86 */
+    void *KernelInfoGetAttribute_string;                                            /* 87 */
+    void *KernelContext_GetInputCount;                                              /* 88 */
+    void *KernelContext_GetOutputCount;                                             /* 89 */
+    void *KernelContext_GetInput;                                                   /* 90 */
+    void *KernelContext_GetOutput;                                                  /* 91 */
+    void (*ReleaseEnv)(OrtEnv *input);                                              /* 92 */
+    void (*ReleaseStatus)(OrtStatus *input);                                        /* 93 */
+    void (*ReleaseMemoryInfo)(OrtMemoryInfo *input);                                /* 94 */
+    void (*ReleaseSession)(OrtSession *input);                                      /* 95 */
+    void (*ReleaseValue)(OrtValue *input);                                          /* 96 */
+    void (*ReleaseRunOptions)(OrtRunOptions *input);                                /* 97 */
+    void (*ReleaseTypeInfo)(OrtTypeInfo *input);                                    /* 98 */
+    void (*ReleaseTensorTypeAndShapeInfo)(OrtTensorTypeAndShapeInfo *input);        /* 99 */
+    void (*ReleaseSessionOptions)(OrtSessionOptions *input);                        /* 100 */
+    void *slots_101_to_132[32];                                                     /* 101..132 */
     OrtStatus *(*RunWithBinding)(OrtSession *sess, const OrtRunOptions *run_options,
-                                 const OrtIoBinding *binding_ptr);                  /* 122 */
-    OrtStatus *(*CreateIoBinding)(OrtSession *sess, OrtIoBinding **out);            /* 123 */
-    void (*ReleaseIoBinding)(OrtIoBinding *input);                                  /* 124 */
+                                 const OrtIoBinding *binding_ptr);                  /* 133 */
+    OrtStatus *(*CreateIoBinding)(OrtSession *sess, OrtIoBinding **out);            /* 134 */
+    void (*ReleaseIoBinding)(OrtIoBinding *input);                                  /* 135 */
     OrtStatus *(*BindInput)(OrtIoBinding *binding_ptr, const char *name,
-                            const OrtValue *val_ptr);                               /* 125 */
+                            const OrtValue *val_ptr);                               /* 136 */
     OrtStatus *(*BindOutput)(OrtIoBinding *binding_ptr, const char *name,
-                             const OrtValue *val_ptr);                              /* 126 */
+                             const OrtValue *val_ptr);                              /* 137 */
     OrtStatus *(*BindOutputToDevice)(OrtIoBinding *binding_ptr, const char *name,
-                                     const OrtMemoryInfo *mem_info_ptr);            /* 127 */
+                                     const OrtMemoryInfo *mem_info_ptr);            /* 138 */
 };
+
+_Static_assert(offsetof(OrtApi, CreateTensorWithDataAsOrtValue) == 49u * sizeof(void *), "OrtApi slot 49 mismatch");
+_Static_assert(offsetof(OrtApi, GetAllocatorWithDefaultOptions) == 78u * sizeof(void *), "OrtApi slot 78 mismatch");
+_Static_assert(offsetof(OrtApi, ReleaseSessionOptions) == 100u * sizeof(void *), "OrtApi slot 100 mismatch");
+_Static_assert(offsetof(OrtApi, RunWithBinding) == 133u * sizeof(void *), "OrtApi slot 133 mismatch");
 
 /* Execution Provider C ABI function signatures resolved via dlsym */
 typedef OrtStatus *(*ort_append_coreml_fn)(OrtSessionOptions *options, uint32_t coreml_flags);

@@ -644,3 +644,75 @@ int main(int argc, char** argv) {
         );
     }
 }
+
+#[test]
+fn emit_c_lib_vec_fill_zero_compiles_both_ast_and_mir() {
+    let cm_src = r#"@export(symbol: "cm_zero_vec_sum")
+pub fn zero_vec_sum(n: Int): Int {
+    var vi = vec_fill(n, 0);
+    var vf = vec_fill(n, 0.0);
+    if n > 0 {
+        vi[0] = 7;
+        vf[0] = 2.0;
+    }
+    vec_len(vi) + vec_len(vf) + (if n > 0 { vi[0] + to_int(vf[0]) } else { 0 })
+}
+"#;
+    let host_c = r#"#include <assert.h>
+#include <stdint.h>
+#include "zfill.h"
+
+int main(void) {
+    cm_runtime_init();
+    assert(cm_zero_vec_sum(0) == 0);
+    assert(cm_zero_vec_sum(16) == 41);
+    cm_runtime_shutdown();
+    return 0;
+}
+"#;
+    for (tag, from_mir) in [("ast", false), ("mir", true)] {
+        let dir = fresh_dir(&format!("vec_fill_zero_{tag}"));
+        let cm_path = dir.join("zfill.cm");
+        let host_path = dir.join("host.c");
+        write_file(&cm_path, cm_src);
+        write_file(&host_path, host_c);
+
+        let mut args = vec![];
+        if from_mir {
+            args.push("--from-mir");
+        }
+        args.push("--emit-c-lib");
+        args.push(path_str(&dir));
+        args.push(path_str(&cm_path));
+        let emit = run_proto(&args, scaled(120));
+        assert!(emit.status.success(), "{tag} emit:\n{}", report(&emit));
+
+        let bin = dir.join("host");
+        let mut cc_cmd = Command::new(san_cc());
+        cc_cmd.args([
+            "-std=c11",
+            "-O2",
+            "-ffp-contract=off",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined,address",
+            "-I",
+            path_str(&dir),
+            "-o",
+            path_str(&bin),
+            path_str(&host_path),
+            path_str(&dir.join("zfill.c")),
+            "-lm",
+        ]);
+        let cc_out = run_cmd(cc_cmd, &format!("cc {tag}"), scaled(120));
+        assert!(cc_out.status.success(), "{tag} cc:\n{}", report(&cc_out));
+
+        let mut r_cmd = Command::new(&bin);
+        r_cmd.env("ASAN_OPTIONS", "detect_leaks=1");
+        let run_out = run_cmd(r_cmd, &format!("run {tag}"), scaled(30));
+        assert!(
+            run_out.status.success(),
+            "{tag} run:\n{}",
+            report(&run_out)
+        );
+    }
+}

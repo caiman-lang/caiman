@@ -305,14 +305,17 @@ const CASES: &[Case] = &[
             "trait Act { fn act(): Int; }\nidempotent pub fn via_static[T: Act](): Int { T::act() }\npub fn main() {}\n",
         ],
     },
-    // ----- R-RES-1 (E0501): an error type without a complete Error impl -----
+    // ----- R-RES-1 (E0501): a missing Error impl, missing required code, invalid field, or Classified holder without `personal: true` -----
+    // DECISIONS 124.3: `impl Error` defaults `retryable: false, personal: false`, so an impl that omits `personal` on a plain
+    // type is accepted (aeefce43f); omitting `code` or leaving `personal: false` on a `Classified[T]` holder is still E0501.
     Case {
         rule: "R-RES-1",
         code: "E0501",
         ok: "impl Error for ParseError { code: \"E_PARSE\", retryable: false, personal: false }\nfn f(): Result[ParseError, Int] {\n    Ok(1)\n}\npub fn main() {\n    discard f();\n}\n",
         mutants: &[
             "struct Oops { n: Int }\nfn f(): Result[Oops, Int] {\n    Ok(1)\n}\npub fn main() {\n    discard f();\n}\n",
-            "impl Error for ParseError { code: \"E_PARSE\", retryable: false }\nfn f(): Result[ParseError, Int] {\n    Ok(1)\n}\npub fn main() {\n    discard f();\n}\n",
+            "impl Error for ParseError { retryable: false, personal: false }\nfn f(): Result[ParseError, Int] {\n    Ok(1)\n}\npub fn main() {\n    discard f();\n}\n",
+            "struct PinErr { pin: Classified[Int] }\nimpl Error for PinErr { code: \"E_PIN\", retryable: false, personal: false }\nfn f(): Result[PinErr, Int] {\n    Ok(1)\n}\npub fn main() {\n    discard f();\n}\n",
             "impl Error for ParseError { code: \"E_PARSE\", retryable: false, personal: false, extra: 1 }\nfn f(): Result[ParseError, Int] {\n    Ok(1)\n}\npub fn main() {\n    discard f();\n}\n",
         ],
     },
@@ -828,6 +831,17 @@ pub fn main() {
             "fn eat(b: unique Bytes) {\n    print(bytes_len(b));\n}\nfn give(p: var Bytes) {\n    eat(p);\n}\npub fn main() {}\n",
             "fn child(p: var Bytes) {\n    bytes_set(p, 0, 1);\n}\npub fn main() with Spawn {\n    var x = bytes_new(1);\n    let h = spawn child(x);\n}\n",
             "fn alias(p: var Bytes) {\n    let q = p;\n    print(bytes_len(q));\n}\npub fn main() {}\n",
+            // A `var` parameter of a plain struct type escapes the same way (DECISIONS 106.3 V3: R-VAR-3 covers struct roots,
+            // tests var_param_20 to 23). The rule programs are prototype/tests/testing/compile/rules/var_param_2{0,1,2,3}_fail_struct_*.cm.
+            "struct Task { prio: Int }\nfn k(t: var Task): Task {\n    t\n}\npub fn main() {\n    var x = Task { prio: 1 };\n    let y = k(x);\n}\n",
+            "struct Task { prio: Int }\nfn k(t: var Task) {\n    let q = t;\n    t.prio = 2;\n}\npub fn main() {\n    var x = Task { prio: 1 };\n    k(x);\n}\n",
+            "struct Task { prio: Int }\nstruct Pair { a: Task, b: Task }\nfn k(t: var Task): Int {\n    let p = Pair { a: t, b: t };\n    p.a.prio\n}\npub fn main() {\n    var x = Task { prio: 1 };\n    print(k(x));\n}\n",
+            "struct Task { prio: Int }\nfn k(t: var Task, ch: Channel[Task]) with Suspend {\n    discard send(ch, t);\n}\npub fn main() {}\n",
+            // A `var` parameter of a plain scalar type captured by an escaping closure (B-2564). R-VAR-3 refuses every `var`
+            // parameter that escapes, with no exception for plain types (DECISIONS 106.3 V3); the body reads `n` and never
+            // writes it, so R-VAR-2 (a mutated capture of an escaping closure) does not apply. The closure lives in a generic
+            // function that is never instantiated: the check as written must refuse the capture on its own.
+            "fn keep[A](n: var Int, x: A): fn(): Int {\n    () => n + 1\n}\npub fn main() {}\n",
         ],
     },
     // ----- R-VAR-4 (E0118): the root of a mutating call or a move is named, borrowed or read other than as a pure scalar read in another argument -----

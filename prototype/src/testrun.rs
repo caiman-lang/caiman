@@ -174,7 +174,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             s => {
                 // path[:line[:index]] when the path exists; otherwise a name glob, except a word that names a file or a
                 // directory (its path part ends `.cm` or `/`): a mistyped path is a usage error, not a glob that selects
-                // nothing (lane 560, B-1520, B-1775, DECISIONS 117.560 D1).
+                // nothing (lane 560, ref, ref, DECISIONS 117.560 D1).
                 let (p, line, slot) = split_selector(s);
                 if Path::new(p).exists() {
                     o.paths.push((PathBuf::from(p), line));
@@ -379,13 +379,13 @@ struct UnitInfo {
     reached: Vec<String>,
     want_panics: Option<Option<String>>,
     /// The position of the unit among the units that start on its line, set only when that line holds more than one
-    /// (lane 144 R2, B-465): the id is then `file:line:slot`; a line with one unit keeps `file:line`.
+    /// (lane 144 R2, ref): the id is then `file:line:slot`; a line with one unit keeps `file:line`.
     slot: Option<usize>,
     /// The resource assertions of the item's header comment (lane 144 R4); empty for most units.
     expect: Vec<Expect>,
     /// The header says `// expect: leaks`: `--leaks` does not apply to the unit (a deliberate leak).
     leaks_ok: bool,
-    /// Optional per-unit engine preference from `// expect: engine c|interp|both` (B-1011).
+    /// Optional per-unit engine preference from `// expect: engine c|interp|both`.
     engine_pref: Option<Engine>,
 }
 
@@ -540,6 +540,22 @@ fn fnv(s: &str) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// The shard (1-based) that owns the row of a unit key: the partition of `--shard`. One `(unit, engine)` pair belongs to
+/// exactly one shard file, or `tools/matrix_gen.py --merge-index` refuses the merge.
+fn shard_of_key(key: &str, n: usize) -> usize {
+    (fnv(key) % n as u64) as usize + 1
+}
+
+/// Whether shard `i` of `n` owns the file-level row of a file that selected no unit: the shard of the file's first
+/// unit, or shard 1 when the file has no unit at all. Without an owner every shard that holds no unit of a front-end broken
+/// file writes the row, and the merged index is refused.
+fn owns_file_row(first_unit_key: Option<&str>, i: usize, n: usize) -> bool {
+    match first_unit_key {
+        Some(k) => shard_of_key(k, n) == i,
+        None => i == 1,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -754,12 +770,12 @@ fn escape_controls_inner(s: &str, keep_newlines: bool) -> String {
     out
 }
 
-/// Escape NUL and control characters for human-readable test output and unit-record normalization (`B-1625`).
+/// Escape NUL and control characters for human-readable test output and unit-record normalization (`ref`).
 pub(crate) fn escape_controls(s: &str) -> String {
     escape_controls_inner(s, false)
 }
 
-/// Escape NUL and control characters while keeping `\n` line breaks intact for multi-line diagnostics (`B-1625`).
+/// Escape NUL and control characters while keeping `\n` line breaks intact for multi-line diagnostics (`ref`).
 fn escape_controls_keep_newlines(s: &str) -> String {
     escape_controls_inner(s, true)
 }
@@ -795,7 +811,7 @@ pub(crate) fn failure_line(u: &UnitRecord) -> String {
 }
 
 /// The message both engines end the program with when every unfinished riverflow is blocked (interp.rs, runtime/rt_main.h).
-/// A row `=> panics "deadlock"` is judged against it (lane 359, B-721). The interpreter's error text reaches `stderr` as
+/// A row `=> panics "deadlock"` is judged against it (lane 359, ref). The interpreter's error text reaches `stderr` as
 /// `error: <message>` (`run_interp`), and the C runtime prints the same line there; stdout is not read, a program can print
 /// any text.
 const DEADLOCK_MESSAGE: &str = "deadlock: every unfinished riverflow is blocked";
@@ -898,7 +914,7 @@ fn with_resource(mut o: Outcome, u: &UnitInfo, leaks: bool) -> Outcome {
     if measure && leaks && !u.leaks_ok {
         if let Some(live) = st("live").filter(|l| *l != 0) {
             if u.want_panics.is_some() {
-                // Lane 329 (B-914, DECISIONS 117.329): the trap path of an expected panic ends the process without freeing, so
+                // Lane 329 (ref, DECISIONS 117.329): the trap path of an expected panic ends the process without freeing, so
                 // the count at exit cannot tell a leak from the deliberate stop. The number stays visible; the row is not failed.
                 rows.push(ResourceRow { line: u.line, assert: "--leaks".to_string(), measured: Some(live), ok: None, value: "not counted: the row expects a panic".to_string() });
             } else {
@@ -1012,7 +1028,7 @@ pub(crate) fn run_process(mut cmd: Command, dir: &Path, timeout_ms: Option<u64>)
 
 /// A private scratch directory of the runner (`caiman-test-<pid>-<nanos>`), removed when this value is dropped: on the normal end, on an
 /// early return through `?` and on a panic (the profile sets no `panic = "abort"`). A SIGKILL, an abort or an OOM kill skips destructors;
-/// `sweep_dead` of the next start removes what such a run left (lane 478, B-1561, DECISIONS 117.478). It derefs to the path.
+/// `sweep_dead` of the next start removes what such a run left (lane 478, ref, DECISIONS 117.478). It derefs to the path.
 pub(crate) struct TempRoot {
     path: PathBuf,
     _lock: Option<std::fs::File>,
@@ -1041,7 +1057,7 @@ impl Drop for TempRoot {
 }
 
 /// A private scratch directory: a fresh name, created in one step with mode 0700 (it fails rather than reuse a path),
-/// guarded by an advisory `flock` on `.lock` (B-1736) so a reused pid or another pid namespace never breaks liveness.
+/// guarded by an advisory `flock` on `.lock` so a reused pid or another pid namespace never breaks liveness.
 /// The directories of runs that no longer exist are swept first.
 pub(crate) fn temp_root() -> Result<TempRoot, String> {
     let base = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -1080,7 +1096,7 @@ fn scratch_name_pid(name: &str) -> Option<u64> {
     pid.parse::<u64>().ok().filter(|p| *p > 0)
 }
 
-/// Removes the `caiman-test-<pid>-<nanos>` directories of `base` whose run is dead (lane 478, D2, B-1561, B-1736).
+/// Removes the `caiman-test-<pid>-<nanos>` directories of `base` whose run is dead (lane 478, D2, ref, ref).
 /// When `<dir>/.lock` is an initialized regular file owned by the current user, advisory `try_lock()` decides liveness:
 /// a held lock keeps the directory even across pid namespaces (`pid_alive` false), and an unlocked file is swept even
 /// if the pid was reused (`pid_alive` true). Legacy lockless directories fall back to `pid_alive(pid)`.
@@ -1150,7 +1166,7 @@ fn run_interp(prog: &Program, id: usize, seed: Option<u64>, timeout_ms: u64) -> 
     let deadline = t + std::time::Duration::from_millis(timeout_ms);
     let out = crate::interp::run_unit_until(prog, seed.map(SimConfig::new), vec![id.to_string()], Some(deadline));
     let wall_us = t.elapsed().as_micros() as u64;
-    // the private eprint entries of the trace are the C engine's stderr, not its stdout (lane 478, B-1270, D3)
+    // the private eprint entries of the trace are the C engine's stderr, not its stdout (lane 478, ref, D3)
     let mut stdout = out.trace.iter().filter(|l| !l.starts_with(crate::interp::EPRINT_MARK)).map(String::as_str).collect::<Vec<_>>().join("\n");
     stdout.push('\n');
     let mut stderr = String::new();
@@ -1190,7 +1206,7 @@ fn compile_c_args_from(sanitize: bool, caller_cflags: Option<&str>, default_opt:
     Ok(args)
 }
 
-/// `link` is `pkg::link_args` of the file's packages (lane 302, B-856): the `c_sources` and `-l` flags of its `[foreign.X]` sections, then `-lm`.
+/// `link` is `pkg::link_args` of the file's packages (lane 302, ref): the `c_sources` and `-l` flags of its `[foreign.X]` sections, then `-lm`.
 fn compile_c(c_text: &str, dir: &Path, tag: &str, sanitize: bool, link: &[String]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     let c_path = dir.join(format!("{}.c", tag));
@@ -1416,7 +1432,7 @@ fn diag_code(d: &str) -> Option<String> {
 }
 
 /// The number after the last `at line ` of the first line of a diagnostic: the digits, up to the first character that is not one,
-/// so `... at line 7` and `... at line 7 of path/to/file.cm` (a package diagnostic, lane 560, B-1911) both give 7.
+/// so `... at line 7` and `... at line 7 of path/to/file.cm` (a package diagnostic, lane 560, ref) both give 7.
 fn diag_line(d: &str) -> Option<usize> {
     let first = d.lines().next()?;
     let i = first.rfind("at line ")?;
@@ -1722,7 +1738,7 @@ fn git_top() -> Option<PathBuf> {
     out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-/// `--changed` reach through calls in one loaded file (lane 186, B-750): the canonical keys of its units that reach a
+/// `--changed` reach through calls in one loaded file (lane 186, ref): the canonical keys of its units that reach a
 /// changed function directly or through other functions, and the files whose changed lines all lie in functions (those
 /// are reached by unit, not as a whole). Nothing when no `.cm` line changed.
 fn reach_by_calls(prog: &Program, map: &crate::allocs::LineMap, root: &Path, hunks: &crate::changed_reach::Hunks, infos: &[UnitInfo], job: &Path) -> (BTreeSet<String>, BTreeSet<PathBuf>) {
@@ -1763,7 +1779,7 @@ fn unit_roots(prog: &Program, u: &UnitInfo) -> Option<BTreeSet<String>> {
     })
 }
 
-/// B-998 (lane 315 D6): the first `@foreign` function without a stand-in body that a unit reaches, by name, directly or through the
+/// ref (lane 315 D6): the first `@foreign` function without a stand-in body that a unit reaches, by name, directly or through the
 /// functions it calls (the same name walk as `--changed`, over `changed_reach::names_of_block`). The interpreter stops at such a
 /// call, so the default run puts the unit on the C engine alone (`c-only`) instead of reporting an engine diff. A call the walk
 /// cannot see (a trait method, a function value that is not named) leaves the unit as it was: both engines, and an engine diff.
@@ -1874,7 +1890,7 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
         prog: Program,
         /// The foreign libraries of the file's packages, filtered per unit after pruning.
         libs: Vec<crate::pkg::ForeignLib>,
-        /// The entry package's manifest `stack_mb` of this file: the loads of all files come before the builds, so each build sets it again (lane 560, B-1404).
+        /// The entry package's manifest `stack_mb` of this file: the loads of all files come before the builds, so each build sets it again (lane 560, ref).
         stack_mb: Option<u32>,
         infos: Vec<UnitInfo>,
         build_error: Option<String>,
@@ -2072,7 +2088,7 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
                     }
                 }
                 // `--changed`: the units that reach a changed function through calls, and the files that are no longer
-                // reached as a whole (lane 186, B-750)
+                // reached as a whole (lane 186, ref)
                 let mut file_reach = reach.clone();
                 if let Some(ch) = filter.changed.as_mut() {
                     let (extra, mapped) = reach_by_calls(&prog, &map, &root, &ch.hunks, &infos, &job.path);
@@ -2095,10 +2111,12 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
     // shard over every selected unit, by a stable hash of the key
     if let Some((i, n)) = o.shard {
         for s in selected.iter_mut() {
-            s.units.retain(|u| (fnv(&u.key()) % n as u64) as usize == i - 1);
+            s.units.retain(|u| shard_of_key(&u.key(), n) == i);
         }
         selected.retain(|s| !s.units.is_empty());
-        cf_results.retain(|(u, _)| (fnv(&u.key()) % n as u64) as usize == i - 1);
+        cf_results.retain(|(u, _)| shard_of_key(&u.key(), n) == i);
+        // a parse, load or header error is a row of its own unit: it goes to the shard of that unit, like the rows above
+        file_errors.retain(|(u, _)| shard_of_key(&u.key(), n) == i);
     }
     let _ = parsed.iter().map(|p| p.as_ref().map(|p| (&p.infos, &p.build_error)));
 
@@ -2121,7 +2139,7 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
     }
 
     // 3. run
-    // B-1825: a file that selected zero units (for example via `--shard 2/2`, `--kind examples`, or no units at all)
+    // ref: a file that selected zero units (for example via `--shard 2/2`, `--kind examples`, or no units at all)
     // still runs the front-end checks (`typed_rules_of_main` + `front_end_loaded`) before being reported empty.
     let selected_jobs: BTreeSet<usize> = selected.iter().map(|s| s.job_index).collect();
     for (ji, job) in jobs.iter().enumerate() {
@@ -2129,6 +2147,13 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
             continue;
         }
         let Some(Parsed { prog, infos, typed, .. }) = parsed[ji].as_ref() else { continue };
+        // The file-level row is written by exactly one shard file: the one that owns the file's first unit (shard 1 when it
+        // has none), so the merged index of N shard files equals the index of one unsharded run.
+        if let Some((i, n)) = o.shard {
+            if !owns_file_row(infos.first().map(|u| u.key()).as_deref(), i, n) {
+                continue;
+            }
+        }
         let own = crate::typed_rules_of_main(prog, typed);
         let check = if own.is_empty() {
             let all_specs: Vec<UnitSpec> = infos
@@ -2149,7 +2174,7 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
         }
     }
     let tmp = temp_root()?;
-    // a test seam of lane 478 (C2, B-1735): fires in any build when given a non-empty value
+    // a test seam of lane 478 (C2, ref): fires in any build when given a non-empty value
     if panic_seam_enabled(std::env::var_os("CAIMAN_TEST_RUNNER_PANIC_AFTER_SCRATCH").as_deref()) {
         panic!("CAIMAN_TEST_RUNNER_PANIC_AFTER_SCRATCH is set");
     }
@@ -2201,7 +2226,7 @@ fn run_once(o: &Opts, watch_files: &mut BTreeSet<PathBuf>) -> Result<bool, Strin
             testlower::build(prog, &specs).and_then(|p| crate::front_end_loaded(p, typed).map(|(p, _)| p).map_err(|d| d.join("\n")))
         };
         let mut fr = FileRun { units: vec![] };
-        // B-998 (lane 315 D6): units that reach a stand-in-less `@foreign` function run on the C engine alone in a default run
+        // ref (lane 315 D6): units that reach a stand-in-less `@foreign` function run on the C engine alone in a default run
         let c_only: Vec<Option<String>> = if o.engine == Engine::Both {
             let bare: BTreeSet<&str> = prog.fns.iter().filter(|f| f.foreign_attr().is_some() && f.bodyless).map(|f| f.name.as_str()).collect();
             if bare.is_empty() {
@@ -2669,7 +2694,7 @@ pub fn main(args: &[String]) -> ExitCode {
     let opts = match parse_args(args) {
         Ok(o) => o,
         Err(e) => {
-            // authored text: never starts with error[ (B-1072): option message of parse_args
+            // authored text: never starts with error[: option message of parse_args
             eprintln!("error: {}", e);
             eprintln!("{}", USAGE);
             return ExitCode::from(2);
@@ -2682,7 +2707,7 @@ pub fn main(args: &[String]) -> ExitCode {
                 let mut files = BTreeSet::new();
                 match run_once(&opts, &mut files) {
                     Ok(_) => {}
-                    // authored text: never starts with error[ (B-1072): run_once message (path, --changed, selector)
+                    // authored text: never starts with error[: run_once message (path, --changed, selector)
                     Err(e) => eprintln!("error: {}", e),
                 }
                 // The watch is armed BEFORE the line is printed: a change made right after "watching" must not be lost.
@@ -2692,7 +2717,7 @@ pub fn main(args: &[String]) -> ExitCode {
                         w.wait()
                     }
                     Err(e) => {
-                        // authored text: never starts with error[ (B-1072): watcher message
+                        // authored text: never starts with error[: watcher message
                         eprintln!("error: {}", e);
                         return ExitCode::from(2);
                     }
@@ -2710,7 +2735,7 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            // authored text: never starts with error[ (B-1072): run_once message (path, --changed, selector)
+            // authored text: never starts with error[: run_once message (path, --changed, selector)
             eprintln!("error: {}", e);
             ExitCode::from(2)
         }
@@ -2748,7 +2773,25 @@ mod tests {
         Raw { code, stdout: String::new(), stderr: stderr.to_string(), wall_us: 0, rss_kb: None, ops: None, timed_out: None, units: Vec::new() }
     }
 
-    /// Lane 359 (B-721): the deadlock halt is a stop for `panics "deadlock"` (and for a part of the message) only.
+    /// The merge of the shard files (`tools/matrix_gen.py --merge-index`) refuses a `(unit, engine)` pair that is in two
+    /// shard files: every unit row goes to the shard of its key, and the file-level row of a file that selected no unit to
+    /// the shard of the file's first unit (shard 1 when the file has none).
+    #[test]
+    fn a_row_is_in_exactly_one_shard_file() {
+        let keys = ["a.cm:1", "a.cm:4", "b.cm:12", "c.cm:7:1"];
+        for n in 1..=5usize {
+            for k in keys {
+                let owners: Vec<usize> = (1..=n).filter(|&i| shard_of_key(k, n) == i).collect();
+                assert_eq!(owners, vec![(fnv(k) % n as u64) as usize + 1], "{} with {} shards", k, n);
+            }
+            let with_units: Vec<usize> = (1..=n).filter(|&i| owns_file_row(Some("a.cm:1"), i, n)).collect();
+            assert_eq!(with_units, vec![shard_of_key("a.cm:1", n)]);
+            let without_units: Vec<usize> = (1..=n).filter(|&i| owns_file_row(None, i, n)).collect();
+            assert_eq!(without_units, vec![1]);
+        }
+    }
+
+    /// Lane 359: the deadlock halt is a stop for `panics "deadlock"` (and for a part of the message) only.
     #[test]
     fn a_deadlock_halt_passes_only_a_row_that_names_it() {
         let dl = format!("stats: allocs=1\nerror: {}\nstats: live=0\n", DEADLOCK_MESSAGE);
@@ -2764,7 +2807,7 @@ mod tests {
         assert!(o.reason.unwrap().starts_with("deadlocked, not a stop: the row expects text `boom`"));
         u.want_panics = Some(None);
         assert!(judged(&u, halted(1, &dl)).reason.unwrap().starts_with("deadlocked, not a stop: a bare `panics`"));
-        // B-1329 / B-1625: empty or whitespace-only `panics ""` must also fail on a deadlock
+        // ref / ref: empty or whitespace-only `panics ""` must also fail on a deadlock
         for blank in ["", "   "] {
             u.want_panics = Some(Some(blank.to_string()));
             let empty_panics = judged(&u, halted(1, &dl));
@@ -2843,7 +2886,7 @@ mod tests {
         assert!(unit_selected(&o, &other, None, None, &BTreeSet::new(), &BTreeMap::new(), &by_file, &reach, job));
     }
 
-    /// Lane 186 (B-750): unit T calls h, h calls f, unit U does not reach f. A change inside f selects T and not U; a change
+    /// Lane 186: unit T calls h, h calls f, unit U does not reach f. A change inside f selects T and not U; a change
     /// outside every function keeps whole-file reach (both).
     #[test]
     fn changed_reaches_through_calls() {
@@ -2971,7 +3014,7 @@ mod tests {
         assert!(decode_units(b"1:a1:b1:c1:1").is_err(), "not ended by a newline");
     }
 
-    /// Lane 478 (B-1561): a scratch directory for the unit tests, under the git-ignored scratch/ of the repository (never /tmp).
+    /// Lane 478: a scratch directory for the unit tests, under the git-ignored scratch/ of the repository (never /tmp).
     fn unit_base(tag: &str) -> PathBuf {
         let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("scratch").join(format!("lane478-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

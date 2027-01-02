@@ -798,7 +798,7 @@ struct OrtApi {
     void *p32; void *p33; void *p34; void *p35;
     OrtStatus *(*SessionGetInputName)(const OrtSession *, size_t, OrtAllocator *, char **);
     OrtStatus *(*SessionGetOutputName)(const OrtSession *, size_t, OrtAllocator *, char **);
-    void *p38; void *p39; void *p40; void *p41; void *p42; void *p43; void *p44; void *p45; void *p46; void *p47;
+    void *p38; void *p39; void *p40; void *p41; void *p42; void *p43; void *p44; void *p45; void *p46; void *p47; void *p48;
     OrtStatus *(*CreateTensorWithDataAsOrtValue)(const OrtMemoryInfo *, void *, size_t, const int64_t *, size_t, int, OrtValue **);
     OrtStatus *(*IsTensor)(const OrtValue *, int *);
     OrtStatus *(*GetTensorMutableData)(OrtValue *, void **);
@@ -1080,7 +1080,7 @@ import std.classified;
 pub fn main() with Suspend {
     let reps = match parse_int(arg(0)) { Ok(v) => v, Err(_) => 1 };
     var b = bytes_with_cap(reps * 80);
-    let chunk = bytes_from_str("user alice@example.com key tok_live_12345678 ssn 123-45-6789 ok ");
+    let chunk = bytes_from_str("user alice__AT__example.com key tok_live_12345678 ssn 123-45-6789 ok ");
     let cn = bytes_len(chunk);
     var i = 0;
     while i < reps { bytes_push_copy(b, chunk, 0, cn); i = i + 1; }
@@ -1093,7 +1093,8 @@ pub fn main() with Suspend {
     }
     discard recv(ch);
 }
-"#;
+"#
+    .replace("__AT__", "@");
     fs::write(&redact_cm, redact_src).expect("write redact_stats.cm");
     let c_red = dir.join("redact_stats.c");
     let emit_r = run_proto(

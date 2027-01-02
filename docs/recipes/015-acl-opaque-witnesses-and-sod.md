@@ -162,6 +162,7 @@ The compiler prints the same message on both engines:
 Message: `examples/recipes/015-acl-opaque-witnesses-and-sod.wrong.expected_err`
 ```
 error[E0706]: `Granted` is opaque outside package `std`: a literal in package `main`; only a function that `std` exposes may build or open it at line 45 of <root>/examples/recipes/015-acl-opaque-witnesses-and-sod.wrong.cm
+help: use public accessors: `acl_granted_perm(g)`, `acl_check(policy, who, g, bit)`, `acl_check_epoch(policy, who, g, bit, epoch)`, `acl_check_tab(policy, tab, who, g, bit)`
 ```
 
 ## Fix

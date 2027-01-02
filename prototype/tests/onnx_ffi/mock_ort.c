@@ -132,6 +132,7 @@ struct OrtApi {
     void *RunOptionsGetRunLogSeverityLevel;
     void *RunOptionsGetRunTag;
     void *RunOptionsSetTerminate;
+    void *RunOptionsUnsetTerminate;
     void *CreateTensorAsOrtValue;
     OrtStatus *(*CreateTensorWithDataAsOrtValue)(const OrtMemoryInfo *info,
                                                  void *p_data, size_t p_data_len,

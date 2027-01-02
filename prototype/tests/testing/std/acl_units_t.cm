@@ -1,0 +1,143 @@
+// Direct unit calls of the public function of std/acl.cm that the coverage matrix reports as untested (acl_authorize_tab).
+// The module's tests live in the lane's runner files, which do not call this entry point, so it is called in a test body
+// here. Expected answers come from the header comments of std/acl.cm: the answer order is BadPolicy (a table that is not
+// valid, a policy of the wrong size, a permission bit outside 0 to 63), BadPrincipal (a principal that does not belong to
+// this table and epoch, or whose roles are no longer the ones the table holds), NoSuchRole (no role at all), NoPermission,
+// else Granted bound to the identity and epoch of the table.
+import std.data;
+import std.acl;
+
+enum Perm3 { View, Move, Approve }
+
+impl Permission for Perm3 {
+    fn bit(self): Int {
+        match self {
+            Perm3::View => 0,
+            Perm3::Move => 1,
+            Perm3::Approve => 2,
+        }
+    }
+}
+
+enum PermHigh { Bit63, Bit64 }
+
+impl Permission for PermHigh {
+    fn bit(self): Int {
+        match self {
+            PermHigh::Bit63 => 63,
+            PermHigh::Bit64 => 64,
+        }
+    }
+}
+
+// 0 granted, 1 NoSuchRole, 2 NoPermission, 3 BadPolicy, 4 SameDuty, 5 BadPrincipal.
+fn dcode(r: Result[Denied, Granted]): Int {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Denied::NoSuchRole => 1,
+            Denied::NoPermission => 2,
+            Denied::BadPolicy => 3,
+            Denied::SameDuty => 4,
+            Denied::BadPrincipal => 5,
+        },
+    }
+}
+
+// roles: 0 Teller (view, move), 1 Approver (approve)
+fn policy(): Bytes {
+    var p = acl_policy_new();
+    discard acl_policy_allow(p, 0, 0);
+    discard acl_policy_allow(p, 0, 1);
+    discard acl_policy_allow(p, 1, 2);
+    p
+}
+
+test "acl_authorize_tab grants a permission the table's principal holds and refuses one it does not" {
+    var p = policy();
+    var tab = acl_tab_new();
+    check acl_tab_add(tab, bytes_from_str("alice"), 7, 1);
+    check acl_tab_add(tab, bytes_from_str("bob"), 8, 2);
+    match acl_tab_find(tab, bytes_from_str("alice")) {
+        Some(who) => {
+            check dcode(acl_authorize_tab(p, tab, who, Perm3::View)) == 0;
+            check dcode(acl_authorize_tab(p, tab, who, Perm3::Move)) == 0;
+            check dcode(acl_authorize_tab(p, tab, who, Perm3::Approve)) == 2;
+            match acl_authorize_tab(p, tab, who, Perm3::Move) {
+                Ok(g) => {
+                    check acl_granted_perm(g) == 1;
+                }
+                Err(_) => { check false; }
+            }
+            check acl_principal_id(who) == 7;
+            check acl_principal_roles(who) == 1;
+        }
+        None => { check false; }
+    }
+    match acl_tab_find(tab, bytes_from_str("bob")) {
+        Some(who2) => {
+            check dcode(acl_authorize_tab(p, tab, who2, Perm3::Approve)) == 0;
+            check dcode(acl_authorize_tab(p, tab, who2, Perm3::View)) == 2;
+        }
+        None => { check false; }
+    }
+}
+
+test "acl_authorize_tab refuses a principal without a role, a bad policy, a bad bit and an invalid table" {
+    var p = policy();
+    var tab = acl_tab_new();
+    check acl_tab_add(tab, bytes_from_str("nobody"), 9, 0);
+    check acl_tab_add(tab, bytes_from_str("alice"), 7, 1);
+    match acl_tab_find(tab, bytes_from_str("nobody")) {
+        Some(nobody) => {
+            check dcode(acl_authorize_tab(p, tab, nobody, Perm3::View)) == 1;
+        }
+        None => { check false; }
+    }
+    match acl_tab_find(tab, bytes_from_str("alice")) {
+        Some(who) => {
+            // a policy of the wrong size
+            check dcode(acl_authorize_tab(bytes_new(10), tab, who, Perm3::View)) == 3;
+            // a permission bit above 63
+            check dcode(acl_authorize_tab(p, tab, who, PermHigh::Bit64)) == 3;
+            // the highest permission bit is in range and simply not granted here
+            check dcode(acl_authorize_tab(p, tab, who, PermHigh::Bit63)) == 2;
+            // a table that is not valid
+            var bad_tab = acl_tab_new_id(-1);
+            check dcode(acl_authorize_tab(p, bad_tab, who, Perm3::View)) == 3;
+        }
+        None => { check false; }
+    }
+}
+
+test "acl_authorize_tab refuses a principal of another table and one whose roles the table no longer holds" {
+    var p = policy();
+    var tab = acl_tab_new();
+    check acl_tab_add(tab, bytes_from_str("alice"), 7, 1);
+    // the same subject in a table with another directory id
+    var other = acl_tab_new_id(5);
+    check acl_tab_add(other, bytes_from_str("alice"), 7, 1);
+    match acl_tab_find(other, bytes_from_str("alice")) {
+        Some(foreign) => {
+            check dcode(acl_authorize_tab(p, tab, foreign, Perm3::View)) == 5;
+        }
+        None => { check false; }
+    }
+    // a role change advances the epoch: the principal fetched before it no longer matches the table
+    match acl_tab_find(tab, bytes_from_str("alice")) {
+        Some(stale) => {
+            check acl_tab_set_roles(tab, 7, 2);
+            check dcode(acl_authorize_tab(p, tab, stale, Perm3::View)) == 5;
+        }
+        None => { check false; }
+    }
+    // the principal of the new epoch is granted what the new roles hold
+    match acl_tab_find(tab, bytes_from_str("alice")) {
+        Some(fresh) => {
+            check acl_principal_roles(fresh) == 2;
+            check dcode(acl_authorize_tab(p, tab, fresh, Perm3::Approve)) == 0;
+            check dcode(acl_authorize_tab(p, tab, fresh, Perm3::View)) == 2;
+        }
+        None => { check false; }
+    }
+}

@@ -1,0 +1,139 @@
+// Direct unit tests of the three public functions of std/httpnet.cm that take a Context: hn_read_request_ctx,
+// hn_respond_ctx and hn_request_ctx. They need a Conn, and the interpreter has no sockets (it answers "host I/O needs the
+// C backend"), so each unit is pinned to the C engine with `// expect: engine c`. Each unit listens on the loopback address
+// on port 0 (an ephemeral port, read back with tcp_listener_port) and talks to a riverflow of this file, so no fixed port
+// and no external service is involved. The matrix gate (tools/matrix_gen.py --check) fills the unit cell of a public function
+// from the functions a unit calls directly, so each function is called in the test body itself.
+import std.data;
+import std.io;
+import std.http;
+import std.httpnet;
+import std.ctx.ctx;
+
+// The peer of the server unit: it connects, sends one raw request and reads the answer the server writes.
+fn raw_client(port: Int): Int with Net, Suspend {
+    match tcp_connect_to("127.0.0.1", port) {
+        Ok(c) => {
+            var w = bytes_with_cap(128);
+            io_w_text(w, "GET /ctx HTTP/1.1\r\nHost: h\r\n\r\n");
+            var rc = 0;
+            match io_tcp_write_all(c, w) {
+                Ok(_) => { rc = 0; },
+                Err(_) => { rc = 0 - 1; },
+            }
+            var got = 0;
+            if rc == 0 {
+                var buf = bytes_new(256);
+                match tcp_read(c, buf, 0, 256) {
+                    Ok(n) => { got = n; },
+                    Err(_) => { got = 0 - 1; },
+                }
+            }
+            discard c.close();
+            if rc != 0 { rc } else { got }
+        },
+        Err(_) => 0 - 1,
+    }
+}
+
+// The peer of the client unit: it accepts one connection, reads the request and answers a raw 200 with the body "hi".
+fn raw_server(l: Listener): Int with Net, Suspend {
+    match tcp_accept(l) {
+        Ok(c) => {
+            var buf = bytes_new(1024);
+            var rc = 0;
+            match tcp_read(c, buf, 0, 1024) {
+                Ok(n) => { rc = n; },
+                Err(_) => { rc = 0 - 1; },
+            }
+            var w = bytes_with_cap(128);
+            io_w_text(w, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+            if rc > 0 {
+                match io_tcp_write_all(c, w) {
+                    Ok(_) => { rc = rc + 1000; },
+                    Err(_) => { rc = 0 - 2; },
+                }
+            }
+            discard c.close();
+            discard l.close();
+            rc
+        },
+        Err(_) => { discard l.close(); 0 - 1 },
+    }
+}
+
+// expect: engine c
+test "hn_read_request_ctx reads one request within a Context and hn_respond_ctx answers it" {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) {
+                Ok(p) => p,
+                Err(_) => 0 - 1,
+            };
+            let peer = spawn raw_client(port);
+            let ctx = ctx_background();
+            var st = http_new(0, 4096, 16384, 64, 65536, 0);
+            var body = bytes_with_cap(64);
+            var lim = hn_lim_new(1000, 1000, 1000, 1000, 1000, 10);
+            var served = 0;
+            match tcp_accept(l) {
+                Ok(c) => {
+                    // 1 when the whole request was read
+                    let r = hn_read_request_ctx(ctx, c, st, body, lim);
+                    if r == 1 { served = served + 1; }
+                    // the request is the one the peer sent: GET, HTTP/1.1, no body, no parse error
+                    if http_method(st) == 1 { served = served + 2; }
+                    if http_version(st) == 11 { served = served + 4; }
+                    if bytes_len(body) == 0 { served = served + 8; }
+                    if http_err(st) == 0 { served = served + 16; }
+                    // the response is written and the write reports 0
+                    let w = hn_respond_ctx(ctx, c, st, lim, 200, bytes_with_cap(1), bytes_from_str("hi"));
+                    if w == 0 { served = served + 32; }
+                    if hn_lim_served(lim) == 1 { served = served + 64; }
+                    discard c.close();
+                },
+                Err(_) => { served = 0 - 1; },
+            }
+            let got = peer.join();
+            discard l.close();
+            check served == 127;
+            check got > 0;
+        },
+        Err(_) => { check false; },
+    }
+}
+
+// expect: engine c
+test "hn_request_ctx sends one request within a Context and reads the response" {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) {
+                Ok(p) => p,
+                Err(_) => 0 - 1,
+            };
+            let peer = spawn raw_server(l);
+            let ctx = ctx_background();
+            var got = 0;
+            match tcp_connect_to("127.0.0.1", port) {
+                Ok(c) => {
+                    var st = http_new(1, 65536, 16384, 64, 1048576, 0);
+                    var resp = bytes_with_cap(64);
+                    var lim = hn_lim_new(1000, 1000, 1000, 1000, 1000, 10);
+                    let code = hn_request_ctx(ctx, c, st, bytes_from_str("GET"), bytes_from_str("h"), bytes_from_str("/ctx"), bytes_with_cap(1), bytes_with_cap(1), resp, lim);
+                    if code == 200 { got = got + 1; }
+                    if bytes_eq_str(resp, "hi") { got = got + 2; }
+                    if http_err(st) == 0 { got = got + 4; }
+                    // a header the client must not send itself, and a method that is not a token, are refused before any write
+                    let bad = hn_request_ctx(ctx, c, st, bytes_from_str("GET"), bytes_from_str("h"), bytes_from_str("/ctx"), bytes_from_str("Host: x\r\n"), bytes_with_cap(1), resp, lim);
+                    if bad == 0 - 6 { got = got + 8; }
+                    discard c.close();
+                },
+                Err(_) => { got = 0 - 1; },
+            }
+            let served = peer.join();
+            check got == 15;
+            check served > 1000;
+        },
+        Err(_) => { check false; },
+    }
+}

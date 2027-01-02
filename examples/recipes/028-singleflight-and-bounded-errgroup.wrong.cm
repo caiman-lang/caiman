@@ -1,0 +1,108 @@
+// Recipe 028: coalesce duplicate work with `Singleflight` and bound fan-out with an `ErrGroup`.
+// `sf_complete` and `eg_worker_ok`/`eg_worker_fail` each consume a linear handle exactly once.
+import std.ctx.ctx;
+import std.syncx.types;
+import std.syncx.singleflight;
+import std.syncx.errgroup;
+
+enum JobErr { Failed(Int) }
+impl Error for JobErr { code: "E_JOB", retryable: false, personal: false }
+
+fn fetch(ctx: borrow Context, sf: borrow Singleflight[Int, JobErr], key: Int): Result[SyncxErr, Int] with Suspend, Clock {
+    match sf_enter_int(ctx, sf, key)? {
+        SfOutcome::Lead(leader) => {
+            sf_complete(leader, Ok(key * 10));
+            sf_complete(leader, Ok(key * 20));
+            Ok(key * 10)
+        },
+        SfOutcome::Shared(Ok(v), _waiters) => Ok(v),
+        SfOutcome::Shared(Err(_e), _waiters) => Ok(-1),
+    }
+}
+
+fn run_group(ctx: borrow Context, fail_at: Int): Result[SyncxErr, Bool] with Suspend, Clock {
+    let eg = errgroup_with_limit[JobErr](ctx, 2)?;
+    var i = 1;
+    while i <= 2 {
+        let w = errgroup_checkout(eg)?;
+        if i == fail_at { eg_worker_fail(w, JobErr::Failed(i)); } else { eg_worker_ok(w); }
+        i = i + 1;
+    }
+    match errgroup_wait(eg) {
+        Ok(_) => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+// One worker of the bounded group: it counts itself in, holds its slot until `go` arrives, then frees the slot with
+// `eg_worker_ok`, which is what lets a waiting checkout through.
+fn slot_worker(w: EgWorker[JobErr], cur: Channel[Int], peak: Channel[Int], live: Channel[Int], go: Channel[Int], freed: Channel[Int], id: Int) with Suspend, Clock {
+    let c = recv(cur) + 1;
+    let p = recv(peak);
+    discard send(peak, if c > p { c } else { p });
+    discard send(cur, c);
+    discard send(live, id);
+    discard recv(go);
+    let c2 = recv(cur) - 1;
+    discard send(cur, c2);
+    eg_worker_ok(w);
+    discard send(freed, id);
+}
+
+// Two workers hold both slots of a limit of two, so the third checkout is granted only after one of them completes.
+fn bounded_demo(ctx: borrow Context): Result[SyncxErr, Unit] with Suspend, Clock, Spawn {
+    let eg = errgroup_with_limit[JobErr](ctx, 2)?;
+    let cur: Channel[Int] = channel(1, Block);
+    discard send(cur, 0);
+    let peak: Channel[Int] = channel(1, Block);
+    discard send(peak, 0);
+    let live: Channel[Int] = channel(4, Block);
+    let go: Channel[Int] = channel(4, Block);
+    let freed: Channel[Int] = channel(4, Block);
+    let w1 = errgroup_checkout(eg)?;
+    discard spawn slot_worker(w1, cur.clone(), peak.clone(), live.clone(), go.clone(), freed.clone(), 1);
+    let w2 = errgroup_checkout(eg)?;
+    discard spawn slot_worker(w2, cur.clone(), peak.clone(), live.clone(), go.clone(), freed.clone(), 2);
+    var holding = 0;
+    discard recv(live);
+    holding = holding + 1;
+    discard recv(live);
+    holding = holding + 1;
+    print("limit 2 holding", holding);
+    discard send(go, 1);
+    let w3 = errgroup_checkout(eg)?;
+    var finished = 1;
+    let done1 = recv(freed);
+    print("third slot after worker", done1, "finished");
+    discard spawn slot_worker(w3, cur.clone(), peak.clone(), live.clone(), go.clone(), freed.clone(), 3);
+    discard recv(live);
+    discard send(go, 2);
+    discard send(go, 3);
+    discard recv(freed);
+    finished = finished + 1;
+    discard recv(freed);
+    finished = finished + 1;
+    match errgroup_wait(eg) {
+        Ok(_) => { print("peak", recv(peak), "workers", finished); Ok({}) },
+        Err(_) => { print("group failed"); Ok({}) },
+    }
+}
+
+fn demo(ctx: borrow Context): Result[SyncxErr, Unit] with Suspend, Clock, Spawn {
+    let sf = sf_new[Int, JobErr](4, 8)?;
+    let a = fetch(ctx, sf, 7)?;
+    let b = fetch(ctx, sf, 7)?;
+    let g1 = run_group(ctx, 0)?;
+    let g2 = run_group(ctx, 2)?;
+    print("first", a, "second", b, "group ok", g1, "group failed", g2);
+    bounded_demo(ctx)?;
+    Ok({})
+}
+
+pub fn main() with Suspend, Clock, Spawn {
+    let ctx = ctx_background();
+    match demo(ctx) {
+        Ok(_) => print("done"),
+        Err(e) => print("err", e),
+    }
+}

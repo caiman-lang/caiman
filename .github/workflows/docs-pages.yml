@@ -1,0 +1,103 @@
+name: Docs Pages
+
+# Builds the static documentation portal, builds and tests the browser playground module, verifies every
+# snippet the portal ships against the compiler and audits the built site. It does not deploy: publishing to
+# GitHub Pages needs actions/configure-pages, actions/upload-pages-artifact and actions/deploy-pages, and no
+# commit SHA for those actions is recorded anywhere in this repository or its history, so they are not used
+# here. The built site is uploaded as a workflow artifact instead.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'caiman-lang/caiman'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: prototype/target
+          key: ${{ runner.os }}-${{ runner.arch }}-docs-${{ hashFiles('prototype/Cargo.lock') }}
+      - name: Check the Node version this runner provides
+        run: |
+          node --version
+          node -e '
+            const parts = process.versions.node.split(".").map(Number);
+            const ok = parts[0] > 22 || (parts[0] === 22 && (parts[1] > 23 || (parts[1] === 23 && parts[2] >= 4)));
+            if (!ok) {
+              console.error("the portal build needs Node 22.23.4 or newer and this runner provides " + process.versions.node);
+              console.error("pin a newer Node with actions/setup-node once its commit SHA is recorded in this repository");
+              process.exit(1);
+            }
+          '
+      - name: Build the compiler (the index the portal is generated from)
+        run: cargo build --manifest-path prototype/Cargo.toml --bin caiman-proto
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: website/playground-wasm/target
+          key: ${{ runner.os }}-${{ runner.arch }}-docs-wasm-${{ hashFiles('website/playground-wasm/Cargo.lock') }}
+      - name: Install the pinned Rust toolchain and the wasm target
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
+      - name: Test the playground package
+        run: OUT_DIR="$GITHUB_WORKSPACE/website/playground-wasm/src/runtime" cargo test --manifest-path website/playground-wasm/Cargo.toml
+      - name: Build the browser playground module
+        run: OUT_DIR="$GITHUB_WORKSPACE/website/playground-wasm/src/runtime" RUSTFLAGS="-C link-arg=--max-memory=33554432 -C link-arg=-zstack-size=8388608" cargo build --release --manifest-path website/playground-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Report the playground latency in headless Node (informational)
+        # Report mode only: it prints p50/p95/max for the check plus the C11 preview of one ~200-line program and
+        # always exits 0. A hard bound in this job would fail on a shared runner's load rather than on the
+        # module's latency, so the step never blocks the build. The 25 ms design bound (P-PLAY-2) is not
+        # loosened: `--assert` is what enforces it, and it is not wired to CI.
+        continue-on-error: true
+        run: node website/scripts/bench-playground.mjs
+      - name: Assert the playground module size (P-PLAY-1)
+        run: |
+          MODULE="website/playground-wasm/target/wasm32-unknown-unknown/release/caiman_playground_wasm.wasm"
+          if [ ! -f "$MODULE" ]; then
+            MODULE=$(find website/playground-wasm/target/wasm32-unknown-unknown/release -maxdepth 1 -name '*.wasm' 2>/dev/null | sort | head -n 1 || true)
+          fi
+          if [ -z "${MODULE:-}" ] || [ ! -f "$MODULE" ]; then
+            echo "the playground module was not built; expected website/playground-wasm/target/wasm32-unknown-unknown/release/caiman_playground_wasm.wasm"
+            exit 1
+          fi
+          BYTES=$(gzip -9 -c "$MODULE" | wc -c | tr -d '[:space:]')
+          echo "module: $MODULE"
+          echo "gzipped module: $BYTES bytes (ceiling 1572864)"
+          if [ "$BYTES" -gt 1572864 ]; then
+            echo "P-PLAY-1 failed: $BYTES bytes is over the 1572864 byte ceiling"
+            exit 1
+          fi
+      - name: Install the portal dependencies
+        run: cd website && npm ci
+      - name: Build the static portal
+        run: cd website && npm run build
+      - name: Check the playground run guard and smoke suite
+        run: |
+          cd website && node scripts/check-playground-guard.mjs
+          cd "$GITHUB_WORKSPACE" && CAIMAN_REQUIRE_WASM=1 cargo test --release --manifest-path prototype/Cargo.toml --test wasm_playground_smoke
+      - name: Verify every portal snippet against the compiler
+        run: |
+          python3 tools/check_website_snippets.py --self-test
+          python3 tools/check_website_snippets.py --min-snippets 64
+      - name: Static SEO and accessibility audit of the built site
+        run: |
+          python3 tools/seo_audit.py --self-test
+          python3 tools/seo_audit.py --dist website/dist --site-url https://caiman-lang.org
+      - name: Upload the built site
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: website-dist
+          path: website/dist
+          if-no-files-found: error

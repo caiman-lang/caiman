@@ -147,6 +147,24 @@ fn scan(src: &str, first_line: usize) -> Result<Vec<(Token, usize, usize)>, Stri
             }
             continue;
         }
+        if c == 'b' && chars.get(i + 1) == Some(&'\'') {
+            let bad = || format!("error: expected one ASCII character in byte literal at line {}", line);
+            let start = i;
+            i += 2;
+            let (value, len) = match chars.get(i) {
+                Some('\\') if chars.get(i + 1) != Some(&'u') => read_escape(&chars[i..], line).map_err(|_| bad())?,
+                Some('\\') => return Err(bad()),
+                Some('\'' | '\r' | '\n') | None => return Err(bad()),
+                Some(ch) => (*ch, 1),
+            };
+            i += len;
+            if !value.is_ascii() || chars.get(i) != Some(&'\'') {
+                return Err(bad());
+            }
+            i += 1;
+            out.push((Token { tok: Tok::Int(value as i64), line, start, end: i }, start, i));
+            continue;
+        }
         if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {

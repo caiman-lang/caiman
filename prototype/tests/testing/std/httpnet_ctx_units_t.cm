@@ -1,0 +1,176 @@
+// Direct unit calls of the three *_ctx entry points of std/httpnet.cm that the coverage matrix reports as untested
+// (hn_read_request_ctx, hn_respond_ctx, hn_request_ctx). They need a Conn, and the interpreter has no sockets, so every unit
+// here is pinned to the C engine with `// expect: engine c` (the interpreter would print the host I/O trace line and the
+// unit would show an engine diff). The listener binds an ephemeral port (tcp_listen_at with port 0 and tcp_listener_port),
+// so no fixed port is used. Expected answers come from the header comments of std/httpnet.cm: reading answers 1 for a
+// complete request and 0 when the peer closed before one, responding answers 0 when the whole response was written and -6
+// when a header is refused, and requesting answers the status code or -6 when a request field is refused.
+import std.data;
+import std.io;
+import std.http;
+import std.httpnet;
+import std.ctx.ctx;
+
+// expect: engine c
+test "hn_read_request_ctx reads a request, hn_respond_ctx writes the response and hn_request_ctx reads it back" {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            var bad = 0;
+            if port <= 0 { bad = bad + 1; }
+            match tcp_connect_to("127.0.0.1", port) {
+                Ok(c) => {
+                    match tcp_accept(l) {
+                        Ok(a) => {
+                            var req = bytes_with_cap(64);
+                            io_w_text(req, "GET /p HTTP/1.1\r\nHost: h\r\n\r\n");
+                            let w = match tcp_write(c, req, 0, bytes_len(req)) { Ok(n) => n, Err(_) => 0 - 1 };
+                            check w == bytes_len(req);
+                            var st = http_new(0, 4096, 8192, 32, 65536, 0);
+                            var body = bytes_with_cap(64);
+                            var lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+                            let ctx = ctx_background();
+                            // the server reads one request inside the context
+                            check hn_read_request_ctx(ctx, a, st, body, lim) == 1;
+                            check bytes_len(body) == 0;
+                            // the server writes one response inside the context
+                            check hn_respond_ctx(ctx, a, st, lim, 200, bytes_from_str("X-A: b\r\n"), bytes_from_str("hi")) == 0;
+                            // the client sends one request and reads the response that is already buffered
+                            var st2 = http_new(1, 4096, 8192, 32, 65536, 0);
+                            var resp = bytes_with_cap(64);
+                            check hn_request_ctx(ctx, c, st2, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/p"), bytes_from_str("X-B: c\r\n"), bytes_new(0), resp, lim) == 200;
+                            check bytes_len(resp) == 2;
+                            check bytes_eq(resp, 0, bytes_from_str("hi"), 0, 2);
+                            discard a.close();
+                        }
+                        Err(_) => { bad = bad + 1; }
+                    }
+                    discard c.close();
+                }
+                Err(_) => { bad = bad + 1; }
+            }
+            discard l.close();
+            check bad == 0;
+        }
+        Err(_) => { check false; }
+    }
+}
+
+// expect: engine c
+test "hn_read_request_ctx answers the body of a request that has one" {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            var bad = 0;
+            match tcp_connect_to("127.0.0.1", port) {
+                Ok(c) => {
+                    match tcp_accept(l) {
+                        Ok(a) => {
+                            var req = bytes_with_cap(96);
+                            io_w_text(req, "POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+                            let w = match tcp_write(c, req, 0, bytes_len(req)) { Ok(n) => n, Err(_) => 0 - 1 };
+                            check w == bytes_len(req);
+                            var st = http_new(0, 4096, 8192, 32, 65536, 0);
+                            var body = bytes_with_cap(64);
+                            var lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+                            let ctx = ctx_background();
+                            check hn_read_request_ctx(ctx, a, st, body, lim) == 1;
+                            check bytes_len(body) == 5;
+                            check bytes_eq(body, 0, bytes_from_str("hello"), 0, 5);
+                            discard a.close();
+                        }
+                        Err(_) => { bad = bad + 1; }
+                    }
+                    discard c.close();
+                }
+                Err(_) => { bad = bad + 1; }
+            }
+            discard l.close();
+            check bad == 0;
+        }
+        Err(_) => { check false; }
+    }
+}
+
+// expect: engine c
+test "hn_read_request_ctx answers 0 and clears the body when the peer closed before a request" {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            var bad = 0;
+            match tcp_connect_to("127.0.0.1", port) {
+                Ok(c) => {
+                    match tcp_accept(l) {
+                        Ok(a) => {
+                            // the peer closes at once: the read sees the end of the stream
+                            discard c.close();
+                            var st = http_new(0, 4096, 8192, 32, 65536, 0);
+                            var body = bytes_from_str("stale");
+                            var lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+                            let ctx = ctx_background();
+                            check hn_read_request_ctx(ctx, a, st, body, lim) == 0;
+                            check bytes_len(body) == 0;
+                            discard a.close();
+                        }
+                        Err(_) => { bad = bad + 1; discard c.close(); }
+                    }
+                }
+                Err(_) => { bad = bad + 1; }
+            }
+            discard l.close();
+            check bad == 0;
+        }
+        Err(_) => { check false; }
+    }
+}
+
+// expect: engine c
+test "hn_respond_ctx and hn_request_ctx refuse a refused field with -6 and write nothing" {
+    match tcp_listen_at("127.0.0.1", 0) {
+        Ok(l) => {
+            let port = match tcp_listener_port(l) { Ok(p) => p, Err(_) => 0 - 1 };
+            var bad = 0;
+            match tcp_connect_to("127.0.0.1", port) {
+                Ok(c) => {
+                    match tcp_accept(l) {
+                        Ok(a) => {
+                            var req = bytes_with_cap(64);
+                            io_w_text(req, "GET /p HTTP/1.1\r\nHost: h\r\n\r\n");
+                            let w = match tcp_write(c, req, 0, bytes_len(req)) { Ok(n) => n, Err(_) => 0 - 1 };
+                            check w == bytes_len(req);
+                            var st = http_new(0, 4096, 8192, 32, 65536, 0);
+                            var body = bytes_with_cap(64);
+                            var lim = hn_lim_new(2000, 2000, 2000, 2000, 2000, 10);
+                            let ctx = ctx_background();
+                            check hn_read_request_ctx(ctx, a, st, body, lim) == 1;
+                            // a response header that the writer refuses: content-length, transfer-encoding, connection
+                            check hn_respond_ctx(ctx, a, st, lim, 200, bytes_from_str("Content-Length: 2\r\n"), bytes_from_str("hi")) == -6;
+                            check hn_respond_ctx(ctx, a, st, lim, 200, bytes_from_str("Transfer-Encoding: chunked\r\n"), bytes_from_str("hi")) == -6;
+                            check hn_respond_ctx(ctx, a, st, lim, 200, bytes_from_str("Connection: close\r\n"), bytes_from_str("hi")) == -6;
+                            // a client request field that the writer refuses
+                            var st2 = http_new(1, 4096, 8192, 32, 65536, 0);
+                            var resp = bytes_with_cap(64);
+                            check hn_request_ctx(ctx, c, st2, bytes_from_str("G ET"), bytes_from_str("127.0.0.1"), bytes_from_str("/p"), bytes_new(0), bytes_new(0), resp, lim) == -6;
+                            check hn_request_ctx(ctx, c, st2, bytes_from_str("GET"), bytes_from_str("a@b"), bytes_from_str("/p"), bytes_new(0), bytes_new(0), resp, lim) == -6;
+                            check hn_request_ctx(ctx, c, st2, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/p"), bytes_from_str("Host: h\r\n"), bytes_new(0), resp, lim) == -6;
+                            check bytes_len(resp) == 0;
+                            // the connection still carries a good response afterwards
+                            check hn_respond_ctx(ctx, a, st, lim, 204, bytes_from_str("X-A: b\r\n"), bytes_new(0)) == 0;
+                            var st3 = http_new(1, 4096, 8192, 32, 65536, 0);
+                            var resp3 = bytes_with_cap(64);
+                            check hn_request_ctx(ctx, c, st3, bytes_from_str("GET"), bytes_from_str("127.0.0.1"), bytes_from_str("/p"), bytes_new(0), bytes_new(0), resp3, lim) == 204;
+                            check bytes_len(resp3) == 0;
+                            discard a.close();
+                        }
+                        Err(_) => { bad = bad + 1; }
+                    }
+                    discard c.close();
+                }
+                Err(_) => { bad = bad + 1; }
+            }
+            discard l.close();
+            check bad == 0;
+        }
+        Err(_) => { check false; }
+    }
+}

@@ -1,0 +1,75 @@
+// Recipe 038: answer an HTTP/2 request with the in-memory `std/h2_server` connection driver and stream server-sent
+// events with `std/sse`. No socket and no TLS: the driver is fed a byte buffer and writes its frames into another one,
+// so the same program runs on the interpreter and on the C engine.
+import std.data;
+import std.h2.frame;
+import std.h2.hpack;
+import std.h2_server.stream_io;
+import std.h2_server.conn_driver;
+import std.sse.codec;
+import std.sse.hub;
+
+// HPACK-encodes one header list into a header block (an empty block when the encoder refuses).
+fn header_block(names: borrow Bytes, vals: borrow Bytes): Bytes {
+    var enc = hpack_table_new(0, 8192);
+    var hb = bytes_with_cap(64);
+    if hpack_encode_headers(enc, names, vals, hb) { hb } else { bytes_new(0) }
+}
+
+pub fn main() with Suspend, Clock {
+    // 1. A GET /events request that asks for text/event-stream, as bytes on the wire.
+    var ns = vb_new(64);
+    var vs = vb_new(64);
+    discard vb_push(ns, bytes_from_str(":method"));
+    discard vb_push(vs, bytes_from_str("GET"));
+    discard vb_push(ns, bytes_from_str(":scheme"));
+    discard vb_push(vs, bytes_from_str("https"));
+    discard vb_push(ns, bytes_from_str(":path"));
+    discard vb_push(vs, bytes_from_str("/events"));
+    discard vb_push(ns, bytes_from_str("accept"));
+    discard vb_push(vs, bytes_from_str("text/event-stream"));
+    var wire = bytes_with_cap(256);
+    discard h2_encode_preface(wire);
+    discard h2_encode_frame(wire, H2_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1, header_block(ns, vs));
+
+    // 2. The connection driver consumes the chunk: preface, SETTINGS, HPACK, one admitted stream.
+    let cfg = h2_server_cfg_default(H2TransportMode::CleartextTrustedMesh);
+    var conn = match h2_conn_driver_new(cfg, 1000) { Ok(c) => c, Err(_) => { print("bad cfg"); return {}; } };
+    var out_wire = bytes_with_cap(256);
+    var out_reqs = vb_new(64);
+    let frames = match h2_conn_step_wire_chunk(conn, wire, 1000, out_wire, out_reqs) { Ok(n) => n, Err(_) => -1 };
+    print("frames", frames, "admitted", vb_len(out_reqs));
+
+    // 3. Take the request, encode one SSE event and answer with HEADERS + DATA frames.
+    let tx_ch: Channel[Bytes] = channel(4, Block);
+    match h2_conn_take_req(conn, tx_ch) {
+        None => { print("no request"); },
+        Some(req) => {
+            print("stream", req.stream_id, "sse", req.is_sse);
+            var ev = bytes_with_cap(64);
+            let n = match sse_event_encode(ev, 1, bytes_from_str("tick"), bytes_from_str("hello")) { Ok(v) => v, Err(_) => -1 };
+            var rns = vb_new(32);
+            var rvs = vb_new(32);
+            discard vb_push(rns, bytes_from_str(":status"));
+            discard vb_push(rvs, bytes_from_str("200"));
+            discard vb_push(rns, bytes_from_str("content-type"));
+            discard vb_push(rvs, bytes_from_str("text/event-stream"));
+            var resp = bytes_with_cap(128);
+            let sent = h2_send_response_parts(req.stream_id, header_block(rns, rvs), ev, true, resp);
+            print("event_bytes", n, "sent", sent, "resp_bytes", bytes_len(resp));
+            h2_conn_close_stream_local(conn, req.stream_id);
+        },
+    }
+    let tel = h2_conn_telemetry(conn);
+    print("open", tel.open_streams, "last_peer_sid", tel.last_peer_sid, "goaway", tel.goaway_sent);
+
+    // 4. The SSE hub: one subscriber, one broadcast, then a graceful stop that ends the stream with a sentinel.
+    let hub = sse_hub_new(4);
+    let rx = match sse_hub_subscribe(hub) { Ok(c) => c, Err(_) => { print("subscribe failed"); return {}; } };
+    discard sse_hub_broadcast(hub, 2, bytes_from_str("tick"), bytes_from_str("world"));
+    let frame = recv(rx);
+    print("sub_frame_bytes", bytes_len(frame));
+    sse_hub_stop(hub);
+    let sentinel = recv(rx);
+    print("sentinel_bytes", bytes_len(sentinel));
+}

@@ -143,9 +143,9 @@ The compiler prints the same message on both engines:
 
 Message: `examples/recipes/016-http-parser-and-typed-router.wrong.expected_err`
 ```
-warning[W1505]: package `std` has 575 top-level items (limit 400)
+warning[W1505]: package `std` has 602 top-level items (limit 400)
 error[E1407]: non-exhaustive `match`: no arm for `Route::NotFound` and no `_` at line 23
-help: add an arm for each missing choice, or one last arm `_ => ...`
+help: add an arm for each missing choice, or one last arm `_ => ...`; missing choices: `Route::NotFound`
 ```
 
 ## Fix

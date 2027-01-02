@@ -1,0 +1,99 @@
+// Recipe 037: take a CMSNAP01 snapshot of an aggregate (CRC-32C over the state block), load it back with its
+// configuration digests, replay the tail after the resume version with v1 records upcast to v2, and dispatch the
+// upcaster registry one key at a time.
+import std.cqrs.core;
+import std.cqrs.projector;
+import std.cqrs.snapshot;
+
+fn apply_all(state: var LedgerAccount, evs: Vec[LedgerEvent]) {
+    var i = 0;
+    while i < vec_len(evs) {
+        ledger_evolve(state, evs[i]);
+        i = i + 1;
+    }
+}
+
+pub fn main() {
+    // 1. An account folded from three decisions, encoded as the 48-byte state block.
+    var acct = ledger_account_init();
+    match ledger_decide(acct, LedgerCmd::OpenAccount(50000, 840)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("open refused", e); },
+    }
+    match ledger_decide(acct, LedgerCmd::Deposit(100000, 4, 1)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("deposit refused", e); },
+    }
+    match ledger_decide(acct, LedgerCmd::PlaceHold(9, 25000, 840, 4, 2)) {
+        Ok(evs) => { apply_all(acct, evs); },
+        Err(e) => { print("hold refused", e); },
+    }
+    var state_bytes = bytes_with_cap(48);
+    cqrs_account_encode_state(acct, state_bytes);
+    print("state bytes", bytes_len(state_bytes));
+
+    // 2. The snapshot frame: magic, CRC-32C of the state block, digests and resume offset.
+    let cfg = 1885667171979194497;
+    let rule = 1089357896855742840;
+    var frame = bytes_with_cap(160);
+    cqrs_snap_encode(frame, state_bytes, 0, 3, 42, cfg, rule);
+    print("frame", bytes_len(frame), "format", bytes_get_be(frame, 16, 8));
+    match str_from_bytes(slice(frame, 8, 8)) { Ok(s) => { print("magic", s); }, Err(_) => { print("magic unreadable"); } }
+    print("state crc32c", bytes_get_be(frame, 48, 8));
+
+    // 3. Load: the right digests pass, another configuration is a ConfigMismatch.
+    var dst = bytes_with_cap(64);
+    var restored = ledger_account_init();
+    match cqrs_snap_load_into(frame, cfg, rule, dst) {
+        Ok(meta) => { print("loaded", meta.gen, meta.partition, meta.resume, meta.state_len); },
+        Err(e) => { print("load refused", e); },
+    }
+    match cqrs_snap_load_into(frame, cfg + 1, rule, dst) {
+        Ok(_) => { print("wrong digest accepted"); },
+        Err(e) => { print("wrong digest", e); },
+    }
+    match cqrs_account_decode_state(dst, 0) {
+        Ok(s) => {
+            restored = s;
+            print("restored", s.account_id, s.ccy, s.posted_minor, s.held_minor, s.active_epoch, s.version, s.opened);
+        },
+        Err(e) => { print("state refused", e); },
+    }
+
+    // 4. Tail replay: records at or below the resume version are skipped, and v1 records are upcast to v2 first.
+    var tail: Vec[PodEventRec] = [];
+    vec_push(tail, PodEventRec { version: 42, event_type: 2, schema_ver: 2, fencing_epoch: 4, arg0: 1, arg1: 4, arg2: 20, arg3: 0 });
+    vec_push(tail, PodEventRec { version: 43, event_type: 2, schema_ver: 1, fencing_epoch: 0, arg0: 5000, arg1: 5, arg2: 21, arg3: 0 });
+    vec_push(tail, PodEventRec { version: 44, event_type: 5, schema_ver: 1, fencing_epoch: 0, arg0: 9, arg1: 5000, arg2: 5, arg3: 22 });
+    match cqrs_replay_tail(restored, "acct/50000", tail, 42, 2) {
+        Ok(n) => { print("replayed", n, restored.posted_minor, restored.held_minor, restored.active_epoch, restored.version); },
+        Err(e) => { print("replay refused", e); },
+    }
+
+    // 5. The upcaster registry behind `cqrs_upcast_to`, keyed by event_type * 1000 + schema_ver.
+    let v1 = pod_rec_to_envelope("acct/50000", tail[1]);
+    match cqrs_upcast_to(v1, 2) {
+        Ok(v2) => { print("upcast", v2.schema_ver, v2.fencing_epoch, v2.arg0, v2.arg1, v2.arg2, v2.arg3); },
+        Err(e) => { print("upcast refused", e); },
+    }
+    match CQRS_STD_UPCASTERS.call(2001, v1) {
+        Some(r) => { match r { Ok(e) => { print("registry", e.schema_ver, e.fencing_epoch); }, Err(e) => { print("registry refused", e); } } },
+        None => { print("no registry entry"); },
+    }
+    match CQRS_STD_UPCASTERS.call(2002, v1) {
+        Some(_) => { print("unexpected registry entry"); },
+        None => { print("no upcaster for key 2002"); },
+    }
+    match cqrs_upcast_to(v1, 3) {
+        Ok(_) => { print("v3 accepted"); },
+        Err(e) => { print("v3", e); },
+    }
+
+    // 6. A flipped state byte: the CRC-32C check refuses the frame and the loader falls back to a cold start.
+    bytes_put_be(frame, 88, 1, widen(bytes_get(frame, 88)) ^ 1);
+    match cqrs_snap_load_into(frame, cfg, rule, dst) {
+        Ok(_) => { print("corrupt frame accepted"); },
+        Err(e) => { print("corrupt frame", e); },
+    }
+    print("cold start resume", cqrs_snap_load_or_cold(frame, cfg, rule, dst));
+}

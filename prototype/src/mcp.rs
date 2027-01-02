@@ -1,5 +1,5 @@
 //! Native zero-dependency MCP server (`stdio` JSON-RPC 2.0, `protocolVersion: "2024-11-05"`)
-//! exposing `caiman://skill/author` and compiler-backed tools (`B-2532`).
+//! exposing the authoring guide, recipe catalog and compiler-backed tools.
 
 use crate::{audit, diag, ide_complete, index, interp, lint_size, loader, parser, proto_gen};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +8,11 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+
+// The index still defines the draft guide. Keep that dependency compile-time
+// only so the server ships and serves just the checked SDK guide.
+const _: &str = index::AUTHOR_SKILL_MD;
+const AUTHOR_SKILL: &str = include_str!("../../docs/CAIMAN_AUTHOR_SKILL.md");
 
 const USAGE: &str = "usage: caiman mcp [--root <dir>] [--std-root <dir>]";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -265,6 +270,9 @@ impl<'a> JsonParser<'a> {
                             }
                             self.pos += 2;
                             let u2 = self.parse_hex4()?;
+                            if !(0xdc00..=0xdfff).contains(&u2) {
+                                return Err("unpaired surrogate".to_string());
+                            }
                             let cp = 0x10000 + (((u1 as u32 - 0xd800) << 10) | (u2 as u32 - 0xdc00));
                             let ch = char::from_u32(cp).ok_or_else(|| "invalid scalar".to_string())?;
                             out.push(ch);
@@ -346,7 +354,19 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn json_escape(s: &str) -> String {
+/// Check the common JSON-RPC initialize reply from either editor service.
+pub(crate) fn initialized(reply: &str) -> bool {
+    let Ok(Json::Obj(msg)) = JsonParser::new(reply).parse() else {
+        return false;
+    };
+    matches!(msg.get("id"), Some(Json::Int(1)))
+        && msg.get("jsonrpc").and_then(Json::as_str) == Some("2.0")
+        && !msg.contains_key("error")
+        && msg.get("result").and_then(Json::as_obj)
+            .and_then(|result| result.get("capabilities")).and_then(Json::as_obj).is_some()
+}
+
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -408,6 +428,64 @@ impl RpcErr {
     }
 }
 
+// The first line identifies the transport. On a framing error the next
+// message boundary is unknown, so report the error and close the stream.
+fn read_frame(reader: &mut impl BufRead, framed: &mut bool) -> Result<Option<String>, &'static str> {
+    loop {
+        let mut line = Vec::new();
+        let n = reader.by_ref().take(MAX_FRAME_BYTES as u64 + 2)
+            .read_until(b'\n', &mut line).map_err(|_| "cannot read message")?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if line.ends_with(b"\n") {
+            line.pop();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+        }
+        if line.len() > MAX_FRAME_BYTES {
+            return Err("frame exceeds 16 MiB cap");
+        }
+        let line = String::from_utf8(line).map_err(|_| "invalid UTF-8")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Ok(Some(line));
+        };
+        if !key.trim().eq_ignore_ascii_case("content-length") {
+            return Ok(Some(line));
+        }
+        *framed = true;
+        if !value.trim().bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid Content-Length");
+        }
+        let len = value.trim().parse::<usize>().map_err(|_| "invalid Content-Length")?;
+        if len > MAX_FRAME_BYTES {
+            return Err("frame exceeds 16 MiB cap");
+        }
+        let mut headers = reader.by_ref().take(8192);
+        loop {
+            let mut header = String::new();
+            headers.read_line(&mut header).map_err(|_| "invalid frame header")?;
+            if !header.ends_with('\n') {
+                return Err("incomplete or oversized frame headers");
+            }
+            if header.trim().is_empty() {
+                break;
+            }
+            let (name, _) = header.split_once(':').ok_or("invalid frame header")?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return Err("duplicate Content-Length");
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).map_err(|_| "truncated frame")?;
+        return String::from_utf8(body).map(Some).map_err(|_| "invalid UTF-8");
+    }
+}
+
 impl McpServer {
     pub fn new(root: Option<PathBuf>, std_root: Option<PathBuf>) -> Result<Self, String> {
         let canon_root = match root {
@@ -437,52 +515,27 @@ impl McpServer {
         let mut writer = std::io::BufWriter::new(stdout.lock());
 
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("mcp read error: {}", e);
-                    return ExitCode::from(1);
-                }
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.to_ascii_lowercase().starts_with("content-length:") {
-                let len_str = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
-                let Ok(len) = len_str.parse::<usize>() else {
-                    continue;
+            let mut framed = false;
+            let message = read_frame(&mut reader, &mut framed);
+            let response = match &message {
+                Ok(None) => return ExitCode::SUCCESS,
+                Ok(Some(raw)) => self.handle_message(raw),
+                Err(reason) => Some(format!(
+                    r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32600,"message":{}}}}}"#,
+                    json_escape(reason)
+                )),
+            };
+            if let Some(resp) = response {
+                let written = if framed {
+                    write!(writer, "Content-Length: {}\r\n\r\n{}", resp.len(), resp)
+                } else {
+                    writeln!(writer, "{}", resp)
                 };
-                if len > MAX_FRAME_BYTES {
-                    let resp = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"frame exceeds 16 MiB cap\"}}";
-                    let _ = write!(writer, "Content-Length: {}\r\n\r\n{}", resp.len(), resp);
-                    let _ = writer.flush();
-                    continue;
+                if written.and_then(|_| writer.flush()).is_err() || message.is_err() {
+                    return ExitCode::FAILURE;
                 }
-                // Consume remaining headers until blank line
-                loop {
-                    let mut hdr = String::new();
-                    if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
-                        break;
-                    }
-                }
-                let mut buf = vec![0u8; len];
-                if reader.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                let body = String::from_utf8_lossy(&buf);
-                if let Some(resp) = self.handle_message(&body) {
-                    let _ = write!(writer, "Content-Length: {}\r\n\r\n{}", resp.len(), resp);
-                    let _ = writer.flush();
-                }
-            } else if let Some(resp) = self.handle_message(trimmed) {
-                let _ = writeln!(writer, "{}", resp);
-                let _ = writer.flush();
             }
         }
-        ExitCode::SUCCESS
     }
 
     pub fn handle_message(&mut self, raw: &str) -> Option<String> {
@@ -538,7 +591,7 @@ impl McpServer {
             ),
             "notifications/initialized" | "initialized" | "ping" => Ok("{}".to_string()),
             "resources/list" => Ok(
-                "{\"resources\":[{\"uri\":\"caiman://skill/author\",\"name\":\"Caiman Authoring Skill\",\"mimeType\":\"text/markdown\",\"description\":\"Practical guide to Caiman ownership modes, arenas, effects, Result/try, diagnostics, and core identity rules.\"}]}"
+                r#"{"resources":[{"uri":"caiman://skill/author","name":"Caiman Authoring Skill","mimeType":"text/markdown","description":"Caiman ownership, effects, diagnostics and SDK workflows."},{"uri":"caiman://recipes/index","name":"Caiman Recipes","mimeType":"application/json","description":"Offline programs, diagnostics and fixes."}]}"#
                     .to_string(),
             ),
             "resources/read" => {
@@ -550,7 +603,13 @@ impl McpServer {
                 if uri == "caiman://skill/author" {
                     Ok(format!(
                         "{{\"contents\":[{{\"uri\":\"caiman://skill/author\",\"mimeType\":\"text/markdown\",\"text\":{}}}]}}",
-                        json_escape(index::AUTHOR_SKILL_MD)
+                        json_escape(AUTHOR_SKILL)
+                    ))
+                } else if uri == "caiman://recipes/index" {
+                    let index = crate::recipes_cli::catalog_json(None).map_err(RpcErr::internal)?;
+                    Ok(format!(
+                        r#"{{"contents":[{{"uri":"caiman://recipes/index","mimeType":"application/json","text":{}}}]}}"#,
+                        json_escape(&index)
                     ))
                 } else {
                     Err(RpcErr::invalid_params(format!("unknown resource uri `{}`", uri)))
@@ -607,6 +666,12 @@ impl McpServer {
             "caiman_check" => self.tool_check(args)?,
             "caiman_explain_error" | "caiman_explain" => self.tool_explain(args)?,
             "caiman_search_std" | "caiman_search" => self.tool_search(args)?,
+            "caiman_search_recipes" => {
+                let query = args.get("query").and_then(Json::as_str)
+                    .filter(|q| !q.trim().is_empty() && args.len() == 1)
+                    .ok_or_else(|| RpcErr::invalid_params("expected one non-empty string `query`"))?;
+                crate::recipes_cli::catalog_json(Some(query)).map_err(RpcErr::internal)?
+            }
             "caiman_complete_at" => self.tool_complete_at(args)?,
             "caiman_type_at" => self.tool_type_at(args)?,
             "caiman_audit" | "caiman_audit_diff" => self.tool_audit(args)?,
@@ -1291,6 +1356,7 @@ fn tools_list_json() -> String {
 {\"name\":\"caiman_check\",\"description\":\"Parse, resolve packages, and type/effect/ownership check a .cm file or inline source.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"lint_deny\":{\"type\":\"boolean\",\"default\":false},\"advise\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}},\
 {\"name\":\"caiman_explain_error\",\"description\":\"Explain an E####/W####/H#### diagnostic code, R-* rule, or --advise rule from the embedded catalog.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"code\"],\"properties\":{\"code\":{\"type\":\"string\"}},\"additionalProperties\":false}},\
 {\"name\":\"caiman_search_std\",\"description\":\"Search stdlib symbols by Hoogle-style signature, name, keyword, module, kind, or effect tag.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\"},\"effects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"module\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"layer\":{\"type\":\"integer\"},\"include_internal\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"default\":15}},\"additionalProperties\":false}},\
+{\"name\":\"caiman_search_recipes\",\"description\":\"Find offline recipes by id, subject or symbol. Includes working programs, wrong attempts and fixes.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1}},\"additionalProperties\":false}},\
 {\"name\":\"caiman_complete_at\",\"description\":\"Compute type-directed IDE completions (next enum variant, dot members, UFCS, struct fields) at a cursor position.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"line\"],\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"column\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}},\
 {\"name\":\"caiman_type_at\",\"description\":\"Inspect inferred/declared types, ownership modes, regions, and effects at a source location.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"line\"],\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"column\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}},\
 {\"name\":\"caiman_audit\",\"description\":\"Run compliance audit (or semantic audit diff between base_path and head_path).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"base_path\":{\"type\":\"string\"},\"head_path\":{\"type\":\"string\"},\"include_std_fns\":{\"type\":\"boolean\",\"default\":false},\"check_peers_file\":{\"type\":\"string\"}},\"additionalProperties\":false}},\

@@ -178,7 +178,7 @@ The compiler prints the same message on both engines:
 
 Message: `examples/recipes/017-streaming-json-over-1mib.wrong.expected_err`
 ```
-warning[W1505]: package `std` has 403 top-level items (limit 400)
+warning[W1505]: package `std` has 430 top-level items (limit 400)
 error[E0102]: `chunk` is used after it was moved to a helper (moved at line 64) at line 67
 help: declare the parameter as borrow
 ```

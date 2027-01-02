@@ -1,0 +1,262 @@
+// Direct unit calls of the public functions of std/h2/frame.cm that the coverage matrix reports as untested
+// (h2_error_code, h2_encode_window_update, h2_frame_validate_payload). The module's own in-file rows are not walked by the
+// matrix runner (it runs prototype/tests/testing), so each function is called in a test body here. Expected answers come
+// from the header comments of std/h2/frame.cm and RFC 9113: the error codes are the RFC numbers, a WINDOW_UPDATE frame is
+// 13 bytes and refuses an increment outside 1..2^31-1, and the validator answers the effective payload length or the RFC
+// error for the frame type.
+import std.data;
+import std.h2.frame;
+
+test "h2_error_code maps every H2Error to its RFC 9113 number" {
+    check h2_error_code(H2Error::Truncated) == 1;
+    check h2_error_code(H2Error::ProtocolError) == 1;
+    check h2_error_code(H2Error::InternalError) == 2;
+    check h2_error_code(H2Error::FlowControlError) == 3;
+    check h2_error_code(H2Error::SettingsTimeout) == 4;
+    check h2_error_code(H2Error::StreamClosed) == 5;
+    check h2_error_code(H2Error::FrameSizeError) == 6;
+    check h2_error_code(H2Error::RefusedStream) == 7;
+    check h2_error_code(H2Error::Cancel) == 8;
+    check h2_error_code(H2Error::CompressionError) == 9;
+    check h2_error_code(H2Error::EnhanceYourCalm) == 11;
+    // the two variants that share a code stay equal
+    check h2_error_code(H2Error::Truncated) == h2_error_code(H2Error::ProtocolError);
+}
+
+test "h2_encode_window_update appends a 13-byte frame with the increment" {
+    var out = bytes_new(0);
+    check h2_encode_window_update(out, 1, 100);
+    check bytes_len(out) == 13;
+    check bytes_get_be(out, 0, 3) == 4;
+    check widen(bytes_get(out, 3)) == H2_WINDOW_UPDATE;
+    check widen(bytes_get(out, 4)) == 0;
+    check bytes_get_be(out, 5, 4) == 1;
+    check bytes_get_be(out, 9, 4) == 100;
+    // the connection window uses stream 0
+    var conn = bytes_new(0);
+    check h2_encode_window_update(conn, 0, 1);
+    check bytes_len(conn) == 13;
+    check bytes_get_be(conn, 5, 4) == 0;
+    check bytes_get_be(conn, 9, 4) == 1;
+    // the largest increment and the largest stream id
+    var big = bytes_new(0);
+    check h2_encode_window_update(big, 2147483647, 2147483647);
+    check bytes_len(big) == 13;
+    check bytes_get_be(big, 5, 4) == 2147483647;
+    check bytes_get_be(big, 9, 4) == 2147483647;
+}
+
+test "h2_encode_window_update refuses an increment outside 1..2^31-1 and an invalid stream id, writing nothing" {
+    var out = bytes_new(0);
+    check !h2_encode_window_update(out, 1, 0);
+    check !h2_encode_window_update(out, 1, -1);
+    check !h2_encode_window_update(out, 1, 2147483648);
+    check !h2_encode_window_update(out, -1, 100);
+    check !h2_encode_window_update(out, 2147483648, 100);
+    check bytes_len(out) == 0;
+    // a second frame appends after the first one
+    check h2_encode_window_update(out, 3, 7);
+    check h2_encode_window_update(out, 5, 9);
+    check bytes_len(out) == 26;
+    check bytes_get_be(out, 13 + 5, 4) == 5;
+    check bytes_get_be(out, 13 + 9, 4) == 9;
+}
+
+test "h2_frame_validate_payload checks the range of the payload before the frame type" {
+    let payload = bytes_new(8);
+    let ok_hdr = H2FrameHeader { length: 8, frame_type: H2_DATA, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(ok_hdr, payload, 0) == Ok(8);
+    let neg = H2FrameHeader { length: -1, frame_type: H2_DATA, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(neg, payload, 0) is Err(FrameSizeError);
+    check h2_frame_validate_payload(ok_hdr, payload, -1) is Err(Truncated);
+    check h2_frame_validate_payload(ok_hdr, payload, 1) is Err(Truncated);
+    let too_long = H2FrameHeader { length: 9, frame_type: H2_DATA, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(too_long, payload, 0) is Err(Truncated);
+    // an empty payload and an empty frame
+    let empty_payload = bytes_new(0);
+    let zero = H2FrameHeader { length: 0, frame_type: H2_DATA, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(zero, empty_payload, 0) == Ok(0);
+}
+
+test "h2_frame_validate_payload validates a DATA frame" {
+    let payload = bytes_new(8);
+    // stream 0 carries no data
+    let s0 = H2FrameHeader { length: 4, frame_type: H2_DATA, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(s0, payload, 0) is Err(ProtocolError);
+    let plain = H2FrameHeader { length: 4, frame_type: H2_DATA, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(plain, payload, 0) == Ok(4);
+    // padded: one pad-length byte plus 2 pad bytes leaves 5 of 8
+    var padded_payload = bytes_new(8);
+    bytes_put_be(padded_payload, 0, 1, 2);
+    let padded = H2FrameHeader { length: 8, frame_type: H2_DATA, flags: H2_FLAG_PADDED, stream_id: 1 };
+    check h2_frame_validate_payload(padded, padded_payload, 0) == Ok(5);
+    // padded with no room for the pad-length byte
+    let pad_empty = H2FrameHeader { length: 0, frame_type: H2_DATA, flags: H2_FLAG_PADDED, stream_id: 1 };
+    check h2_frame_validate_payload(pad_empty, payload, 0) is Err(FrameSizeError);
+    // more padding than the frame holds
+    var over_pad = bytes_new(8);
+    bytes_put_be(over_pad, 0, 1, 8);
+    let pad_over = H2FrameHeader { length: 8, frame_type: H2_DATA, flags: H2_FLAG_PADDED, stream_id: 1 };
+    check h2_frame_validate_payload(pad_over, over_pad, 0) is Err(ProtocolError);
+}
+
+test "h2_frame_validate_payload validates a HEADERS frame" {
+    let payload = bytes_new(16);
+    let s0 = H2FrameHeader { length: 4, frame_type: H2_HEADERS, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(s0, payload, 0) is Err(ProtocolError);
+    let plain = H2FrameHeader { length: 4, frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 1 };
+    check h2_frame_validate_payload(plain, payload, 0) == Ok(4);
+    // the priority flag needs 5 bytes
+    let short_prio = H2FrameHeader { length: 4, frame_type: H2_HEADERS, flags: H2_FLAG_PRIORITY, stream_id: 1 };
+    check h2_frame_validate_payload(short_prio, payload, 0) is Err(FrameSizeError);
+    // a dependency on its own stream is refused
+    var dep_self = bytes_new(16);
+    bytes_put_be(dep_self, 0, 4, 1);
+    let prio_self = H2FrameHeader { length: 10, frame_type: H2_HEADERS, flags: H2_FLAG_PRIORITY, stream_id: 1 };
+    check h2_frame_validate_payload(prio_self, dep_self, 0) is Err(ProtocolError);
+    // a dependency on another stream is accepted and the 5 priority bytes are not part of the header block
+    var dep_other = bytes_new(16);
+    bytes_put_be(dep_other, 0, 4, 3);
+    check h2_frame_validate_payload(prio_self, dep_other, 0) == Ok(5);
+    // padded and prioritised: 1 pad byte + 2 pad bytes + 5 priority bytes
+    var pad_prio = bytes_new(16);
+    bytes_put_be(pad_prio, 0, 1, 2);
+    bytes_put_be(pad_prio, 1, 4, 3);
+    let both = H2FrameHeader { length: 12, frame_type: H2_HEADERS, flags: H2_FLAG_PADDED | H2_FLAG_PRIORITY, stream_id: 1 };
+    check h2_frame_validate_payload(both, pad_prio, 0) == Ok(4);
+    // more padding than the frame holds
+    var pad_over = bytes_new(16);
+    bytes_put_be(pad_over, 0, 1, 15);
+    let pad_hdr = H2FrameHeader { length: 8, frame_type: H2_HEADERS, flags: H2_FLAG_PADDED, stream_id: 1 };
+    check h2_frame_validate_payload(pad_hdr, pad_over, 0) is Err(ProtocolError);
+}
+
+test "h2_frame_validate_payload validates a PRIORITY frame" {
+    var payload = bytes_new(5);
+    bytes_put_be(payload, 0, 4, 3);
+    let ok_hdr = H2FrameHeader { length: 5, frame_type: H2_PRIORITY, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(ok_hdr, payload, 0) == Ok(5);
+    let s0 = H2FrameHeader { length: 5, frame_type: H2_PRIORITY, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(s0, payload, 0) is Err(ProtocolError);
+    let wrong_len = H2FrameHeader { length: 4, frame_type: H2_PRIORITY, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(wrong_len, payload, 0) is Err(FrameSizeError);
+    var self_dep = bytes_new(5);
+    bytes_put_be(self_dep, 0, 4, 1);
+    check h2_frame_validate_payload(ok_hdr, self_dep, 0) is Err(ProtocolError);
+}
+
+test "h2_frame_validate_payload validates a SETTINGS frame" {
+    var payload = bytes_new(12);
+    bytes_put_be(payload, 0, 2, H2_SET_INITIAL_WINDOW_SIZE);
+    bytes_put_be(payload, 2, 4, 65535);
+    bytes_put_be(payload, 6, 2, H2_SET_MAX_FRAME_SIZE);
+    bytes_put_be(payload, 8, 4, 16384);
+    let ok_hdr = H2FrameHeader { length: 12, frame_type: H2_SETTINGS, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(ok_hdr, payload, 0) == Ok(12);
+    let on_stream = H2FrameHeader { length: 12, frame_type: H2_SETTINGS, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(on_stream, payload, 0) is Err(ProtocolError);
+    // an ACK carries no payload
+    let ack_empty = H2FrameHeader { length: 0, frame_type: H2_SETTINGS, flags: H2_FLAG_ACK, stream_id: 0 };
+    check h2_frame_validate_payload(ack_empty, bytes_new(0), 0) == Ok(0);
+    let ack_full = H2FrameHeader { length: 6, frame_type: H2_SETTINGS, flags: H2_FLAG_ACK, stream_id: 0 };
+    check h2_frame_validate_payload(ack_full, payload, 0) is Err(FrameSizeError);
+    // a length that is not a multiple of 6
+    let odd = H2FrameHeader { length: 5, frame_type: H2_SETTINGS, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(odd, payload, 0) is Err(FrameSizeError);
+    // ENABLE_PUSH above 1
+    var push_payload = bytes_new(6);
+    bytes_put_be(push_payload, 0, 2, H2_SET_ENABLE_PUSH);
+    bytes_put_be(push_payload, 2, 4, 2);
+    let one_setting = H2FrameHeader { length: 6, frame_type: H2_SETTINGS, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(one_setting, push_payload, 0) is Err(ProtocolError);
+    bytes_put_be(push_payload, 2, 4, 1);
+    check h2_frame_validate_payload(one_setting, push_payload, 0) == Ok(6);
+    // INITIAL_WINDOW_SIZE above 2^31 - 1
+    var win_payload = bytes_new(6);
+    bytes_put_be(win_payload, 0, 2, H2_SET_INITIAL_WINDOW_SIZE);
+    bytes_put_be(win_payload, 2, 4, 2147483648);
+    check h2_frame_validate_payload(one_setting, win_payload, 0) is Err(FlowControlError);
+    // MAX_FRAME_SIZE outside 16384..16777215
+    var fs_payload = bytes_new(6);
+    bytes_put_be(fs_payload, 0, 2, H2_SET_MAX_FRAME_SIZE);
+    bytes_put_be(fs_payload, 2, 4, 16383);
+    check h2_frame_validate_payload(one_setting, fs_payload, 0) is Err(ProtocolError);
+    bytes_put_be(fs_payload, 2, 4, 16777216);
+    check h2_frame_validate_payload(one_setting, fs_payload, 0) is Err(ProtocolError);
+    bytes_put_be(fs_payload, 2, 4, 16777215);
+    check h2_frame_validate_payload(one_setting, fs_payload, 0) == Ok(6);
+}
+
+test "h2_frame_validate_payload validates a PUSH_PROMISE frame" {
+    var payload = bytes_new(8);
+    bytes_put_be(payload, 0, 4, 2);
+    let ok_hdr = H2FrameHeader { length: 8, frame_type: H2_PUSH_PROMISE, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(ok_hdr, payload, 0) == Ok(4);
+    let s0 = H2FrameHeader { length: 8, frame_type: H2_PUSH_PROMISE, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(s0, payload, 0) is Err(ProtocolError);
+    let short = H2FrameHeader { length: 3, frame_type: H2_PUSH_PROMISE, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(short, payload, 0) is Err(FrameSizeError);
+    // a promised stream must be even and above 0
+    var odd = bytes_new(8);
+    bytes_put_be(odd, 0, 4, 3);
+    check h2_frame_validate_payload(ok_hdr, odd, 0) is Err(ProtocolError);
+    var zero = bytes_new(8);
+    bytes_put_be(zero, 0, 4, 0);
+    check h2_frame_validate_payload(ok_hdr, zero, 0) is Err(ProtocolError);
+    // padded: the promised id moves by one byte
+    var padded = bytes_new(8);
+    bytes_put_be(padded, 0, 1, 1);
+    bytes_put_be(padded, 1, 4, 2);
+    let pad_hdr = H2FrameHeader { length: 8, frame_type: H2_PUSH_PROMISE, flags: H2_FLAG_PADDED, stream_id: 1 };
+    check h2_frame_validate_payload(pad_hdr, padded, 0) == Ok(2);
+    // more padding than the frame holds
+    var pad_over = bytes_new(8);
+    bytes_put_be(pad_over, 0, 1, 7);
+    bytes_put_be(pad_over, 1, 4, 2);
+    check h2_frame_validate_payload(pad_hdr, pad_over, 0) is Err(ProtocolError);
+}
+
+test "h2_frame_validate_payload validates RST_STREAM, PING, GOAWAY, WINDOW_UPDATE and CONTINUATION" {
+    let payload = bytes_new(16);
+    // RST_STREAM
+    let rst = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(rst, payload, 0) == Ok(4);
+    let rst_s0 = H2FrameHeader { length: 4, frame_type: H2_RST_STREAM, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(rst_s0, payload, 0) is Err(ProtocolError);
+    let rst_len = H2FrameHeader { length: 5, frame_type: H2_RST_STREAM, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(rst_len, payload, 0) is Err(FrameSizeError);
+    // PING
+    let ping = H2FrameHeader { length: 8, frame_type: H2_PING, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(ping, payload, 0) == Ok(8);
+    let ping_stream = H2FrameHeader { length: 8, frame_type: H2_PING, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(ping_stream, payload, 0) is Err(ProtocolError);
+    let ping_len = H2FrameHeader { length: 7, frame_type: H2_PING, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(ping_len, payload, 0) is Err(FrameSizeError);
+    // GOAWAY
+    let goaway = H2FrameHeader { length: 8, frame_type: H2_GOAWAY, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(goaway, payload, 0) == Ok(8);
+    let goaway_more = H2FrameHeader { length: 16, frame_type: H2_GOAWAY, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(goaway_more, payload, 0) == Ok(16);
+    let goaway_short = H2FrameHeader { length: 7, frame_type: H2_GOAWAY, flags: 0, stream_id: 0 };
+    check h2_frame_validate_payload(goaway_short, payload, 0) is Err(FrameSizeError);
+    let goaway_stream = H2FrameHeader { length: 8, frame_type: H2_GOAWAY, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(goaway_stream, payload, 0) is Err(ProtocolError);
+    // WINDOW_UPDATE
+    var wu_payload = bytes_new(16);
+    bytes_put_be(wu_payload, 0, 4, 100);
+    let wu = H2FrameHeader { length: 4, frame_type: H2_WINDOW_UPDATE, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(wu, wu_payload, 0) == Ok(4);
+    var wu_zero = bytes_new(16);
+    bytes_put_be(wu_zero, 0, 4, 0);
+    check h2_frame_validate_payload(wu, wu_zero, 0) is Err(ProtocolError);
+    let wu_len = H2FrameHeader { length: 5, frame_type: H2_WINDOW_UPDATE, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(wu_len, wu_payload, 0) is Err(FrameSizeError);
+    // CONTINUATION
+    let cont = H2FrameHeader { length: 3, frame_type: H2_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 1 };
+    check h2_frame_validate_payload(cont, payload, 0) == Ok(3);
+    let cont_s0 = H2FrameHeader { length: 3, frame_type: H2_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 0 };
+    check h2_frame_validate_payload(cont_s0, payload, 0) is Err(ProtocolError);
+    // an unknown frame type is passed through with its length
+    let unknown = H2FrameHeader { length: 6, frame_type: 200, flags: 0, stream_id: 1 };
+    check h2_frame_validate_payload(unknown, payload, 0) == Ok(6);
+}

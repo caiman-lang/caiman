@@ -14,6 +14,11 @@ struct _HcH2Meta {
     response_ms: Int,
 }
 
+// Ceiling for an inbound response header block (HEADERS + CONTINUATION fragments) and for the decoded response list
+// (the decoder's HPACK `max_list_bytes`, clamped to 1024..65536 by `_hc_h2_list_cap`). Both are 65536 so a 16 KiB
+// header value and a list just under 64 KiB arrive whole, and anything past 64 KiB is refused, never truncated.
+static _HC_H2_MAX_RESP_HDR_BYTES: Int = 65536;
+
 fn _hc_h2_left(t0: Int, total_ms: Int): Int with Clock {
     let left = total_ms - (monotonic_ms() - t0);
     if left > 86400000 { 86400000 } else { left }
@@ -103,9 +108,16 @@ pub fn hc_h2_encode_req_headers(
     if !hc_valid_method(method) { return Err(HttpsError::ProtocolError); }
     let np = vb_len(extra_headers);
     if np < 0 || np % 2 != 0 { return Err(HttpsError::ProtocolError); }
+    var raw_total = 7 + len(method) + 7 + 5 + 10 + len(authority) + 5 + len(path);
+    var ei = 0;
+    while ei + 1 < np {
+        raw_total = raw_total + bytes_len(vb_get(extra_headers, ei)) + bytes_len(vb_get(extra_headers, ei + 1));
+        if raw_total > 65536 { return Err(HttpsError::ProtocolError); }
+        ei = ei + 2;
+    }
+    if raw_total > 65536 { return Err(HttpsError::ProtocolError); }
     let eh_bytes = bytes_len(extra_headers);
     let pv_bytes = len(method) + len(authority) + len(path);
-    if eh_bytes > 65536 || pv_bytes > 65536 { return Err(HttpsError::ProtocolError); }
     var names = vb_new(64 + eh_bytes);
     var vals = vb_new(64 + pv_bytes + eh_bytes);
     if !_hc_h2_fill_req_hdrs(method, authority, path, extra_headers, names, vals) {
@@ -183,7 +195,7 @@ fn _hc_h2_consume_rx(rx: var Bytes, n: Int) {
 
 fn _hc_h2_list_cap(dec: borrow Bytes): Int {
     let ml = hpack_table_info(dec).max_list_bytes;
-    if ml < 1024 { 1024 } else if ml > 65536 { 65536 } else { ml }
+    if ml < 1024 { 1024 } else if ml > _HC_H2_MAX_RESP_HDR_BYTES { _HC_H2_MAX_RESP_HDR_BYTES } else { ml }
 }
 
 /// Decodes an HTTP/2 response HPACK block into `out_hdrs` (`vb_` `[name, value, ...]`) and returns `:status`.
@@ -195,21 +207,32 @@ pub fn hc_h2_decode_resp_headers(dec: var Bytes, hblk: borrow Bytes, out_hdrs: v
     }
     var status = -1;
     let total = vb_len(pairs);
+    var si = 0;
+    while si + 1 < total {
+        let sk = vb_get(pairs, si);
+        let sv = vb_get(pairs, si + 1);
+        if bytes_eq_str(sk, ":status") {
+            match tx_parse_int(sv, 0, bytes_len(sv)) {
+                Some(st) => { status = st; },
+                None => { return Err(HttpsError::ProtocolError); },
+            }
+        }
+        si = si + 2;
+    }
+    if status < 100 || status > 599 { return Err(HttpsError::ProtocolError); }
     var i = 0;
     while i + 1 < total {
         let k = vb_get(pairs, i);
         let v = vb_get(pairs, i + 1);
-        if bytes_eq_str(k, ":status") {
-            match tx_parse_int(v, 0, bytes_len(v)) {
-                Some(st) => { status = st; },
-                None => { return Err(HttpsError::ProtocolError); },
+        if !bytes_eq_str(k, ":status") {
+            if !vb_push(out_hdrs, k) || !vb_push(out_hdrs, v) {
+                bytes_clear(out_hdrs);
+                bytes_push_be(out_hdrs, 8, 0);
+                return Err(HttpsError::ProtocolError);
             }
-        } else if !vb_push(out_hdrs, k) || !vb_push(out_hdrs, v) {
-            return Err(HttpsError::ProtocolError);
         }
         i = i + 2;
     }
-    if status < 100 || status > 599 { return Err(HttpsError::ProtocolError); }
     Ok(status)
 }
 
@@ -239,7 +262,7 @@ fn _hc_h2_header_slice(hdr: borrow H2FrameHeader, pay: borrow Bytes, out: var By
     let start = (if has_pad { 1 } else { 0 }) + (if has_prio { 5 } else { 0 });
     let dlen = hdr.length - start - pad_len;
     if dlen < 0 || start + dlen > bytes_len(pay) { return Err(HttpsError::ProtocolError); }
-    if bytes_len(out) + dlen > 16384 { return Err(HttpsError::ProtocolError); }
+    if bytes_len(out) + dlen > _HC_H2_MAX_RESP_HDR_BYTES { return Err(HttpsError::ProtocolError); }
     if dlen > 0 { bytes_push_copy(out, pay, start, dlen); }
     Ok({})
 }
@@ -348,6 +371,11 @@ fn _hc_h2_replenish(
 }
 
 /// Reads and validates HTTP/2 response frames for stream `meta.sid` over verified `(c, s)`.
+/// Every limit below fails closed with `Err(HttpsError::ProtocolError)` and never hands back a short header list: a request
+/// header block over 65536 bytes is refused before it is encoded (`hc_h2_encode_req_headers`), an inbound response header
+/// block over 65536 bytes is refused while HEADERS + CONTINUATION are assembled (`_hc_h2_header_slice` and the
+/// CONTINUATION arm of the loop), and a decoded response list over the decoder's HPACK `max_list_bytes` (clamped to
+/// 1024..65536 by `_hc_h2_list_cap`) is refused by `hpack_decode_block`.
 pub fn hc_h2_recv_loop(
     c: borrow Conn,
     s: borrow TlsSession,
@@ -358,7 +386,7 @@ pub fn hc_h2_recv_loop(
 ): Result[HttpsError, _HcRawResp] with Foreign[Tls], Net, Suspend, Clock {
     var pay = bytes_with_cap(256);
     var hblk = bytes_with_cap(256);
-    var hdrs = vb_new(_hc_h2_list_cap(dec) * 2);
+    var hdrs = vb_new(_hc_h2_list_cap(dec));
     var body = bytes_with_cap(256);
     var status = -1;
     var goaway = false;
@@ -381,13 +409,13 @@ pub fn hc_h2_recv_loop(
                 if (hdr.flags & H2_FLAG_END_STREAM) != 0 { end_stream_seen = true; }
                 in_cont = (hdr.flags & H2_FLAG_END_HEADERS) == 0;
             } else {
-                if !in_cont || bytes_len(hblk) + hdr.length > 16384 { return Err(HttpsError::ProtocolError); }
+                if !in_cont || bytes_len(hblk) + hdr.length > _HC_H2_MAX_RESP_HDR_BYTES { return Err(HttpsError::ProtocolError); }
                 if hdr.length > 0 { bytes_push_copy(hblk, pay, 0, hdr.length); }
                 if (hdr.flags & H2_FLAG_END_HEADERS) != 0 { in_cont = false; }
             }
             if !in_cont {
                 status = _hc_h2_apply_hblk(dec, hblk, hdrs, status, end_stream_seen)?;
-                if status < 200 { hdrs = vb_new(_hc_h2_list_cap(dec) * 2); }
+                if status < 200 { hdrs = vb_new(_hc_h2_list_cap(dec)); }
                 if end_stream_seen { done = true; }
             }
         } else if hdr.stream_id == meta.sid && hdr.frame_type == H2_DATA {
@@ -404,4 +432,135 @@ pub fn hc_h2_recv_loop(
         discard h2_fsm_on_frame(fsm, rh, bytes_new(4));
     }
     Ok(_HcRawResp { status: status, headers: hdrs, body: body, keep_alive: !goaway, proto: HttpsProto::H2 })
+}
+
+test "hc_h2_decode_resp_headers refuses an over-limit list without truncating" {
+    var v896 = bytes_with_cap(1024);
+    var k = 0;
+    while k < 56 { bytes_push_copy(v896, bytes_from_str("0123456789abcdef"), 0, 16); k = k + 1; }
+
+    // a list just under the decoder's max_list (1024) arrives whole
+    var enc1 = hpack_table_new(4096, 1024);
+    var dec1 = hpack_table_new(4096, 1024);
+    var hn1 = vb_new(64);
+    var hv1 = vb_new(2048);
+    check vb_push(hn1, bytes_from_str(":status"));
+    check vb_push(hv1, bytes_from_str("200"));
+    check vb_push(hn1, bytes_from_str("x-a"));
+    check vb_push(hv1, v896);
+    var blk1 = bytes_with_cap(2048);
+    check hpack_encode_headers(enc1, hn1, hv1, blk1);
+    var out1 = vb_new(4096);
+    match hc_h2_decode_resp_headers(dec1, blk1, out1) {
+        Ok(st) => {
+            check st == 200 && vb_len(out1) == 2;
+            check bytes_eq_str(vb_get(out1, 0), "x-a") && bytes_len(vb_get(out1, 1)) == 896;
+        },
+        Err(_) => { check false; },
+    }
+
+    // one field past it: refused, and the caller's list is left empty instead of a truncated list
+    var enc2 = hpack_table_new(4096, 1024);
+    var dec2 = hpack_table_new(4096, 1024);
+    var hn2 = vb_new(64);
+    var hv2 = vb_new(2048);
+    var v1000 = bytes_with_cap(1200);
+    bytes_push_copy(v1000, v896, 0, 896);
+    bytes_push_copy(v1000, v896, 0, 104);
+    check vb_push(hn2, bytes_from_str(":status"));
+    check vb_push(hv2, bytes_from_str("200"));
+    check vb_push(hn2, bytes_from_str("x-a"));
+    check vb_push(hv2, v1000);
+    var blk2 = bytes_with_cap(2048);
+    check hpack_encode_headers(enc2, hn2, hv2, blk2);
+    var out2 = vb_new(4096);
+    check hc_h2_decode_resp_headers(dec2, blk2, out2) is Err(ProtocolError);
+    check vb_len(out2) == 0;
+}
+
+test "hc_h2_encode_req_headers keeps 512 B, 4 KiB and 16 KiB request header lists" {
+    var target = 512;
+    var step = 0;
+    while step < 3 {
+        var extra = vb_new(target + 1024);
+        var acc = 0;
+        var i = 0;
+        while acc < target {
+            let nm = bytes_from_str("x-req-" + int_str(i));
+            var val = bytes_with_cap(256);
+            var k = 0;
+            while k < 16 { bytes_push_copy(val, bytes_from_str("0123456789abcdef"), 0, 16); k = k + 1; }
+            check vb_push(extra, nm);
+            check vb_push(extra, val);
+            acc = acc + bytes_len(nm) + bytes_len(val);
+            i = i + 1;
+        }
+        var enc = hpack_table_new(4096, 65536);
+        var dec = hpack_table_new(4096, 65536);
+        var blk = bytes_with_cap(1024 + bytes_len(extra));
+        check hc_h2_encode_req_headers(enc, "POST", "example.com", "/x", extra, blk) is Ok(_);
+        var pairs = vb_new(65536);
+        check hpack_decode_block(dec, blk, pairs) is Ok(_);
+        check vb_len(pairs) == 8 + vb_len(extra);
+        var j = 0;
+        while j < vb_len(extra) {
+            check vb_get(pairs, 8 + j) == vb_get(extra, j);
+            j = j + 1;
+        }
+        target = if step == 0 { target * 8 } else { target * 4 };
+        step = step + 1;
+    }
+}
+
+test "hc_h2_decode_resp_headers keeps a list up to 65536 B and refuses past it" {
+    // 8 x 8100 B values plus :status: the HPACK list accounting is 65162 B, just under the 65536 B ceiling
+    var enc1 = hpack_table_new(4096, 65536);
+    var dec1 = hpack_table_new(4096, 65536);
+    var hn1 = vb_new(4096);
+    var hv1 = vb_new(131072);
+    check vb_push(hn1, bytes_from_str(":status"));
+    check vb_push(hv1, bytes_from_str("200"));
+    var i = 0;
+    while i < 8 {
+        var v = bytes_with_cap(8116);
+        var m = 0;
+        while m + 16 <= 8100 { bytes_push_copy(v, bytes_from_str("0123456789abcdef"), 0, 16); m = m + 16; }
+        if m < 8100 { bytes_push_copy(v, bytes_from_str("0123456789abcdef"), 0, 8100 - m); }
+        check vb_push(hn1, bytes_from_str("x-fill-" + int_str(i)));
+        check vb_push(hv1, v);
+        i = i + 1;
+    }
+    var blk1 = bytes_with_cap(2048 + bytes_len(hv1));
+    check hpack_encode_headers(enc1, hn1, hv1, blk1);
+    var out1 = vb_new(131072);
+    match hc_h2_decode_resp_headers(dec1, blk1, out1) {
+        Ok(st) => {
+            check st == 200 && vb_len(out1) == 16;
+            check bytes_eq_str(vb_get(out1, 14), "x-fill-7") && bytes_len(vb_get(out1, 15)) == 8100;
+        },
+        Err(_) => { check false; },
+    }
+
+    // 8 x 8300 B values: the accounting is 66762 B, past the ceiling: refused, and the caller's list is left empty
+    var enc2 = hpack_table_new(4096, 65536);
+    var dec2 = hpack_table_new(4096, 65536);
+    var hn2 = vb_new(4096);
+    var hv2 = vb_new(131072);
+    check vb_push(hn2, bytes_from_str(":status"));
+    check vb_push(hv2, bytes_from_str("200"));
+    var j = 0;
+    while j < 8 {
+        var v2 = bytes_with_cap(8316);
+        var m2 = 0;
+        while m2 + 16 <= 8300 { bytes_push_copy(v2, bytes_from_str("0123456789abcdef"), 0, 16); m2 = m2 + 16; }
+        if m2 < 8300 { bytes_push_copy(v2, bytes_from_str("0123456789abcdef"), 0, 8300 - m2); }
+        check vb_push(hn2, bytes_from_str("x-fill-" + int_str(j)));
+        check vb_push(hv2, v2);
+        j = j + 1;
+    }
+    var blk2 = bytes_with_cap(2048 + bytes_len(hv2));
+    check hpack_encode_headers(enc2, hn2, hv2, blk2);
+    var out2 = vb_new(131072);
+    check hc_h2_decode_resp_headers(dec2, blk2, out2) is Err(ProtocolError);
+    check vb_len(out2) == 0;
 }

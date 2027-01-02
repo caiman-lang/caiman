@@ -89,7 +89,7 @@ The compiler refuses the `match` and names the missing variant, on both engines:
 Message: `examples/recipes/008-structs-enums-match.wrong.expected_err`
 ```
 error[E1407]: non-exhaustive `match`: no arm for `Shape::Empty` and no `_` at line 9
-help: add an arm for each missing choice, or one last arm `_ => ...`
+help: add an arm for each missing choice, or one last arm `_ => ...`; missing choices: `Shape::Empty`
 ```
 
 ## Fix
